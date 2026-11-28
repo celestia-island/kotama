@@ -1,0 +1,30 @@
+{
+  "test": ["-p", "kotama-payload", "--lib", "--", "hook_guard::"],
+  "files": {"g": "crates/payload/src/hook_guard.rs"},
+  "mutations": [
+    {"name": "M1 allocator stops counting (nothing inside a hook is ever seen)", "file": "g",
+     "find": "        if IN_HOOK.with(Cell::get) > 0 {",
+     "repl": "        if false {"},
+    {"name": "M2 flag and counter shared by the whole process again (every thread reads and writes the same cells)", "file": "g",
+     "find": "thread_local! {\n    /// How many hook bodies are on this thread's stack; zero when none is.\n    static IN_HOOK: Cell<usize> = const { Cell::new(0) };\n\n    /// Allocations this thread made since its outermost live hook body was entered.\n    static HOOK_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };\n}",
+     "repl": "struct Shared(std::sync::atomic::AtomicUsize);\nimpl Shared {\n    fn with<R>(&self, f: impl FnOnce(&Cell<usize>) -> R) -> R {\n        let cell = Cell::new(self.0.load(std::sync::atomic::Ordering::Relaxed));\n        let result = f(&cell);\n        self.0.store(cell.get(), std::sync::atomic::Ordering::Relaxed);\n        result\n    }\n}\nstatic IN_HOOK: Shared = Shared(std::sync::atomic::AtomicUsize::new(0));\nstatic HOOK_ALLOCATIONS: Shared = Shared(std::sync::atomic::AtomicUsize::new(0));"},
+    {"name": "M3 every entry resets the counter (a nested body zeroes its parent's count)", "file": "g",
+     "find": "        if outermost {",
+     "repl": "        if true {"},
+    {"name": "M4 no entry resets the counter (a clean hook inherits the previous count)", "file": "g",
+     "find": "        if outermost {",
+     "repl": "        if false {"},
+    {"name": "M5 flag is one bit again (an inner body returning ends the outer body's guard)", "file": "g",
+     "find": "        IN_HOOK.with(|depth| depth.set(depth.get().saturating_sub(1)));",
+     "repl": "        IN_HOOK.with(|depth| depth.set(0));"},
+    {"name": "M6 leaving never happens (the next hook is never outermost, so never resets)", "file": "g",
+     "find": "        IN_HOOK.with(|depth| depth.set(depth.get().saturating_sub(1)));",
+     "repl": "        IN_HOOK.with(|depth| depth.set(depth.get()));"},
+    {"name": "M7 measure forgets where it started (a nested body is charged its parent's past)", "file": "g",
+     "find": "    let since = hook_allocations();",
+     "repl": "    let since = 0;"},
+    {"name": "M8 allocator counts every allocation, hook or not", "file": "g",
+     "find": "        if IN_HOOK.with(Cell::get) > 0 {",
+     "repl": "        if true {"}
+  ]
+}
