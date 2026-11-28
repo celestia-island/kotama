@@ -324,7 +324,55 @@ def build_cross(zig: str | None) -> int:
 
 
 FUNCTION_STARTS_STEM = "macho_fstarts"
+LC_UUID = 0x1B
+LC_SYMTAB = 0x2
+N_OSO = 0x66  # N_EXT | N_OSO: a stab naming the object file, with its mtime as n_value
 
+def normalize_macho_build_identity(path: Path) -> bool:
+    """Make a link byte-reproducible: zero the random UUID and the object's mtime.
+
+    Two things change on every link of the same object, and nothing else does:
+
+    - `LC_UUID`, which lld 14 mints at random per link. Its `-no_uuid` is accepted and
+      then ignored ("not yet implemented").
+    - the `N_OSO` stab's `n_value`, which is the object file's modification time.
+
+    The fixture lane promises byte-identical output across builds — the same promise
+    under which the MSVC lane's PDB age is masked — and nothing reads either value: the
+    UUID identifies a build to a debugger, and this fixture has no debugger. Returns
+    whether the UUID was found, which is the one field every link here carries.
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return False
+    commands = []
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return False
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return False
+        commands.append((command, offset))
+        offset += size
+
+    saw_uuid = False
+    for command, at in commands:
+        if command == LC_UUID and at + 24 <= len(data):
+            data[at + 8:at + 24] = bytes(16)
+            saw_uuid = True
+        elif command == LC_SYMTAB:
+            symoff = int.from_bytes(data[at + 8:at + 12], "little")
+            nsyms = int.from_bytes(data[at + 12:at + 16], "little")
+            for index in range(nsyms):
+                entry = symoff + index * 16
+                if entry + 16 > len(data):
+                    break
+                if data[entry + 4] == N_OSO:
+                    data[entry + 8:entry + 16] = bytes(8)
+    path.write_bytes(bytes(data))
+    return saw_uuid
 def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) -> int:
     """Link the Mach-O with a populated `LC_FUNCTION_STARTS` under fixtures/generated/cross/macho-fstarts/.
 
@@ -361,6 +409,10 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
         return failures
 
     obj.unlink()
+    if not normalize_macho_build_identity(exe):
+        failures += 1
+        print("FAIL cross/macho-fstarts: the link has no LC_UUID to normalize")
+        return failures
     print(f"ok   cross/macho-fstarts/{exe.name} ({exe.stat().st_size} B)")
     stripped = out_dir / "fstarts-stripped"
     if strip is None:
