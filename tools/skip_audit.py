@@ -20,20 +20,74 @@ import re
 import subprocess
 import sys
 
-# Deliberate skips: each needs an external resource the gate does not have.
+# A skip whose whole reason is "a named Windows system library is not on this machine":
+# `kernel32.dll not on this machine`, `none of ["ws2_32.dll"] on this machine`. Those
+# tests read `C:/Windows/System32/<dll>` by name, so on a Linux workstation every one of
+# them skips (2026-11-29, the first time the audit ran there). The reason has to be
+# exactly that: the bare phrase "not on this machine" would also excuse a fixture or a
+# toolchain that went missing, which is what this audit exists to catch.
+WINDOWS_SYSTEM_LIBRARY = re.compile(
+    r"""^(?:[\w.-]+\.dll|none of \[(?:"[\w.-]+\.dll"(?:, )?)+\]) (?:not )?on this machine$"""
+)
+
+# Deliberate skips. Each needs an external resource the gate does not have. An entry is
+# (label, matcher): the label is what the report prints, the matcher a substring or a
+# regular expression that has to match the whole reason.
 ALLOWED = (
-    "KOTAMA_LIVE_E2E",   # a live target process to inject into
-    "KOTAMA_GHIDRA_E2E", # the Ghidra install
-    "KOTAMA_PACK_E2E",   # the packaging lane's toolchain
-    "KOTAMA_WINE_E2E",   # a wine prefix to launch the payload in
-    # A Windows system library this host does not have. Those tests read
-    # `C:/Windows/System32/<dll>` by design, so on a Linux workstation every one of
-    # them skips (2026-11-29, the first time the audit ran there). The same phrase
-    # covers a JDK's VM library, which is looked up by a machine-local path.
-    "on this machine",
-    "no system libraries readable",
+    ("KOTAMA_LIVE_E2E", "KOTAMA_LIVE_E2E"),         # a live target process to inject into
+    ("KOTAMA_GHIDRA_E2E", "KOTAMA_GHIDRA_E2E"),     # the Ghidra install
+    ("KOTAMA_PACK_E2E", "KOTAMA_PACK_E2E"),         # the packaging lane's toolchain
+    ("KOTAMA_WINE_E2E", "KOTAMA_WINE_E2E"),         # a wine prefix to launch the payload in
+    ("Windows system library", WINDOWS_SYSTEM_LIBRARY),
+    ("no system libraries readable", "no system libraries readable"),  # the proxy tests, when every library is absent
+    ("VM library not on this machine", "VM library not on this machine"),  # a JDK's jvm.dll, by a machine-local path
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
+
+
+def accounted(reason: str) -> str | None:
+    """The label of the first allow-list entry that covers `reason`, else None."""
+    for label, matcher in ALLOWED:
+        if matcher.search(reason) if isinstance(matcher, re.Pattern) else matcher in reason:
+            return label
+    return None
+
+
+def selftest() -> int:
+    """The allow-list admits the skips it names and refuses everything near them.
+
+    `--selftest`; `just skip-audit-selftest` runs it in the gate. Every line in the
+    second group would have passed under an earlier, broader entry ("on this machine").
+    """
+    failures = 0
+
+    def check(name: str, condition: bool) -> None:
+        nonlocal failures
+        print(f"ok   {name}" if condition else f"FAIL {name}")
+        failures += 0 if condition else 1
+
+    for reason in (
+        "set KOTAMA_LIVE_E2E=1 to run the live e2e",
+        "set KOTAMA_WINE_E2E=1 to run the wine payload e2e",
+        "kernel32.dll not on this machine",
+        'none of ["kernel32.dll", "msvcrt.dll"] on this machine',
+        'none of ["d3d11.dll", "gdi32.dll", "opengl32.dll"] on this machine',
+        "no system libraries readable",
+        "VM library not on this machine",
+    ):
+        check(f"accounted: {reason}", accounted(reason) is not None)
+    for reason in (
+        "fixtures not built on this machine",
+        "msvc-rtti fixture not built on this machine",
+        "kernel32.dll fixture not built on this machine",
+        "zig not on this machine",
+        "wine prefix not on this machine",
+        "MSVC toolchain not on this machine",
+        "test disabled on this machine pending a fix",
+        'none of ["fixtures"] on this machine',
+    ):
+        check(f"refused: {reason}", accounted(reason) is None)
+    return failures
 
 
 def main() -> int:
@@ -48,7 +102,7 @@ def main() -> int:
     print(f"skips under gate env: {sum(reasons.values())} across {passed} passing tests")
     unaccounted = {}
     for reason, count in reasons.most_common():
-        allowed = next((a for a in ALLOWED if a in reason), None)
+        allowed = accounted(reason)
         mark = f"allowed ({allowed})" if allowed else "UNACCOUNTED"
         print(f"  {count:3d}x [{mark}] {reason}")
         if not allowed:
@@ -61,4 +115,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(selftest() if sys.argv[1:] == ["--selftest"] else main())

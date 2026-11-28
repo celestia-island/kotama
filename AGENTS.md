@@ -38,14 +38,15 @@
 `just gate` = `cargo fmt --check` → `cargo clippy --workspace --all-targets -- -D warnings`
 （外加 `kotama-resource` / `kotama-cli` / `kotama-engine-formats` 三个 `--all-features` 腿）→
 `just genericity`（作品名扫描 + 自测）→ `hook-body-lint` → `fixture-selftest` →
-`cargo test --workspace` → `cargo deny check licenses bans sources`。
+`skip-audit-selftest` → `cargo test --workspace` → `cargo deny check licenses bans sources`。
 
 - **一台台架绿不等于另一台绿**（2026-11-29 实踩）：`#[cfg]` 出来的平台专属代码只在本平台编译——
   #192 的 `kotama-host` 在 Windows 全绿、在 Linux 编不过（`alloc_remote` 只有 `cfg(windows)` 函数体；
   `hook_e2e.rs` 缺文件级 `cfg`），#187–#192 没有一个在 Linux 上验证过。合并前在**两个台架**各跑一次
   `cargo clippy --workspace --all-targets`，门禁至少在一侧全跑。
 - **Linux 台架**没有 `just` 也没有 `python` 别名：按 `justfile` 配方逐条用 `python3` 手工执行；
-  `KOTAMA_REQUIRE_FIXTURES=1` 让缺失夹具从跳过变失败，`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。
+  `KOTAMA_REQUIRE_FIXTURES=1` 让各 crate 的 `fixture()` 在夹具缺失时失败而不是跳过（只约束走这个
+  辅助函数的测试），`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。
 
 `ci.yml` 仅 `workflow_dispatch`（编译 + deny 道，自托管 runner）；`depspec-lint` / `family-versions` /
 `verify-versions` 在 `master` 推送时跑。

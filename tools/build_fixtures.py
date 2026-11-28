@@ -377,18 +377,26 @@ def build_lua(zig: str | None) -> int:
     return failures
 
 
+def program_stems() -> frozenset[str]:
+    """The fixture programs' names, before the target adds its suffix."""
+    return frozenset(source.stem for source in (*SRC_DIR.glob("*.c"), *SRC_DIR.glob("*.cpp")))
+
+
 def is_program(path: Path, is_windows: bool) -> bool:
     """Whether a file in a lane directory is a fixture program the smoke run executes.
 
     Windows names its programs `.exe`, so every companion (PDB / obj / lib / ilk) falls
-    out by suffix. ELF lanes name programs bare, and the one non-program that shares
-    their directory has to be named instead: the shared library `build_shared` puts
-    there is built to be read, and Linux executes an .so to a segfault (#154 added it;
-    the `.exe` rule is why only the Linux host ever noticed).
+    out by suffix. ELF lanes name programs bare, which leaves no suffix to tell a
+    program from anything else sharing its directory, so there a program is a file
+    named exactly like a fixture source's stem — an allow-list, because the
+    alternatives have no end: the shared library `build_shared` puts beside the
+    programs (`libexports.so`, built to be read — Linux executes an .so to a
+    segfault, and the `.exe` rule is why only the Linux host ever noticed, #154), an
+    object file, a core dump, a versioned library.
     """
     if is_windows:
         return path.suffix.lower() == ".exe"
-    return path.suffix not in (".pdb", ".so")
+    return path.name in program_stems()
 
 
 def smoke_run(targets: list[str], opt_levels: list[str], wine: str | None) -> int:
@@ -512,10 +520,11 @@ def selftest() -> int:
             check(f"{name} is refused", False, "(unpacked without complaint)")
 
         refused("parent-escape", lambda tar: file_member(tar, "../escape.c", b"x"), root / "escape.c")
-        # Resolves next to /etc regardless of `dest`; root could create it, so the
-        # refusal itself is the evidence and this probe must never exist afterwards.
-        refused("absolute-path", lambda tar: file_member(tar, "/etc/kotama-unpack-probe", b"x"),
-                Path("/etc/kotama-unpack-probe"))
+        # An absolute member resolves to that path regardless of `dest`. The probe lives
+        # under the scratch root on purpose: should the guard ever break, the write lands
+        # in the temporary directory and not next to /etc.
+        probe = root.resolve() / "absolute-probe"
+        refused("absolute-path", lambda tar: file_member(tar, str(probe), b"x"), probe)
 
         def planted(kind: bytes, linkname: str = ""):
             def add(tar: tarfile.TarFile) -> None:
@@ -529,15 +538,20 @@ def selftest() -> int:
         refused("hardlink", planted(tarfile.LNKTYPE, "lua-x/src/lib.c"))
         refused("fifo", planted(tarfile.FIFOTYPE))
 
-    # The smoke run executes programs only, on both lane families.
-    for lane, is_windows, cases in (
-        ("ELF", False, (("loops", True), ("libexports.so", False), ("loops.pdb", False))),
-        ("PE", True, (("loops.exe", True), ("loops.PDB", False), ("loops.obj", False),
-                      ("libexports.dll", False), ("loops", False))),
+    # The smoke run executes programs only: every fixture program is one, by name, on
+    # both lane families, and nothing else in a lane directory is.
+    stems = sorted(program_stems())
+    check("fixture sources name the programs", bool(stems))
+    for stem in stems:
+        check(f"ELF lane: {stem} is a program", is_program(Path(stem), False))
+        check(f"PE lane: {stem}.exe is a program", is_program(Path(f"{stem}.exe"), True))
+    for lane, is_windows, names in (
+        ("ELF", False, ("libexports.so", "libexports.so.1", "libexports.SO", "loops.pdb", "loops.o",
+                        "loops.exe", "notes.txt", "core")),
+        ("PE", True, ("loops.PDB", "loops.obj", "libexports.dll", "loops")),
     ):
-        for name, expected in cases:
-            verdict = "a program" if expected else "not a program"
-            check(f"{lane} lane: {name} is {verdict}", is_program(Path(name), is_windows) == expected)
+        for name in names:
+            check(f"{lane} lane: {name} is not a program", not is_program(Path(name), is_windows))
 
     return failures
 

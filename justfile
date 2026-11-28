@@ -71,6 +71,12 @@ fixture-selftest:
 skip-audit:
     python tools/skip_audit.py
 
+# Skip-audit self-test: the allow-list must admit the skips it names and refuse
+# everything near them — a fixture or a toolchain "not on this machine" is not a
+# Windows system library. In gate; the audit itself runs after it.
+skip-audit-selftest:
+    python tools/skip_audit.py --selftest
+
 # Refresh dist/ from current source: both C agents and the Rust payload. Nothing else
 # does — bench only checks the files exist — so run this before the live e2e or it
 # tests a payload built days before the source.
@@ -81,7 +87,7 @@ engine-survey:
     python tools/engine_survey.py
     python tools/engine_survey_selftest.py
 # One-shot gate.
-gate: fmt lint genericity hook-body-lint fixture-selftest test licenses
+gate: fmt lint genericity hook-body-lint fixture-selftest skip-audit-selftest test licenses
 
 # Build the optional desktop shells (Tauri frontend must be built first).
 ui-build:
