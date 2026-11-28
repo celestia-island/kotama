@@ -1,0 +1,24 @@
+{
+  "test": ["-p", "kotama-host", "--lib", "--", "tests::"],
+  "files": {"l": "crates/host/src/lib.rs", "c": "crates/host/src/control.rs"},
+  "mutations": [
+    {"name": "M1 PE signature no longer checked", "file": "l",
+     "find": "    if header.get(lfanew..lfanew + 4)? != b\"PE\\0\\0\" {\n        return None;\n    }",
+     "repl": "    if false {\n        return None;\n    }"},
+    {"name": "M2 unknown optional-header magic read as a base", "file": "l",
+     "find": "            header.get(optional + 24..optional + 32)?.try_into().ok()?,\n        )),\n        _ => None,",
+     "repl": "            header.get(optional + 24..optional + 32)?.try_into().ok()?,\n        )),\n        _ => Some(0),"},
+    {"name": "M3 PE32+ base read from the PE32 slot", "file": "l",
+     "find": "        0x20B => Some(u64::from_le_bytes(\n            header.get(optional + 24..optional + 32)?.try_into().ok()?,\n        )),",
+     "repl": "        0x20B => Some(u64::from(u32::from_le_bytes(\n            header.get(optional + 28..optional + 32)?.try_into().ok()?,\n        ))),"},
+    {"name": "M4 PE32 base read from the PE32+ slot", "file": "l",
+     "find": "        0x10B => Some(u64::from(u32::from_le_bytes(\n            header.get(optional + 28..optional + 32)?.try_into().ok()?,\n        ))),",
+     "repl": "        0x10B => Some(u64::from_le_bytes(\n            header.get(optional + 24..optional + 32)?.try_into().ok()?,\n        )),"},
+    {"name": "M5 a short file is read as a whole header", "file": "l",
+     "find": "        .read_exact(&mut header)\n        .ok()?;",
+     "repl": "        .read(&mut header)\n        .ok()?;"},
+    {"name": "M6 alloc_remote hands out an address off Windows (that arm exists only there)", "file": "c",
+     "find": "            Err(HostError::Unsupported(\n                \"alloc_remote has an implementation on Windows only\",\n            ))",
+     "repl": "            Ok(0)"}
+  ]
+}

@@ -7,6 +7,9 @@
 //! 所以能整段搬进 trampoline；spin 的 main 在第 4 字节就有一条，plan 正确地拒绝它。
 //!
 //! `KOTAMA_LIVE_E2E=1` 门控，与其他活体测试同一条账。
+//!
+//! 只在原生 Windows x64 上编译与运行：它原生拉起 `hookme.exe`，而 `alloc_remote` 在其他平台上只能返回 `Unsupported`。comment-gate-ok: a cfg is proven by the platform matrix, not by a test mutation
+#![cfg(all(target_os = "windows", target_arch = "x86_64"))]
 
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};

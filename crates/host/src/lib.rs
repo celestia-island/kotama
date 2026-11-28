@@ -67,6 +67,8 @@ pub enum HostError {
     Inject(String),
     /// 写操作未获授权（capability 门禁；负对照钉的就是它）。
     CapabilityDenied(&'static str),
+    /// 能力在本平台没有实现可走——不是未授权：授权了也没有（如非 Windows 上的远程分配）。
+    Unsupported(&'static str),
     /// 外部栈回溯失败（线程枚举 / 挂起恢复 / StackWalk64 / dbghelp 符号会话）。
     Stack(String),
 }
@@ -80,6 +82,7 @@ impl std::fmt::Display for HostError {
             Self::PeParse(msg) => write!(f, "pe parse: {msg}"),
             Self::Inject(msg) => write!(f, "inject: {msg}"),
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Self::Stack(msg) => write!(f, "stack: {msg}"),
         }
     }
@@ -554,8 +557,139 @@ impl AddressSpace for ProcessImage<'_> {
 mod tests {
     use super::*;
 
+    /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run tools/build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
+
+    /// 两种头宽都读得到：PE32+（x64 夹具）取 u64，PE32（x86 夹具）取 u32。对照值是
+    /// `kotama-image` 对同一文件的完整解析——两个独立的读者必须给出同一个 ImageBase。
     #[test]
-    fn link_time_image_base_reads_the_on_disk_header() {
+    fn link_time_image_base_reads_both_header_widths() {
+        for rel in [
+            "x86_64-windows-gnu/-O2/spin.exe",
+            "x86-windows-gnu/-O2/spin.exe",
+        ] {
+            let Some(path) = fixture(rel) else {
+                eprintln!("skip: {rel} not built");
+                continue;
+            };
+            let parsed = kotama_image::LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let base = link_time_image_base(path.to_str().expect("utf-8 path"));
+            assert_eq!(base, Some(parsed.image_base), "{rel}");
+        }
+    }
+
+    /// 一个最小的 PE32+ 头：`e_lfanew = 0x80`，签名 `PE\0\0`，可选头魔数 `0x20B`，
+    /// ImageBase `0x1_4000_0000` 落在可选头 +24——有效字段全在前 0x100 字节之内。
+    /// `patch` 负责把它弄坏。
+    fn minimal_pe_header(patch: impl FnOnce(&mut [u8; 0x400])) -> [u8; 0x400] {
+        const LFANEW: usize = 0x80;
+        const OPTIONAL: usize = LFANEW + 24;
+        let mut header = [0u8; 0x400];
+        header[..2].copy_from_slice(b"MZ");
+        header[0x3C..0x40].copy_from_slice(&(LFANEW as u32).to_le_bytes());
+        header[LFANEW..LFANEW + 4].copy_from_slice(b"PE\0\0");
+        header[OPTIONAL..OPTIONAL + 2].copy_from_slice(&0x20B_u16.to_le_bytes());
+        header[OPTIONAL + 24..OPTIONAL + 32].copy_from_slice(&0x1_4000_0000_u64.to_le_bytes());
+        patch(&mut header);
+        header
+    }
+
+    fn write_sample(dir: &std::path::Path, name: &str, bytes: &[u8]) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path.to_str().expect("utf-8 path").to_owned()
+    }
+
+    /// 读不出基址的输入，一条分支一个样本。正对照在先：没弄坏的最小头读得出
+    /// `0x1_4000_0000`，否则后面的 `None` 什么也证明不了。样本是临时目录里手写的头，
+    /// 任何宿主上都成立；最后再拿仓里的 `Cargo.lock` 当一个真实的非 PE 文件。
+    #[test]
+    fn link_time_image_base_rejects_what_is_not_a_pe() {
+        assert_eq!(
+            link_time_image_base("definitely-not-a-file.dll"),
+            None,
+            "no such file"
+        );
+
+        let dir = std::env::temp_dir().join(format!("kotama-image-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 可选头紧跟在 0x80 的签名再过 24 字节。
+        const OPTIONAL: usize = 0x80 + 24;
+        let intact = write_sample(&dir, "intact.bin", &minimal_pe_header(|_| {}));
+        assert_eq!(
+            link_time_image_base(&intact),
+            Some(0x1_4000_0000),
+            "the intact sample reads as a PE32+"
+        );
+
+        // 截断的合法头：有效字段都在，只是文件不足 0x400 字节。把短文件当读满的读者
+        // 会读出基址——全零的短文件做不到这一点，它本来就不是 PE。
+        let short = write_sample(&dir, "short.bin", &minimal_pe_header(|_| {})[..0x100]);
+        for (what, path) in [
+            (
+                "signature is not PE",
+                write_sample(
+                    &dir,
+                    "no-signature.bin",
+                    &minimal_pe_header(|h| {
+                        h[0x80..0x84].copy_from_slice(b"XX\0\0");
+                    }),
+                ),
+            ),
+            (
+                "optional header magic is unknown",
+                write_sample(
+                    &dir,
+                    "unknown-magic.bin",
+                    &minimal_pe_header(|h| {
+                        h[OPTIONAL..OPTIONAL + 2].copy_from_slice(&0x1234_u16.to_le_bytes());
+                    }),
+                ),
+            ),
+            (
+                "signature offset runs past the header",
+                write_sample(
+                    &dir,
+                    "far-lfanew.bin",
+                    &minimal_pe_header(|h| {
+                        h[0x3C..0x40].copy_from_slice(&0x3FE_u32.to_le_bytes());
+                    }),
+                ),
+            ),
+            ("file is shorter than a header", short),
+        ] {
+            assert_eq!(link_time_image_base(&path), None, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        assert_eq!(
+            link_time_image_base(lock.to_str().expect("utf-8 path")),
+            None
+        );
+    }
+
+    /// 运行中的测试二进制自己就是 PE，且 ImageBase 按 64K 对齐。这个样本只在 Windows
+    /// 宿主上成立；别的宿主上跑的是上面两条夹具测试。
+    #[cfg(windows)]
+    #[test]
+    fn link_time_image_base_reads_the_running_binary() {
         let exe = std::env::current_exe().expect("current exe");
         let base =
             link_time_image_base(exe.to_str().expect("utf-8 path")).expect("test binary is a PE");
@@ -563,9 +697,11 @@ mod tests {
             base.is_multiple_of(0x1_0000),
             "ImageBase must be 64K aligned: {base:#x}"
         );
-        assert_eq!(link_time_image_base("definitely-not-a-file.dll"), None);
     }
 
+    /// 宿主进程自己的主模块是一张 PE 映像，按 x64 解码——只有 Windows 宿主如此。
+    /// Linux 上对应的活体检查是 `live_e2e_wine_pe_identity`（wine 拉起的 PE）。
+    #[cfg(windows)]
     #[test]
     fn live_image_reports_host_arch() {
         let process = TargetProcess::open(std::process::id() as i32).expect("open self");
@@ -680,6 +816,7 @@ mod tests {
                 symbols: image.empty_symbols(),
                 dynamic_symbols: image.empty_symbols(),
                 debug_functions: image.empty_symbols(),
+                eh_frame_functions: image.empty_symbols(),
             },
             &image,
         );

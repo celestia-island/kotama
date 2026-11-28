@@ -13,6 +13,7 @@ which is minutes, and the fixture directory is shared between worktrees.
 
 from __future__ import annotations
 import hashlib
+import os
 import pathlib
 import subprocess
 import sys
@@ -24,7 +25,19 @@ LANES = ["cross", "lua", "shared", "x86_64-linux-gnu", "x86_64-windows-gnu"]
 # so only the .exe — the thing every PE test reads — is held to byte identity.
 MSVC_LANES = ["x86_64-windows-msvc", "x86-windows-msvc"]
 MSVC_SUFFIX = ".exe"
-BUILD_ARGS = ["--targets", "x86_64-linux-gnu", "x86_64-windows-gnu", "x86_64-windows-msvc", "x86-windows-msvc", "--opt", "O2"]
+ZIG_TARGETS = ["x86_64-linux-gnu", "x86_64-windows-gnu"]
+MSVC_TARGETS = ["x86_64-windows-msvc", "x86-windows-msvc"]
+
+
+def build_args() -> list[str]:
+    """The lanes this host can build.
+
+    `build_fixtures.py` refuses an MSVC target anywhere but a native Windows host, so on
+    a Linux workstation the proof covers the zig lanes — the ones its gate reads — plus
+    the shared, cross and Lua lanes the builder makes alongside them.
+    """
+    targets = ZIG_TARGETS + (MSVC_TARGETS if os.name == "nt" else [])
+    return ["--targets", *targets, "--opt", "O2"]
 
 
 def snapshot(root: pathlib.Path) -> dict[str, str]:
@@ -64,10 +77,17 @@ def mask_pdb_age(data: bytes) -> bytes:
 
 
 def build() -> int:
-    return subprocess.run(
-        [sys.executable, str(HERE / "build_fixtures.py"), *BUILD_ARGS],
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "build_fixtures.py"), *build_args()],
         cwd=REPO, capture_output=True,
-    ).returncode
+    )
+    if proc.returncode != 0:
+        # A bare "FAIL" sends the reader hunting for the lane; the builder's last
+        # lines name it (a refused MSVC target on a Linux host, for one).
+        tail = (proc.stdout + proc.stderr).decode(errors="replace").strip().splitlines()[-5:]
+        for line in tail:
+            print(f"     {line}")
+    return proc.returncode
 
 
 def main() -> int:

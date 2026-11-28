@@ -144,10 +144,12 @@ impl Session {
     /// `near` 是选址提示：rel32 只能跳 ±2 GB，trampoline 必须住在目标函数旁边。
     /// 内核不保证 honoring 提示；调用方用返回的基址算距离。
     ///
-    /// 只在 Windows 实现；Linux 的等价物（远程 mmap）不在本方法内。
+    /// 只在 Windows 实现；Linux 的等价物（远程 mmap）不在本方法内。方法在两个平台上
+    /// 都存在：非 Windows 返回 [`HostError::Unsupported`]，调用方不必自己加 `cfg`。
     ///
     /// # Errors
-    /// 未授权、非 Windows、或分配失败。
+    /// 未授权（[`HostError::CapabilityDenied`]）、非 Windows
+    /// （[`HostError::Unsupported`]）、或分配失败。
     pub fn alloc_remote(&self, size: usize, near: Option<u64>) -> Result<u64, HostError> {
         #[cfg(target_os = "windows")]
         {
@@ -155,6 +157,14 @@ impl Session {
                 "alloc requires an explicitly granted session (with_write)",
             ))?;
             crate::windows::alloc_remote(writer, size, near)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 这两个参数属于 Windows 车道；这里没有实现会读它们。
+            let _ = (size, near);
+            Err(HostError::Unsupported(
+                "alloc_remote has an implementation on Windows only",
+            ))
         }
     }
 
@@ -301,5 +311,27 @@ mod tests {
             Err(HostError::CapabilityDenied(_))
         ));
         assert!(!session.write_allowed());
+    }
+
+    /// 非 Windows 上 `alloc_remote` 没有实现可走。这与「未授权」可判地不同：授权了
+    /// 也没有，所以必须是 `Unsupported`，不能是 `CapabilityDenied`（那会提示去授权）。
+    ///
+    /// mutate: alloc-remote-pretends (returning `Ok(0)` here satisfies every type and
+    /// hands the caller an address nobody reserved).
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn alloc_remote_is_unsupported_off_windows() {
+        let Ok(process) = TargetProcess::open(std::process::id() as i32) else {
+            eprintln!("skip: cannot open self");
+            return;
+        };
+        let session = Session::read_only(process);
+        assert!(
+            matches!(
+                session.alloc_remote(0x2000, None),
+                Err(HostError::Unsupported(_))
+            ),
+            "off Windows the call must report an unsupported lane, not an address"
+        );
     }
 }
