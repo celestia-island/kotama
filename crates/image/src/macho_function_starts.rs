@@ -43,9 +43,10 @@ fn uleb128(data: &[u8], pos: usize) -> Option<(u64, usize)> {
 }
 
 /// Function start addresses from a Mach-O image, in image order, as link-time VM
-/// addresses: the deltas accumulate from the Mach-O header, and the header sits at
-/// the lowest non-zero segment address (`__PAGEZERO` is skipped), which is also the
-/// base `LoadedModule` reports. Subtracting that base gives module coordinates.
+/// addresses: the deltas accumulate from the Mach-O header, so the base they are
+/// added to is the vmaddr of the segment that begins at file offset 0 (`__TEXT`,
+/// or 0 when it loads at zero) — the same base `LoadedModule` reports. Subtracting
+/// that base gives module coordinates.
 ///
 /// Returns empty for a non-Mach-O image, a Mach-O without the command, or one
 /// where the command is present but empty (the `zig cc` shape).

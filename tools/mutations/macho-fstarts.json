@@ -31,9 +31,9 @@
     },
     {
       "name": "M4 base is the lowest non-zero segment (a __TEXT-at-0 dylib shifts by its data segment)",
-      "file": "s",
-      "find": "            let base = crate::macho_image_base(&file);",
-      "repl": "            let base = file.segments().map(|segment| segment.address()).filter(|a| *a != 0).min().unwrap_or(0);"
+      "file": "l",
+      "find": "    header_segment.map_or_else(\n        || {\n            file.segments()\n                .map(|segment| segment.address())\n                .filter(|address| *address != 0)\n                .min()\n                .unwrap_or(0)\n        },\n        |segment| segment.address(),\n    )",
+      "repl": "    let _ = header_segment;\n    file.segments()\n        .map(|segment| segment.address())\n        .filter(|address| *address != 0)\n        .min()\n        .unwrap_or(0)"
     }
   ]
 }
