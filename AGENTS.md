@@ -95,6 +95,13 @@
 - **夹具车道**：`python3 tools/build_fixtures.py --run --host-samples`——四目标
   （x86_64/x86 × linux/windows-gnu）× O2/O0 × 6 靶子源码；ELF 本机直跑、PE 经 wine 跑，
   退出码全断言；产物在 `fixtures/generated/`（gitignored，随建随有）。
+- **Mach-O 函数起始表车道**（`cross/macho-fstarts`）另需两件工具，缺哪件就按名跳过并清掉它的产物：
+  **独立 `ld64.lld`** = `/mnt/work/runner-shared/toolchains/lld-14/ld64.lld`（env `KOTAMA_LD64`；
+  Debian bookworm 的 `lld-14` + `liblld-14` 用 `apt-get download` + `dpkg -x` 解到那里，免 root，
+  debs 留在同目录 `dist/`；它依赖系统已有的 `libLLVM-14.so.1`）与 **`llvm-strip`**（env `KOTAMA_LLVM_STRIP`，
+  本机在 `/usr/bin`）。**`zig cc` 走同一个链接器但函数起始表恒为 `datasize=0`**（dylib 与可执行都一样），
+  zig 0.17 也不再提供 `ld64.lld` 子命令——这就是需要独立二进制的原因；`-s` 在 lld 14 上不去局部符号，
+  要 strip 用 `llvm-strip -x`。
 - ⚠️ **任务级 CARGO_HOME 的 registry 软链可能被 cargo 悄悄替换成真目录**（2026-11-23 实踩：
   pdb 首次拉取后 57M 卡在本地，容器车道离线解析不到）。处置：fetch 后 `ls -la` 核对软链仍在；
   被换就把 `cache/src/index` 三个子树 `cp -rn` 合并回 `/mnt/work/runner-shared/cargo-home/registry/`

@@ -1,21 +1,25 @@
 //! Mach-O `LC_FUNCTION_STARTS`: the loader's own list of function entry points.
 //!
-//! A Mach-O link stores every function start as ULEB128 deltas from the image
-//! base, in a load command rather than a section. It is the most direct function
-//! boundary source the container has — more so than `__unwind_info`, which
-//! indexes only functions that need unwind info — and on a stripped `-s` binary
-//! it is often the only one that names leaves.
+//! A Mach-O link stores every function start as ULEB128 deltas in a load command
+//! rather than a section. It is the most direct function boundary source the
+//! container has — more so than `__unwind_info`, which indexes only functions that
+//! need unwind info — and once the symbol table loses its local symbols it is often
+//! the only source that still names leaves.
 //!
 //! `object` has a `FunctionStartsIterator` but it is `pub(super)` and the
 //! symbol-map builder that would consume it is still a TODO, so this reads the
 //! load command directly, the same way `pe_export` reads the export directory.
 //!
-//! Note on fixtures: `zig cc`'s lld does **not** populate `LC_FUNCTION_STARTS`
-//! for executables — the command is present with `datasize == 0` — so the
-//! cross-compiled Mach-O fixtures exercise the empty case. The ULEB128 decoder
-//! is pinned by unit tests on known byte sequences, not by a synthetic binary.
+//! Note on fixtures: `zig cc` drives lld but leaves `LC_FUNCTION_STARTS` empty —
+//! `datasize == 0`, for a dylib as much as an executable — so the zig-built Mach-O
+//! fixtures exercise the empty case, and zig 0.17 no longer exposes `ld64.lld` as a
+//! command. The populated case is `cross/macho-fstarts`, linked by a standalone
+//! `ld64.lld` where one is on the machine; its tests check the command against the
+//! symbol table of the same file, and its `fstarts-stripped` output is the shape
+//! where this command knows more than the symbols do.
 
 use object::Object as _;
+use object::ObjectSegment as _;
 
 use crate::SymbolInfo;
 
@@ -41,11 +45,13 @@ fn uleb128(data: &[u8], pos: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Function start addresses from a Mach-O image, in image order, as link-time
-/// VM addresses (the deltas accumulate from 0 and Mach-O has no relative base).
+/// Function start addresses from a Mach-O image, in image order, as link-time VM
+/// addresses: the deltas accumulate from the Mach-O header, and the header sits at
+/// the lowest non-zero segment address (`__PAGEZERO` is skipped), which is also the
+/// base `LoadedModule` reports. Subtracting that base gives module coordinates.
 ///
 /// Returns empty for a non-Mach-O image, a Mach-O without the command, or one
-/// where the command is present but empty (the lld executable shape).
+/// where the command is present but empty (the `zig cc` shape).
 ///
 /// # Errors
 /// Returns a message when the load commands or the ULEB128 stream are malformed;
@@ -116,7 +122,18 @@ pub fn function_starts(data: &[u8]) -> Result<Vec<u64>, String> {
             let bytes = data.get(dataoff..dataoff + datasize).ok_or_else(|| {
                 format!("LC_FUNCTION_STARTS data out of range ({dataoff:#x}+{datasize})")
             })?;
-            let base = file.relative_address_base();
+            // The deltas accumulate from 0, and `object` reports a relative base of 0
+            // for Mach-O, so that reading alone leaves every address header-relative.
+            // The header sits at the lowest non-zero segment address — `__PAGEZERO`
+            // occupies 0 with a huge size and is skipped — which is the same base
+            // `image_base` in this crate uses. Adding it keeps the list in link-time
+            // VM addresses, which is what the caller subtracts its base from.
+            let base = file
+                .segments()
+                .map(|segment| segment.address())
+                .filter(|address| *address != 0)
+                .min()
+                .unwrap_or(0);
             let mut out = Vec::new();
             let mut address = 0u64;
             let mut pos = 0usize;
@@ -159,6 +176,7 @@ pub fn function_start_symbols(data: &[u8], base: u64) -> Vec<SymbolInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object::ObjectSymbol as _;
 
     /// A known ULEB128 stream: deltas 0x1000, 0x20, 0x40, terminator. The bytes
     /// are the standard encoding of those values; this pins the decoder, not a
@@ -270,5 +288,149 @@ mod tests {
     #[test]
     fn non_macho_is_empty() {
         assert_eq!(function_starts(b"not a binary"), Ok(Vec::new()));
+    }
+
+    /// A container that parses but is not Mach-O: empty, not an error. The garbage
+    /// above never reaches a parsed file, so this is the case a real ELF is for.
+    #[test]
+    fn a_parseable_non_macho_is_empty() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/x86_64-linux-gnu/-O2/loops");
+        let Ok(bytes) = std::fs::read(&path) else {
+            if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+                panic!(
+                    "required fixture missing: {}; run tools/build_fixtures.py",
+                    path.display()
+                );
+            }
+            eprintln!("skip: fixture not built");
+            return;
+        };
+        assert!(object::File::parse(&bytes[..]).is_ok(), "the ELF parses");
+        assert_eq!(function_starts(&bytes), Ok(Vec::new()));
+    }
+
+    /// 车道目录在位 = 上次构建时独立的 `ld64.lld` 在位（`build_function_starts` 缺工具时
+    /// 连目录一起清掉）。目录不在的机器上按名跳过。
+    fn starts_lane() -> Option<std::path::PathBuf> {
+        let lane = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/cross/macho-fstarts");
+        if !lane.is_dir() {
+            eprintln!("skip: no standalone ld64.lld on this machine");
+            return None;
+        }
+        Some(lane)
+    }
+
+    /// 链接器在位时样本必须在：目录在而它不在，是构建出了问题，`fixture` 的规矩照常。
+    fn read_or_required(path: &std::path::Path) -> Option<Vec<u8>> {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+        if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run tools/build_fixtures.py",
+                path.display()
+            );
+        }
+        eprintln!(
+            "skip: {} not built",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        None
+    }
+
+    /// 真实链接器写出的 `LC_FUNCTION_STARTS`，对照同一文件的符号表：源码里的四个函数各是
+    /// 一个符号，四个起点恰好是它们四个的地址。
+    #[test]
+    fn a_real_linkers_starts_are_exactly_the_functions() {
+        let Some(lane) = starts_lane() else {
+            return;
+        };
+        let bytes = read_or_required(&lane.join("fstarts")).unwrap();
+        let file = object::File::parse(&bytes[..]).unwrap();
+        let wanted = ["_add3", "_leaf", "_mul2", "_main"];
+        let named: std::collections::BTreeSet<u64> = file
+            .symbols()
+            .filter(|symbol| symbol.name().is_ok_and(|name| wanted.contains(&name)))
+            .map(|symbol| symbol.address())
+            .collect();
+        assert_eq!(
+            named.len(),
+            4,
+            "each function of the source is a symbol: {named:#x?}"
+        );
+        let starts: std::collections::BTreeSet<u64> =
+            function_starts(&bytes).unwrap().into_iter().collect();
+        assert_eq!(starts, named, "starts and symbols are the same addresses");
+    }
+
+    /// 丢弃局部符号之后：符号表里再也没有 `leaf`，函数起始表里它还在，四个地址与 strip 之前
+    /// 逐个相同，装载进模块后落在模块坐标里。这条命令比符号表多知道的那一点，就是它存在的理由。
+    /// strip 样本另需 `llvm-strip`，不在位的机器按名跳过。
+    #[test]
+    fn a_discarded_local_leaf_stays_in_the_starts() {
+        let Some(lane) = starts_lane() else {
+            return;
+        };
+        let kept = read_or_required(&lane.join("fstarts")).unwrap();
+        let Ok(stripped) = std::fs::read(lane.join("fstarts-stripped")) else {
+            eprintln!("skip: no llvm-strip on this machine");
+            return;
+        };
+        let before = function_starts(&kept).unwrap();
+        assert_eq!(before.len(), 4);
+        assert_eq!(
+            function_starts(&stripped).unwrap(),
+            before,
+            "stripping symbols leaves the list alone"
+        );
+
+        let kept_file = object::File::parse(&kept[..]).unwrap();
+        let leaf = kept_file
+            .symbols()
+            .find(|symbol| symbol.name() == Ok("_leaf"))
+            .map(|symbol| symbol.address())
+            .expect("`leaf` is a symbol before stripping");
+
+        let file = object::File::parse(&stripped[..]).unwrap();
+        let symbols: Vec<(&str, u64)> = file
+            .symbols()
+            .filter_map(|symbol| symbol.name().ok().map(|name| (name, symbol.address())))
+            .collect();
+        for survivor in ["_add3", "_mul2", "_main"] {
+            assert!(
+                symbols.iter().any(|(name, _)| *name == survivor),
+                "{survivor} keeps its symbol"
+            );
+        }
+        assert!(
+            symbols.iter().all(|(name, _)| *name != "_leaf"),
+            "the link's local symbol is gone"
+        );
+        let addressed: std::collections::BTreeSet<u64> =
+            symbols.iter().map(|(_, address)| *address).collect();
+        let unnamed: Vec<u64> = before
+            .iter()
+            .copied()
+            .filter(|start| !addressed.contains(start))
+            .collect();
+        assert_eq!(
+            unnamed,
+            vec![leaf],
+            "exactly one start has no symbol left, and it is `leaf`"
+        );
+
+        let module = crate::LoadedModule::parse(&stripped).unwrap();
+        let rvas: Vec<u64> = module
+            .macho_function_starts
+            .iter()
+            .map(|symbol| symbol.rva)
+            .collect();
+        let expected: Vec<u64> = before
+            .iter()
+            .map(|start| start - module.image_base)
+            .collect();
+        assert_eq!(rvas, expected, "in the module's coordinates");
     }
 }

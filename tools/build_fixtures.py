@@ -17,6 +17,8 @@ i386-windows-gnu，各出 -O2 与 -O0 两档（-g 常开——DWARF 是静态管
 wine 发现顺序：--wine > $KOTAMA_WINE > PATH（wine64 > wine）。32 位 PE 在纯 wine64（无
 wine32）环境下会跑不动——脚本探测失败时按 lane-skip 报告，不算失败。原生 Windows
 宿主直接运行 PE，不要求 wine；ELF 的运行在 Windows 上按 lane-skip 报告。
+Mach-O 函数起始表车道另需独立的 ld64.lld（--ld64 > $KOTAMA_LD64 > PATH），其 strip 版
+另需 llvm-strip（--llvm-strip > $KOTAMA_LLVM_STRIP > PATH）；不在位的工具按名跳过。
 """
 
 from __future__ import annotations
@@ -77,6 +79,37 @@ def find_wine(override: str | None) -> str | None:
             return cand
 
     return None
+
+
+def find_tool(override: str | None, variable: str, names: tuple[str, ...]) -> str | None:
+    """First path that exists among `override`, `$variable` and `names` on PATH."""
+    candidates = [override] if override else []
+
+    if os.environ.get(variable):
+        candidates.append(os.environ[variable])
+
+    candidates += [shutil.which(name) or "" for name in names]
+
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return cand
+
+    return None
+
+
+def find_ld64(override: str | None) -> str | None:
+    """A standalone Mach-O linker, where one is on the machine.
+
+    `zig cc` drives this same linker but leaves `LC_FUNCTION_STARTS` empty, and zig 0.17
+    no longer exposes `ld64.lld` as a command, so the populated fixture needs the
+    standalone binary — a distribution's `lld`, for one.
+    """
+    return find_tool(override, "KOTAMA_LD64", ("ld64.lld", *(f"ld64.lld-{v}" for v in range(21, 13, -1))))
+
+
+def find_llvm_strip(override: str | None) -> str | None:
+    """LLVM's `strip`: the tool that discards a Mach-O's local symbols."""
+    return find_tool(override, "KOTAMA_LLVM_STRIP", ("llvm-strip", *(f"llvm-strip-{v}" for v in range(21, 13, -1))))
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output = True, text = True, **kw)
@@ -287,6 +320,61 @@ def build_cross(zig: str | None) -> int:
             print(f"FAIL cross/{name}\n{proc.stderr.strip()}")
         else:
             print(f"ok   cross/{name}/{out_stem} ({exe.stat().st_size} B)")
+    return failures
+
+
+FUNCTION_STARTS_STEM = "macho_fstarts"
+
+def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) -> int:
+    """Link the Mach-O with a populated `LC_FUNCTION_STARTS` under fixtures/generated/cross/macho-fstarts/.
+
+    Two outputs from one source. `fstarts` keeps its symbols; `fstarts-stripped` is the
+    same link after `llvm-strip -x` discarded the local symbols — `leaf` leaves the
+    symbol table and stays in the loader's list, which is the one shape where this
+    command knows more than the symbols do. The platform version is 15.0 because that
+    is what zig stamps on the object; a lower target minimum only draws a warning.
+
+    A tool that is not on the machine skips its part by name and removes what an
+    earlier build left behind, so the outputs exist exactly when the tools do.
+    """
+    src = SRC_DIR / "cross" / f"{FUNCTION_STARTS_STEM}.c"
+    if not src.exists():
+        return 0
+    out_dir = OUT_ROOT / "cross" / "macho-fstarts"
+    if zig is None or ld64 is None:
+        print("skip cross/macho-fstarts: no standalone ld64.lld on this machine (pass --ld64 or set KOTAMA_LD64)")
+        shutil.rmtree(out_dir, ignore_errors = True)
+        return 0
+
+    out_dir.mkdir(parents = True, exist_ok = True)
+    exe = out_dir / "fstarts"
+    obj = out_dir / f"{FUNCTION_STARTS_STEM}.o"
+    compiled = run([zig, "cc", "-target", "x86_64-macos", "-O2", "-nostdlib", "-c", str(src), "-o", str(obj)])
+    linked = run([ld64, "-arch", "x86_64", "-platform_version", "macos", "15.0", "15.0", "-o", str(exe), str(obj)])
+    failures = 0
+    for step, proc in (("compile", compiled), ("link", linked)):
+        if proc.returncode != 0:
+            failures += 1
+            print(f"FAIL cross/macho-fstarts ({step})\n{proc.stderr.strip()[-400:]}")
+
+    if failures:
+        return failures
+
+    obj.unlink()
+    print(f"ok   cross/macho-fstarts/{exe.name} ({exe.stat().st_size} B)")
+    stripped = out_dir / "fstarts-stripped"
+    if strip is None:
+        print("skip cross/macho-fstarts/fstarts-stripped: no llvm-strip on this machine (pass --llvm-strip or set KOTAMA_LLVM_STRIP)")
+        stripped.unlink(missing_ok = True)
+        return 0
+
+    proc = run([strip, "-x", str(exe), "-o", str(stripped)])
+    if proc.returncode != 0:
+        failures += 1
+        print(f"FAIL cross/macho-fstarts/fstarts-stripped\n{proc.stderr.strip()[-400:]}")
+    else:
+        print(f"ok   cross/macho-fstarts/{stripped.name} ({stripped.stat().st_size} B)")
+
     return failures
 
 
@@ -559,6 +647,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog = "build_fixtures")
     ap.add_argument("--zig", help = "path to the zig binary")
     ap.add_argument("--wine", help = "path to wine for PE smoke runs")
+    ap.add_argument("--ld64", help = "path to a standalone Mach-O linker (ld64.lld) for the function-starts lane")
+    ap.add_argument("--llvm-strip", dest = "llvm_strip", help = "path to llvm-strip for the stripped function-starts sample")
     ap.add_argument("--targets", nargs = "*", default = DEFAULT_TARGETS)
     ap.add_argument("--opt", choices = ["O2", "O0", "all"], default = "all")
     ap.add_argument("--run", action = "store_true", help = "smoke-run after build")
@@ -589,6 +679,7 @@ def main() -> int:
     # only the compile, and export-table consumers need them per target.
     failures += build_shared(zig, args.targets, opt_levels)
     failures += build_cross(zig)
+    failures += build_function_starts(zig, find_ld64(args.ld64), find_llvm_strip(args.llvm_strip))
     failures += build_lua(zig)
 
     if args.host_samples:

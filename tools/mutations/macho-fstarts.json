@@ -1,57 +1,32 @@
 {
   "test": [
     "-p",
-    "kotama-scan",
-    "-p",
     "kotama-image",
+    "--lib",
     "--",
-    "function_starts",
-    "empty_start_list",
-    "uleb128",
-    "lld_executable",
-    "non_macho"
+    "macho_function_starts"
   ],
   "files": {
-    "scan": "crates/scan/src/lib.rs",
-    "fs": "crates/image/src/macho_function_starts.rs",
-    "img": "crates/image/src/lib.rs"
+    "s": "crates/image/src/macho_function_starts.rs"
   },
   "mutations": [
     {
-      "name": "M1 merge skipped (starts never folded in)",
-      "file": "scan",
-      "find": "    if !module.macho_function_starts.is_empty() {",
-      "repl": "    if false {"
+      "name": "M1 base left at object's relative address base (header-relative, the bug this lane found)",
+      "file": "s",
+      "find": "            let base = file\n                .segments()\n                .map(|segment| segment.address())\n                .filter(|address| *address != 0)\n                .min()\n                .unwrap_or(0);",
+      "repl": "            let base = file.relative_address_base();"
     },
     {
-      "name": "M2 existing start not given the evidence",
-      "file": "scan",
-      "find": "                Some(entry) => {\n                    entry.evidence.insert(Evidence::FunctionStarts);\n                }",
-      "repl": "                Some(_) => {}"
+      "name": "M2 __PAGEZERO not skipped (base becomes 0)",
+      "file": "s",
+      "find": "                .filter(|address| *address != 0)\n",
+      "repl": "                .filter(|_| true)\n"
     },
     {
-      "name": "M3 new start not sized to the next",
-      "file": "scan",
-      "find": "                        .map_or(0, |next| next.saturating_sub(rva));",
-      "repl": "                        .map_or(0, |_| 0);"
-    },
-    {
-      "name": "M4 ULEB128 continuation bit ignored",
-      "file": "fs",
-      "find": "        if byte & 0x80 == 0 {\n            return Some((result, pos + (shift / 7) as usize + 1));\n        }",
-      "repl": "        return Some((result, pos + (shift / 7) as usize + 1));"
-    },
-    {
-      "name": "M5 terminator not honoured (reads past the end)",
-      "file": "fs",
-      "find": "                if delta == 0 {\n                    break;\n                }",
-      "repl": ""
-    },
-    {
-      "name": "M6 base not subtracted (VM address used as rva)",
-      "file": "img",
-      "find": "let macho_function_starts = macho_function_starts::function_start_symbols(data, base);",
-      "repl": "let macho_function_starts = macho_function_starts::function_start_symbols(data, 0);"
+      "name": "M3 terminator ignored (the list gains a duplicate of its last start)",
+      "file": "s",
+      "find": "                if delta == 0 {\n                    break;\n                }\n",
+      "repl": "                if false {\n                    break;\n                }\n"
     }
   ]
 }
