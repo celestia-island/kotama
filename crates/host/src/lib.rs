@@ -67,6 +67,8 @@ pub enum HostError {
     Inject(String),
     /// 写操作未获授权（capability 门禁；负对照钉的就是它）。
     CapabilityDenied(&'static str),
+    /// 能力在本平台没有实现可走——不是未授权：授权了也没有（如非 Windows 上的远程分配）。
+    Unsupported(&'static str),
     /// 外部栈回溯失败（线程枚举 / 挂起恢复 / StackWalk64 / dbghelp 符号会话）。
     Stack(String),
 }
@@ -80,6 +82,7 @@ impl std::fmt::Display for HostError {
             Self::PeParse(msg) => write!(f, "pe parse: {msg}"),
             Self::Inject(msg) => write!(f, "inject: {msg}"),
             Self::CapabilityDenied(msg) => write!(f, "capability denied: {msg}"),
+            Self::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             Self::Stack(msg) => write!(f, "stack: {msg}"),
         }
     }
@@ -554,8 +557,58 @@ impl AddressSpace for ProcessImage<'_> {
 mod tests {
     use super::*;
 
+    /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run tools/build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
+
+    /// 两种头宽都读得到：PE32+（x64 夹具）取 u64，PE32（x86 夹具）取 u32。对照值是
+    /// `kotama-image` 对同一文件的完整解析——两个独立的读者必须给出同一个 ImageBase。
     #[test]
-    fn link_time_image_base_reads_the_on_disk_header() {
+    fn link_time_image_base_reads_both_header_widths() {
+        for rel in [
+            "x86_64-windows-gnu/-O2/spin.exe",
+            "x86-windows-gnu/-O2/spin.exe",
+        ] {
+            let Some(path) = fixture(rel) else {
+                eprintln!("skip: {rel} not built");
+                continue;
+            };
+            let parsed = kotama_image::LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let base = link_time_image_base(path.to_str().expect("utf-8 path"));
+            assert_eq!(base, Some(parsed.image_base), "{rel}");
+        }
+    }
+
+    /// 读不出基址的文件：不存在的，以及不是 PE 的——拿仓里的 `Cargo.lock`，它足够读到
+    /// `e_lfanew`，所以拒绝来自签名判断而不是长度。任何宿主上都成立。
+    #[test]
+    fn link_time_image_base_rejects_what_is_not_a_pe() {
+        assert_eq!(link_time_image_base("definitely-not-a-file.dll"), None);
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        assert_eq!(
+            link_time_image_base(lock.to_str().expect("utf-8 path")),
+            None
+        );
+    }
+
+    /// 运行中的测试二进制自己就是 PE，且 ImageBase 按 64K 对齐。这个样本只在 Windows
+    /// 宿主上成立；别的宿主上跑的是上面两条夹具测试。
+    #[cfg(windows)]
+    #[test]
+    fn link_time_image_base_reads_the_running_binary() {
         let exe = std::env::current_exe().expect("current exe");
         let base =
             link_time_image_base(exe.to_str().expect("utf-8 path")).expect("test binary is a PE");
@@ -563,9 +616,11 @@ mod tests {
             base.is_multiple_of(0x1_0000),
             "ImageBase must be 64K aligned: {base:#x}"
         );
-        assert_eq!(link_time_image_base("definitely-not-a-file.dll"), None);
     }
 
+    /// 宿主进程自己的主模块是一张 PE 映像，按 x64 解码——只有 Windows 宿主如此。
+    /// Linux 上对应的活体检查是 `live_e2e_wine_pe_identity`（wine 拉起的 PE）。
+    #[cfg(windows)]
     #[test]
     fn live_image_reports_host_arch() {
         let process = TargetProcess::open(std::process::id() as i32).expect("open self");
@@ -680,6 +735,7 @@ mod tests {
                 symbols: image.empty_symbols(),
                 dynamic_symbols: image.empty_symbols(),
                 debug_functions: image.empty_symbols(),
+                eh_frame_functions: image.empty_symbols(),
             },
             &image,
         );

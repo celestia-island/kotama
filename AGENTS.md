@@ -35,8 +35,17 @@
 
 ## 门禁
 
-`just gate` = `cargo fmt --check` → `cargo clippy --workspace --all-targets -- -D warnings` →
-`just genericity`（作品名扫描 + 自测）→ `cargo test --workspace` → `cargo deny check licenses bans sources`。
+`just gate` = `cargo fmt --check` → `cargo clippy --workspace --all-targets -- -D warnings`
+（外加 `kotama-resource` / `kotama-cli` / `kotama-engine-formats` 三个 `--all-features` 腿）→
+`just genericity`（作品名扫描 + 自测）→ `hook-body-lint` → `fixture-selftest` →
+`cargo test --workspace` → `cargo deny check licenses bans sources`。
+
+- **一台台架绿不等于另一台绿**（2026-11-29 实踩）：`#[cfg]` 出来的平台专属代码只在本平台编译——
+  #192 的 `kotama-host` 在 Windows 全绿、在 Linux 编不过（`alloc_remote` 只有 `cfg(windows)` 函数体；
+  `hook_e2e.rs` 缺文件级 `cfg`），#187–#192 没有一个在 Linux 上验证过。合并前在**两个台架**各跑一次
+  `cargo clippy --workspace --all-targets`，门禁至少在一侧全跑。
+- **Linux 台架**没有 `just` 也没有 `python` 别名：按 `justfile` 配方逐条用 `python3` 手工执行；
+  `KOTAMA_REQUIRE_FIXTURES=1` 让缺失夹具从跳过变失败，`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。
 
 `ci.yml` 仅 `workflow_dispatch`（编译 + deny 道，自托管 runner）；`depspec-lint` / `family-versions` /
 `verify-versions` 在 `master` 推送时跑。
@@ -63,17 +72,21 @@
 - 写内存 / 冻结 / 远程注入默认关闭，需显式 capability；只读分析是默认态。
 - 真实凭据只落 `/mnt/codespace/_secure/`，不进本仓、不进 PR、不进日志/截图。
 
-## 本机运行时依赖（2026-11-23 就绪；路径是事实，改动就地更新）
+## 本机运行时依赖（路径是事实，改动就地更新；2026-11-29 核对）
 
-- **Ghidra 12.2** = `/mnt/work/ghidra/ghidra_12.2_PUBLIC`（zip sha256 `2c2cd776…`）。
-  **JDK 必须 25**（`application.java.min=25`；bookworm apt 无 21/25）→ Temurin 25 = `/mnt/work/jdk`，
-  调用时 `JAVA_HOME=/mnt/work/jdk`。调用样例 = `support/ghidra/KotamaDecompile.java`（headless
-  postScript，批量反编译到 C）。⚠️ python `zipfile` 解包会扒掉执行位：`support/` 下脚本与
-  `Ghidra/Features/*/os/linux_x86_64/*` 的本地二进制都要 `chmod +x`（已修）。
-- **zig 0.17.1** = `/mnt/work/zig-x86_64-linux-0.17.1/zig`（env `KOTAMA_ZIG`）。两个坑：
-  32 位 x86 的 triple 是 `x86-*`（`i386` 已除名）；`zig cc` 的 `-target` 用**空格**形式。
-  ⚠️ 2026-11-23 发现该目录曾被整目录清走（tarball 仍在 `/mnt/work/downloads/` 可秒级恢复；
-  ghidra/jdk 同期无恙）——根因未查，若再消失先怀疑磁盘回收类定时器，恢复 = 重解 tarball。
+- **Ghidra 12.2 + Temurin 25**：原 `/mnt/work/ghidra/ghidra_12.2_PUBLIC` 与 `/mnt/work/jdk` 已在
+  2026-11-25 被磁盘回收带走，**当前不在位**——恢复时解到 `/mnt/work/runner-shared/toolchains/` 下并
+  回填路径（不要解回 `/mnt/work` 顶层，原因见 zig）。Ghidra zip sha256 `2c2cd776…`；JDK 必须 25
+  （`application.java.min=25`；bookworm apt 无 21/25），调用时设 `JAVA_HOME`。调用样例 =
+  `support/ghidra/KotamaDecompile.java`（headless postScript，批量反编译到 C）。⚠️ python `zipfile`
+  解包会扒掉执行位：`support/` 下脚本与 `Ghidra/Features/*/os/linux_x86_64/*` 的本地二进制都要
+  `chmod +x`（已修）。
+- **zig 0.17.1** = `/mnt/work/runner-shared/toolchains/zig-x86_64-linux-0.17.1/zig`（env `KOTAMA_ZIG`）。
+  两个坑：32 位 x86 的 triple 是 `x86-*`（`i386` 已除名）；`zig cc` 的 `-target` 用**空格**形式。
+  ⚠️ **不要解回 `/mnt/work` 顶层**：顶层的非保护目录归 `workdisk-quota`（每小时）的 managed 类，
+  总量超预算就从最旧的删，年龄按 mtime 不按使用——旧位置 `/mnt/work/zig-x86_64-linux-0.17.1` 在
+  2026-11-23（两次）与 11-25 被删过三回。`runner-shared` 是 protected；tarball 与 sha256 在
+  `toolchains/dist/`，恢复 = 解包。
 - **wine 8.0**（Debian 包，wine32 + wine64 全装）= loader 直用 `/usr/lib/wine/wine64`
   （env `KOTAMA_WINE`；它自带 WOW64，**32 位 PE 也走它**）。坑：`/usr/bin/wine` 包装脚本对
   headless 环境不可靠；`~/.wine` 前缀必须 `WINEARCH=win64` 显式重建才有 `syswow64`

@@ -62,6 +62,12 @@ fixture-repro:
 hook-body-lint:
     python tools/hook_body_lint.py
 
+# Fixture builder self-test: the unpack guard must unpack a release and refuse a path
+# outside the destination and anything that is not a plain file or directory. In gate,
+# on every Python the hosts have; the build itself only feeds it trusted tarballs.
+fixture-selftest:
+    python tools/build_fixtures.py --selftest
+
 skip-audit:
     python tools/skip_audit.py
 
@@ -75,7 +81,7 @@ engine-survey:
     python tools/engine_survey.py
     python tools/engine_survey_selftest.py
 # One-shot gate.
-gate: fmt lint genericity hook-body-lint test licenses
+gate: fmt lint genericity hook-body-lint fixture-selftest test licenses
 
 # Build the optional desktop shells (Tauri frontend must be built first).
 ui-build:

@@ -21,10 +21,12 @@ wine32）环境下会跑不动——脚本探测失败时按 lane-skip 报告，
 
 from __future__ import annotations
 import argparse
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import tarfile
 from pathlib import Path
@@ -290,6 +292,49 @@ def build_cross(zig: str | None) -> int:
 
 LUA_VERSIONS = ["5.4.7", "5.3.6", "5.1.5"]
 
+
+class UnsafeMember(ValueError):
+    """A tar member the fixture build refuses to unpack."""
+
+
+def unpack_release(archive: tarfile.TarFile, dest: Path) -> int:
+    """Unpack a source release into `dest`: regular files and directories, nothing else.
+
+    `TarFile.extractall(filter = "data")` says the same thing in one call, but that
+    keyword arrived in Python 3.12 and Debian bookworm still ships 3.11.2 — there the
+    Lua lane stopped the whole build. Doing it by hand is one code path on every host,
+    and there is no filter setting to get right: this loop never creates a link or a
+    device, and a member whose path resolves outside `dest` is refused. An official
+    release has none of those; one that does is reported, not imitated.
+
+    Returns the number of members unpacked. Raises `UnsafeMember` on the first member it
+    refuses, leaving whatever came before it in place.
+    """
+    root = dest.resolve()
+    unpacked = 0
+    for member in archive.getmembers():
+        target = (dest / member.name).resolve()
+        if not target.is_relative_to(root):
+            raise UnsafeMember(f"{member.name!r} resolves outside {dest}")
+        if member.isdir():
+            target.mkdir(parents = True, exist_ok = True)
+        elif member.isfile():
+            target.parent.mkdir(parents = True, exist_ok = True)
+            source = archive.extractfile(member)
+            if source is None:
+                raise UnsafeMember(f"{member.name!r} is a regular file with no data")
+            with source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+            # The bits the `data` filter keeps: executable if anything was, else plain.
+            os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+        else:
+            raise UnsafeMember(
+                f"{member.name!r} is not a regular file or directory (type {member.type!r})"
+            )
+        unpacked += 1
+    return unpacked
+
+
 def build_lua(zig: str | None) -> int:
     """Build the official Lua releases as ELF shared libraries under fixtures/generated/lua/.
 
@@ -315,7 +360,10 @@ def build_lua(zig: str | None) -> int:
                 with urllib.request.urlopen(url, timeout = 60) as response:
                     tarball.write_bytes(response.read())
             with tarfile.open(tarball) as archive:
-                archive.extractall(cache, filter = "data")
+                try:
+                    unpack_release(archive, cache)
+                except UnsafeMember as refused:
+                    sys.exit(f"build_fixtures: refusing {tarball}: {refused}")
         out = out_root / f"liblua-{version}.so"
         out.parent.mkdir(parents = True, exist_ok = True)
         sources = sorted(p.name for p in src_dir.glob("*.c") if not p.name.startswith("lua"))
@@ -327,6 +375,20 @@ def build_lua(zig: str | None) -> int:
         else:
             print(f"ok   lua/liblua-{version}.so ({out.stat().st_size} B)")
     return failures
+
+
+def is_program(path: Path, is_windows: bool) -> bool:
+    """Whether a file in a lane directory is a fixture program the smoke run executes.
+
+    Windows names its programs `.exe`, so every companion (PDB / obj / lib / ilk) falls
+    out by suffix. ELF lanes name programs bare, and the one non-program that shares
+    their directory has to be named instead: the shared library `build_shared` puts
+    there is built to be read, and Linux executes an .so to a segfault (#154 added it;
+    the `.exe` rule is why only the Linux host ever noticed).
+    """
+    if is_windows:
+        return path.suffix.lower() == ".exe"
+    return path.suffix not in (".pdb", ".so")
 
 
 def smoke_run(targets: list[str], opt_levels: list[str], wine: str | None) -> int:
@@ -346,14 +408,9 @@ def smoke_run(targets: list[str], opt_levels: list[str], wine: str | None) -> in
         for opt in opt_levels:
             out_dir = OUT_ROOT / target / f"-{opt}"
 
+            # 只执行夹具程序：同目录的伴生产物与共享库不是程序。
             for exe in sorted(out_dir.iterdir()):
-                if not exe.is_file():
-                    continue
-
-                # Windows 只执行 .exe；PDB/obj/lib/ilk 等伴生产物不是夹具程序。
-                if is_windows and exe.suffix.lower() != ".exe":
-                    continue
-                if not is_windows and exe.suffix == ".pdb":
+                if not (exe.is_file() and is_program(exe, is_windows)):
                     continue
 
                 cmd = ([wine] if is_windows and not native_windows else []) + [str(exe)]
@@ -383,6 +440,107 @@ def copy_host_samples() -> None:
         else:
             print(f"skip {sample}: not present")
 
+
+def selftest() -> int:
+    """Prove `unpack_release` unpacks a release and refuses everything it claims to.
+
+    The real build only feeds it trusted tarballs, so the refusals are exercised here.
+    Needs neither zig nor the network; `just fixture-selftest` runs it in the gate.
+    """
+    failures = 0
+
+    def check(name: str, condition: bool, detail: str = "") -> None:
+        nonlocal failures
+        if condition:
+            print(f"ok   {name}")
+        else:
+            failures += 1
+            print(f"FAIL {name} {detail}")
+
+    def file_member(tar: tarfile.TarFile, name: str, data: bytes = b"", mode: int = 0o644) -> None:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        info.mode = mode
+        tar.addfile(info, io.BytesIO(data))
+
+    with tempfile.TemporaryDirectory(prefix = "kotama-unpack-") as tmp:
+        root = Path(tmp)
+
+        def build(name: str, add) -> tarfile.TarFile:
+            path = root / name
+            with tarfile.open(path, "w:gz") as tar:
+                add(tar)
+            return tarfile.open(path)
+
+        def release(tar: tarfile.TarFile) -> None:
+            folder = tarfile.TarInfo("lua-x/src")
+            folder.type = tarfile.DIRTYPE
+            tar.addfile(folder)
+            file_member(tar, "lua-x/src/lib.c", b"int k;")
+            file_member(tar, "lua-x/configure", b"#!/bin/sh\n", 0o755)
+
+        # The shape of an official release: directories and plain files.
+        dest = root / "release"
+        with build("release.tgz", release) as tar:
+            count = unpack_release(tar, dest)
+        check("release unpacks every member", count == 3, f"(count {count})")
+        check("plain file keeps its bytes", (dest / "lua-x/src/lib.c").read_bytes() == b"int k;")
+        # Windows keeps one permission bit (read-only) for a file; exec bits are not
+        # its vocabulary, so the two mode checks are POSIX-only by necessity.
+        if os.name == "nt":
+            print("skip mode bits: Windows has no executable bit to keep")
+        else:
+            check("plain file is not executable", not ((dest / "lua-x/src/lib.c").stat().st_mode & 0o111))
+            check("executable keeps an executable bit", bool((dest / "lua-x/configure").stat().st_mode & 0o111))
+
+        def refused(name: str, add, outside: Path | None = None) -> None:
+            """`add` plants one bad member; it must raise and write nothing at `landing`.
+
+            `landing` is where the member would end up: given explicitly when it is not
+            under this case's destination (a parent or absolute escape), otherwise the
+            path the planted member names inside it.
+            """
+            dest = root / f"dest-{name}"
+            dest.mkdir()
+            landing = outside if outside is not None else dest / "lua-x/planted"
+            try:
+                with build(f"{name}.tgz", add) as tar:
+                    unpack_release(tar, dest)
+            except UnsafeMember:
+                check(f"{name} is refused", not landing.exists(), f"(wrote {landing})")
+                return
+            check(f"{name} is refused", False, "(unpacked without complaint)")
+
+        refused("parent-escape", lambda tar: file_member(tar, "../escape.c", b"x"), root / "escape.c")
+        # Resolves next to /etc regardless of `dest`; root could create it, so the
+        # refusal itself is the evidence and this probe must never exist afterwards.
+        refused("absolute-path", lambda tar: file_member(tar, "/etc/kotama-unpack-probe", b"x"),
+                Path("/etc/kotama-unpack-probe"))
+
+        def planted(kind: bytes, linkname: str = ""):
+            def add(tar: tarfile.TarFile) -> None:
+                info = tarfile.TarInfo("lua-x/planted")
+                info.type = kind
+                info.linkname = linkname
+                tar.addfile(info)
+            return add
+
+        refused("symlink", planted(tarfile.SYMTYPE, "/etc/passwd"))
+        refused("hardlink", planted(tarfile.LNKTYPE, "lua-x/src/lib.c"))
+        refused("fifo", planted(tarfile.FIFOTYPE))
+
+    # The smoke run executes programs only, on both lane families.
+    for lane, is_windows, cases in (
+        ("ELF", False, (("loops", True), ("libexports.so", False), ("loops.pdb", False))),
+        ("PE", True, (("loops.exe", True), ("loops.PDB", False), ("loops.obj", False),
+                      ("libexports.dll", False), ("loops", False))),
+    ):
+        for name, expected in cases:
+            verdict = "a program" if expected else "not a program"
+            check(f"{lane} lane: {name} is {verdict}", is_program(Path(name), is_windows) == expected)
+
+    return failures
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog = "build_fixtures")
     ap.add_argument("--zig", help = "path to the zig binary")
@@ -391,8 +549,12 @@ def main() -> int:
     ap.add_argument("--opt", choices = ["O2", "O0", "all"], default = "all")
     ap.add_argument("--run", action = "store_true", help = "smoke-run after build")
     ap.add_argument("--host-samples", action = "store_true")
+    ap.add_argument("--selftest", action = "store_true", help = "check the unpack guard and exit")
     ap.add_argument("--list", action = "store_true")
     args = ap.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     if args.list:
         for target in args.targets:

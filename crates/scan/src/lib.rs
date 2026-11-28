@@ -2589,12 +2589,16 @@ mod tests {
 
     /// x86 非 PIE（旧版原生程序多属此类）：`push offset str` / `mov reg, imm32` 的
     /// 绝对地址立即数也要归到引用它的函数——此前只认 x64 的 RIP 相对形态，x86 永远为空。
+    ///
+    /// MSVC 夹具只有装了 MSVC 的 Windows 宿主造得出来（同仓惯例：离不开它的测试整体
+    /// `cfg(windows)`）；MinGW 的 x86 样本在任何宿主上都必须在位，所以这条到处都跑。
     #[test]
     fn string_xrefs_find_absolute_immediate_references() {
-        for rel in [
-            "x86-windows-gnu/-O2/strings.exe",
-            "x86-windows-msvc/-O2/strings.exe",
-        ] {
+        let mut lanes = vec!["x86-windows-gnu/-O2/strings.exe"];
+        if cfg!(target_os = "windows") {
+            lanes.push("x86-windows-msvc/-O2/strings.exe");
+        }
+        for rel in lanes {
             let Some(path) = fixture(rel) else {
                 eprintln!("skip: fixtures not built");
                 continue;
@@ -2639,6 +2643,10 @@ mod tests {
 
     /// `--vtables` 合并 RTTI 锚定的虚表：RTTI 给出的是精确事实，通用扫描漏掉的
     /// （只有析构槽、槽位为 NULL、槽位指向未发现函数）都由它补齐。
+    ///
+    /// 样本必须是 MSVC 编的 PE32——MinGW 走 Itanium RTTI，撑不起这条断言——而 MSVC
+    /// 夹具只有 Windows 宿主造得出来，所以和 `msvc_rtti` 里同类测试一样只在 Windows 上存在。
+    #[cfg(target_os = "windows")]
     #[test]
     fn vtables_include_rtti_anchored_tables() {
         let Some(path) = fixture("x86-windows-msvc/-O2/msvc_rtti.exe") else {

@@ -25,6 +25,13 @@ ALLOWED = (
     "KOTAMA_LIVE_E2E",   # a live target process to inject into
     "KOTAMA_GHIDRA_E2E", # the Ghidra install
     "KOTAMA_PACK_E2E",   # the packaging lane's toolchain
+    "KOTAMA_WINE_E2E",   # a wine prefix to launch the payload in
+    # A Windows system library this host does not have. Those tests read
+    # `C:/Windows/System32/<dll>` by design, so on a Linux workstation every one of
+    # them skips (2026-11-29, the first time the audit ran there). The same phrase
+    # covers a JDK's VM library, which is looked up by a machine-local path.
+    "on this machine",
+    "no system libraries readable",
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 
