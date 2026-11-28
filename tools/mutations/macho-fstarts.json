@@ -7,26 +7,33 @@
     "macho_function_starts"
   ],
   "files": {
-    "s": "crates/image/src/macho_function_starts.rs"
+    "s": "crates/image/src/macho_function_starts.rs",
+    "l": "crates/image/src/lib.rs"
   },
   "mutations": [
     {
       "name": "M1 base left at object's relative address base (header-relative, the bug this lane found)",
       "file": "s",
-      "find": "            let base = file\n                .segments()\n                .map(|segment| segment.address())\n                .filter(|address| *address != 0)\n                .min()\n                .unwrap_or(0);",
+      "find": "            let base = crate::macho_image_base(&file);",
       "repl": "            let base = file.relative_address_base();"
     },
     {
-      "name": "M2 __PAGEZERO not skipped (base becomes 0)",
-      "file": "s",
-      "find": "                .filter(|address| *address != 0)\n",
-      "repl": "                .filter(|_| true)\n"
+      "name": "M2 header segment matched by offset alone (__PAGEZERO's zero-size entry wins)",
+      "file": "l",
+      "find": "        let (offset, size) = segment.file_range();\n        offset == 0 && size > 0",
+      "repl": "        let (offset, _size) = segment.file_range();\n        offset == 0"
     },
     {
-      "name": "M3 terminator ignored (the list gains a duplicate of its last start)",
+      "name": "M3 terminator ignored (the decoder keeps reading the zero padding as starts)",
       "file": "s",
       "find": "                if delta == 0 {\n                    break;\n                }\n",
       "repl": "                if false {\n                    break;\n                }\n"
+    },
+    {
+      "name": "M4 base is the lowest non-zero segment (a __TEXT-at-0 dylib shifts by its data segment)",
+      "file": "s",
+      "find": "            let base = crate::macho_image_base(&file);",
+      "repl": "            let base = file.segments().map(|segment| segment.address()).filter(|a| *a != 0).min().unwrap_or(0);"
     }
   ]
 }

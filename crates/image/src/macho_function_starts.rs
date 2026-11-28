@@ -18,9 +18,6 @@
 //! symbol table of the same file, and its `fstarts-stripped` output is the shape
 //! where this command knows more than the symbols do.
 
-use object::Object as _;
-use object::ObjectSegment as _;
-
 use crate::SymbolInfo;
 
 /// `LC_FUNCTION_STARTS` load command ID.
@@ -124,16 +121,11 @@ pub fn function_starts(data: &[u8]) -> Result<Vec<u64>, String> {
             })?;
             // The deltas accumulate from 0, and `object` reports a relative base of 0
             // for Mach-O, so that reading alone leaves every address header-relative.
-            // The header sits at the lowest non-zero segment address — `__PAGEZERO`
-            // occupies 0 with a huge size and is skipped — which is the same base
-            // `image_base` in this crate uses. Adding it keeps the list in link-time
-            // VM addresses, which is what the caller subtracts its base from.
-            let base = file
-                .segments()
-                .map(|segment| segment.address())
-                .filter(|address| *address != 0)
-                .min()
-                .unwrap_or(0);
+            // The header sits at the start of the file, which loads at the vmaddr of
+            // the segment that begins there (`__TEXT`) — the same rule `image_base`
+            // uses, so the list and the module agree. Adding it keeps the list in
+            // link-time VM addresses, which is what the caller subtracts its base from.
+            let base = crate::macho_image_base(&file);
             let mut out = Vec::new();
             let mut address = 0u64;
             let mut pos = 0usize;
@@ -176,6 +168,7 @@ pub fn function_start_symbols(data: &[u8], base: u64) -> Vec<SymbolInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use object::Object as _;
     use object::ObjectSymbol as _;
 
     /// A known ULEB128 stream: deltas 0x1000, 0x20, 0x40, terminator. The bytes
@@ -363,6 +356,44 @@ mod tests {
         let starts: std::collections::BTreeSet<u64> =
             function_starts(&bytes).unwrap().into_iter().collect();
         assert_eq!(starts, named, "starts and symbols are the same addresses");
+    }
+
+    /// A dylib whose `__TEXT` sits at vmaddr 0: the base is the header segment's
+    /// address, which is 0 here, not the lowest *non-zero* segment (`__DATA` at
+    /// `0x2000`, which the earlier rule would have taken and shifted every address by).
+    ///
+    /// mutate: lowest-non-zero-base (taking the smallest non-zero segment puts the base
+    /// at `0x2000` and every start at `0x2370`-odd while the symbols stay at `0x3d0`).
+    #[test]
+    fn a_dylib_whose_text_is_at_zero_keeps_its_addresses() {
+        let Some(lane) = starts_lane() else {
+            return;
+        };
+        let bytes = read_or_required(&lane.join("libfstarts.dylib")).unwrap();
+        let module = crate::LoadedModule::parse(&bytes).unwrap();
+        assert_eq!(module.image_base, 0, "the header segment is at zero");
+        let file = object::File::parse(&bytes[..]).unwrap();
+        let wanted = ["_add3", "_leaf", "_mul2", "_main"];
+        let symbols: std::collections::BTreeSet<u64> = file
+            .symbols()
+            .filter(|symbol| symbol.name().is_ok_and(|name| wanted.contains(&name)))
+            .map(|symbol| symbol.address())
+            .collect();
+        assert_eq!(symbols.len(), 4, "the source has four functions");
+        assert_eq!(
+            function_starts(&bytes).unwrap(),
+            symbols.iter().copied().collect::<Vec<_>>(),
+            "link-time addresses, not shifted by a data segment"
+        );
+        assert_eq!(
+            module
+                .macho_function_starts
+                .iter()
+                .map(|symbol| symbol.rva)
+                .collect::<Vec<_>>(),
+            function_starts(&bytes).unwrap(),
+            "with a zero base the module coordinates are the link-time addresses"
+        );
     }
 
     /// 丢弃局部符号之后：符号表里再也没有 `leaf`，函数起始表里它还在，四个地址与 strip 之前

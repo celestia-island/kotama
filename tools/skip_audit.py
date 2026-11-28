@@ -41,6 +41,11 @@ ALLOWED = (
     ("Windows system library", WINDOWS_SYSTEM_LIBRARY),
     ("no system libraries readable", "no system libraries readable"),  # the proxy tests, when every library is absent
     ("VM library not on this machine", "VM library not on this machine"),  # a JDK's jvm.dll, by a machine-local path
+    # The Mach-O function-starts lane needs two tools the gate does not have. Each
+    # absence is named, and the lane's outputs are removed with it, so the skip is
+    # the honest state rather than a green.
+    ("Mach-O lane: no ld64.lld", "no standalone ld64.lld on this machine"),
+    ("Mach-O lane: no llvm-strip", "no llvm-strip on this machine"),
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 
@@ -74,6 +79,8 @@ def selftest() -> int:
         'none of ["d3d11.dll", "gdi32.dll", "opengl32.dll"] on this machine',
         "no system libraries readable",
         "VM library not on this machine",
+        "no standalone ld64.lld on this machine",
+        "no llvm-strip on this machine",
     ):
         check(f"accounted: {reason}", accounted(reason) is not None)
     for reason in (
@@ -85,6 +92,8 @@ def selftest() -> int:
         "MSVC toolchain not on this machine",
         "test disabled on this machine pending a fix",
         'none of ["fixtures"] on this machine',
+        "no standalone ld64 on this machine",
+        "no llvm-strip binary on this machine",
     ):
         check(f"refused: {reason}", accounted(reason) is None)
     return failures

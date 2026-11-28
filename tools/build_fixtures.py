@@ -399,8 +399,12 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
     obj = out_dir / f"{FUNCTION_STARTS_STEM}.o"
     compiled = run([zig, "cc", "-target", "x86_64-macos", "-O2", "-nostdlib", "-c", str(src), "-o", str(obj)])
     linked = run([ld64, "-arch", "x86_64", "-platform_version", "macos", "15.0", "15.0", "-o", str(exe), str(obj)])
+    # Same object, linked as a dylib: `__TEXT` sits at vmaddr 0, which is the shape that
+    # tells a "lowest non-zero segment" base rule from the header segment's address.
+    dylib = out_dir / "libfstarts.dylib"
+    dylib_link = run([ld64, "-arch", "x86_64", "-dylib", "-platform_version", "macos", "15.0", "15.0", "-o", str(dylib), str(obj)])
     failures = 0
-    for step, proc in (("compile", compiled), ("link", linked)):
+    for step, proc in (("compile", compiled), ("link", linked), ("link dylib", dylib_link)):
         if proc.returncode != 0:
             failures += 1
             print(f"FAIL cross/macho-fstarts ({step})\n{proc.stderr.strip()[-400:]}")
@@ -409,11 +413,14 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
         return failures
 
     obj.unlink()
-    if not normalize_macho_build_identity(exe):
-        failures += 1
-        print("FAIL cross/macho-fstarts: the link has no LC_UUID to normalize")
+    for product in (exe, dylib):
+        if not normalize_macho_build_identity(product):
+            failures += 1
+            print(f"FAIL cross/macho-fstarts: {product.name} has no LC_UUID to normalize")
+    if failures:
         return failures
-    print(f"ok   cross/macho-fstarts/{exe.name} ({exe.stat().st_size} B)")
+    for product in (exe, dylib):
+        print(f"ok   cross/macho-fstarts/{product.name} ({product.stat().st_size} B)")
     stripped = out_dir / "fstarts-stripped"
     if strip is None:
         print("skip cross/macho-fstarts/fstarts-stripped: no llvm-strip on this machine (pass --llvm-strip or set KOTAMA_LLVM_STRIP)")
