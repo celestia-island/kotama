@@ -12,6 +12,15 @@
 //! after the hook returns, not raised inside it: a panic inside a hook would take the
 //! target process down, which is the one outcome worse than the violation.
 //!
+//! **The flag and the counter belong to the thread.** A hook body can only allocate on
+//! its own thread, so only that thread is charged. Heap work on the payload's service
+//! thread while a hook runs on a target thread is not the hook's — and with one
+//! process-wide counter it was: every concurrent allocation was charged to whichever
+//! hook happened to be on the stack, and two hooks on two threads reset each other's
+//! count. The per-thread counter cannot see allocation done on another thread at the
+//! hook's request; starting a thread is blocking by another name, and like the two rules
+//! below that one stays review-enforced.
+//!
 //! **Locking and I/O are not mechanically enforced here, and that is a known limit.**
 //! `clippy::disallowed_methods` would be the right tool, but its configuration is
 //! crate-wide and this crate's service thread legitimately uses `std::net`; Cargo also
@@ -25,15 +34,22 @@
 #![allow(unsafe_code)] // GlobalAlloc is an unsafe trait; the wrapper adds no new invariants.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
-/// Whether a hook body is currently on the stack.
-static IN_HOOK: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// How many hook bodies are on this thread's stack; zero when none is.
+    static IN_HOOK: Cell<usize> = const { Cell::new(0) };
 
-/// Allocations performed while a hook body was on the stack.
-static HOOK_ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+    /// Allocations this thread made since its outermost live hook body was entered.
+    static HOOK_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
 
-/// A `GlobalAlloc` that counts allocations made inside a hook body.
+// The allocator reads both. A thread-local that needs destruction would register its
+// destructor on first use — through the allocator — so not dropping is a precondition
+// of `alloc`, not a style choice. This fails the build if it is ever lost.
+const _: () = assert!(!core::mem::needs_drop::<Cell<usize>>());
+
+/// A `GlobalAlloc` that counts the allocations a hook body makes on its own thread.
 ///
 /// Install it once per binary with `#[global_allocator]`; the payload does this so the
 /// count is live in every build, not only under test.
@@ -41,8 +57,8 @@ pub struct GuardedAllocator;
 
 unsafe impl GlobalAlloc for GuardedAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if IN_HOOK.load(Ordering::Relaxed) {
-            HOOK_ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        if IN_HOOK.with(Cell::get) > 0 {
+            HOOK_ALLOCATIONS.with(|count| count.set(count.get() + 1));
         }
         // SAFETY: the layout is passed through unchanged to the system allocator.
         unsafe { System.alloc(layout) }
@@ -54,48 +70,65 @@ unsafe impl GlobalAlloc for GuardedAllocator {
     }
 }
 
-/// Marks the region in which a hook body runs; resets the counter on entry.
+/// Marks a region in which a hook body runs, on the thread that enters it.
 ///
-/// Dropping it clears the flag. The violation count is read separately through
-/// [`hook_allocations`] once the hook has returned.
-#[must_use = "the guard clears the hook flag on drop; binding it keeps the region scoped"]
+/// Entering the outermost body on a thread resets that thread's counter; a nested body
+/// does not, so the outer body's count stays whole.
+#[must_use = "the guard leaves the hook body on drop; binding it keeps the region scoped"]
 pub struct HookGuard;
 
 impl HookGuard {
     /// Enter a hook body.
     pub fn enter() -> Self {
-        HOOK_ALLOCATIONS.store(0, Ordering::Relaxed);
-        IN_HOOK.store(true, Ordering::Relaxed);
+        let outermost = IN_HOOK.with(|depth| {
+            let was = depth.get();
+            depth.set(was + 1);
+            was == 0
+        });
+
+        if outermost {
+            HOOK_ALLOCATIONS.with(|count| count.set(0));
+        }
+
         Self
     }
 }
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        IN_HOOK.store(false, Ordering::Relaxed);
+        // Each drop pairs with an enter, so this cannot reach below zero; saturating
+        // keeps a hypothetical misuse from becoming a panic inside the target.
+        IN_HOOK.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
-/// Allocations counted during the most recent hook body.
+/// Allocations the calling thread made during its most recent hook body.
+///
+/// Per thread: another thread's hooks never touch it.
 #[must_use]
 pub fn hook_allocations() -> usize {
-    HOOK_ALLOCATIONS.load(Ordering::Relaxed)
+    HOOK_ALLOCATIONS.with(Cell::get)
 }
 
-/// Run `body` as a hook body and report how many allocations it made.
+/// Run `body` as a hook body and report how many allocations it made on this thread.
 ///
 /// This is the shape every hook dispatcher uses: the count is observed after the body
-/// returns, so a violating hook is reported rather than aborted.
+/// returns, so a violating hook is reported rather than aborted. A nested `measure`
+/// reports the inner body's own count; the outer body's count includes everything that
+/// happened while it was on the stack, the nested body included.
 pub fn measure<R>(body: impl FnOnce() -> R) -> (R, usize) {
     let guard = HookGuard::enter();
+    let since = hook_allocations();
     let result = body();
+    let count = hook_allocations() - since;
     drop(guard);
-    (result, hook_allocations())
+    (result, count)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn a_hook_body_that_does_not_allocate_counts_zero() {
@@ -131,11 +164,13 @@ mod tests {
         assert!(allocations >= 1);
     }
 
-    /// Two consecutive clean hooks each read zero: the counter is reset on entry, so a
-    /// clean hook never inherits the previous one's count. This is asserted through
-    /// `measure` itself rather than through the global reader, because the flag is one
-    /// bit shared by every hook on the process — parallel tests would otherwise reset
-    /// each other's state and make the global reader lie.
+    /// Two consecutive clean hooks each read zero: the outermost entry resets the
+    /// counter, so a clean hook never inherits the previous one's count — through
+    /// `measure` and through the reader alike. `measure` is relative to where it
+    /// started, so only the reader can see a reset that did not happen.
+    ///
+    /// mutate: no-reset-on-entry, leaving-never-happens (the reader then still shows
+    /// the dirty hook's count after the clean one returned).
     #[test]
     fn a_clean_hook_after_a_dirty_one_still_reads_zero() {
         let (_, dirty) = measure(|| {
@@ -144,25 +179,139 @@ mod tests {
         assert!(dirty >= 1);
         let (_, clean) = measure(|| 0);
         assert_eq!(clean, 0, "the count must reset on entry");
+        assert_eq!(
+            hook_allocations(),
+            0,
+            "the reader must see the reset, not the previous hook's count"
+        );
     }
 
-    /// A hook that calls another hook: the inner measurement sees its own count, and
-    /// the outer sees the inner's allocations too, because the flag is one bit and the
-    /// counter is only reset on entry. The test tolerates either reading of the outer
-    /// total, since the inner reset makes the exact outer value an implementation
-    /// detail; what it pins is that both hooks were observed.
+    /// With no hook on the stack nothing is charged: a thread that never ran one is
+    /// unguarded, and a hook that returned leaves its thread unguarded again.
+    ///
+    /// mutate: leaving-never-happens (depth stays above zero, so the allocation after
+    /// the hook is charged) and counts-every-allocation (the flag is never consulted,
+    /// so the allocation before any hook is charged).
     #[test]
-    fn nested_hook_bodies_are_both_observed() {
+    fn allocations_outside_any_hook_are_not_counted() {
+        let before = hook_allocations();
+        let _ = vec![0u8; 64];
+        assert_eq!(
+            hook_allocations(),
+            before,
+            "a thread that ran no hook is unguarded"
+        );
+        let _ = measure(|| 0);
+        let after = hook_allocations();
+        let _ = vec![0u8; 64];
+        assert_eq!(
+            hook_allocations(),
+            after,
+            "a returned hook leaves its thread unguarded"
+        );
+    }
+
+    /// Block on a flag without a lock, a channel or an allocation. The obvious
+    /// channel handshake would not do: a channel's first blocking receive switches its
+    /// implementation, and that allocates — on whichever thread blocks, here inside
+    /// the hook body whose allocations are being counted.
+    fn wait_for(flag: &AtomicBool) {
+        while !flag.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// A hook on another thread cannot reset this one. With one process-wide counter
+    /// the other hook's entry zeroed it mid-body and its drop cleared the flag, so the
+    /// allocation after the other hook returned went uncounted.
+    ///
+    /// mutate: process-wide-counter (statics shared by every thread leave the second
+    /// allocation invisible; the count falls to one).
+    #[test]
+    fn a_hook_on_another_thread_cannot_reset_this_one() {
+        static IN_BODY: AtomicBool = AtomicBool::new(false);
+        static OTHER_RETURNED: AtomicBool = AtomicBool::new(false);
+        let other = std::thread::spawn(|| {
+            wait_for(&IN_BODY);
+            // Runs while the first hook is still on its stack.
+            let (_, other) = measure(|| 0);
+            OTHER_RETURNED.store(true, Ordering::Release);
+            other
+        });
+        let (_, count) = measure(|| {
+            let _ = Vec::<u8>::with_capacity(8);
+            IN_BODY.store(true, Ordering::Release);
+            wait_for(&OTHER_RETURNED);
+            let _ = Vec::<u8>::with_capacity(8);
+        });
+        assert_eq!(other.join().unwrap(), 0);
+        assert_eq!(
+            count, 2,
+            "both allocations are this hook's, before and after the other hook"
+        );
+    }
+
+    /// Heap work on another thread is not the hook's. The payload's service thread
+    /// keeps running while a hook is on a target thread's stack; none of its
+    /// allocations are a violation of that hook.
+    ///
+    /// mutate: process-wide-counter (every `vec![0; 64]` below lands in the hook's
+    /// count and the zero fails).
+    #[test]
+    fn allocations_from_another_thread_are_not_the_hooks() {
+        static START: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let neighbor = std::thread::spawn(|| {
+            wait_for(&START);
+            let kept: Vec<Vec<u8>> = (0..256).map(|_| vec![0u8; 64]).collect();
+            drop(kept);
+            DONE.store(true, Ordering::Release);
+        });
+        let (_, count) = measure(|| {
+            START.store(true, Ordering::Release);
+            wait_for(&DONE);
+        });
+        neighbor.join().unwrap();
+        assert_eq!(count, 0, "another thread's heap work is not the hook's");
+    }
+
+    /// A hook that calls another hook. The inner body reads its own count alone, and
+    /// the outer body's count is whole — the inner body returning does not end the
+    /// outer body's guard, so its last allocation is counted too.
+    ///
+    /// mutate: flag-not-depth (one bit, cleared by the inner drop, leaves the outer
+    /// body's last allocation uncounted: the outer reads 2, not 3).
+    #[test]
+    fn nested_hook_bodies_each_read_their_own_count() {
         let (_, outer) = measure(|| {
             let _ = Vec::<u8>::with_capacity(4);
             let (_, inner) = measure(|| {
                 let _ = Vec::<u8>::with_capacity(4);
             });
-            assert_eq!(inner, 1);
+            assert_eq!(inner, 1, "the inner body reads its own allocation alone");
+            let _ = Vec::<u8>::with_capacity(4);
         });
-        assert!(
-            outer >= 1,
-            "the outer hook must see at least its own allocation"
+        assert_eq!(
+            outer, 3,
+            "own, the inner's, and own after the inner returned"
+        );
+    }
+
+    /// The reader belongs to the thread that ran the hook: afterwards that thread reads
+    /// the count, and a thread that ran no hook reads zero.
+    ///
+    /// mutate: process-wide-counter (the fresh thread reads the dirty count).
+    #[test]
+    fn the_reader_belongs_to_the_thread_that_ran_the_hook() {
+        let (_, dirty) = measure(|| {
+            let _ = Vec::<u8>::with_capacity(8);
+        });
+        assert!(dirty >= 1);
+        assert_eq!(hook_allocations(), dirty);
+        assert_eq!(
+            std::thread::spawn(hook_allocations).join().unwrap(),
+            0,
+            "a thread that ran no hook has no count"
         );
     }
 }
