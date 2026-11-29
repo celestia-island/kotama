@@ -1,0 +1,15 @@
+[package]
+name = "kotama-lift-loongarch"
+description = "LoongArch64 instruction lifting: fixed-width decode and control-flow facts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license-file.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

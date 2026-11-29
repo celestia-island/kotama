@@ -1,0 +1,24 @@
+{
+  "test": ["-p", "kotama-lift-loongarch", "--"],
+  "files": {"l": "crates/lift-loongarch/src/lib.rs"},
+  "mutations": [
+    {"name": "M1 addi.d read as addi.w", "file": "l",
+     "find": "        (0x01, 3) => plain(address, format!(\"addi.d\\t{rd}, {rj}, {}\", f.si12)),",
+     "repl": "        (0x01, 3) => plain(address, format!(\"addi.w\\t{rd}, {rj}, {}\", f.si12)),"},
+    {"name": "M2 the register table is off by one at $fp", "file": "l",
+     "find": "    \"$t1\", \"$t2\", \"$t3\", \"$t4\", \"$t5\", \"$t6\", \"$t7\", \"$t8\", \"$r21\", \"$fp\", \"$s0\", \"$s1\", \"$s2\",",
+     "repl": "    \"$t1\", \"$t2\", \"$t3\", \"$t4\", \"$t5\", \"$t6\", \"$t7\", \"$t8\", \"$fp\", \"$s0\", \"$r21\", \"$s1\", \"$s2\","},
+    {"name": "M3 a conditional branch's target is computed from the next address", "file": "l",
+     "find": "    let target = address.wrapping_add(i64::from(offs) as u64);\n    Lifted {\n        address,\n        width: 4,\n        text: format!(\"{name}\\t{rj}, {rd}, {offs}\"),",
+     "repl": "    let target = address.wrapping_add(4).wrapping_add(i64::from(offs) as u64);\n    Lifted {\n        address,\n        width: 4,\n        text: format!(\"{name}\\t{rj}, {rd}, {offs}\"),"},
+    {"name": "M4 bl is read as a plain branch (no link)", "file": "l",
+     "find": "                text: format!(\"bl\\t{offs}\"),\n                flow: Flow::Call,",
+     "repl": "                text: format!(\"bl\\t{offs}\"),\n                flow: Flow::Branch,"},
+    {"name": "M5 jirl to $ra is not a call", "file": "l",
+     "find": "            let flow = if f.rd == RA {\n                Flow::Call\n            } else {\n                Flow::IndirectBranch\n            };",
+     "repl": "            let flow = Flow::IndirectBranch;"},
+    {"name": "M6 b's offset is not shifted left two", "file": "l",
+     "find": "            let target = address.wrapping_add(i64::from(offs) as u64);\n            Lifted {\n                address,\n                width: 4,\n                text: format!(\"b\\t{offs}\"),",
+     "repl": "            let target = address.wrapping_add(i64::from(offs >> 2) as u64);\n            Lifted {\n                address,\n                width: 4,\n                text: format!(\"b\\t{offs}\"),"}
+  ]
+}

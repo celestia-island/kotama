@@ -88,6 +88,7 @@ pub mod patchable;
 pub mod a64;
 pub mod a64_xrefs;
 pub mod arm;
+pub mod loongarch;
 pub mod riscv;
 
 pub use kotama::Evidence;
@@ -256,6 +257,9 @@ pub fn discover_with(view: ScanView<'_>, space: &dyn AddressSpace) -> Vec<Functi
     }
     if view.arch.is_arm32() {
         return arm::discover_arm(&view, space);
+    }
+    if view.arch.is_loongarch64() {
+        return loongarch::discover_loongarch(&view, space);
     }
     // The x86 decoder is the only one behind this gate; every architecture with a
     // lifter has already been routed above.
@@ -4799,7 +4803,7 @@ mod tests {
         ("avr", false),
         ("bpf", false),
         ("csky", false),
-        ("loongarch64", false),
+        ("loongarch64", true),
         ("mips", false),
         ("mips64", false),
         ("msp430", false),
@@ -4894,11 +4898,19 @@ mod tests {
             .filter(|(_, l)| *l)
             .map(|(n, _)| *n)
             .collect();
-        assert_eq!(liftable.len(), 5, "a64 (both ABIs), rv64, rv32, arm");
+        assert_eq!(
+            liftable.len(),
+            6,
+            "a64 (both ABIs), rv64, rv32, arm, loongarch64"
+        );
         for name in &liftable {
             let arch = Arch::Other(name);
             assert!(
-                arch.is_aarch64() || arch.is_riscv64() || arch.is_riscv32() || arch.is_arm32(),
+                arch.is_aarch64()
+                    || arch.is_riscv64()
+                    || arch.is_riscv32()
+                    || arch.is_arm32()
+                    || arch.is_loongarch64(),
                 "{name} is liftable but no lifter claims it"
             );
         }
