@@ -6,7 +6,7 @@
 //! a process: the install step in `host` consumes an [`Install`] and writes it
 //! under the `WriteMemory` capability, and this module cannot.
 //!
-//! # x64 only, and only prefixes without RIP-relative operands
+//! # x86 and x64, and only prefixes without RIP-relative operands
 //!
 //! A five-byte `E9 rel32` covers the entry; the trampoline holds the displaced
 //! instructions followed by a jump back to `entry + overwrite`. An instruction
@@ -114,13 +114,38 @@ pub fn plan(
     hook: u64,
     trampoline: u64,
 ) -> Result<Install, InstallError> {
-    let prefix: Prefix = x86_prefix(code, entries, 64, JUMP_SIZE)?;
+    plan_for(code, entries, 64, entry, hook, trampoline)
+}
+
+/// Plan the same two writes for a target of the given bitness.
+///
+/// The jump is `E9 rel32` on x86 as it is on x64 — the same five bytes, the same
+/// `rel32` reach — so what changes with the bitness is how the displaced prefix is
+/// *decoded*, not what is written. `plan` is this function at 64.
+///
+/// # Errors
+/// As [`plan`]; [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for a
+/// bitness the decoder does not take.
+pub fn plan_for(
+    code: &[u8],
+    entries: &[u64],
+    bitness: u32,
+    entry: u64,
+    hook: u64,
+    trampoline: u64,
+) -> Result<Install, InstallError> {
+    let prefix: Prefix = x86_prefix(code, entries, bitness, JUMP_SIZE)?;
     // A prefix that takes the jump but strands another entry is not installable:
     // the jump would land that entry inside its own immediate.
     if !prefix.is_patchable() {
         return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));
     }
-    let mut decoder = Decoder::with_ip(64, &code[..prefix.overwrite], entry, DecoderOptions::NONE);
+    let mut decoder = Decoder::with_ip(
+        bitness,
+        &code[..prefix.overwrite],
+        entry,
+        DecoderOptions::NONE,
+    );
     while decoder.can_decode() {
         let instruction = decoder.decode();
         if instruction.is_invalid() {
@@ -225,6 +250,37 @@ mod tests {
         assert_eq!(
             plan(&code, &[], 0x1000, 0x8000, 0x9000),
             Err(InstallError::RipRelative { at: 0 })
+        );
+    }
+
+    /// The bitness decides how the prefix reads, and one shape says so in one word:
+    /// `48 8B 05 10 00 00 00` is `mov rax, [rip+0x10]` on x64 — refused, because moving
+    /// it would change the address — and `dec eax` + `mov eax, [0x10]` on x86, which
+    /// moves fine. Same bytes, two answers, and the answer is the evidence that the
+    /// caller's bitness reached the decoder.
+    ///
+    /// mutate: plan-for-ignores-bitness (hard-coding 64 for the prefix decode turns the
+    /// 32-bit call into a `RipRelative` refusal, and the `is_ok` assertion fails).
+    #[test]
+    fn the_bitness_decides_whether_a_prefix_is_rip_relative() {
+        let code = [0x48u8, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0x90, 0xC3];
+        assert_eq!(
+            plan_for(&code, &[], 64, 0x1000, 0x8000, 0x9000),
+            Err(InstallError::RipRelative { at: 0 }),
+            "on x64 the prefix is RIP-relative and cannot be moved"
+        );
+        let x86 =
+            plan_for(&code, &[], 32, 0x1000, 0x8000, 0x9000).expect("on x86 the same bytes move");
+        assert_eq!(
+            x86.trampoline.bytes[..x86.trampoline.bytes.len() - 5],
+            code[..x86.trampoline.bytes.len() - 5],
+            "the 32-bit reading is what got displaced"
+        );
+        assert_eq!(x86.jump.bytes[0], 0xE9, "the same rel32 jump as on x64");
+        assert_eq!(
+            plan_for(&code, &[], 8, 0x1000, 0x8000, 0x9000),
+            Err(InstallError::Prefix(PrefixError::Unsupported)),
+            "a bitness the decoder does not take is refused by name"
         );
     }
 
