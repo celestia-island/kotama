@@ -413,6 +413,13 @@ def _text_shift(image: bytes, lines: "list[tuple[int, bytes, str]]") -> int | No
     The printed bytes are matched in either order, because llvm prints some targets
     as the instruction word and the image holds memory order. If no offset fits, there
     is no reference.
+
+    The pair need not be unique. The RISC-V prologue (`addi sp, sp, -0x10; sd ra, 8(sp)`)
+    opens three functions in each of the four samples, so three offsets fit; the true
+    one is the smallest and is returned, but that is a property of these images, not a
+    proof. What makes a wrong candidate impossible is the per-line byte check in
+    `write_reference`: a shift that is off by one function places every later line
+    against bytes that match it in neither order, and the whole reference is refused.
     """
     (address, first, _), (second_address, second, _) = lines[0], lines[1]
     gap = second_address - address
