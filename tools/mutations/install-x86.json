@@ -17,5 +17,5 @@
       "repl": ""
     }
   ],
-  "note": "The prefix decoder's bitness is not observable at 32: a sweep of every REX-prefix seed plus the common opcodes found no sequence whose five-byte prefix length differs between 32 and 64, and 32-bit decoding never yields a RIP-relative operand. Mutants of either decoder therefore survive by construction, not by a missing test."
+  "note": "The prefix decoder's bitness is not observable at 32 for any input both bitnesses decode: every differing five-byte prefix length in the seed sweep is a seed one of them rejects outright, and 32-bit decoding never yields a RIP-relative operand (independent sweeps: 0 against 504-1632 depending on matrix). Mutants of either decoder therefore survive by construction, not by a missing test."
 }
