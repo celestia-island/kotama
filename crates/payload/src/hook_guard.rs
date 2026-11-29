@@ -192,6 +192,15 @@ pub struct HookEntry<R> {
 /// does — the target's own calling convention decides what comes back — so it writes
 /// through the slot instead. The slot is the target's own return-value home, which
 /// the host knows; the payload only hands the body its address.
+///
+/// # What the caller must guarantee
+///
+/// `out` must point to a live, aligned, singly-owned `u64` for the whole call, and the
+/// dereference must happen on the thread that entered the hook. The `Send` and `Sync`
+/// below are what let a slot be *handed* across a thread boundary; they do not make the
+/// pointed-to memory valid there. A slot built over a stack local and dereferenced on
+/// another thread is undefined behaviour, and nothing in this type prevents it — that
+/// is the caller's obligation, and it is why the fields are the only way to build one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HookSlot {
     /// Where the body's result goes.
@@ -200,10 +209,11 @@ pub struct HookSlot {
     pub tick: u32,
 }
 
-// SAFETY: a slot is a raw address and an integer; it crosses threads only as a copy,
-// and the body that dereferences it runs on the thread the target entered.
+// SAFETY: a slot is a raw address and an integer, both plain-old-data, so the value
+// itself may cross a thread boundary. This says nothing about the memory `out` points
+// to — see "What the caller must guarantee" above.
 unsafe impl Send for HookSlot {}
-// SAFETY: as above; nothing behind the pointer is shared mutably.
+// SAFETY: as above; sharing the value is sharing an address, not the pointee.
 unsafe impl Sync for HookSlot {}
 
 impl<R> HookEntry<R> {
@@ -551,6 +561,12 @@ mod tests {
             "names are exact"
         );
         assert!(HookEntry::find(&TABLE, "rec").is_none(), "no prefix match");
+        // The empty name is the one a fallback hides behind: a resolver that answers ""
+        // with its first row looks exact on every other probe.
+        assert!(
+            HookEntry::find(&TABLE, "").is_none(),
+            "an empty name selects nothing"
+        );
         assert!(
             HookEntry::<u64>::find(&[], "record").is_none(),
             "an empty table holds nothing"

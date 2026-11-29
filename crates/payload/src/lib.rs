@@ -370,6 +370,13 @@ mod tests {
     /// fallback row, never silence.
     #[test]
     fn an_unknown_hook_body_is_refused_by_name() {
+        // The empty name too: it is the one an exact-match resolver can quietly answer
+        // with its first row while looking exact on every other probe.
+        let empty = dispatch(Request::InstallHook {
+            body: String::new(),
+        });
+        let text = format!("{empty:?}");
+        assert!(text.contains("-32006"), "an empty name is refused: {text}");
         let reply = dispatch(Request::InstallHook {
             body: "format-the-disk".into(),
         });
