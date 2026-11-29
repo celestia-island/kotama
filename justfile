@@ -16,8 +16,11 @@ lint:
     cargo clippy -p kotama-engine-formats --all-targets --all-features -- -D warnings
 
 # Run all tests.
+# A missing fixture fails the tests that read one instead of skipping them: the
+# LoongArch lifter's reference check is one, and a bare `just gate` that skipped it
+# would pass on a clean checkout with the crate's reason for existing unrun.
 test:
-    cargo test --workspace
+    KOTAMA_REQUIRE_FIXTURES=1 cargo test --workspace
     cargo test -p kotama-resource --all-features
     cargo test -p kotama-cli --all-features
     cargo test -p kotama-engine-formats --all-features

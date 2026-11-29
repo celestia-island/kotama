@@ -319,6 +319,10 @@ name = "kotama-lift-arm"
 version = "0.1.0"
 
 [[package]]
+name = "kotama-lift-loongarch"
+version = "0.1.0"
+
+[[package]]
 name = "kotama-lift-riscv"
 version = "0.1.0"
 
@@ -422,6 +426,7 @@ dependencies = [
  "kotama-image",
  "kotama-lift-a64",
  "kotama-lift-arm",
+ "kotama-lift-loongarch",
  "kotama-lift-riscv",
 ]
 

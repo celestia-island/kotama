@@ -88,6 +88,7 @@ pub mod patchable;
 pub mod a64;
 pub mod a64_xrefs;
 pub mod arm;
+pub mod loongarch;
 pub mod riscv;
 
 pub use kotama::Evidence;
@@ -256,6 +257,9 @@ pub fn discover_with(view: ScanView<'_>, space: &dyn AddressSpace) -> Vec<Functi
     }
     if view.arch.is_arm32() {
         return arm::discover_arm(&view, space);
+    }
+    if view.arch.is_loongarch64() {
+        return loongarch::discover_loongarch(&view, space);
     }
     // The x86 decoder is the only one behind this gate; every architecture with a
     // lifter has already been routed above.
@@ -761,6 +765,9 @@ pub fn call_graph_with(
     if view.arch.is_arm32() {
         return arm::call_graph_arm(&view, space, functions);
     }
+    if view.arch.is_loongarch64() {
+        return loongarch::call_graph_loongarch(&view, space, functions);
+    }
     use std::collections::BTreeSet;
     let bitness = view.arch.bitness();
     let mut edges: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -857,6 +864,12 @@ pub fn string_xrefs_with(
     }
     if view.arch.is_arm32() {
         return arm::string_xrefs_arm(&view, space, functions);
+    }
+    // LoongArch64: no address-materialising reference is decoded yet, so there is no
+    // xref to report. Routed rather than left to the x86 fall-through, which would
+    // read these bytes as x86.
+    if view.arch.is_loongarch64() {
+        return Vec::new();
     }
     use std::collections::BTreeSet;
 
@@ -4799,7 +4812,7 @@ mod tests {
         ("avr", false),
         ("bpf", false),
         ("csky", false),
-        ("loongarch64", false),
+        ("loongarch64", true),
         ("mips", false),
         ("mips64", false),
         ("msp430", false),
@@ -4844,6 +4857,10 @@ mod tests {
             ("arm", "arm-a32", "a32", 20),
             ("riscv64", "riscv64-norvc", "norvc", 4),
             ("riscv32", "riscv32-noc", "norvc", 4),
+            // The stripped LoongArch sample has no symbols: the entry alone, which is
+            // why the count is 1. A third round deleted this row's router arm and the
+            // suite stayed green — the one liftable name with no row here.
+            ("loongarch64", "loongarch64-elf", "elf", 1),
         ];
         for (name, lane, stem, want) in liftable {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4894,11 +4911,19 @@ mod tests {
             .filter(|(_, l)| *l)
             .map(|(n, _)| *n)
             .collect();
-        assert_eq!(liftable.len(), 5, "a64 (both ABIs), rv64, rv32, arm");
+        assert_eq!(
+            liftable.len(),
+            6,
+            "a64 (both ABIs), rv64, rv32, arm, loongarch64"
+        );
         for name in &liftable {
             let arch = Arch::Other(name);
             assert!(
-                arch.is_aarch64() || arch.is_riscv64() || arch.is_riscv32() || arch.is_arm32(),
+                arch.is_aarch64()
+                    || arch.is_riscv64()
+                    || arch.is_riscv32()
+                    || arch.is_arm32()
+                    || arch.is_loongarch64(),
                 "{name} is liftable but no lifter claims it"
             );
         }

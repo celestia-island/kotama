@@ -232,6 +232,16 @@ impl Arch {
             || self.is_riscv64()
             || self.is_riscv32()
             || self.is_arm32()
+            || self.is_loongarch64()
+    }
+
+    /// True for 64-bit LoongArch (LA64 instructions).
+    ///
+    /// Identified by its canonical name rather than a product or vendor, so any
+    /// container carrying LA64 code (ELF, raw) qualifies.
+    #[must_use]
+    pub fn is_loongarch64(self) -> bool {
+        matches!(self, Self::Other("loongarch64"))
     }
     /// True for the 64-bit ARM architecture (Aarch64 / A64 instructions).
     ///
