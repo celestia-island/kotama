@@ -2,11 +2,12 @@
 //!
 //! A load-store architecture with PC-relative control flow, like the RISC-V path next
 //! door, so the same sources work: symbols carry exact sizes, the entry point seeds a
-//! function, and every direct call seeds its target. A direct call is `bl` — `b` with
-//! the link bit set — and `jirl $ra, $rj, offs` is the indirect form; both end a basic
-//! block, and only the direct one contributes an edge. The sample this was built
-//! against has no `bl` at all (its calls go through `jirl`), so the direct-call path is
-//! exercised by the unit test with bytes from `llvm-mc`, not by the fixture.
+//! function, and every direct call seeds its target. The direct call is `bl` — its own
+//! opcode, 0x15, one above `b`; not `b` with a link bit — and `jirl` is the indirect
+//! form, a call when it writes `$ra`. Both end a basic block, and only `bl` contributes
+//! an edge. The sample this was built against has no `bl` at all (its calls go through
+//! `jirl`), so the direct-call path is exercised by the lifter's wide oracle, not by the
+//! fixture.
 
 use std::collections::{BTreeMap, BTreeSet};
 

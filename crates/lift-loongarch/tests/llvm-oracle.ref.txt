@@ -1,0 +1,192 @@
+6400a002	addi.w	$a0, $sp, -2048
+64f4bf02	addi.w	$a0, $sp, -3
+64fcbf02	addi.w	$a0, $sp, -1
+64008002	addi.w	$a0, $sp, 0
+64048002	addi.w	$a0, $sp, 1
+641c8002	addi.w	$a0, $sp, 7
+64fc9f02	addi.w	$a0, $sp, 2047
+6400e002	addi.d	$a0, $sp, -2048
+64f4ff02	addi.d	$a0, $sp, -3
+64fcff02	addi.d	$a0, $sp, -1
+6400c002	addi.d	$a0, $sp, 0
+6404c002	addi.d	$a0, $sp, 1
+641cc002	addi.d	$a0, $sp, 7
+64fcdf02	addi.d	$a0, $sp, 2047
+6400a028	ld.w	$a0, $sp, -2048
+64f4bf28	ld.w	$a0, $sp, -3
+64fcbf28	ld.w	$a0, $sp, -1
+64008028	ld.w	$a0, $sp, 0
+64048028	ld.w	$a0, $sp, 1
+641c8028	ld.w	$a0, $sp, 7
+64fc9f28	ld.w	$a0, $sp, 2047
+6400e028	ld.d	$a0, $sp, -2048
+64f4ff28	ld.d	$a0, $sp, -3
+64fcff28	ld.d	$a0, $sp, -1
+6400c028	ld.d	$a0, $sp, 0
+6404c028	ld.d	$a0, $sp, 1
+641cc028	ld.d	$a0, $sp, 7
+64fcdf28	ld.d	$a0, $sp, 2047
+6400a029	st.w	$a0, $sp, -2048
+64f4bf29	st.w	$a0, $sp, -3
+64fcbf29	st.w	$a0, $sp, -1
+64008029	st.w	$a0, $sp, 0
+64048029	st.w	$a0, $sp, 1
+641c8029	st.w	$a0, $sp, 7
+64fc9f29	st.w	$a0, $sp, 2047
+6400e029	st.d	$a0, $sp, -2048
+64f4ff29	st.d	$a0, $sp, -3
+64fcff29	st.d	$a0, $sp, -1
+6400c029	st.d	$a0, $sp, 0
+6404c029	st.d	$a0, $sp, 1
+641cc029	st.d	$a0, $sp, 7
+64fcdf29	st.d	$a0, $sp, 2047
+64004003	andi	$a0, $sp, 0
+64044003	andi	$a0, $sp, 1
+641c4003	andi	$a0, $sp, 7
+64fc7f03	andi	$a0, $sp, 4095
+0400001b	pcalau12i	$a0, -524288
+e4ffff1b	pcalau12i	$a0, -1
+0400001a	pcalau12i	$a0, 0
+2400001a	pcalau12i	$a0, 1
+0402001a	pcalau12i	$a0, 16
+e4ffff1a	pcalau12i	$a0, 524287
+0400001f	pcaddu18i	$a0, -524288
+e4ffff1f	pcaddu18i	$a0, -1
+0400001e	pcaddu18i	$a0, 0
+2400001e	pcaddu18i	$a0, 1
+0402001e	pcaddu18i	$a0, 16
+e4ffff1e	pcaddu18i	$a0, 524287
+9f561000	add.w	$s8, $t8, $r21
+9f561500	or	$s8, $t8, $r21
+f6021000	add.w	$fp, $s0, $zero
+f6021500	move	$fp, $s0
+6c791000	add.w	$t0, $a7, $s7
+6c791500	or	$t0, $a7, $s7
+20081000	add.w	$zero, $ra, $tp
+20081500	or	$zero, $ra, $tp
+f902005a	beq	$s0, $s2, -131072
+f902f05b	beq	$s0, $s2, -4096
+f9eeff5b	beq	$s0, $s2, -20
+f9feff5b	beq	$s0, $s2, -4
+f9020058	beq	$s0, $s2, 0
+f9060058	beq	$s0, $s2, 4
+f90a0058	beq	$s0, $s2, 8
+f9320058	beq	$s0, $s2, 48
+f9feff59	beq	$s0, $s2, 131068
+f902005e	bne	$s0, $s2, -131072
+f902f05f	bne	$s0, $s2, -4096
+f9eeff5f	bne	$s0, $s2, -20
+f9feff5f	bne	$s0, $s2, -4
+f902005c	bne	$s0, $s2, 0
+f906005c	bne	$s0, $s2, 4
+f90a005c	bne	$s0, $s2, 8
+f932005c	bne	$s0, $s2, 48
+f9feff5d	bne	$s0, $s2, 131068
+f9020062	blt	$s0, $s2, -131072
+f902f063	blt	$s0, $s2, -4096
+f9eeff63	blt	$s0, $s2, -20
+f9feff63	blt	$s0, $s2, -4
+f9020060	blt	$s0, $s2, 0
+f9060060	blt	$s0, $s2, 4
+f90a0060	blt	$s0, $s2, 8
+f9320060	blt	$s0, $s2, 48
+f9feff61	blt	$s0, $s2, 131068
+f9020066	bge	$s0, $s2, -131072
+f902f067	bge	$s0, $s2, -4096
+f9eeff67	bge	$s0, $s2, -20
+f9feff67	bge	$s0, $s2, -4
+f9020064	bge	$s0, $s2, 0
+f9060064	bge	$s0, $s2, 4
+f90a0064	bge	$s0, $s2, 8
+f9320064	bge	$s0, $s2, 48
+f9feff65	bge	$s0, $s2, 131068
+f902006a	bltu	$s0, $s2, -131072
+f902f06b	bltu	$s0, $s2, -4096
+f9eeff6b	bltu	$s0, $s2, -20
+f9feff6b	bltu	$s0, $s2, -4
+f9020068	bltu	$s0, $s2, 0
+f9060068	bltu	$s0, $s2, 4
+f90a0068	bltu	$s0, $s2, 8
+f9320068	bltu	$s0, $s2, 48
+f9feff69	bltu	$s0, $s2, 131068
+f902006e	bgeu	$s0, $s2, -131072
+f902f06f	bgeu	$s0, $s2, -4096
+f9eeff6f	bgeu	$s0, $s2, -20
+f9feff6f	bgeu	$s0, $s2, -4
+f902006c	bgeu	$s0, $s2, 0
+f906006c	bgeu	$s0, $s2, 4
+f90a006c	bgeu	$s0, $s2, 8
+f932006c	bgeu	$s0, $s2, 48
+f9feff6d	bgeu	$s0, $s2, 131068
+ff030052	b	-131072
+ff030056	bl	-131072
+ffffff53	b	-4
+ffffff57	bl	-4
+00080050	b	8
+00080054	bl	8
+00fcff51	b	131068
+00fcff55	bl	131068
+208cff4f	jirl	$zero, $ra, -116
+20fcff4f	jirl	$zero, $ra, -4
+2000004c	ret
+2004004c	jirl	$zero, $ra, 4
+808cff4f	jirl	$zero, $a0, -116
+80fcff4f	jirl	$zero, $a0, -4
+8000004c	jr	$a0
+8004004c	jirl	$zero, $a0, 4
+608cff4f	jirl	$zero, $sp, -116
+60fcff4f	jirl	$zero, $sp, -4
+6000004c	jr	$sp
+6004004c	jirl	$zero, $sp, 4
+008cff4f	jirl	$zero, $zero, -116
+00fcff4f	jirl	$zero, $zero, -4
+0000004c	jr	$zero
+0004004c	jirl	$zero, $zero, 4
+218cff4f	jirl	$ra, $ra, -116
+21fcff4f	jirl	$ra, $ra, -4
+2100004c	jirl	$ra, $ra, 0
+2104004c	jirl	$ra, $ra, 4
+818cff4f	jirl	$ra, $a0, -116
+81fcff4f	jirl	$ra, $a0, -4
+8100004c	jirl	$ra, $a0, 0
+8104004c	jirl	$ra, $a0, 4
+618cff4f	jirl	$ra, $sp, -116
+61fcff4f	jirl	$ra, $sp, -4
+6100004c	jirl	$ra, $sp, 0
+6104004c	jirl	$ra, $sp, 4
+018cff4f	jirl	$ra, $zero, -116
+01fcff4f	jirl	$ra, $zero, -4
+0100004c	jirl	$ra, $zero, 0
+0104004c	jirl	$ra, $zero, 4
+248cff4f	jirl	$a0, $ra, -116
+24fcff4f	jirl	$a0, $ra, -4
+2400004c	jirl	$a0, $ra, 0
+2404004c	jirl	$a0, $ra, 4
+848cff4f	jirl	$a0, $a0, -116
+84fcff4f	jirl	$a0, $a0, -4
+8400004c	jirl	$a0, $a0, 0
+8404004c	jirl	$a0, $a0, 4
+648cff4f	jirl	$a0, $sp, -116
+64fcff4f	jirl	$a0, $sp, -4
+6400004c	jirl	$a0, $sp, 0
+6404004c	jirl	$a0, $sp, 4
+048cff4f	jirl	$a0, $zero, -116
+04fcff4f	jirl	$a0, $zero, -4
+0400004c	jirl	$a0, $zero, 0
+0404004c	jirl	$a0, $zero, 4
+2c8cff4f	jirl	$t0, $ra, -116
+2cfcff4f	jirl	$t0, $ra, -4
+2c00004c	jirl	$t0, $ra, 0
+2c04004c	jirl	$t0, $ra, 4
+8c8cff4f	jirl	$t0, $a0, -116
+8cfcff4f	jirl	$t0, $a0, -4
+8c00004c	jirl	$t0, $a0, 0
+8c04004c	jirl	$t0, $a0, 4
+6c8cff4f	jirl	$t0, $sp, -116
+6cfcff4f	jirl	$t0, $sp, -4
+6c00004c	jirl	$t0, $sp, 0
+6c04004c	jirl	$t0, $sp, 4
+0c8cff4f	jirl	$t0, $zero, -116
+0cfcff4f	jirl	$t0, $zero, -4
+0c00004c	jirl	$t0, $zero, 0
+0c04004c	jirl	$t0, $zero, 4

@@ -88,9 +88,11 @@ const REGS: [&str; 32] = [
     "$s3", "$s4", "$s5", "$s6", "$s7", "$s8",
 ];
 
-/// A decoded word's fields. The opcode is seven bits [31:25] and the three bits below
-/// it are the data-format field that tells `addi.w` from `addi.d` and `ld.w` from `ld.d`;
-/// `rd` and `rj` are the low five bits and the next five; the immediates start at bit 10.
+/// A decoded word's fields. The opcode is six bits [31:26] — seven was too many, and
+/// reading seven made a negative branch offset's top bit look like part of the opcode,
+/// so `bne` came out as `0x2f` only because its offset was -20. The data-format field
+/// [24:22] tells `addi.w` from `addi.d` and `ld.w` from `ld.d`; `rd` and `rj` are the low
+/// five bits and the next five; immediates start at bit 10.
 struct Fields {
     op: u32,
     format: u32,
@@ -113,7 +115,7 @@ fn sign(value: u32, bits: u32) -> i32 {
 
 fn fields(word: u32) -> Fields {
     Fields {
-        op: (word >> 25) & 0x7f,
+        op: word >> 26,
         format: (word >> 22) & 7,
         rd: usize::try_from(word & 31).unwrap_or(ZERO),
         rj: usize::try_from((word >> 5) & 31).unwrap_or(ZERO),
@@ -123,10 +125,10 @@ fn fields(word: u32) -> Fields {
     }
 }
 
-/// `pcalau12i`'s immediate: bits [24:5], twenty bits, unsigned — `llvm-mc` shows 16
-/// for `pcalau12i $a0, 16` and the sample carries the same word.
+/// The long-immediate field [24:5], twenty bits, signed: `llvm-mc` prints
+/// `pcalau12i $a0, -1` for `e4 ff ff 1b` and `-524288` for `04 00 00 1b`.
 fn si20(word: u32) -> i32 {
-    i32::try_from((word >> 5) & 0xfffff).unwrap_or(i32::MAX)
+    sign((word >> 5) & 0xfffff, 20)
 }
 
 /// Lift `bytes` as LoongArch64 instructions starting at `address`.
@@ -180,43 +182,58 @@ fn plain(address: u64, text: String) -> Lifted {
     }
 }
 
-/// Decode one word. Each opcode is the ten-bit value the reference sample showed for
-/// that mnemonic; the arm order is the order they appear there.
+/// Decode one word. Each opcode is the six-bit value llvm's encoder gave for that
+/// mnemonic; the arm order is the order they appear in the wide oracle.
 fn decode(word: u32, address: u64) -> Lifted {
     let f = fields(word);
     let (rd, rj) = (REGS[f.rd], REGS[f.rj]);
-    match (f.op, f.format) {
-        // `or $rd, $rj, $zero` prints as `move`; `add.w $rd, $rj, $rk` otherwise.
-        (0x00, _) if f.rk == ZERO => plain(address, format!("move\t{rd}, {rj}")),
-        (0x00, _) => plain(address, format!("add.w\t{rd}, {rj}, {}", REGS[f.rk])),
-        // The 2RI12 family, by data format: `addi.w` is 2, `addi.d` 3, `andi` 5.
-        (0x01, 2) => plain(address, format!("addi.w\t{rd}, {rj}, {}", f.si12)),
-        (0x01, 3) => plain(address, format!("addi.d\t{rd}, {rj}, {}", f.si12)),
+    match f.op {
+        // The 3R form: `rd`, `rj`, `rk` at [4:0], [9:5], [14:10]; the operation at
+        // [17:15] — `add.w` 4, `or` 5. `or $rd, $rj, $zero` prints as `move`.
+        // The 3R form: `rd`, `rj`, `rk` at [4:0], [9:5], [14:10]; the operation at
+        // [20:15] — `add.w` 0x20, `or` 0x2a. `or $rd, $rj, $zero` prints as `move`.
+        0x00 if f.format == 0 && (word >> 15) & 0x3f == 0x20 => {
+            three_register(word, address, "add.w")
+        }
+        0x00 if f.format == 0 && (word >> 15) & 0x3f == 0x2a && f.rk == ZERO => {
+            plain(address, format!("move\t{rd}, {rj}"))
+        }
+        0x00 if f.format == 0 && (word >> 15) & 0x3f == 0x2a => three_register(word, address, "or"),
+        // The 2RI12 family by data format: `addi.w` 2, `addi.d` 3, `andi` 5.
+        0x00 if f.format == 2 => plain(address, format!("addi.w\t{rd}, {rj}, {}", f.si12)),
+        0x00 if f.format == 3 => plain(address, format!("addi.d\t{rd}, {rj}, {}", f.si12)),
         // `andi $zero, $zero, 0` is `nop`.
-        (0x01, 5) if f.rd == ZERO && f.rj == ZERO && f.si12 == 0 => {
+        0x00 if f.format == 5 && f.rd == ZERO && f.rj == ZERO && f.si12 == 0 => {
             plain(address, "nop".to_owned())
         }
-        (0x01, 5) => plain(address, format!("andi\t{rd}, {rj}, {}", f.si12)),
-        // Long immediates, both pinned against `llvm-mc -show-encoding`: the field is
-        // bits [24:5] for both — `pcalau12i $a0, 16` → `04 02 00 1a`, `pcaddu18i $ra,
-        // 1` → `21 00 00 1e`, `2` → `41 …`, `16` → `01 02 …` — twenty bits, unsigned.
-        (0x0d, _) => plain(address, format!("pcalau12i\t{rd}, {}", si20(word))),
-        (0x0f, _) => plain(address, format!("pcaddu18i\t{rd}, {}", si20(word))),
+        0x00 if f.format == 5 => plain(address, format!("andi\t{rd}, {rj}, {}", f.si12 & 0xfff)),
+        // `pcalau12i` and `pcaddu18i`: one signed 20-bit field at [24:5].
+        0x06 => plain(address, format!("pcalau12i\t{rd}, {}", si20(word))),
+        0x07 => plain(address, format!("pcaddu18i\t{rd}, {}", si20(word))),
         // Loads and stores by format: `ld.w` 2, `ld.d` 3, `st.w` 6, `st.d` 7.
-        (0x14, 2) => plain(address, format!("ld.w\t{rd}, {rj}, {}", f.si12)),
-        (0x14, 3) => plain(address, format!("ld.d\t{rd}, {rj}, {}", f.si12)),
-        (0x14, 6) => plain(address, format!("st.w\t{rd}, {rj}, {}", f.si12)),
-        (0x14, 7) => plain(address, format!("st.d\t{rd}, {rj}, {}", f.si12)),
-        // `ret` is `jirl $zero, $ra, 0`.
-        (0x26, _) => Lifted {
+        0x0a if f.format == 2 => plain(address, format!("ld.w\t{rd}, {rj}, {}", f.si12)),
+        0x0a if f.format == 3 => plain(address, format!("ld.d\t{rd}, {rj}, {}", f.si12)),
+        0x0a if f.format == 6 => plain(address, format!("st.w\t{rd}, {rj}, {}", f.si12)),
+        0x0a if f.format == 7 => plain(address, format!("st.d\t{rd}, {rj}, {}", f.si12)),
+        // `jirl $rd, $rj, offs`: one opcode, three shapes by operand. `ret` is
+        // `$zero, $ra, 0`; `jr` is `$zero` with any other register or offset; anything
+        // writing a register is a jump or call. The sample and the oracle together show
+        // all three, and the 0x26 arm that once stood here swallowed every one as `ret`.
+        0x13 if f.rd == ZERO && f.rj == RA && f.offs16 == 0 => Lifted {
             address,
             width: 4,
             text: "ret".to_owned(),
             flow: Flow::Return,
             target: None,
         },
-        // `jirl $rd, $rj, offs16 << 2`: a call when it writes `$ra`, else an indirect jump.
-        (0x27, _) => {
+        0x13 if f.rd == ZERO && f.offs16 == 0 => Lifted {
+            address,
+            width: 4,
+            text: format!("jr\t{rj}"),
+            flow: Flow::IndirectBranch,
+            target: None,
+        },
+        0x13 => {
             let flow = if f.rd == RA {
                 Flow::Call
             } else {
@@ -230,13 +247,11 @@ fn decode(word: u32, address: u64) -> Lifted {
                 target: None,
             }
         }
-        // `b` and `bl` share the 26-bit offset form (bits [25:10] sign-extended, shifted
-        // left two): the sample's `b` is `00 08 00 50` → 8, and `llvm-mc` gives `bl 8`
-        // as `00 08 00 54`, the next opcode up. `bl` is the direct call: it links and
-        // has a static target, which `jirl` never has. The sample carries no `bl`; the
-        // encoding is from `llvm-mc` and the test holds the lifter to it.
-        (0x28, _) => {
-            let offs = sign((word >> 10) & 0xffff, 16) << 2;
+        // `b` and `bl`: a 26-bit offset at [25:0], shifted left two. `bl` is the direct
+        // call. Both shift before the add; the sample's `b 8` and the oracle's `b -4`
+        // and `bl -131072` pin it.
+        0x14 => {
+            let offs = f.offs16 << 2;
             let target = address.wrapping_add(i64::from(offs) as u64);
             Lifted {
                 address,
@@ -246,8 +261,8 @@ fn decode(word: u32, address: u64) -> Lifted {
                 target: Some(target),
             }
         }
-        (0x2a, _) => {
-            let offs = sign((word >> 10) & 0xffff, 16) << 2;
+        0x15 => {
+            let offs = f.offs16 << 2;
             let target = address.wrapping_add(i64::from(offs) as u64);
             Lifted {
                 address,
@@ -257,20 +272,30 @@ fn decode(word: u32, address: u64) -> Lifted {
                 target: Some(target),
             }
         }
-        // Conditional branches: `offs16 << 2` from this address, operands `rj, rd`. The
-        // sample carries `bne` (0x2f) and `bge` (0x32); the rest of the family is the same
-        // shape and is named by the manual's order, not asserted by the sample.
-        (0x2f, _) => branch("bne", &f, rj, rd, address),
-        (0x32, _) => branch("bge", &f, rj, rd, address),
-        (0x2e, _) => branch("beq", &f, rj, rd, address),
-        (0x30, _) => branch("blt", &f, rj, rd, address),
-        (0x31, _) => branch("bge", &f, rj, rd, address),
-        (0x33, _) => branch("bltu", &f, rj, rd, address),
-        (0x34, _) => branch("bgeu", &f, rj, rd, address),
+        // Conditional branches: opcode 0x16..0x1b in the oracle's order, `offs16` at
+        // [25:10] shifted left two, operands `rj, rd`.
+        0x16 => branch("beq", &f, rj, rd, address),
+        0x17 => branch("bne", &f, rj, rd, address),
+        0x18 => branch("blt", &f, rj, rd, address),
+        0x19 => branch("bge", &f, rj, rd, address),
+        0x1a => branch("bltu", &f, rj, rd, address),
+        0x1b => branch("bgeu", &f, rj, rd, address),
         _ => word_only(word, address),
     }
 }
 
+/// The 3R form: `rd`, `rj`, `rk` at [4:0], [9:5], [14:10]. The oracle shows `add.w $s8,
+/// $t8, $r21` as `9f 56 10 00` — rd 31, rj 20, rk 21 — and `or` differing only in bit 16.
+fn three_register(word: u32, address: u64, name: &str) -> Lifted {
+    let (rd, rj, rk) = (
+        REGS[usize::try_from(word & 31).unwrap_or(ZERO)],
+        REGS[usize::try_from((word >> 5) & 31).unwrap_or(ZERO)],
+        REGS[usize::try_from((word >> 10) & 31).unwrap_or(ZERO)],
+    );
+    plain(address, format!("{name}\t{rd}, {rj}, {rk}"))
+}
+
+/// A conditional branch: `offs16 << 2` from this address, operands `rj, rd`.
 fn branch(name: &str, f: &Fields, rj: &str, rd: &str, address: u64) -> Lifted {
     let offs = f.offs16 << 2;
     let target = address.wrapping_add(i64::from(offs) as u64);
@@ -346,8 +371,8 @@ mod tests {
 
     /// The sample's own instructions, each decoded from its own bytes — and the bytes
     /// come from the reference file, not from this source. An earlier form of this test
-    /// carried them typed in by hand, and two of the five were wrong: a `nop` with an
-    /// opcode it does not have, and a `pcalau12i` that was not the sample's word at all.
+    /// carried them typed in by hand, and two were wrong: a `nop` with an opcode it does
+    /// not have, and a `pcalau12i` that was not the sample's word at all.
     /// Nothing in this crate is typed from memory; that is the rule the file enforces.
     ///
     /// mutate: wrong-opcode (any opcode moved by one turns its instruction into `.word`
