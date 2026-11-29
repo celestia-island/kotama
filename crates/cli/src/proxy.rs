@@ -175,10 +175,11 @@ fn listing_of(directory: &Path) -> Result<Vec<Found>, String> {
 
 /// Removes what the link changed in `directory` since `before`: every file that
 /// appeared, and every file that was there and now has another length or
-/// modification time. The link drops an import library and a PDB beside the
-/// DLL, and overwrites those of an earlier build; either way they describe a
-/// mirror the plan did not ask for as much as the DLL does. A file that is as
-/// the build found it is not touched.
+/// modification time — the length as well, for a rewrite that lands in the
+/// same tick of the clock as the listing. The link drops an import library and
+/// a PDB beside the DLL, and overwrites those of an earlier build; either way
+/// they describe a mirror the plan did not ask for as much as the DLL does. A
+/// file that is as the build found it is not touched.
 fn remove_linked(directory: &Path, before: &[Found]) -> String {
     let Ok(entries) = fs::read_dir(directory) else {
         return format!(
@@ -810,6 +811,45 @@ fn generate(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal removes what the link changed and leaves the rest as it was: a
+    /// file that appeared goes, a file that was there and was rewritten goes,
+    /// and a file left as found and a directory stay. Checked on a plain
+    /// directory, so it does not lean on what any linker names its files.
+    ///
+    /// mutate: rewritten-kept (matching by name alone keeps the rewritten
+    /// file); found-removed (a file as found is removed too).
+    #[test]
+    fn remove_linked_removes_what_changed_and_leaves_what_it_found() {
+        let root =
+            std::env::temp_dir().join(format!("kotama-remove-linked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("found.txt"), "as found").unwrap();
+        fs::write(root.join("old.lib"), "old").unwrap();
+        let before = listing_of(&root).unwrap();
+        assert_eq!(
+            before
+                .iter()
+                .map(|found| found.name.clone())
+                .collect::<Vec<_>>(),
+            ["found.txt", "old.lib"].map(OsString::from),
+            "the listing holds the two files, sorted, and not the directory"
+        );
+        fs::write(root.join("new.dll"), "new").unwrap();
+        fs::write(root.join("old.lib"), "rewritten, and longer").unwrap();
+        assert_eq!(
+            remove_linked(&root, &before),
+            "what the link wrote was removed"
+        );
+        let mut left: Vec<OsString> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["found.txt", "sub"].map(OsString::from));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// The generated runtime's contract after lazy start: DllMain registers
     /// only, the one-time starter is the only place a file is opened, a thread

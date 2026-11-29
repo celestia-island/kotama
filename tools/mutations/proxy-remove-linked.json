@@ -1,0 +1,12 @@
+{
+  "test": ["-p", "kotama-cli", "--bin", "kotama", "--", "remove_linked"],
+  "files": {"p": "crates/cli/src/proxy.rs"},
+  "mutations": [
+    {"name": "M1 a file the link overwrote is kept when its name was there before (matched by name alone)", "file": "p",
+     "find": "        if before.contains(&found) {", "repl": "        if before.iter().any(|old| old.name == found.name) {"},
+    {"name": "M2 a file as found is removed too", "file": "p",
+     "find": "        if before.contains(&found) {", "repl": "        if false {"},
+    {"name": "M3 the listing holds nothing (every file counts as the link's)", "file": "p",
+     "find": "    found.sort_by(|a, b| a.name.cmp(&b.name));\n    Ok(found)", "repl": "    found.clear();\n    Ok(found)"}
+  ]
+}
