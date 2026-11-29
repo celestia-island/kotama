@@ -53,5 +53,5 @@
       "repl": "        table.iter().find(|entry| entry.name.starts_with(name))"
     }
   ],
-  "note": "An eighth mutant — declaring InstallHook whatever the table holds — is equivalent while the table has a row, because `HOOK_TABLE.is_empty()` is then always false. The empty-table rule is asserted directly instead: `an_empty_table_resolves_nothing` holds a zero-row table and checks nothing resolves from it. The host-side resolver has its own spec (hook-body-wire.json): a cargo test selection is a conjunction of its filters, so one command cannot select tests in two crates."
+  "note": "One mutant is left out on purpose: declaring InstallHook whatever the table holds. With a row in HOOK_TABLE the guard's `is_empty()` is always false, so the mutant cannot differ from the original; the empty-table rule is asserted directly by `tests::an_empty_table_resolves_nothing` instead. The host-side resolver has its own spec, hook-body-wire.json: a cargo test selection is the conjunction of its filters, so one command cannot select tests in two crates."
 }

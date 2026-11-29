@@ -247,6 +247,9 @@ mod tests {
         assert_eq!(Capability::WriteMemory.as_str(), "write-memory");
         assert_eq!(Capability::Freeze.as_str(), "freeze");
         assert_eq!(Capability::StackSnapshot.as_str(), "stack-snapshot");
+        // The wire name a C agent or a host may be asked for by string; it is not in the
+        // read-only set, but it is on the wire and must not drift.
+        assert_eq!(Capability::InstallHook.as_str(), "install-hook");
     }
 
     #[test]

@@ -204,7 +204,7 @@ where
 /// 向载荷解析一个已声明的钩子体：返回它在目标进程里的入口地址。
 ///
 /// 与 [`stack_snapshot`] 同一条纪律：握手没声明 `install-hook` 就不发。拿到的地址是
-/// 给 [`crate::control::Session::install_hook`](crate::control::Session) 用的——
+/// 给 [`crate::control::Session`](crate::control::Session) 的 `install_hook` 用的——
 /// **写跳转仍走宿主自己的 capability 门禁**，这一步只问「钩子代码在哪」。
 ///
 /// # Errors
@@ -240,10 +240,15 @@ mod tests {
 
     /// A stream whose writes go nowhere and whose reads come from a prepared reply:
     /// enough to test a request/response helper without a payload.
-    struct Reply(Cursor<Vec<u8>>);
+    struct Reply {
+        replies: Cursor<Vec<u8>>,
+        /// Bytes the helper wrote: what tells "did not send" from "sent and ignored".
+        sent: usize,
+    }
 
     impl Write for Reply {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent += buf.len();
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -253,7 +258,7 @@ mod tests {
 
     impl Read for Reply {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.read(buf)
+            self.replies.read(buf)
         }
     }
 
@@ -263,7 +268,10 @@ mod tests {
         let length = u32::try_from(bytes.len()).expect("small").to_le_bytes();
         let mut stream = length.to_vec();
         stream.extend_from_slice(&bytes);
-        Reply(Cursor::new(stream))
+        Reply {
+            replies: Cursor::new(stream),
+            sent: 0,
+        }
     }
 
     fn handshake_with(capabilities: &[Capability]) -> Handshake {
@@ -291,7 +299,7 @@ mod tests {
     }
 
     /// The host does not send `InstallHook` to a payload that did not declare it —
-    /// the request never reaches the stream.
+    /// the request never reaches the stream, which the stub's write counter can show.
     #[test]
     fn an_undeclared_capability_refuses_before_sending() {
         let silent = handshake_with(&[]);
@@ -299,8 +307,17 @@ mod tests {
         let error = resolve_hook_body(&mut stream, &silent, "double-the-tick")
             .expect_err("sent to a payload that cannot answer");
         assert!(matches!(error, HostError::CapabilityDenied(_)), "{error:?}");
-        // Nothing was consumed: the reply is still sitting there in full.
-        assert_eq!(stream.0.position(), 0);
+        // Not sent, and the stub can tell: a send writes a length prefix and a frame,
+        // and `sent` counts both. A declared handshake, for contrast, does write.
+        assert_eq!(stream.sent, 0, "the request must not reach the stream");
+        assert_eq!(stream.replies.position(), 0, "nor read the reply");
+        let mut talking = framed(Frame::Response(Response::HookBody { entry: 1 }));
+        let declared = handshake_with(&[Capability::InstallHook]);
+        resolve_hook_body(&mut talking, &declared, "double-the-tick").expect("sends");
+        assert!(
+            talking.sent > 4,
+            "a real send is visible to the same counter"
+        );
     }
 
     /// A payload error — an unknown name, say — comes back as a `Proc` error carrying
