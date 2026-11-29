@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--lib",
+    "--",
+    "install::"
+  ],
+  "files": {
+    "i": "crates/scan/src/install.rs"
+  },
+  "mutations": [
+    {
+      "name": "M1 plan_for drops its bitness guard (a 16-bit target gets a five-byte jump)",
+      "file": "i",
+      "find": "    if !matches!(bitness, 32 | 64) {\n        return Err(InstallError::Prefix(PrefixError::Unsupported));\n    }\n",
+      "repl": ""
+    },
+    {
+      "name": "M2 the RIP-relative scan decodes at 64 whatever the target",
+      "file": "i",
+      "find": "    let mut decoder = Decoder::with_ip(\n        bitness,",
+      "repl": "    let mut decoder = Decoder::with_ip(\n        64,"
+    }
+  ],
+  "note": "The prefix decoder's bitness is unobservable from the install tests: forcing it to 64 leaves every one of them green. The RIP-relative scan's bitness is observable and is pinned by M2. A 32-bit decode has no RIP-relative addressing, which is why."
+}
