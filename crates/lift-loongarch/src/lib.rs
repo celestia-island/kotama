@@ -340,12 +340,24 @@ pub fn direct_edges(instructions: &[Lifted]) -> Vec<(u64, u64)> {
 mod tests {
     use super::*;
 
+    /// The sample's reference, or `None` when the fixture is absent — unless
+    /// `KOTAMA_REQUIRE_FIXTURES=1` is set, in which case a missing fixture is a failure
+    /// and not a skip. The gate sets it; a test that quietly skipped would let the whole
+    /// crate's reason for existing pass on a clean checkout, which is what the fifth
+    /// round found this one doing.
     fn reference_lines() -> Option<Vec<(String, String)>> {
-        let lane = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/cross/loongarch64-elf")
-            .canonicalize()
-            .ok()?;
-        let text = std::fs::read_to_string(lane.join("elf.ref.txt")).ok()?;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/cross/loongarch64-elf/elf.ref.txt");
+        if !path.exists() {
+            if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+                panic!(
+                    "required fixture missing: {}; run tools/build_fixtures.py",
+                    path.display()
+                );
+            }
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).ok()?;
         Some(
             text.lines()
                 .filter_map(|l| {
@@ -496,22 +508,13 @@ mod tests {
     /// instruction with `$s0` printed for it).
     #[test]
     fn matches_the_reference_sample() {
-        let Some(lane) = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/cross/loongarch64-elf")
-            .canonicalize()
-            .ok()
-        else {
+        let Some(reference) = reference_lines() else {
             eprintln!("skip: reference sample not built");
             return;
         };
-        let reference = std::fs::read_to_string(lane.join("elf.ref.txt")).expect("reference");
         let mut checked = 0usize;
-        for line in reference.lines() {
-            let (hex, expected) = line.split_once('\t').expect("bytes<TAB>text");
-            let raw: Vec<u8> = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect();
+        for (hex, expected) in &reference {
+            let raw = bytes_of(hex);
             let text = text_of(&raw, 0);
             // llvm appends the resolved target in `<...>` to branches; the lifter reports
             // that as `target`, not as text, so the comparison stops before it.

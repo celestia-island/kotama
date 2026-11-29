@@ -138,12 +138,17 @@ pub fn call_graph_loongarch(
             let Some(target) = instruction.target else {
                 continue;
             };
-            let Some(caller) = functions.iter().find(|f| {
-                instruction.address >= f.rva && instruction.address < f.rva.saturating_add(f.size)
-            }) else {
+            let (Some(caller), Some(callee)) = (
+                FunctionEntry::containing(functions, instruction.address),
+                FunctionEntry::containing(functions, target),
+            ) else {
+                // A call from outside any known function, or into one that is not a
+                // known function start, draws nothing — the RISC-V graph skips both.
                 continue;
             };
-            edges.insert((caller.rva, target));
+            if caller != callee {
+                edges.insert((caller, callee));
+            }
         }
     }
     edges
@@ -289,6 +294,166 @@ mod tests {
         assert_eq!((edges[0].from, edges[0].to), (0, 8));
         // And nothing when there is no function to own the call.
         assert!(crate::call_graph_with(make_view(), &space, &[] as &[FunctionEntry]).is_empty());
+    }
+
+    /// Two functions, the second reached by a `bl` from the first, at a non-zero base:
+    /// the caller is found by containment, the edge runs between the two starts, and a
+    /// call into the middle of the second draws nothing. The fifth round found every
+    /// call-graph assertion sitting at rva 0, where a mutant that shifted the target
+    /// for non-zero callers was a no-op.
+    #[test]
+    fn the_call_graph_pairs_a_nonzero_caller_with_a_known_callee() {
+        use kotama::FunctionEntry;
+        use kotama_image::{Container, SectionInfo};
+        // section [0x100, 0x114): entry at 0x100 is `bl 16; ret`, two `ret` of padding
+        // at 0x108 and 0x10c, the callee at 0x110.
+        let code: [u8; 20] = [
+            0x00, 0x10, 0x00, 0x54, // bl 16  -> 0x110
+            0x20, 0x00, 0x00, 0x4c, // ret
+            0x20, 0x00, 0x00, 0x4c, // ret (pad)
+            0x20, 0x00, 0x00, 0x4c, // ret (pad)
+            0x20, 0x00, 0x00, 0x4c, // ret (the callee)
+        ];
+        struct Space<'a>(&'a [u8], u64);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                let at = usize::try_from(rva.checked_sub(self.1)?).ok()?;
+                self.0.get(at..at + len)
+            }
+        }
+        let space = Space(&code, 0x100);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0x100,
+            size: code.len() as u64,
+            executable: true,
+        }];
+        let make_view = || ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0x100),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let view = make_view();
+        let found = discover_loongarch(&view, &space);
+        let rvas: Vec<u64> = found.iter().map(|f| f.rva).collect();
+        assert_eq!(rvas, [0x100, 0x110], "the entry and the bl's target");
+        assert_eq!((found[0].size, found[0].size_inferred), (16, true));
+        assert_eq!(
+            (found[1].size, found[1].size_inferred),
+            (4, true),
+            "sized to the section end"
+        );
+        let edges = crate::call_graph_with(make_view(), &space, &found);
+        assert_eq!(
+            edges,
+            [CallEdge {
+                from: 0x100,
+                to: 0x110
+            }]
+        );
+        // A call into the middle of the callee (0x114) is not a known start: no edge.
+        let only_caller = [FunctionEntry {
+            rva: 0x100,
+            size: 8,
+            size_inferred: true,
+            name: None,
+            evidence: Default::default(),
+        }];
+        let mut into_middle = code;
+        into_middle[0..4].copy_from_slice(&[0x00, 0x14, 0x00, 0x54]); // bl 20 -> 0x114
+        let space2 = Space(&into_middle, 0x100);
+        assert!(
+            crate::call_graph_with(make_view(), &space2, &only_caller).is_empty(),
+            "a target that is not a function start draws nothing"
+        );
+    }
+
+    /// Two seeds at one address merge their evidence instead of one replacing the
+    /// other: a symbol there and a `bl` landing there leave both `Symtab` and
+    /// `CallTarget`. The fifth round's mutant that cleared instead of merging survived.
+    #[test]
+    fn two_seeds_at_one_address_keep_both_evidence() {
+        use kotama::Evidence;
+        use kotama_image::{Container, SectionInfo, SymbolInfo};
+        let code: [u8; 12] = [
+            0x00, 0x08, 0x00, 0x54, // bl 8
+            0x04, 0x00, 0x15, 0x00, // move
+            0x20, 0x00, 0x00, 0x4c, // ret  (at 8)
+        ];
+        struct Space<'a>(&'a [u8]);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                self.0
+                    .get(usize::try_from(rva).ok()?..usize::try_from(rva).ok()? + len)
+            }
+        }
+        let space = Space(&code);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0,
+            size: 12,
+            executable: true,
+        }];
+        let symbols = [SymbolInfo {
+            rva: 8,
+            size: 4,
+            name: "callee".into(),
+        }];
+        let view = ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0),
+            sections: &sections,
+            symbols: &symbols,
+            dynamic_symbols: &[SymbolInfo {
+                rva: 8,
+                size: 0,
+                name: String::new(),
+            }],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let found = discover_loongarch(&view, &space);
+        assert_eq!(found.len(), 2);
+        let callee = &found[1];
+        assert_eq!(callee.rva, 8);
+        // A second, anonymous symbol at the same address must not displace the name the
+        // first one left, nor the evidence: a `seed_symbol` that cleared before merging
+        // would leave this entry anonymous and the fifth round's mutant survived because
+        // no test had two symbols at one address.
+        assert_eq!(
+            callee.name.as_deref(),
+            Some("callee"),
+            "the name survives a later anonymous seed"
+        );
+        assert!(
+            callee.evidence.contains(&Evidence::Symtab),
+            "{:?}",
+            callee.evidence
+        );
+        assert!(
+            callee.evidence.contains(&Evidence::CallTarget),
+            "{:?}",
+            callee.evidence
+        );
+        assert_eq!(
+            (callee.size, callee.size_inferred),
+            (4, false),
+            "the symbol's size is exact"
+        );
     }
 
     /// A `bl` whose target is past the end of its section seeds nothing: the fourth
