@@ -1,0 +1,39 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--lib",
+    "--",
+    "loongarch::"
+  ],
+  "files": {
+    "s": "crates/scan/src/loongarch.rs"
+  },
+  "mutations": [
+    {
+      "name": "S1 the self-loop guard is dropped (a bl to its own start becomes an edge)",
+      "file": "s",
+      "find": "            if caller != callee {\n                edges.insert((caller, callee));\n            }",
+      "repl": "            edges.insert((caller, callee));"
+    },
+    {
+      "name": "S2 a call target past its section is seeded (size underflows)",
+      "file": "s",
+      "find": "    let mut seeds: Vec<u64> = table.keys().copied().filter(|rva| is_code(*rva)).collect();",
+      "repl": "    let _ = is_code;\n    let mut seeds: Vec<u64> = table.keys().copied().collect();"
+    },
+    {
+      "name": "S3 a later symbol clears the evidence already at that address",
+      "file": "s",
+      "find": "    let entry = table.entry(symbol.rva).or_default();\n    entry.evidence.insert(evidence);",
+      "repl": "    let entry = table.entry(symbol.rva).or_default();\n    *entry = Candidate::default();\n    entry.evidence.insert(evidence);"
+    },
+    {
+      "name": "S4 the call graph draws to a target that is no known function",
+      "file": "s",
+      "find": "            let (Some(caller), Some(callee)) = (\n                FunctionEntry::containing(functions, instruction.address),\n                FunctionEntry::containing(functions, target),\n            ) else {",
+      "repl": "            let (Some(caller), Some(callee)) = (\n                FunctionEntry::containing(functions, instruction.address),\n                Some(target),\n            ) else {"
+    }
+  ],
+  "note": "A fifth mutant — deleting the KOTAMA_REQUIRE_FIXTURES panic in the lifter's reference_lines — is not in this spec because it is observable only when the fixture is absent, which is not the state the engine runs in. It was checked by hand with the lane parked: the four reference-reading tests fail with `required fixture missing` on the shipped code and pass silently with the branch gone."
+}

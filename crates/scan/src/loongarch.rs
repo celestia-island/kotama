@@ -380,6 +380,52 @@ mod tests {
     /// Two seeds at one address merge their evidence instead of one replacing the
     /// other: a symbol there and a `bl` landing there leave both `Symtab` and
     /// `CallTarget`. The fifth round's mutant that cleared instead of merging survived.
+    /// A `bl` to its own function's start is a self-loop and draws no edge. The sixth
+    /// round deleted the guard that skips it and the whole workspace stayed green: the
+    /// non-zero-caller test never reaches it, because its caller and callee differ.
+    /// `bl 0` is `00 00 00 54` by `llvm-mc`.
+    ///
+    /// mutate: self-loop-drawn (with the guard gone the edge `(0, 0)` appears).
+    #[test]
+    fn a_self_call_draws_no_edge() {
+        use kotama_image::{Container, SectionInfo};
+        let code: [u8; 8] = [0x00, 0x00, 0x00, 0x54, 0x20, 0x00, 0x00, 0x4c]; // bl 0; ret
+        struct Space<'a>(&'a [u8]);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                self.0
+                    .get(usize::try_from(rva).ok()?..usize::try_from(rva).ok()? + len)
+            }
+        }
+        let space = Space(&code);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0,
+            size: 8,
+            executable: true,
+        }];
+        let view = ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let found = discover_loongarch(&view, &space);
+        assert_eq!(found.len(), 1, "a self-call seeds nothing new: {found:?}");
+        assert!(
+            crate::call_graph_with(view, &space, &found).is_empty(),
+            "a self-loop is not an edge"
+        );
+    }
+
     #[test]
     fn two_seeds_at_one_address_keep_both_evidence() {
         use kotama::Evidence;
