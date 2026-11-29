@@ -141,7 +141,10 @@ pub fn measure<R>(body: impl FnOnce() -> R) -> (R, usize) {
 ///
 /// A body that needs to hand data out writes into a slot the caller reserved; the
 /// context is how it gets the slot's address without allocating for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// No `PartialEq`: comparing `fn` pointers says nothing useful, since their addresses
+// are not guaranteed unique, and nothing here needs to compare bodies — the table
+// resolves by name and the host by address.
+#[derive(Clone, Copy, Debug)]
 pub struct HookBody<C, R> {
     function: fn(C) -> R,
 }
@@ -173,7 +176,9 @@ impl<C, R> HookBody<C, R> {
 }
 
 /// One row of a payload's hook table: a stable name and the body it selects.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// No `PartialEq`: a row's identity is its name, and `find` compares exactly that.
+#[derive(Clone, Copy, Debug)]
 pub struct HookEntry<R> {
     /// The name a host sends in `Request::InstallHook`.
     pub name: &'static str,
@@ -452,7 +457,7 @@ mod tests {
     /// Declaring a body allocates nothing: the type is two words and `new` is `const`.
     #[test]
     fn declaring_a_body_is_free() {
-        hook_allocations();
+        let _ = hook_allocations();
         let guard = HookGuard::enter();
         let since = hook_allocations();
         let body = HookBody::new(record as fn(Slot) -> u64);
