@@ -23,6 +23,64 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 
+#: What `tools/dist_refresh.py` builds, and what has to be newer than each artefact.
+#: (dist directory, the sources whose change makes it stale)
+DIST_INPUTS = {
+    "x86_64-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
+    "i686-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
+    "x86_64-pc-windows-msvc": ("crates/payload", "Cargo.toml", "Cargo.lock"),
+}
+
+
+def newest_mtime(paths: "list[Path]") -> float | None:
+    """The newest mtime under `paths`; `None` when none of them exists."""
+    newest = None
+    for path in paths:
+        if path.is_dir():
+            found = [p.stat().st_mtime for p in path.rglob("*") if p.is_file()]
+        elif path.is_file():
+            found = [path.stat().st_mtime]
+        else:
+            found = []
+        for stamp in found:
+            if newest is None or stamp > newest:
+                newest = stamp
+    return newest
+
+
+def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
+    """Which artefacts are older than the source that would rebuild them.
+
+    The bench used to check only that these files exist, so a payload built days before
+    the source passed every lane that reads it (2026-11-28, recorded in AGENTS.md). This
+    says which ones are stale and leaves the decision to the caller: the bench refuses
+    and names `just dist-refresh` rather than rebuilding, because rebuilding here would
+    hide exactly the staleness the check exists to catch.
+    """
+    stale = []
+    for artefact in artefacts:
+        if not artefact.is_file():
+            stale.append(f"{artefact}: missing")
+            continue
+        sources = DIST_INPUTS.get(artefact.parent.name)
+        if sources is None:
+            continue
+        newest = newest_mtime([repo / source for source in sources])
+        if newest is not None and artefact.stat().st_mtime < newest:
+            latest = max(sources, key = lambda source: newest_mtime([repo / source]) or 0)
+            stale.append(f"{artefact.relative_to(repo)}: older than {latest}")
+    return stale
+
+
+def require_fresh_dist(repo: "Path", artefacts: "list[Path]") -> None:
+    """Refuse the run rather than test artefacts the source has moved past."""
+    stale = stale_inputs(repo, artefacts)
+    if stale:
+        raise SystemExit(
+            "windows-bench: stale dist; run `just dist-refresh` first:\n  " + "\n  ".join(stale)
+        )
+
+
 def run_step(name: str, command: list[str], env: dict[str, str], timeout: int = 1800) -> None:
     print(f"\n=== windows-bench: {name} ===", flush = True)
     print("+ " + " ".join(command), flush = True)
@@ -37,9 +95,9 @@ def run_step(name: str, command: list[str], env: dict[str, str], timeout: int = 
 def cli_injection_smoke(env: dict[str, str]) -> None:
     agent = REPO / "dist" / "x86_64-pc-windows-gnu" / "kotama_agent.dll"
     spin = REPO / "fixtures" / "generated" / "x86_64-windows-gnu" / "-O2" / "spin.exe"
-    for path in (agent, spin):
-        if not path.is_file():
-            raise SystemExit(f"windows-bench: CLI injection input missing: {path}")
+    if not spin.is_file():
+        raise SystemExit(f"windows-bench: CLI injection input missing: {spin}")
+    require_fresh_dist(REPO, [agent])
 
     print("\n=== windows-bench: CLI launch-then-inject smoke ===", flush = True)
     for transport in ("pipe", "tcp"):
@@ -75,9 +133,9 @@ def cli_injection_smoke(env: dict[str, str]) -> None:
 def cli_attach_smoke(env: dict[str, str]) -> None:
     agent = REPO / "dist" / "x86_64-pc-windows-gnu" / "kotama_agent.dll"
     spin = REPO / "fixtures" / "generated" / "x86_64-windows-gnu" / "-O2" / "spin.exe"
-    for path in (agent, spin):
-        if not path.is_file():
-            raise SystemExit(f"windows-bench: CLI attach input missing: {path}")
+    if not spin.is_file():
+        raise SystemExit(f"windows-bench: CLI attach input missing: {spin}")
+    require_fresh_dist(REPO, [agent])
 
     child_env = env.copy()
     child_env.pop("KOTAMA_PAYLOAD_PIPE", None)
@@ -206,9 +264,10 @@ def cli_load_only_matrix(env):
     agent_x86 = REPO / "dist" / "i686-pc-windows-gnu" / "kotama_agent.dll"
     spin = REPO / "fixtures" / "generated" / "x86_64-windows-gnu" / "-O2" / "spin.exe"
     spin_x86 = REPO / "fixtures" / "generated" / "x86-windows-gnu" / "-O2" / "spin.exe"
-    for path in (agent, agent_x86, spin, spin_x86):
+    for path in (spin, spin_x86):
         if not path.is_file():
             raise SystemExit("windows-bench: load-only input missing: " + str(path))
+    require_fresh_dist(REPO, [agent, agent_x86])
     print("\n=== windows-bench: CLI load-only injection matrix ===", flush = True)
     cli_load_only_case("x64", [str(spin), "30"], agent, env)
     cli_load_only_case("wow64", [str(spin_x86), "30"], agent_x86, env)
@@ -218,18 +277,15 @@ def cli_attach_matrix(env):
     agent = REPO / "dist" / "x86_64-pc-windows-gnu" / "kotama_agent.dll"
     rust_payload = REPO / "dist" / "x86_64-pc-windows-msvc" / "kotama_payload.dll"
     spin = REPO / "fixtures" / "generated" / "x86_64-windows-gnu" / "-O2" / "spin.exe"
-    for path in (agent, rust_payload, spin):
-        if not path.is_file():
-            raise SystemExit("windows-bench: CLI attach input missing: " + str(path))
+    if not spin.is_file():
+        raise SystemExit("windows-bench: CLI attach input missing: " + str(spin))
+    require_fresh_dist(REPO, [agent, rust_payload])
     print("\n=== windows-bench: CLI attach matrix ===", flush = True)
     spin_x86 = REPO / "fixtures" / "generated" / "x86-windows-gnu" / "-O2" / "spin.exe"
     agent_x86 = REPO / "dist" / "i686-pc-windows-gnu" / "kotama_agent.dll"
-    for path in (spin_x86, agent_x86):
-        if not path.is_file():
-            raise SystemExit(
-                "windows-bench: x86 attach input missing: " + str(path)
-                + " (agent: tools/build_windows_agent.py --target x86-windows-gnu)"
-            )
+    if not spin_x86.is_file():
+        raise SystemExit("windows-bench: x86 attach input missing: " + str(spin_x86))
+    require_fresh_dist(REPO, [agent_x86])
     print("\n=== windows-bench: CLI attach matrix ===", flush = True)
     cli_attach_case("spin/c-agent", [str(spin), "30"], agent, {}, env)
     cli_attach_case("spin/rust-empty-env", [str(spin), "30"], rust_payload, {"KOTAMA_PAYLOAD_PIPE": ""}, env)
@@ -239,15 +295,84 @@ def cli_attach_matrix(env):
         cli_attach_case("pwsh/low-base-exe", [pwsh, "-NoProfile", "-Command", "Start-Sleep 30"], agent, {}, env, settle = 2.0)
 
 
+def selftest() -> int:
+    """Check the staleness rule against a temporary tree; runs on any host.
+
+    `--selftest`; `just bench-selftest` runs it in the gate. The bench itself needs
+    Windows, so this is the only place the rule can be proven on the Linux workstation.
+    """
+    import tempfile
+
+    failures = 0
+
+    def check(name: str, condition: bool) -> None:
+        nonlocal failures
+        print(f"ok   {name}" if condition else f"FAIL {name}")
+        failures += 0 if condition else 1
+
+    with tempfile.TemporaryDirectory(prefix = "kotama-bench-") as tmp:
+        repo = Path(tmp)
+        (repo / "support" / "windows-agent").mkdir(parents = True)
+        (repo / "support" / "windows-agent" / "agent.c").write_text("int agent;")
+        (repo / "tools").mkdir()
+        (repo / "tools" / "build_windows_agent.py").write_text("# builder")
+        for name in ("Cargo.toml", "Cargo.lock"):
+            (repo / name).write_text("# manifest")
+        (repo / "crates" / "payload" / "src").mkdir(parents = True)
+        (repo / "crates" / "payload" / "src" / "lib.rs").write_text("// payload")
+        dist = repo / "dist" / "x86_64-pc-windows-gnu"
+        dist.mkdir(parents = True)
+        agent = dist / "kotama_agent.dll"
+        agent.write_bytes(b"dll")
+
+        # Fresh: the artefact is newer than every source.
+        future = agent.stat().st_mtime + 60
+        os.utime(agent, (future, future))
+        check("a fresh artefact is accepted", stale_inputs(repo, [agent]) == [])
+
+        # Stale: a source changed after the build.
+        source = repo / "support" / "windows-agent" / "agent.c"
+        os.utime(source, (future + 120, future + 120))
+        stale = stale_inputs(repo, [agent])
+        check("a source newer than the artefact makes it stale", len(stale) == 1)
+        check("the report names the artefact", "dist/x86_64-pc-windows-gnu/kotama_agent.dll" in stale[0])
+        check("the report names the newer source", "support/windows-agent" in stale[0])
+
+        # Missing is reported as missing, not as stale.
+        missing = repo / "dist" / "i686-pc-windows-gnu" / "kotama_agent.dll"
+        stale = stale_inputs(repo, [missing])
+        check("a missing artefact is reported as missing", len(stale) == 1 and "missing" in stale[0])
+
+        # An artefact with no declared inputs is left alone rather than guessed at.
+        unknown = repo / "dist" / "some-other-triple" / "x.dll"
+        unknown.parent.mkdir(parents = True)
+        unknown.write_bytes(b"x")
+        check("an undeclared artefact is not judged", stale_inputs(repo, [unknown]) == [])
+
+        # The gate raises rather than letting a stale artefact through.
+        raised = False
+        try:
+            require_fresh_dist(repo, [agent])
+        except SystemExit as refusal:
+            raised = "just dist-refresh" in str(refusal)
+        check("a stale artefact refuses the run and names the recipe", raised)
+
+    return failures
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog = "windows_bench")
     parser.add_argument("--zig", help = "path to zig 0.17.1 (or set KOTAMA_ZIG)")
     parser.add_argument("--skip-msvc", action = "store_true", help = "skip the native MSVC fixture lane")
     parser.add_argument("--skip-pack", action = "store_true", help = "skip pack + LoadLibrary e2e")
     parser.add_argument("--skip-live", action = "store_true", help = "skip native host live e2e")
+    parser.add_argument("--selftest", action = "store_true", help = "check the staleness rule and exit (runs anywhere)")
     parser.add_argument("--oracle", action = "store_true", help = "also run the real Ghidra PE oracle tests")
     parser.add_argument("--ida", action = "store_true", help = "also run the real IDA PE cross-check")
     args = parser.parse_args()
+
+    if args.selftest:
+        return selftest()
 
     if os.name != "nt":
         raise SystemExit("windows-bench: this lane requires a native Windows host")

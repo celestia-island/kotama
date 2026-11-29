@@ -78,16 +78,22 @@ skip-audit-selftest:
     python tools/skip_audit.py --selftest
 
 # Refresh dist/ from current source: both C agents and the Rust payload. Nothing else
-# does — bench only checks the files exist — so run this before the live e2e or it
-# tests a payload built days before the source.
+# does; the bench refuses a dist/ the source has moved past and names this recipe, so
+# run it before the live e2e or the bench will not start.
 dist-refresh:
     python tools/dist_refresh.py
+
+# The bench's staleness rule, on a temporary tree: it must accept a fresh artefact,
+# call a source-newer one stale, report a missing one as missing, leave an undeclared
+# one alone, and refuse the run naming `dist-refresh`. Runs on any host; in gate.
+bench-selftest:
+    python tools/windows_bench.py --selftest
 
 engine-survey:
     python tools/engine_survey.py
     python tools/engine_survey_selftest.py
 # One-shot gate.
-gate: fmt lint genericity hook-body-lint fixture-selftest skip-audit-selftest test licenses
+gate: fmt lint genericity hook-body-lint fixture-selftest skip-audit-selftest bench-selftest test licenses
 
 # Build the optional desktop shells (Tauri frontend must be built first).
 ui-build:
