@@ -17,6 +17,8 @@ i386-windows-gnu，各出 -O2 与 -O0 两档（-g 常开——DWARF 是静态管
 wine 发现顺序：--wine > $KOTAMA_WINE > PATH（wine64 > wine）。32 位 PE 在纯 wine64（无
 wine32）环境下会跑不动——脚本探测失败时按 lane-skip 报告，不算失败。原生 Windows
 宿主直接运行 PE，不要求 wine；ELF 的运行在 Windows 上按 lane-skip 报告。
+带参照的车道（loongarch64）另需能识别该目标的 llvm-objdump（--objdump > $KOTAMA_LLVM_OBJDUMP > PATH），
+它把参照反汇编写到样本旁（.ref.txt）；缺它则按名跳过并清掉旧参照。
 Mach-O 函数起始表车道另需独立的 ld64.lld（--ld64 > $KOTAMA_LD64 > PATH），其 strip 版
 另需 llvm-strip（--llvm-strip > $KOTAMA_LLVM_STRIP > PATH）；不在位的工具按名跳过。
 """
@@ -25,6 +27,7 @@ from __future__ import annotations
 import argparse
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -105,6 +108,16 @@ def find_ld64(override: str | None) -> str | None:
     standalone binary — a distribution's `lld`, for one.
     """
     return find_tool(override, "KOTAMA_LD64", ("ld64.lld", *(f"ld64.lld-{v}" for v in range(21, 13, -1))))
+
+
+def find_llvm_objdump(override: str | None) -> str | None:
+    """An objdump that registers the architectures the system one does not.
+
+    The system `llvm-objdump` (14) does not register LoongArch, wasm, powerpc or mips,
+    and zig 0.17 has no objdump command; a lifter for any of them has no reference
+    without a newer binary. llvm-19 is unpacked under runner-shared (see AGENTS.md).
+    """
+    return find_tool(override, "KOTAMA_LLVM_OBJDUMP", ("llvm-objdump", *(f"llvm-objdump-{v}" for v in range(21, 13, -1))))
 
 
 def find_llvm_strip(override: str | None) -> str | None:
@@ -273,23 +286,58 @@ def build_shared(zig: str | None, targets: list[str], opt_levels: list[str]) -> 
 
 CROSS_LANES = [
     # (name, zig target, extra cc flags, source stem, output stem)
-    ("riscv64-norvc", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64"], "riscv", "norvc"),
-    ("riscv64-rvc", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64+c"], "riscv", "rvc"),
-    ("riscv64-strings", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64+c", "-fno-builtin"], "riscv_strings", "strings"),
+    ("riscv64-norvc", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64"], "riscv", "norvc", False),
+    ("riscv64-rvc", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64+c"], "riscv", "rvc", False),
+    ("riscv64-strings", "riscv64-linux-musl", ["-nostdlib", "-mcpu=generic_rv64+c", "-fno-builtin"], "riscv_strings", "strings", False),
     # RV32 shares the RV64 encoding minus the 64-bit-only forms and with c.jal
     # restored to its RV32 meaning; it is the next architecture to lift, and until
     # then it is the regression sample for "unsupported must not crash".
-    ("riscv32-noc", "riscv32-linux-musl", ["-nostdlib", "-mcpu=generic_rv32", "-fno-builtin"], "riscv", "norvc"),
-    ("riscv32-c", "riscv32-linux-musl", ["-nostdlib", "-mcpu=generic_rv32+c", "-fno-builtin"], "riscv", "rvc"),
-    ("arm-a32", "arm-linux-musleabi", [], "arm", "a32"),
-    ("arm-thumb", "thumb-linux-musleabi", [], "arm", "thumb"),
-    ("arm-strings", "arm-linux-musleabi", [], "arm_strings", "a32"),
-    ("arm-strings-thumb", "thumb-linux-musleabi", [], "arm_strings", "thumb"),
-    ("aarch64-elf", "aarch64-linux-musl", [], "macho", "elf"),
-    ("aarch64-macho", "aarch64-macos", ["-nostdlib", "-fno-sanitize=all"], "macho", "macho"),
+    ("riscv32-noc", "riscv32-linux-musl", ["-nostdlib", "-mcpu=generic_rv32", "-fno-builtin"], "riscv", "norvc", False),
+    ("riscv32-c", "riscv32-linux-musl", ["-nostdlib", "-mcpu=generic_rv32+c", "-fno-builtin"], "riscv", "rvc", False),
+    ("arm-a32", "arm-linux-musleabi", [], "arm", "a32", False),
+    ("arm-thumb", "thumb-linux-musleabi", [], "arm", "thumb", False),
+    ("arm-strings", "arm-linux-musleabi", [], "arm_strings", "a32", False),
+    ("arm-strings-thumb", "thumb-linux-musleabi", [], "arm_strings", "thumb", False),
+    ("aarch64-elf", "aarch64-linux-musl", [], "macho", "elf", False),
+    ("aarch64-macho", "aarch64-macos", ["-nostdlib", "-fno-sanitize=all"], "macho", "macho", False),
+    # LoongArch64: fixed 4-byte encoding, the first architecture without a lifter to
+    # get a sample. Its reference disassembly sits beside it (`.ref.txt`) so the lifter
+    # that lands next is checked against llvm, not against a reading of the manual.
+    ("loongarch64-elf", "loongarch64-linux-musl", ["-nostdlib"], "loongarch64", "elf", True),
 ]
 
-def build_cross(zig: str | None) -> int:
+def write_reference(objdump: str | None, exe: Path) -> str | None:
+    """Write the reference disassembly beside a sample: bytes, then mnemonic.
+
+    Addresses are dropped — a relink may move the text — and so is anything after a
+    `#`, which is a computed target. What is kept is exactly what a lifter must
+    reproduce for each 4-byte word, in order, which makes the file an oracle a test
+    can diff against rather than prose a reviewer has to read.
+
+    An objdump that exists is not an objdump that knows the target: the system
+    llvm-14 answers `-d` on a LoongArch binary with no instructions at all. So "no
+    instruction lines" is read as "no reference here", the same as a failure — the
+    finder cannot tell the two apart by name, and a wrong reference is worse than none.
+    """
+    if objdump is None:
+        return None
+    proc = run([objdump, "-d", str(exe)])
+    if proc.returncode != 0:
+        return None
+    lines = []
+    for line in proc.stdout.splitlines():
+        match = re.match(r"^\s+[0-9a-f]+:\s+((?:[0-9a-f]{2} )+)\s*(\S.*)$", line)
+        if match:
+            mnemonic = match.group(2).split("#")[0].rstrip()
+            lines.append(f"{match.group(1).rstrip()}\t{mnemonic}")
+    if not lines:
+        return None
+    out = exe.with_name(exe.name + ".ref.txt")
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return str(out)
+
+
+def build_cross(zig: str | None, objdump: str | None = None) -> int:
     """Cross-compile the non-x86 samples under fixtures/src/cross/.
 
     These exercise the lifters (A64, RISC-V, ARM/Thumb) and the frame-section
@@ -304,7 +352,7 @@ def build_cross(zig: str | None) -> int:
         sys.exit("build_fixtures: zig is required for cross lanes")
     failures = 0
     out_root = OUT_ROOT / "cross"
-    for name, target, extra, src_stem, out_stem in CROSS_LANES:
+    for name, target, extra, src_stem, out_stem, needs_reference in CROSS_LANES:
         src = cross_dir / f"{src_stem}.c"
         if not src.exists():
             print(f"skip {name}: {src.name} missing")
@@ -320,6 +368,15 @@ def build_cross(zig: str | None) -> int:
             print(f"FAIL cross/{name}\n{proc.stderr.strip()}")
         else:
             print(f"ok   cross/{name}/{out_stem} ({exe.stat().st_size} B)")
+            if needs_reference:
+                reference = write_reference(objdump, exe)
+                if reference is None:
+                    # No reference, no oracle: the sample stays, the lifter's test will
+                    # say it has nothing to check against rather than pass unseen.
+                    exe.with_name(exe.name + ".ref.txt").unlink(missing_ok = True)
+                    print(f"skip cross/{name}/{out_stem}.ref.txt: no llvm-objdump that knows this target (pass --objdump or set KOTAMA_LLVM_OBJDUMP)")
+                else:
+                    print(f"ok   cross/{name}/{out_stem}.ref.txt")
     return failures
 
 
@@ -821,6 +878,7 @@ def main() -> int:
     ap.add_argument("--wine", help = "path to wine for PE smoke runs")
     ap.add_argument("--ld64", help = "path to a standalone Mach-O linker (ld64.lld) for the function-starts lane")
     ap.add_argument("--llvm-strip", dest = "llvm_strip", help = "path to llvm-strip for the stripped function-starts sample")
+    ap.add_argument("--objdump", dest = "objdump", help = "path to an llvm-objdump that registers the cross-lane targets (writes .ref.txt beside them)")
     ap.add_argument("--targets", nargs = "*", default = DEFAULT_TARGETS)
     ap.add_argument("--opt", choices = ["O2", "O0", "all"], default = "all")
     ap.add_argument("--run", action = "store_true", help = "smoke-run after build")
@@ -850,7 +908,7 @@ def main() -> int:
     # Shared libraries are built for every lane: they are never run, so they cost
     # only the compile, and export-table consumers need them per target.
     failures += build_shared(zig, args.targets, opt_levels)
-    failures += build_cross(zig)
+    failures += build_cross(zig, find_llvm_objdump(args.objdump))
     failures += build_function_starts(zig, find_ld64(args.ld64), find_llvm_strip(args.llvm_strip))
     failures += build_lua(zig)
 

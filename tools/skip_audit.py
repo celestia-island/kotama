@@ -46,6 +46,7 @@ ALLOWED = (
     # the honest state rather than a green.
     ("Mach-O lane: no ld64.lld", "no standalone ld64.lld on this machine"),
     ("Mach-O lane: no llvm-strip", "no llvm-strip on this machine"),
+    ("Cross lane: no llvm-objdump for the reference", "no llvm-objdump that knows this target"),
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 
