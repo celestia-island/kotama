@@ -17,6 +17,13 @@ fn zig() -> Option<PathBuf> {
         .map(|_| PathBuf::from("zig"))
 }
 
+/// What a child is told about the zig this test resolved: `KOTAMA_ZIG` when the
+/// environment named one, nothing when `PATH` answered. Forwarding the bare name
+/// as `KOTAMA_ZIG` had the child report a `PATH` lookup as a pinned one.
+fn pinned_zig(zig: &Path) -> Option<(&'static str, &Path)> {
+    std::env::var_os("KOTAMA_ZIG").map(|_| ("KOTAMA_ZIG", zig))
+}
+
 fn run(command: &mut Command) {
     let output = command.output().expect("run command");
     assert!(
@@ -82,7 +89,7 @@ fn exercise(target: &str) {
         .arg("--backing")
         .arg("original_real.dll")
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate mirror");
     assert!(
@@ -139,7 +146,7 @@ int main(void) {
         .arg("--output")
         .arg(&out)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("overwrite refusal");
     assert!(
@@ -167,7 +174,7 @@ int main(void) {
         .arg("--hooks")
         .arg(&hooks)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate override mirror");
     assert!(
@@ -222,7 +229,7 @@ int main(void) {
         .arg("--backing")
         .arg("original_real.dll")
         .args(["--log", "Alpha", "--log-ordinal", "7", "--build"])
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate log mirror");
     assert!(
@@ -295,7 +302,7 @@ int main(void) {
         .args(["--override", "Alpha", "--log-ordinal", "6", "--hooks"])
         .arg(&hooks)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate mixed mirror");
     assert!(
@@ -413,7 +420,7 @@ fn a_forward_from_another_dllmain_under_the_loader_lock_succeeds() {
         .arg("--log")
         .arg("Alpha")
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate log mirror");
     assert!(
@@ -515,7 +522,7 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
             .args(["--override", "Alpha", "--hooks"])
             .arg(hooks)
             .arg("--build")
-            .env("KOTAMA_ZIG", &zig)
+            .envs(pinned_zig(&zig))
             .output()
             .expect("generate a mirror")
     };
@@ -559,12 +566,14 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
         .output()
         .expect("zig version");
     let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    let lookup = if std::env::var_os("KOTAMA_ZIG").is_some() {
+        format!("built by `{}` {version} from KOTAMA_ZIG", zig.display())
+    } else {
+        format!("built by `zig` {version} found on PATH; set KOTAMA_ZIG to choose one")
+    };
     assert!(
-        stderr.contains(&format!(
-            "built by `{}` {version} from KOTAMA_ZIG",
-            zig.display()
-        )),
-        "the error must name the zig that built it:\n{stderr}"
+        stderr.contains(&lookup),
+        "the error must name the zig that built it and say how it was found:\n{stderr}"
     );
     assert!(
         !out.join("mirror.dll").exists(),
