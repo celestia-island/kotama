@@ -263,22 +263,24 @@ mod tests {
         );
     }
 
-    /// The bitness decides how the prefix reads, and one shape says so in one word
-    /// (note the second decoder's bitness is not observable at 32 — see below):
-    /// `48 8B 05 10 00 00 00` is `mov rax, [rip+0x10]` on x64 — refused, because moving
-    /// it would change the address — and `dec eax` + `mov eax, [0x10]` on x86, which
-    /// moves fine. Same bytes, two answers, and the answer is the evidence that the
-    /// caller's bitness reached the decoder.
+    /// The bitness decides whether a prefix is RIP-relative, and one shape says so in
+    /// one word: `48 8B 05 10 00 00 00` is `mov rax, [rip+0x10]` on x64 — refused,
+    /// because moving it would change the address — and `dec eax` + `mov eax, [0x10]`
+    /// on x86, which moves fine. Same bytes, two answers.
     ///
-    /// The RIP-relative scan that follows the prefix takes the same bitness, but its
-    /// argument cannot be observed from this test: a 32-bit decode never yields a
-    /// RIP-relative operand (0 against 73 RIP-relative hits across a 2048-seed REX
-    /// sweep; the 64-bit count depends on the seed matrix, the zero at 32 does not).
-    /// The claim this test enforces is the one the caller depends on: the prefix is
-    /// decoded at the target's bitness.
+    /// Which decoder the test pins is the **RIP-relative scan**, not the prefix decode.
+    /// Measured: hard-coding the prefix decode to 64 leaves this test green, because the
+    /// prefix is then seven bytes and the 32-bit scan of those seven bytes finds no
+    /// RIP-relative operand; hard-coding the scan to 64 fails it on the `expect`. The
+    /// prefix decoder's bitness is unobservable here — inputs where a 32-bit prefix ends
+    /// at a different length than a 64-bit one exist (for example `A3 C2 5D D8 96 EB 4B
+    /// 8F BE 4D`: overwrite 5 at 32 and 9 at 64), but none of them is asserted.
     ///
-    /// mutate: plan-for-ignores-bitness (hard-coding 64 for the prefix decode turns the
-    /// 32-bit call into a `RipRelative` refusal, and the `is_ok` assertion fails).
+    /// The zero at the bottom is architectural, not a property of any seed matrix: a
+    /// 32-bit decode has no RIP-relative addressing at all.
+    ///
+    /// mutate: plan-for-ignores-bitness (hard-coding 64 for the RIP-relative scan turns
+    /// the 32-bit call into a `RipRelative` refusal, and the `expect` fails).
     #[test]
     fn the_bitness_decides_whether_a_prefix_is_rip_relative() {
         let code = [0x48u8, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0x90, 0xC3];

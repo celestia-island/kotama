@@ -15,7 +15,13 @@
       "file": "i",
       "find": "    if !matches!(bitness, 32 | 64) {\n        return Err(InstallError::Prefix(PrefixError::Unsupported));\n    }\n",
       "repl": ""
+    },
+    {
+      "name": "M2 the RIP-relative scan decodes at 64 whatever the target",
+      "file": "i",
+      "find": "    let mut decoder = Decoder::with_ip(\n        bitness,",
+      "repl": "    let mut decoder = Decoder::with_ip(\n        64,"
     }
   ],
-  "note": "Two mutants survive by construction. (1) The RIP-relative scan's bitness: a 32-bit decode never yields a RIP-relative operand (0 hits at 32 in a 2048-seed REX sweep). (2) The prefix decoder's bitness, as far as this test's single shape goes: other inputs plan at both bitnesses with different prefix lengths (for example A3 C2 5D D8 96 EB 4B 8F BE 4D gives overwrite 5 at 32 and 9 at 64), but none of them is asserted here. Neither is a missing assertion on a claim this PR makes; both are limits of what one shape can show."
+  "note": "The prefix decoder's bitness is unobservable from the install tests: forcing it to 64 leaves every one of them green. The RIP-relative scan's bitness is observable and is pinned by M2. A 32-bit decode has no RIP-relative addressing, which is why."
 }
