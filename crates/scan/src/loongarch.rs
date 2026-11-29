@@ -15,7 +15,7 @@ use kotama::{AddressSpace, Evidence, FunctionEntry};
 use kotama_image::SymbolInfo;
 
 use crate::ScanView;
-use kotama_lift_loongarch::{block_ends, lift, Flow};
+use kotama_lift_loongarch::{lift, Flow};
 
 use crate::CallEdge;
 
@@ -76,9 +76,18 @@ pub fn discover_loongarch(view: &ScanView, space: &dyn AddressSpace) -> Vec<Func
         }
     }
 
-    // A function with no size from a symbol ends at the next seed or at the end of its
-    // section, whichever is first — the same inference the RISC-V path makes.
-    let mut seeds: Vec<u64> = table.keys().copied().collect();
+    // Keep only entries that land inside an executable section. A `bl` can point past
+    // the end of its own section — the last instruction of one branch to the first of
+    // the next — and such a seed, sized to the section end below it, would underflow to
+    // a size near `u64::MAX`. The RISC-V path drops these the same way.
+    let is_code = |rva: u64| {
+        view.sections.iter().any(|section| {
+            section.executable
+                && rva >= section.rva
+                && rva < section.rva.saturating_add(section.size)
+        })
+    };
+    let mut seeds: Vec<u64> = table.keys().copied().filter(|rva| is_code(*rva)).collect();
     seeds.sort_unstable();
     let mut out = Vec::with_capacity(seeds.len());
     for (index, &rva) in seeds.iter().enumerate() {
@@ -141,12 +150,6 @@ pub fn call_graph_loongarch(
         .into_iter()
         .map(|(from, to)| CallEdge { from, to })
         .collect()
-}
-
-/// Where the basic blocks of a section end, for a caller that wants block-level facts.
-#[must_use]
-pub fn block_boundaries(bytes: &[u8], address: u64) -> Vec<u64> {
-    block_ends(&lift(bytes, address))
 }
 
 #[cfg(test)]
@@ -226,5 +229,110 @@ mod tests {
             found[1].evidence
         );
         assert_eq!(found[1].size, 4, "sized to the end of its section");
+    }
+
+    /// The call graph draws one edge per direct `bl`, from the function that contains
+    /// it to its target. The fourth round found this path routed but with no test that
+    /// entered it: four mutants of it survived. Driven here over the same constructed
+    /// section as discovery, through the router.
+    ///
+    /// mutate: call-graph-draws-nothing (an empty result fails the first assertion).
+    #[test]
+    fn the_call_graph_draws_a_direct_call() {
+        use kotama::FunctionEntry;
+        use kotama_image::{Container, SectionInfo};
+        let code: [u8; 12] = [
+            0x00, 0x08, 0x00, 0x54, 0x04, 0x00, 0x15, 0x00, 0x20, 0x00, 0x00, 0x4c,
+        ];
+        struct Space<'a>(&'a [u8]);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                self.0
+                    .get(usize::try_from(rva).ok()?..usize::try_from(rva).ok()? + len)
+            }
+        }
+        let space = Space(&code);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0,
+            size: code.len() as u64,
+            executable: true,
+        }];
+        let view = ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let functions = discover_loongarch(&view, &space);
+        let make_view = || ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let edges = crate::call_graph_with(make_view(), &space, &functions);
+        assert_eq!(edges.len(), 1, "one bl, one edge: {edges:?}");
+        assert_eq!((edges[0].from, edges[0].to), (0, 8));
+        // And nothing when there is no function to own the call.
+        assert!(crate::call_graph_with(make_view(), &space, &[] as &[FunctionEntry]).is_empty());
+    }
+
+    /// A `bl` whose target is past the end of its section seeds nothing: the fourth
+    /// round found one at exactly the section end sized `u64::MAX - 4`, because the
+    /// inference subtracts a section end that is below the seed. The RISC-V path
+    /// filters these before sizing; so does this one now.
+    ///
+    /// mutate: no-is-code-filter (the seed survives and its size underflows).
+    #[test]
+    fn a_call_target_past_the_section_seeds_nothing() {
+        use kotama_image::{Container, SectionInfo};
+        let code: [u8; 4] = [0x00, 0x04, 0x00, 0x54]; // bl 4 — the section is [0, 4)
+        struct Space<'a>(&'a [u8]);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                self.0
+                    .get(usize::try_from(rva).ok()?..usize::try_from(rva).ok()? + len)
+            }
+        }
+        let space = Space(&code);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0,
+            size: 4,
+            executable: true,
+        }];
+        let view = ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: None,
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let found = discover_loongarch(&view, &space);
+        assert!(
+            found.is_empty(),
+            "a target past the section is not a function: {found:?}"
+        );
     }
 }
