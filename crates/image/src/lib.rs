@@ -520,6 +520,43 @@ impl AddressSpace for FileAddressSpace<'_> {
     }
 }
 
+/// Mach-O 的归一基址：头部所在段的 vmaddr。
+///
+/// 头部在文件偏移 0，装载时映射到 `__TEXT` 的 vmaddr——可执行文件里是 `0x100000000`，
+/// 而 `-dylib` 链接出来常常是 0。`__PAGEZERO` 也从文件偏移 0 起，但它不可执行——加固过的
+/// 镜像还会给它非零的**文件大小**，这正是「偏移 0 且大小非零」会误选它的原因——所以判据是
+/// 「偏移 0 且可执行」。
+///
+/// 早先的规则是「最低的非零段地址」，那在 `__TEXT` 位于 0 的 dylib 上会选中 `__DATA`，
+/// 把整张地址表平移一个数据段的距离（2026-11-29 由 #196 的复核实测指出）。
+fn macho_image_base(file: &object::File<'_>) -> u64 {
+    // Executable is the discriminator, not size: a hardened image (GHC, ThreadSanitizer,
+    // older clang) declares `__PAGEZERO` with vmsize 0x100000000 and no file bytes, but
+    // never with execute permission, while every layout maps the header through a
+    // segment that has it. Size alone left that shape picking `__PAGEZERO` and the base
+    // collapsing to zero — the very bug this function exists to stop.
+    let header_segment = file.segments().find(|segment| {
+        let (offset, _size) = segment.file_range();
+        let executable = match segment.flags() {
+            object::SegmentFlags::MachO { initprot, .. } => {
+                initprot.contains(object::macho::VM_PROT_EXECUTE)
+            }
+            _ => false,
+        };
+        offset == 0 && executable
+    });
+    header_segment.map_or_else(
+        || {
+            file.segments()
+                .map(|segment| segment.address())
+                .filter(|address| *address != 0)
+                .min()
+                .unwrap_or(0)
+        },
+        |segment| segment.address(),
+    )
+}
+
 /// 归一基址：ELF = 最小 LOAD 段 vaddr（gcc PIE 为 0、zig/lld PIE 为 0x100000、
 /// ET_EXEC 为 0x400000 一类）；PE = OptionalHeader 的 ImageBase（按偏移直读——
 /// `object::File` 没有暴露到 `PeFile` 的下钻口）。解析失败退 0（地址保持原样）。
@@ -531,15 +568,7 @@ fn image_base(file: &object::File<'_>, data: &[u8], container: Container) -> u64
             .min()
             .unwrap_or(0),
         Container::Pe64 | Container::Pe32 => pe_image_base(data),
-        // Mach-O: the lowest NON-ZERO segment vmaddr is the image base. A
-        // `__PAGEZERO` segment sits at 0 with a huge size and must be skipped,
-        // otherwise every RVA keeps its absolute link-time address.
-        Container::MachO64 | Container::MachO32 => file
-            .segments()
-            .map(|segment| segment.address())
-            .filter(|address| *address != 0)
-            .min()
-            .unwrap_or(0),
+        Container::MachO64 | Container::MachO32 => macho_image_base(file),
         // Not loadable: identify() rejects these before from_object runs.
         Container::MachOFat64
         | Container::MachOFat32

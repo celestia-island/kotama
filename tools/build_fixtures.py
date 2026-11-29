@@ -17,6 +17,8 @@ i386-windows-gnu，各出 -O2 与 -O0 两档（-g 常开——DWARF 是静态管
 wine 发现顺序：--wine > $KOTAMA_WINE > PATH（wine64 > wine）。32 位 PE 在纯 wine64（无
 wine32）环境下会跑不动——脚本探测失败时按 lane-skip 报告，不算失败。原生 Windows
 宿主直接运行 PE，不要求 wine；ELF 的运行在 Windows 上按 lane-skip 报告。
+Mach-O 函数起始表车道另需独立的 ld64.lld（--ld64 > $KOTAMA_LD64 > PATH），其 strip 版
+另需 llvm-strip（--llvm-strip > $KOTAMA_LLVM_STRIP > PATH）；不在位的工具按名跳过。
 """
 
 from __future__ import annotations
@@ -77,6 +79,37 @@ def find_wine(override: str | None) -> str | None:
             return cand
 
     return None
+
+
+def find_tool(override: str | None, variable: str, names: tuple[str, ...]) -> str | None:
+    """First path that exists among `override`, `$variable` and `names` on PATH."""
+    candidates = [override] if override else []
+
+    if os.environ.get(variable):
+        candidates.append(os.environ[variable])
+
+    candidates += [shutil.which(name) or "" for name in names]
+
+    for cand in candidates:
+        if cand and Path(cand).exists():
+            return cand
+
+    return None
+
+
+def find_ld64(override: str | None) -> str | None:
+    """A standalone Mach-O linker, where one is on the machine.
+
+    `zig cc` drives this same linker but leaves `LC_FUNCTION_STARTS` empty, and zig 0.17
+    no longer exposes `ld64.lld` as a command, so the populated fixture needs the
+    standalone binary — a distribution's `lld`, for one.
+    """
+    return find_tool(override, "KOTAMA_LD64", ("ld64.lld", *(f"ld64.lld-{v}" for v in range(21, 13, -1))))
+
+
+def find_llvm_strip(override: str | None) -> str | None:
+    """LLVM's `strip`: the tool that discards a Mach-O's local symbols."""
+    return find_tool(override, "KOTAMA_LLVM_STRIP", ("llvm-strip", *(f"llvm-strip-{v}" for v in range(21, 13, -1))))
 
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output = True, text = True, **kw)
@@ -287,6 +320,199 @@ def build_cross(zig: str | None) -> int:
             print(f"FAIL cross/{name}\n{proc.stderr.strip()}")
         else:
             print(f"ok   cross/{name}/{out_stem} ({exe.stat().st_size} B)")
+    return failures
+
+
+FUNCTION_STARTS_STEM = "macho_fstarts"
+LC_SEGMENT_64 = 0x19
+
+def harden_pagezero(path: Path) -> bool:
+    """Make `__PAGEZERO` look like a hardened image's, in place. Returns whether it did.
+
+    Two fields, both into the segment command: a vmsize of 0x100000000 and a non-zero
+    file size, which is the pair that makes a "file offset 0 and file size > 0" base rule
+    hand it the header. No linker here can be asked for this shape — hardening tools
+    produce it — and patching two fields is cheaper and more faithful than hand-writing
+    a whole Mach-O.
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return False
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return False
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return False
+        if command == LC_SEGMENT_64 and bytes(data[offset + 8:offset + 24]).rstrip(b"\0") == b"__PAGEZERO":
+            data[offset + 32:offset + 40] = (0x1_0000_0000).to_bytes(8, "little")  # vmsize
+            data[offset + 48:offset + 56] = (0x1000).to_bytes(8, "little")  # filesize
+            path.write_bytes(bytes(data))
+            return True
+        offset += size
+    return False
+
+LC_UUID = 0x1B
+LC_SYMTAB = 0x2
+N_OSO = 0x66  # N_EXT | N_OSO: a stab naming the object file, with its mtime as n_value
+
+def normalize_macho_build_identity(path: Path) -> bool:
+    """Make a link byte-reproducible: zero the random UUID and the object's mtime.
+
+    Two things change on every link of the same object, and nothing else does:
+
+    - `LC_UUID`, which lld 14 mints at random per link. Its `-no_uuid` is accepted and
+      then ignored ("not yet implemented").
+    - the `N_OSO` stab's `n_value`, which is the object file's modification time.
+
+    The fixture lane promises byte-identical output across builds — the same promise
+    under which the MSVC lane's PDB age is masked — and nothing reads either value: the
+    UUID identifies a build to a debugger, and this fixture has no debugger. The return
+    says whether an `LC_UUID` was found at all; every lld 14 link carries one, and a link
+    that did not would make the reproducibility check flatter than it should be, so the
+    caller reports it rather than assuming.
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return False
+    commands = []
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return False
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return False
+        commands.append((command, offset))
+        offset += size
+
+    saw_uuid = False
+    for command, at in commands:
+        if command == LC_UUID and at + 24 <= len(data):
+            data[at + 8:at + 24] = bytes(16)
+            saw_uuid = True
+        elif command == LC_SYMTAB:
+            symoff = int.from_bytes(data[at + 8:at + 12], "little")
+            nsyms = int.from_bytes(data[at + 12:at + 16], "little")
+            for index in range(nsyms):
+                entry = symoff + index * 16
+                if entry + 16 > len(data):
+                    break
+                if data[entry + 4] == N_OSO:
+                    data[entry + 8:entry + 16] = bytes(8)
+    path.write_bytes(bytes(data))
+    return saw_uuid
+def pagezero_shape(path: Path) -> tuple[int, int] | None:
+    """`(vmsize, filesize)` of a Mach-O's `__PAGEZERO`, or `None` if it has none.
+
+    The hardened sample exists so that a size-based base rule visibly fails; that only
+    holds while both fields are non-zero in the product, so the builder reads them back
+    instead of trusting the patch it just wrote.
+    """
+    data = path.read_bytes()
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return None
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return None
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return None
+        if command == LC_SEGMENT_64 and bytes(data[offset + 8:offset + 24]).rstrip(b"\0") == b"__PAGEZERO":
+            vmsize = int.from_bytes(data[offset + 32:offset + 40], "little")
+            filesize = int.from_bytes(data[offset + 48:offset + 56], "little")
+            return (vmsize, filesize)
+        offset += size
+    return None
+
+
+def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) -> int:
+    """Link the Mach-O with a populated `LC_FUNCTION_STARTS` under fixtures/generated/cross/macho-fstarts/.
+
+    Two outputs from one source. `fstarts` keeps its symbols; `fstarts-stripped` is the
+    same link after `llvm-strip -x` discarded the local symbols — `leaf` leaves the
+    symbol table and stays in the loader's list, which is the one shape where this
+    command knows more than the symbols do. The platform version is 15.0 because that
+    is what zig stamps on the object; a lower target minimum only draws a warning.
+
+    A tool that is not on the machine skips its part by name and removes what an
+    earlier build left behind, so the outputs exist exactly when the tools do.
+    """
+    src = SRC_DIR / "cross" / f"{FUNCTION_STARTS_STEM}.c"
+    if not src.exists():
+        return 0
+    out_dir = OUT_ROOT / "cross" / "macho-fstarts"
+    if zig is None or ld64 is None:
+        print("skip cross/macho-fstarts: no standalone ld64.lld on this machine (pass --ld64 or set KOTAMA_LD64)")
+        shutil.rmtree(out_dir, ignore_errors = True)
+        return 0
+
+    out_dir.mkdir(parents = True, exist_ok = True)
+    exe = out_dir / "fstarts"
+    obj = out_dir / f"{FUNCTION_STARTS_STEM}.o"
+    compiled = run([zig, "cc", "-target", "x86_64-macos", "-O2", "-nostdlib", "-c", str(src), "-o", str(obj)])
+    linked = run([ld64, "-arch", "x86_64", "-platform_version", "macos", "15.0", "15.0", "-o", str(exe), str(obj)])
+    # Same object, linked as a dylib: `__TEXT` sits at vmaddr 0, which is the shape that
+    # tells a "lowest non-zero segment" base rule from the header segment's address.
+    dylib = out_dir / "libfstarts.dylib"
+    dylib_link = run([ld64, "-arch", "x86_64", "-dylib", "-platform_version", "macos", "15.0", "15.0", "-o", str(dylib), str(obj)])
+    failures = 0
+    for step, proc in (("compile", compiled), ("link", linked), ("link dylib", dylib_link)):
+        if proc.returncode != 0:
+            failures += 1
+            print(f"FAIL cross/macho-fstarts ({step})\n{proc.stderr.strip()[-400:]}")
+
+    if failures:
+        return failures
+
+    obj.unlink()
+    for product in (exe, dylib):
+        if not normalize_macho_build_identity(product):
+            failures += 1
+            print(f"FAIL cross/macho-fstarts: {product.name} has no LC_UUID to normalize")
+    if failures:
+        return failures
+    for product in (exe, dylib):
+        print(f"ok   cross/macho-fstarts/{product.name} ({product.stat().st_size} B)")
+    # A hardened executable (GHC, ThreadSanitizer, older clang) declares `__PAGEZERO`
+    # with vmsize 0x100000000 and no file bytes. It is the shape where "file offset 0
+    # and size > 0" picks `__PAGEZERO` and the base collapses to zero; the rule keeps
+    # execute permission as the discriminator, and this copy is what proves it.
+    hardened = out_dir / "fstarts-hardened"
+    shutil.copyfile(exe, hardened)
+    if not harden_pagezero(hardened):
+        failures += 1
+        print("FAIL cross/macho-fstarts: the executable has no __PAGEZERO to harden")
+    elif pagezero_shape(hardened) != (0x1_0000_0000, 0x1000):
+        # Read back rather than trust the patch: a size-based base rule only fails
+        # visibly while BOTH fields are non-zero, so a builder that quietly stopped
+        # setting one would leave the proof in place but hollow.
+        failures += 1
+        print(
+            "FAIL cross/macho-fstarts: hardened __PAGEZERO is "
+            f"{pagezero_shape(hardened)}, expected (0x100000000, 0x1000)"
+        )
+    else:
+        print(f"ok   cross/macho-fstarts/{hardened.name} ({hardened.stat().st_size} B)")
+
+    stripped = out_dir / "fstarts-stripped"
+    if strip is None:
+        print("skip cross/macho-fstarts/fstarts-stripped: no llvm-strip on this machine (pass --llvm-strip or set KOTAMA_LLVM_STRIP)")
+        stripped.unlink(missing_ok = True)
+        return 0
+
+    proc = run([strip, "-x", str(exe), "-o", str(stripped)])
+    if proc.returncode != 0:
+        failures += 1
+        print(f"FAIL cross/macho-fstarts/fstarts-stripped\n{proc.stderr.strip()[-400:]}")
+    else:
+        print(f"ok   cross/macho-fstarts/{stripped.name} ({stripped.stat().st_size} B)")
+
     return failures
 
 
@@ -538,6 +764,40 @@ def selftest() -> int:
         refused("hardlink", planted(tarfile.LNKTYPE, "lua-x/src/lib.c"))
         refused("fifo", planted(tarfile.FIFOTYPE))
 
+    # The hardened sample's whole purpose is that a size-based base rule fails on it,
+    # and that only holds while `__PAGEZERO` carries BOTH a non-zero vmsize and a
+    # non-zero file size. Check the reader that the builder asserts against, and the
+    # patch it makes, on a hand-built header: dropping either field must not pass.
+    def macho_with_pagezero(vmsize: int, filesize: int) -> bytes:
+        header = bytearray(0x100)
+        header[0:4] = (0xFEEDFACF).to_bytes(4, "little")
+        header[16:20] = (1).to_bytes(4, "little")  # ncmds
+        header[32:36] = LC_SEGMENT_64.to_bytes(4, "little")
+        header[36:40] = (72).to_bytes(4, "little")  # sizeofcmds
+        header[40:56] = b"__PAGEZERO".ljust(16, b"\0")
+        header[40 + 24:40 + 32] = (0).to_bytes(8, "little")  # vmaddr
+        header[40 + 32:40 + 40] = vmsize.to_bytes(8, "little")
+        header[40 + 48:40 + 56] = filesize.to_bytes(8, "little")
+        return bytes(header)
+
+    with tempfile.TemporaryDirectory(prefix = "kotama-pagezero-") as tmp:
+        sample = Path(tmp) / "image"
+        sample.write_bytes(macho_with_pagezero(0, 0))
+        harden_pagezero(sample)
+        check(
+            "hardening sets both the vmsize and the file size",
+            pagezero_shape(sample) == (0x1_0000_0000, 0x1000),
+            f"({pagezero_shape(sample)})",
+        )
+        sample.write_bytes(macho_with_pagezero(0x1_0000_0000, 0))
+        check(
+            "a half-hardened image is what the builder refuses",
+            pagezero_shape(sample) != (0x1_0000_0000, 0x1000),
+        )
+        plain = Path(tmp) / "plain"
+        plain.write_bytes(b"not a mach-o")
+        check("a non-Mach-O has no pagezero to report", pagezero_shape(plain) is None)
+
     # The smoke run executes programs only: every fixture program is one, by name, on
     # both lane families, and nothing else in a lane directory is.
     stems = sorted(program_stems())
@@ -559,6 +819,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(prog = "build_fixtures")
     ap.add_argument("--zig", help = "path to the zig binary")
     ap.add_argument("--wine", help = "path to wine for PE smoke runs")
+    ap.add_argument("--ld64", help = "path to a standalone Mach-O linker (ld64.lld) for the function-starts lane")
+    ap.add_argument("--llvm-strip", dest = "llvm_strip", help = "path to llvm-strip for the stripped function-starts sample")
     ap.add_argument("--targets", nargs = "*", default = DEFAULT_TARGETS)
     ap.add_argument("--opt", choices = ["O2", "O0", "all"], default = "all")
     ap.add_argument("--run", action = "store_true", help = "smoke-run after build")
@@ -589,6 +851,7 @@ def main() -> int:
     # only the compile, and export-table consumers need them per target.
     failures += build_shared(zig, args.targets, opt_levels)
     failures += build_cross(zig)
+    failures += build_function_starts(zig, find_ld64(args.ld64), find_llvm_strip(args.llvm_strip))
     failures += build_lua(zig)
 
     if args.host_samples:

@@ -4962,6 +4962,77 @@ mod tests {
         assert!(merged.windows(2).all(|w| w[0].rva < w[1].rva));
     }
 
+    /// 真实链接器写出的起点表一路走到发现结果：strip 掉的局部函数（`leaf`）在符号表里
+    /// 没有名字，靠 `FunctionStarts` 证据仍然是一个函数，且大小由下一个起点给出。
+    ///
+    /// 起点表对着符号表求差，就是「只有起点表知道」的那一条——不必再读未 strip 的样本。
+    ///
+    /// mutate: starts-not-merged (returning `found` before the merge drops the one
+    /// entry that has no symbol left, and the count falls to three).
+    #[test]
+    fn a_stripped_locals_start_reaches_the_discovery() {
+        let lane = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/cross/macho-fstarts");
+        if !lane.is_dir() {
+            eprintln!("skip: no standalone ld64.lld on this machine");
+            return;
+        }
+        let Ok(data) = std::fs::read(lane.join("fstarts-stripped")) else {
+            eprintln!("skip: no llvm-strip on this machine");
+            return;
+        };
+        let module = LoadedModule::parse(&data).unwrap();
+        let starts: Vec<u64> = module
+            .macho_function_starts
+            .iter()
+            .map(|symbol| symbol.rva)
+            .collect();
+        assert_eq!(
+            starts.len(),
+            4,
+            "the source has four functions: {starts:x?}"
+        );
+        assert!(
+            starts.iter().all(|rva| *rva > 0),
+            "in module coordinates, not collapsed at the base: {starts:x?}"
+        );
+        let named: std::collections::BTreeSet<u64> =
+            module.symbols.iter().map(|symbol| symbol.rva).collect();
+        let unnamed: Vec<u64> = starts
+            .iter()
+            .copied()
+            .filter(|rva| !named.contains(rva))
+            .collect();
+        assert_eq!(unnamed.len(), 1, "one start lost its symbol: {unnamed:x?}");
+        let leaf = unnamed[0];
+
+        // 基线：同一份样本去掉起点表。lifter 靠 call 目标就能找到 leaf（两个调用者），
+        // 所以合并这一步只补证据，不改它已经算好的大小。
+        let mut without_starts = crate::LoadedModule::parse(&data).unwrap();
+        without_starts.macho_function_starts.clear();
+        let baseline = crate::discover(&without_starts)
+            .into_iter()
+            .find(|entry| entry.rva == leaf)
+            .expect("the lifter finds the called leaf on its own");
+        assert!(!baseline.evidence.contains(&Evidence::FunctionStarts));
+
+        let found = crate::discover(&module);
+        let entry = found
+            .iter()
+            .find(|entry| entry.rva == leaf)
+            .expect("the stripped local is still a function");
+        assert!(
+            !entry.evidence.contains(&Evidence::Symtab),
+            "the whole point: no symbol remains"
+        );
+        assert!(
+            entry.evidence.contains(&Evidence::FunctionStarts),
+            "the loader's list is what says a function starts here"
+        );
+        assert_eq!(entry.size, baseline.size, "a found entry keeps its size");
+        assert!(found.windows(2).all(|w| w[0].rva < w[1].rva));
+    }
+
     /// An empty start list is the common case on every non-Mach-O container and
     /// on a lld-linked executable: nothing changes.
     #[test]
