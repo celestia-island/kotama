@@ -1141,11 +1141,12 @@ mod tests {
 
     /// Every other way a table can differ, each on its own ordinal: a name the
     /// mirror dropped, a name it gave a NONAME export, a forwarder it made an
-    /// address, an ordinal forwarder it made one by name, an export it dropped
-    /// and one it added.
+    /// address and an address it made a forwarder, an ordinal forwarder it made
+    /// one by name, an export it dropped and one it added.
     ///
     /// mutate: names-ignored (an export with the right target passes under any
-    /// names); target-kind-ignored (an address passes for a forwarder).
+    /// names); target-kind-ignored (an address passes for a forwarder, and a
+    /// forwarder for an address).
     #[test]
     fn mirror_drift_reports_each_difference_on_its_own_ordinal() {
         let planned = tables(&[
@@ -1167,6 +1168,7 @@ mod tests {
                 forwarder(b"back.dll", PeForwardTarget::Ordinal(9)),
             ),
             entry(10, &[b"Gone"], PeExportTarget::Address(0)),
+            entry(12, &[b"Stub"], PeExportTarget::Address(0)),
         ]);
         let built = tables(&[
             entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000)),
@@ -1183,6 +1185,11 @@ mod tests {
                 forwarder(b"back.dll", PeForwardTarget::Name(b"9".to_vec())),
             ),
             entry(11, &[b"Stray"], PeExportTarget::Address(0x1040)),
+            entry(
+                12,
+                &[b"Stub"],
+                forwarder(b"back.dll", PeForwardTarget::Ordinal(12)),
+            ),
         ]);
         assert_eq!(
             mirror_drift(&planned, &built),
@@ -1209,6 +1216,11 @@ mod tests {
                 ),
                 drift(10, Some("`Gone` → an address in the mirror"), None),
                 drift(11, None, Some("`Stray` → an address in the mirror")),
+                drift(
+                    12,
+                    Some("`Stub` → an address in the mirror"),
+                    Some("`Stub` → a forwarder to `back.dll#12`"),
+                ),
             ]
         );
     }

@@ -8,17 +8,20 @@
      "find": "        if let Err(error) = fs::remove_file(&path) {", "repl": "        if let Err(error) = Ok::<(), std::io::Error>(()) {"},
     {"name": "M3 the plan is held to the input's own table (it refuses the forwarded export)", "file": "p",
      "find": "                before.as_deref().unwrap_or(&[]),\n                &planned,", "repl": "                before.as_deref().unwrap_or(&[]),\n                &table,"},
-    {"name": "M4 the error names the wrong lookup", "file": "p",
-     "find": "            \"`{}` {version} from KOTAMA_ZIG\",", "repl": "            \"`{}` {version} found on PATH\","},
+    {"name": "M4 the error names the wrong lookup, whichever lookup found the zig", "file": "p",
+     "find": "            \"`{}` {version} from KOTAMA_ZIG\",\n            Path::new(command).display()\n        )\n    } else {\n        format!(\"`zig` {version} found on PATH; set KOTAMA_ZIG to choose one\")",
+     "repl": "            \"`{}` {version} found on PATH\",\n            Path::new(command).display()\n        )\n    } else {\n        format!(\"`zig` {version} from KOTAMA_ZIG\")"},
     {"name": "M5 the error does not say which zig version built it", "file": "p",
      "find": "        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())", "repl": "        .map(|_| String::new())"},
     {"name": "M6 the plan is read without the override and log actions", "file": "p",
      "find": "            let planned = planned_table(&table, &options, actions);", "repl": "            let planned = planned_table(&table, &options, ExportActions::default());"},
     {"name": "M7 only the DLL is removed (the import library and the PDB stay)", "file": "p",
-     "find": "        if !path.is_file() || before.contains(&entry.file_name()) {", "repl": "        if !path.is_file() || before.contains(&entry.file_name()) || path.extension().is_some_and(|e| e != \"dll\") {"},
+     "find": "        if before.contains(&found) {", "repl": "        if before.contains(&found) || path.extension().is_some_and(|e| e != \"dll\") {"},
     {"name": "M8 a file that was there before the link is removed too", "file": "p",
-     "find": "        if !path.is_file() || before.contains(&entry.file_name()) {", "repl": "        if false {"},
+     "find": "        if before.contains(&found) {", "repl": "        if false {"},
     {"name": "M9 the listing is taken as empty (every file in the directory counts as the link's)", "file": "p",
-     "find": "            Some(listing_of(&output)?)", "repl": "            Some(Vec::new())"}
+     "find": "            Some(listing_of(&output)?)", "repl": "            Some(Vec::new())"},
+    {"name": "M10 a file the link overwrote is kept when its name was there before (matched by name alone)", "file": "p",
+     "find": "        if before.contains(&found) {", "repl": "        if before.iter().any(|old| old.name == found.name) {"}
   ]
 }

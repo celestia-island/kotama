@@ -123,7 +123,7 @@
     这就是 `mirror_forwards_exports_on_x86`「时好时坏」的全部原因——它从不随机，只是跟着解析到的
     zig 走：0.14.0 的 lld 给 x86 `.def` 转发串**整串**加 cdecl 下划线（mirror 的每条转发都指向
     `_original_real.dll#N`），0.17.1 不加。`kotama proxy generate --build` 现在**回读产物的导出表、
-    与计划逐序号比对**，不符即拒绝、删掉刚写出的 DLL、点名是哪份 zig（路径 / 版本 / 来自
+    与计划逐序号比对**，不符即拒绝、移除链接器刚写出的一切（DLL、导入库、PDB）、点名是哪份 zig（路径 / 版本 / 来自
     `KOTAMA_ZIG` 还是 PATH）。裸 `cargo test` 因此仍在这一条上红，但红得有名字；跳过不是出路
     （`tools/skip_audit.py` 的契约），要绿就注入 `KOTAMA_ZIG`。
   - Ghidra 12.2 的 `launch.bat` 会错码非 ASCII JDK 路径；backend 对这种路径直调官方

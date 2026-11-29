@@ -141,25 +141,45 @@ fn toolchain(command: &OsStr, pinned: bool) -> String {
     }
 }
 
-/// The names in a directory, sorted: what a build starts from.
-fn listing_of(directory: &Path) -> Result<Vec<OsString>, String> {
-    let mut names = fs::read_dir(directory)
-        .map_err(|error| format!("read {}: {error}", directory.display()))?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.file_name())
-                .map_err(|error| format!("read {}: {error}", directory.display()))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    names.sort();
-    Ok(names)
+/// A file as the build found it before the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    name: OsString,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
-/// Removes what the link put in `directory` since `before`: the DLL and whatever
-/// the linker dropped beside it — an import library, a PDB, under whatever name.
-/// Those describe a mirror the plan did not ask for as much as the DLL does. A
-/// file that was there before the link is not touched.
-fn remove_linked(directory: &Path, before: &[OsString]) -> String {
+/// The files in a directory as a build starts, sorted by name.
+fn listing_of(directory: &Path) -> Result<Vec<Found>, String> {
+    let mut found = Vec::new();
+    for entry in
+        fs::read_dir(directory).map_err(|error| format!("read {}: {error}", directory.display()))?
+    {
+        let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
+        let path = entry.path();
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        found.push(Found {
+            name: entry.file_name(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// Removes what the link changed in `directory` since `before`: every file that
+/// appeared, and every file that was there and now has another length or
+/// modification time. The link drops an import library and a PDB beside the
+/// DLL, and overwrites those of an earlier build; either way they describe a
+/// mirror the plan did not ask for as much as the DLL does. A file that is as
+/// the build found it is not touched.
+fn remove_linked(directory: &Path, before: &[Found]) -> String {
     let Ok(entries) = fs::read_dir(directory) else {
         return format!(
             "what the link wrote could not be listed in {}",
@@ -177,7 +197,19 @@ fn remove_linked(directory: &Path, before: &[OsString]) -> String {
             }
         };
         let path = entry.path();
-        if !path.is_file() || before.contains(&entry.file_name()) {
+        let found = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => Found {
+                name: entry.file_name(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+            Ok(_) => continue,
+            Err(error) => {
+                failed.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        if before.contains(&found) {
             continue;
         }
         if let Err(error) = fs::remove_file(&path) {
@@ -197,19 +229,30 @@ fn remove_linked(directory: &Path, before: &[OsString]) -> String {
 }
 
 /// The bytes of the DLL the linker wrote, once its export table has been held to
-/// the plan. On drift everything the link wrote is removed, and the error gives
-/// both tables and the zig that built them.
+/// the plan. When the DLL cannot be read as one, or when it is not the plan's,
+/// everything the link wrote is removed, and the error lists the drifting
+/// ordinals, both sides of each, and the zig that built them.
 fn checked_mirror(
     dll_path: &Path,
-    before: &[OsString],
+    before: &[Found],
     planned: &PeExportTable,
     zig: &OsStr,
     pinned: bool,
 ) -> Result<Vec<u8>, String> {
-    let bytes = fs::read(dll_path).map_err(|error| format!("read built DLL: {error}"))?;
-    let built = parse_pe_exports(&bytes)
-        .map_err(|error| format!("read the export table of {}: {error}", dll_path.display()))?
-        .ok_or_else(|| format!("{} is not a PE image", dll_path.display()))?;
+    let read = (|| -> Result<_, String> {
+        let bytes = fs::read(dll_path).map_err(|error| format!("read built DLL: {error}"))?;
+        let built = parse_pe_exports(&bytes)
+            .map_err(|error| format!("read the export table of {}: {error}", dll_path.display()))?
+            .ok_or_else(|| format!("{} is not a PE image", dll_path.display()))?;
+        Ok((bytes, built))
+    })();
+    let (bytes, built) = match read {
+        Ok(read) => read,
+        Err(reason) => {
+            let removed = remove_linked(dll_path.parent().unwrap_or(dll_path), before);
+            return Err(format!("{reason} ({removed})"));
+        }
+    };
     let drift = mirror_drift(planned, &built);
     if drift.is_empty() {
         return Ok(bytes);
@@ -665,8 +708,8 @@ fn generate(args: &[String]) -> ExitCode {
         };
         let pinned = std::env::var_os("KOTAMA_ZIG");
         let zig = pinned.clone().unwrap_or_else(|| "zig".into());
-        // Taken with the sources written and nothing linked, so that a refused
-        // link can be told from the files this run wrote before it.
+        // Taken with the sources written and nothing linked: what the link then
+        // adds or rewrites is this run's, what was already there is not.
         let before = if build {
             Some(listing_of(&output)?)
         } else {

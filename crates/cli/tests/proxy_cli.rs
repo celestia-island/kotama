@@ -465,16 +465,17 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 
 /// `--build` does not take the linker's word for the mirror: it reads the DLL's
 /// export table back, accepts one that is the plan's and refuses one that is
-/// not — removing the DLL and writing no manifest.
+/// not — removing what the link wrote and writing no manifest.
 ///
 /// mutate: drift-ignored (a mirror accepted on drift leaves the DLL and writes
 /// the manifest); nothing-removed (skipping the removal leaves the DLL, the
 /// import library and the PDB on disk); only-the-dll-removed (the import library
 /// and the PDB stay); pre-existing-removed (a file that was there before the
-/// link is deleted too); wrong-table (the plan held to the input's own table
-/// refuses the forwarded export); actions-dropped (a plan read without the
-/// override refuses the overridden one); toolchain-unnamed (the error not saying
-/// where the zig came from).
+/// link is deleted too); rewritten-kept (an earlier build's import library or
+/// PDB that the link overwrote is kept); wrong-table (the plan held to the
+/// input's own table refuses the forwarded export); actions-dropped (a plan read
+/// without the override refuses the overridden one); toolchain-unnamed (the
+/// error not saying where the zig came from).
 ///
 /// The original has an export the plan overrides and one it forwards, so the
 /// accepted half is a mirror that differs from its input on both; the refused
@@ -547,9 +548,15 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
     );
 
     let out = root.join("mirror");
-    // A file that was in the directory before the run is not the run's to remove.
+    // Files that were in the directory before the run: one the link leaves
+    // alone, and an earlier build's import library and PDB, which it overwrites.
     fs::create_dir_all(&out).unwrap();
     write(&out.join("keep.txt"), "not this run's\n");
+    write(
+        &out.join("proxy.lib"),
+        "an earlier build's import library\n",
+    );
+    write(&out.join("mirror.pdb"), "an earlier build's PDB\n");
     let output = generate(&root.join("stray_hooks.c"), &out);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -580,8 +587,9 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
         stderr.contains(&lookup),
         "the error must name the zig that built it and say how it was found:\n{stderr}"
     );
-    // The link wrote the DLL, an import library and a PDB into a directory that
-    // held `keep.txt`, `proxy.def` and `proxy.c` when it started.
+    // The link wrote the DLL and rewrote the import library and the PDB in a
+    // directory that held `keep.txt`, `proxy.def`, `proxy.c` and older copies of
+    // those two when it started. What is left is what the build found.
     let mut left: Vec<std::ffi::OsString> = fs::read_dir(&out)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
@@ -590,7 +598,7 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
     assert_eq!(
         left,
         ["keep.txt", "proxy.c", "proxy.def"].map(std::ffi::OsString::from),
-        "a refused mirror leaves what was there before the link and the sources, and nothing the link wrote"
+        "a refused mirror leaves what the build found as it found it, and nothing the link wrote or rewrote"
     );
     assert_eq!(
         fs::read_to_string(out.join("keep.txt")).unwrap(),
