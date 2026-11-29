@@ -139,20 +139,35 @@ pub(crate) fn dispatch(request: Request) -> Response {
 ///
 /// Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈）；Linux 载荷没有该实现，
 /// 不声明——能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`] 决定发不发。
+/// What a payload declares: the read-only baseline, the platform's extras, and — for
+/// any platform — the hook capability its table earns.
+///
+/// Both `cfg` arms of [`capabilities`] are this function with their extras. A test on
+/// this host compiles only the arm it runs under, so a line written by hand in the other
+/// arm was unguarded: deleting it left every test green while the shipped Windows payload
+/// lost the capability. The arms hold nothing but their extras now, so there is no such
+/// line to delete.
+fn declared_capabilities<R>(
+    platform_extras: &[kotama_proto::Capability],
+    table: &[HookEntry<R>],
+) -> Vec<kotama_proto::Capability> {
+    let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
+    capabilities.extend_from_slice(platform_extras);
+    capabilities.extend(hook_capabilities(table));
+    capabilities
+}
+
+/// Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈）；Linux 载荷没有该实现，
+/// 不声明——能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`] 决定发不发。
 #[cfg(target_os = "windows")]
 fn capabilities() -> Vec<kotama_proto::Capability> {
-    let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
-    capabilities.push(kotama_proto::Capability::StackSnapshot);
-    capabilities.extend(hook_capabilities(&HOOK_TABLE));
-    capabilities
+    declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE)
 }
 
 /// 非 Windows 载荷：只读能力集，不含 `StackSnapshot`；钩子体与平台无关，照常声明。
 #[cfg(target_os = "linux")]
 fn capabilities() -> Vec<kotama_proto::Capability> {
-    let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
-    capabilities.extend(hook_capabilities(&HOOK_TABLE));
-    capabilities
+    declared_capabilities(&[], &HOOK_TABLE)
 }
 
 /// A table declares `InstallHook` if and only if it has a row: an empty table has
@@ -409,6 +424,51 @@ mod tests {
             hook_capabilities(&HOOK_TABLE),
             vec![kotama_proto::Capability::InstallHook],
             "a table with a row declares the capability"
+        );
+    }
+
+    /// What each platform's capability set is, asserted from either host.
+    ///
+    /// A cap-round mutant deleted the Windows arm's hook line and every test on this
+    /// Linux host stayed green, because the arm is `cfg`-compiled away here. The arms
+    /// hold nothing but their extras now, so there is no such line to delete; what is
+    /// left to guard is the *shape* — read-only baseline, the platform's extras, the
+    /// table's hook — and this asserts both shapes from the one function.
+    ///
+    /// What it cannot do: see an edit to the Windows arm's own arguments. On Linux that
+    /// arm is not compiled; a mutant handing it an empty table survives here. The test
+    /// carries a `cfg(windows)` assertion that would catch it, and only the Windows
+    /// bench can run it. That is a limit, stated, not a claim.
+    #[test]
+    fn both_platforms_declare_the_hook_capability() {
+        let linux = declared_capabilities(&[], &HOOK_TABLE);
+        let windows =
+            declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
+        for (name, set) in [("linux", &linux), ("windows", &windows)] {
+            assert!(
+                set.contains(&kotama_proto::Capability::InstallHook),
+                "{name} must declare install-hook"
+            );
+            assert!(set.contains(&kotama_proto::Capability::ListModules));
+        }
+        assert!(windows.contains(&kotama_proto::Capability::StackSnapshot));
+        assert!(!linux.contains(&kotama_proto::Capability::StackSnapshot));
+        // And the arm this host compiles is exactly this function's output for its extras.
+        #[cfg(target_os = "linux")]
+        assert_eq!(capabilities(), linux);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(capabilities(), windows);
+            assert!(
+                capabilities().contains(&kotama_proto::Capability::InstallHook),
+                "the Windows arm must hand the table through"
+            );
+        }
+        // An empty table declares no hook on either platform.
+        let empty: [HookEntry<u64>; 0] = [];
+        assert!(
+            !declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &empty)
+                .contains(&kotama_proto::Capability::InstallHook)
         );
     }
 
