@@ -376,10 +376,14 @@ def selftest() -> int:
         check("the report names the artefact", "dist/x86_64-pc-windows-gnu/kotama_agent.dll" in stale[0])
         check("the report names the newer source", "support/windows-agent" in stale[0])
 
-        # Missing is reported as missing, not as stale.
+        # Missing is reported as missing, not as stale — and by the same name as a
+        # stale one, which is the other place the report spells an artefact.
         missing = repo / "dist" / "i686-pc-windows-gnu" / "kotama_agent.dll"
         stale = stale_inputs(repo, [missing])
-        check("a missing artefact is reported as missing", len(stale) == 1 and "missing" in stale[0])
+        check(
+            "a missing artefact is reported as missing",
+            stale == ["dist/i686-pc-windows-gnu/kotama_agent.dll: missing"],
+        )
 
         # An artefact with no declared inputs is left alone rather than guessed at.
         unknown = repo / "dist" / "some-other-triple" / "x.dll"
