@@ -1,0 +1,26 @@
+{
+  "test": [
+    "-p",
+    "kotama-proto",
+    "--lib",
+    "--",
+    "the_hook_variants_round_trip"
+  ],
+  "files": {
+    "p": "crates/proto/src/lib.rs"
+  },
+  "mutations": [
+    {
+      "name": "M12 the request's body name is skipped on the wire",
+      "file": "p",
+      "find": "        body: String,\n    },\n}",
+      "repl": "        #[serde(skip)]\n        body: String,\n    },\n}"
+    },
+    {
+      "name": "M13 the reply's entry address is skipped on the wire",
+      "file": "p",
+      "find": "    HookBody {\n        /// 钩子体在目标进程里的入口地址。\n        entry: u64,\n    },",
+      "repl": "    HookBody {\n        /// 钩子体在目标进程里的入口地址。\n        #[serde(skip)]\n        entry: u64,\n    },"
+    }
+  ]
+}

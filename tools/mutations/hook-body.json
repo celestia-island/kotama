@@ -63,6 +63,18 @@
       "file": "g",
       "find": "        table.iter().find(|entry| entry.name == name)",
       "repl": "        if name.is_empty() { table.first() } else { table.iter().find(|entry| entry.name == name) }"
+    },
+    {
+      "name": "M10 a name matches by suffix",
+      "file": "g",
+      "find": "        table.iter().find(|entry| entry.name == name)",
+      "repl": "        table.iter().find(|entry| entry.name.ends_with(name))"
+    },
+    {
+      "name": "M11 the last row with a name wins over the first",
+      "file": "g",
+      "find": "        table.iter().find(|entry| entry.name == name)",
+      "repl": "        table.iter().rev().find(|entry| entry.name == name)"
     }
   ],
   "note": "M8 was left out of an earlier draft as equivalent while the rule read only the non-empty HOOK_TABLE; the rule takes a table now, so the mutant is observable and is in. The host-side resolver has its own spec, hook-body-wire.json: a cargo test selection is the conjunction of its filters, so one command cannot select tests in two crates."

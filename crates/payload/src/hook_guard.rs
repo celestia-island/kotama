@@ -227,6 +227,7 @@ impl<R> HookEntry<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::HOOK_TABLE;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
@@ -560,12 +561,60 @@ mod tests {
             HookEntry::find(&TABLE, "Record").is_none(),
             "names are exact"
         );
-        assert!(HookEntry::find(&TABLE, "rec").is_none(), "no prefix match");
-        // The empty name is the one a fallback hides behind: a resolver that answers ""
-        // with its first row looks exact on every other probe.
-        assert!(
-            HookEntry::find(&TABLE, "").is_none(),
-            "an empty name selects nothing"
+        // Every way a name can be "almost" a row's name, each of which a lax matcher
+        // answers: a prefix, a suffix, a substring, a case fold, a longer name, and the
+        // empty string. One probe per direction is not enough — a suffix matcher
+        // passed this test while it asked only for a prefix and a case fold.
+        for almost in ["rec", "ord", "eco", "Record", "records", ""] {
+            assert!(
+                HookEntry::find(&TABLE, almost).is_none(),
+                "{almost:?} must select nothing"
+            );
+        }
+        // And against the real table's own name, with the direction the earlier probes
+        // could not see: a suffix of it is not it.
+        assert!(HookEntry::find(&HOOK_TABLE, "tick").is_none());
+        assert!(HookEntry::find(&HOOK_TABLE, "the-tick").is_none());
+
+        // With two rows, each name finds its own row; and when two rows share a name
+        // the first one wins, so a table reads top to bottom.
+        static PAIR: [HookEntry<u64>; 2] = [
+            HookEntry {
+                name: "first",
+                body: HookBody::new(record as fn(Slot) -> u64),
+            },
+            HookEntry {
+                name: "second",
+                body: HookBody::new(|slot: Slot| u64::from(slot.tick) + 1),
+            },
+        ];
+        assert_eq!(
+            HookEntry::find(&PAIR, "first").map(|e| e.name),
+            Some("first")
+        );
+        assert_eq!(
+            HookEntry::find(&PAIR, "second").map(|e| e.name),
+            Some("second")
+        );
+        let twin = [
+            HookEntry::<u64> {
+                name: "same",
+                body: HookBody::new(record as fn(Slot) -> u64),
+            },
+            HookEntry::<u64> {
+                name: "same",
+                body: HookBody::new(|_| 7),
+            },
+        ];
+        let won = HookEntry::find(&twin, "same").expect("a shared name still resolves");
+        let mut out = 0u64;
+        let (value, _) = won.body.invoke(Slot {
+            out: &mut out,
+            tick: 1,
+        });
+        assert_eq!(
+            value, 2,
+            "the first row with that name wins, not the last (7)"
         );
         assert!(
             HookEntry::<u64>::find(&[], "record").is_none(),

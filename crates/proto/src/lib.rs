@@ -240,6 +240,25 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap(), sample_frame());
     }
 
+    /// Both new variants survive the wire with their payload intact. A `#[serde(skip)]`
+    /// on either field leaves every suite green unless a test decodes what it encoded:
+    /// the request's name would arrive empty and every lookup would fail, and the
+    /// reply's address would arrive as zero and the host would jump to the null page.
+    ///
+    /// mutate: install-hook-body-skipped-on-the-wire (the name arrives empty and the
+    /// equality fails); mutate: hook-body-entry-skipped-on-the-wire (likewise).
+    #[test]
+    fn the_hook_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::InstallHook {
+            body: "double-the-tick".into(),
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::HookBody { entry: 0x7f00_1000 });
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
+
     /// The version is for incompatible changes, not for additive ones: `InstallHook`
     /// was added as a variant and a capability without a bump, and this pins that it
     /// stayed so. A C agent hard-codes this number, so a bump for an addition would
