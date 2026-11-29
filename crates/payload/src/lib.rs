@@ -460,6 +460,26 @@ mod tests {
         }
         assert!(windows.contains(&kotama_proto::Capability::StackSnapshot));
         assert!(!linux.contains(&kotama_proto::Capability::StackSnapshot));
+        // And in order: read-only baseline, then the platform's extras, then the hook.
+        // Nothing else pinned it — a reversed set passed every `contains` — and a host
+        // reading the handshake top to bottom should see the baseline first.
+        assert_eq!(
+            linux,
+            [
+                kotama_proto::Capability::ListModules,
+                kotama_proto::Capability::ReadMemory,
+                kotama_proto::Capability::InstallHook,
+            ]
+        );
+        assert_eq!(
+            windows,
+            [
+                kotama_proto::Capability::ListModules,
+                kotama_proto::Capability::ReadMemory,
+                kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::InstallHook,
+            ]
+        );
         // And the arm this host compiles agrees with the function, with this host's
         // extras — whatever those are.
         assert_eq!(
