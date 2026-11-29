@@ -39,7 +39,9 @@ DIST_LAYOUT = {
     ),
     "i686-pc-windows-gnu": (
         ("tools/build_windows_agent.py", "support/windows-agent"),
-        ("kotama_agent.dll",),
+        # `build_windows_agent.py` compiles the loader for every target it is given,
+        # so this directory holds one whether or not anything reads it yet.
+        ("kotama_agent.dll", "kotama_load.exe"),
     ),
     "x86_64-pc-windows-msvc": (
         ("crates/payload", "crates/proto", "src", "Cargo.toml", "Cargo.lock"),
@@ -54,6 +56,47 @@ DIST_ARTEFACTS = tuple(
 
 #: The sources a given artefact's directory is built from. */
 DIST_INPUTS = {triple: sources for triple, (sources, _names) in DIST_LAYOUT.items()}
+
+
+def agent_builder_outputs(repo: "Path") -> "tuple[str, ...]":
+    """File names `tools/build_windows_agent.py` writes into a dist directory.
+
+    Read from the builder's source: each `compile_one(..., out_dir / "<name>", ...)`
+    call names one artefact. The builder emits the same set for every target it is
+    given, so this is the truth for each gnu directory alike.
+    """
+    import re
+
+    text = (repo / "tools" / "build_windows_agent.py").read_text(encoding="utf-8")
+    return tuple(sorted(set(re.findall(r'out_dir / "([^"]+)",', text))))
+
+
+def payload_path_dependencies(repo: "Path") -> "list[str]":
+    """Directory of every path dependency `kotama-payload` is compiled from.
+
+    Read from the manifests rather than remembered. The payload's `Cargo.toml` names
+    its direct dependencies with `*.workspace = true`; each resolves through the root
+    manifest to a `path = ...` relative to the root. A dependency added tomorrow shows
+    up here the day it is added, so a staleness table that has not been told about it
+    fails the self-test instead of passing in silence.
+    """
+    import tomllib
+
+    with (repo / "Cargo.toml").open("rb") as handle:
+        workspace = tomllib.load(handle)
+    with (repo / "crates" / "payload" / "Cargo.toml").open("rb") as handle:
+        payload = tomllib.load(handle)
+
+    inherited = payload.get("dependencies", {})
+    members = workspace.get("workspace", {}).get("dependencies", {})
+    roots: "set[str]" = set()
+    for name in inherited:
+        entry = members.get(name)
+        if isinstance(entry, dict) and "path" in entry:
+            roots.add(entry["path"])
+    # The root crate's manifest path is ".", which as a staleness root would be the
+    # whole repository; its sources live in `src`.
+    return sorted({path if path != "." else "src" for path in roots})
 
 
 def newest_mtime(paths: "list[Path]") -> float | None:
@@ -382,11 +425,17 @@ def selftest() -> int:
         payload = msvc / "kotama_payload.dll"
         payload.write_bytes(b"dll")
         os.utime(payload, (future, future))
+        # Not restated here: the truth is what the payload is compiled from, read from
+        # the real repository's manifests — the temporary tree above has no manifests
+        # worth reading. Every path dependency of `kotama-payload` is a source of the
+        # artefact; a list that omits one is short, whatever the list also says.
         declared = DIST_INPUTS["x86_64-pc-windows-msvc"]
-        # Derived from the dependency graph rather than restated: `kotama-payload`
-        # compiles the root crate and `kotama-proto`, so both must be inputs.
-        for required in ("crates/payload", "crates/proto", "src"):
-            check(f"the payload's inputs include {required}", required in declared, f"({declared})")
+        for required in payload_path_dependencies(REPO):
+            check(
+                f"the payload's inputs include {required}",
+                required in declared,
+                f"({declared})",
+            )
         stamp = future
         for source in declared:
             target = repo / source
@@ -415,13 +464,16 @@ def selftest() -> int:
                     f"{triple}/{name} is watched from the start",
                     f"dist/{triple}/{name}" in watched,
                 )
-        check(
-            "the loader and both agents are covered, not only the payload",
-            {"dist/x86_64-pc-windows-gnu/kotama_load.exe",
-             "dist/x86_64-pc-windows-gnu/kotama_agent.dll",
-             "dist/i686-pc-windows-gnu/kotama_agent.dll",
-             "dist/x86_64-pc-windows-msvc/kotama_payload.dll"} <= watched,
-        )
+        # Not restated: what a gnu directory holds is what `build_windows_agent.py`
+        # writes into it. Read the builder's own calls, and require the table to name
+        # every artefact it produces — so a loader added for a new target cannot go
+        # unwatched because nobody updated a second list.
+        for triple, (_sources, names) in DIST_LAYOUT.items():
+            if not triple.endswith("-gnu"):
+                continue
+            produced = agent_builder_outputs(REPO)
+            for name in produced:
+                check(f"{triple}/{name} is in the layout", name in names, f"({names})")
 
         # The gate raises rather than letting a stale artefact through.
         raised = False
