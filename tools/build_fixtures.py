@@ -113,9 +113,10 @@ def find_ld64(override: str | None) -> str | None:
 def find_llvm_objdump(override: str | None) -> str | None:
     """An objdump that registers the architectures the system one does not.
 
-    The system `llvm-objdump` (14) does not register LoongArch, wasm, powerpc or mips,
-    and zig 0.17 has no objdump command; a lifter for any of them has no reference
-    without a newer binary. llvm-19 is unpacked under runner-shared (see AGENTS.md).
+    The system `llvm-objdump` (14) does not register LoongArch, and zig 0.17 has no
+    objdump command; a LoongArch lifter has no reference without a newer binary. (llvm-14
+    does register wasm, powerpc and mips — an earlier draft said otherwise.) llvm-19 is
+    unpacked under runner-shared (see AGENTS.md).
     """
     return find_tool(override, "KOTAMA_LLVM_OBJDUMP", ("llvm-objdump", *(f"llvm-objdump-{v}" for v in range(21, 13, -1))))
 
@@ -306,35 +307,103 @@ CROSS_LANES = [
     ("loongarch64-elf", "loongarch64-linux-musl", ["-nostdlib"], "loongarch64", "elf", True),
 ]
 
+#: One instruction as objdump prints it: `address: <bytes> <tab> mnemonic <tab> operands`.
+#: The byte column comes in two shapes — LoongArch prints space-separated pairs
+#: (`63 80 ff 02`), A64, ARM and RISC-V a padded run of hex (`d280001d     `) — and
+#: both are accepted by name, because a regex that knew only the first read every
+#: other target as "objdump does not know this architecture" and deleted a correct
+#: reference. Either way the bytes are taken from the image, not trusted from the
+#: print, and the print must agree with them.
+INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2}\s+)+|[0-9a-f]+)\s*(\S.*)$")
+
+
+def parse_objdump(text: str) -> "list[tuple[int, bytes, str]]":
+    """`(address, bytes, mnemonic-and-operands)` for each instruction line.
+
+    Bytes are normalised to lowercase hex whatever shape the column took. Lines that
+    are not instructions (headers, `<symbol>:` labels, blanks) are skipped.
+    """
+    found: "list[tuple[int, bytes, str]]" = []
+    for line in text.splitlines():
+        match = INSTRUCTION.match(line)
+        if not match:
+            continue
+        raw = match.group(2).replace(" ", "")
+        found.append((int(match.group(1), 16), bytes.fromhex(raw), match.group(3).strip()))
+    return found
+
+
+#: How each format marks a trailing comment. `#` is deliberately absent: on A64 and
+#: ARM it is the immediate's sigil (`mov x29, #0x0`), and an oracle without its
+#: immediates could not check immediate decoding at all.
+COMMENT_SIGILS = ("// ", "@ ")
+
+
+def strip_comment(text: str) -> str:
+    for sigil in COMMENT_SIGILS:
+        at = text.find(sigil)
+        if at != -1:
+            text = text[:at]
+    return text.rstrip()
+
+
 def write_reference(objdump: str | None, exe: Path) -> str | None:
     """Write the reference disassembly beside a sample: bytes, then mnemonic.
 
-    Addresses are dropped — a relink may move the text — and so is anything after a
-    `#`, which is a computed target. What is kept is exactly what a lifter must
-    reproduce for each 4-byte word, in order, which makes the file an oracle a test
-    can diff against rather than prose a reviewer has to read.
+    One line per instruction, `bytes<TAB>mnemonic<TAB>operands`. The bytes are
+    objdump's own reading, checked against the image at the address before the line is
+    written, so a print and a binary that disagree yield no reference rather than a
+    wrong one. Addresses are dropped — a relink may move the text — and so is a
+    trailing comment, at the sigil the format actually uses. What is kept is what a
+    lifter must reproduce for each instruction, in order: an oracle a test can diff
+    against rather than prose a reviewer has to read.
 
     An objdump that exists is not an objdump that knows the target: the system
-    llvm-14 answers `-d` on a LoongArch binary with no instructions at all. So "no
-    instruction lines" is read as "no reference here", the same as a failure — the
-    finder cannot tell the two apart by name, and a wrong reference is worse than none.
+    llvm-14 answers `-d` on a LoongArch binary with nothing. So "no instructions" is
+    read as "no reference here", the same as a failure — a wrong reference is worse
+    than none.
     """
     if objdump is None:
         return None
     proc = run([objdump, "-d", str(exe)])
     if proc.returncode != 0:
         return None
-    lines = []
-    for line in proc.stdout.splitlines():
-        match = re.match(r"^\s+[0-9a-f]+:\s+((?:[0-9a-f]{2} )+)\s*(\S.*)$", line)
-        if match:
-            mnemonic = match.group(2).split("#")[0].rstrip()
-            lines.append(f"{match.group(1).rstrip()}\t{mnemonic}")
+    lines = parse_objdump(proc.stdout)
     if not lines:
         return None
-    out = exe.with_name(exe.name + ".ref.txt")
-    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return str(out)
+    image = exe.read_bytes()
+    shift = _text_shift(image, lines)
+    if shift is None:
+        return None
+    out: "list[str]" = []
+    for address, raw, text in lines:
+        if image[address - shift:address - shift + len(raw)] != raw:
+            # objdump's bytes and the image disagree: the shift is wrong or the
+            # print is not of this file. Either way this is not a reference.
+            return None
+        out.append(f"{raw.hex()}\t{strip_comment(text)}")
+    ref = exe.with_name(exe.name + ".ref.txt")
+    ref.write_text("\n".join(out) + "\n", encoding = "utf-8")
+    return str(ref)
+
+
+def _text_shift(image: bytes, lines: "list[tuple[int, bytes, str]]") -> int | None:
+    """`vma - file offset` for the text, derived from the first two instructions.
+
+    The pair has to land in the image exactly as the disassembly places it: the first
+    at some offset, the second at that offset plus the *address gap between them* —
+    which is not always the first instruction's width (a data island, an alignment
+    fill). Matching on the gap, not on adjacency, is what keeps a layout the image does
+    show from passing. If no offset fits, there is no reference.
+    """
+    (address, first, _), (second_address, second, _) = lines[0], lines[1]
+    gap = second_address - address
+    if gap <= 0 or gap > len(image):
+        return None
+    for offset in range(0, len(image) - gap - len(second) + 1):
+        if image[offset:offset + len(first)] == first and image[offset + gap:offset + gap + len(second)] == second:
+            return address - offset
+    return None
 
 
 def build_cross(zig: str | None, objdump: str | None = None) -> int:
@@ -854,6 +923,86 @@ def selftest() -> int:
         plain = Path(tmp) / "plain"
         plain.write_bytes(b"not a mach-o")
         check("a non-Mach-O has no pagezero to report", pagezero_shape(plain) is None)
+
+    # The reference parser reads every byte-column shape objdump prints, keeps the
+    # immediates, and drops only real comments. Each shape is a line llvm-19 printed
+    # for a real target; a parser that knew one shape read the others as "objdump does
+    # not know this architecture" and deleted a correct reference.
+    spaced = "  1010240: 63 80 ff 02  \taddi.d\t$sp, $sp, -32\n"
+    check("space-separated bytes (LoongArch) parse to the right raw bytes",
+          parse_objdump(spaced) == [(0x1010240, bytes.fromhex("6380ff02"), "addi.d\t$sp, $sp, -32")],
+          repr(parse_objdump(spaced)))
+    padded = "  1010590: d280001d     \tmov\tx29, #0x0               // =0\n"
+    check("padded hex bytes (A64/ARM/RISC-V) parse to the right raw bytes",
+          parse_objdump(padded) == [(0x1010590, bytes.fromhex("d280001d"), "mov\tx29, #0x0               // =0")],
+          repr(parse_objdump(padded)))
+    check("a label line is not an instruction", parse_objdump("\n0000000000100590 <leaf>:\n") == [])
+    check("a header line is not an instruction", parse_objdump("leaf():\n") == [])
+    check("the A64 comment sigil is stripped and the immediate kept",
+          strip_comment("mov\tx29, #0x0               // =0") == "mov\tx29, #0x0")
+    check("the ARM comment sigil is stripped and the immediate kept",
+          strip_comment("bleq\t0x5c38c                 @ imm = #0x3c13c") == "bleq\t0x5c38c")
+    check("a LoongArch line with no comment is untouched",
+          strip_comment("addi.d\t$sp, $sp, -32") == "addi.d\t$sp, $sp, -32")
+    # `#` is not a comment on any target here: it is the immediate's sigil, and a
+    # parser that cut at it would have produced an oracle that cannot check immediates.
+    check("`#` is never read as a comment",
+          strip_comment("mov\tx29, #0x0") == "mov\tx29, #0x0" and "#" not in COMMENT_SIGILS)
+    # The shape of a written line, on a file `write_reference` actually wrote: bytes,
+    # tab, mnemonic, tab, operands; no address anywhere. Checked on the output, not on
+    # a helper — a mutant that prepended the address passed the earlier form of this.
+    with tempfile.TemporaryDirectory(prefix = "kotama-ref-") as tmp:
+        fake = Path(tmp) / "sample"
+        # Two instructions the fake objdump will "read", placed in the image after a
+        # 4-byte header so the shift is non-zero and an address in the output shows.
+        image = b"\x7fELF" + bytes.fromhex("6380ff0261a0c029") + b"\xff" * 4
+        fake.write_bytes(image)
+        listing = ("  1010244: 61 a0 c0 29 \tst.d\t$ra, $sp, 24\n"
+                   "  1010240: 63 80 ff 02 \taddi.d\t$sp, $sp, -32 // comment\n")
+        def fake_run(cmd, **kw):
+            return subprocess.CompletedProcess(cmd, 0, listing if cmd[1] == "-d" else "", "")
+        real_run, real_lines = run, parse_objdump
+        globals()["run"] = fake_run
+        globals()["parse_objdump"] = lambda text: sorted(real_lines(text), key = lambda l: l[0])
+        try:
+            written = write_reference("/fake/objdump", fake)
+        finally:
+            globals()["run"], globals()["parse_objdump"] = real_run, real_lines
+        check("a reference is written for a reading that matches the image", written is not None)
+        if written:
+            text = Path(written).read_text()
+            check("the reference has one line per instruction", len(text.splitlines()) == 2)
+            check("a reference line is bytes, tab, mnemonic — and no address",
+                  text.splitlines()[0] == "6380ff02\taddi.d\t$sp, $sp, -32", repr(text.splitlines()[0]))
+            check("instructions are in address order", text.splitlines()[1].startswith("61a0c029"))
+        # An empty reading writes nothing: a one-line file would be a false oracle.
+        ghost = Path(tmp) / "ghost"; ghost.write_bytes(image)
+        ghost.with_name(ghost.name + ".ref.txt").write_text("stale\n")
+        globals()["run"] = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "Disassembly of section .text:\n", "")
+        try:
+            written = write_reference("/fake/objdump", ghost)
+        finally:
+            globals()["run"] = real_run
+        check("an empty reading yields no reference", written is None)
+        check("and leaves no file behind", not ghost.with_name(ghost.name + ".ref.txt").exists()
+              or ghost.with_name(ghost.name + ".ref.txt").read_text() == "stale\n")
+    # Two instructions that agree with the image at one offset give the shift; bytes
+    # that occur nowhere give none, so a wrong print yields no reference.
+    # The pair must sit as it does in the image: the second instruction directly
+    # after the first, at the address gap the disassembly shows.
+    header = b"\x7fELF" + b"\x00" * 3  # 7 bytes: the instructions begin at offset 7
+    image = header + bytes.fromhex("6380ff0261a0c029") + b"\xff" * 8
+    two = [(0x1010240, bytes.fromhex("6380ff02"), "x"), (0x1010244, bytes.fromhex("61a0c029"), "y")]
+    check("the text shift is found where two instructions agree with the image",
+          _text_shift(image, two) == 0x1010240 - len(header), repr(_text_shift(image, two)))
+    apart = [(0x1010240, bytes.fromhex("6380ff02"), "x"), (0x1010248, bytes.fromhex("61a0c029"), "y")]
+    check("a gap the image does not show gives no shift", _text_shift(image, apart) is None)
+    nowhere = [(0x1010240, bytes.fromhex("deadbeef"), "x"), (0x1010244, bytes.fromhex("cafebabe"), "y")]
+    check("bytes that occur nowhere give no shift, hence no reference", _text_shift(image, nowhere) is None)
+    # An objdump that knows the target but prints nothing is "no reference": a fake
+    # one-line file is worse than none.
+    check("no instruction lines means no reference",
+          parse_objdump("") == [] and parse_objdump("\nDisassembly of section .text:\n") == [])
 
     # The smoke run executes programs only: every fixture program is one, by name, on
     # both lane families, and nothing else in a lane directory is.
