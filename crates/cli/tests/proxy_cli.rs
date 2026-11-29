@@ -448,8 +448,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 "#,
     );
     write(&out.join("main.c"), "int main(void) { return 0; }\n");
-    // dependent.dll resolves the mirror at run time: the generated mirror ships
-    // no import library, and the point is the DllMain call path, not linking.
+    // dependent.dll resolves the mirror at run time: the point is the DllMain
+    // call path, not linking against the import library the link writes beside
+    // the mirror.
     run(cc(&zig, "x86_64-windows-gnu")
         .arg("-shared")
         .arg("-o")
@@ -472,10 +473,12 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 /// import library and the PDB on disk); only-the-dll-removed (the import library
 /// and the PDB stay); pre-existing-removed (a file that was there before the
 /// link is deleted too); rewritten-kept (an earlier build's import library or
-/// PDB that the link overwrote is kept); wrong-table (the plan held to the
-/// input's own table refuses the forwarded export); actions-dropped (a plan read
+/// PDB that the link overwrote is kept); listing-empty (the listing taken as
+/// empty removes the sources too); wrong-table (the plan held to the input's
+/// own table refuses the forwarded export); actions-dropped (a plan read
 /// without the override refuses the overridden one); toolchain-unnamed (the
-/// error not saying where the zig came from).
+/// error not saying where the zig came from); version-unnamed (the error not
+/// saying which zig version built it).
 ///
 /// The original has an export the plan overrides and one it forwards, so the
 /// accepted half is a mirror that differs from its input on both; the refused

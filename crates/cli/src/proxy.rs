@@ -241,7 +241,8 @@ fn checked_mirror(
     pinned: bool,
 ) -> Result<Vec<u8>, String> {
     let read = (|| -> Result<_, String> {
-        let bytes = fs::read(dll_path).map_err(|error| format!("read built DLL: {error}"))?;
+        let bytes = fs::read(dll_path)
+            .map_err(|error| format!("read built DLL {}: {error}", dll_path.display()))?;
         let built = parse_pe_exports(&bytes)
             .map_err(|error| format!("read the export table of {}: {error}", dll_path.display()))?
             .ok_or_else(|| format!("{} is not a PE image", dll_path.display()))?;
@@ -818,7 +819,8 @@ mod tests {
     /// directory, so it does not lean on what any linker names its files.
     ///
     /// mutate: rewritten-kept (matching by name alone keeps the rewritten
-    /// file); found-removed (a file as found is removed too).
+    /// file); found-removed (a file as found is removed too); listing-empty
+    /// (the listing holds nothing, so every file counts as the link's).
     #[test]
     fn remove_linked_removes_what_changed_and_leaves_what_it_found() {
         let root =
@@ -848,6 +850,50 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["found.txt", "sub"].map(OsString::from));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A DLL the reader cannot take as a PE with an export table is refused the
+    /// way a drifting one is: what the link wrote is removed, and the error
+    /// gives the reader's reason and then says so.
+    ///
+    /// mutate: read-failure-kept (the read failure reports a removal it did
+    /// not do).
+    #[test]
+    fn remove_linked_runs_when_the_built_dll_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("kotama-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("found.txt"), "as found").unwrap();
+        let before = listing_of(&root).unwrap();
+        fs::write(root.join("mirror.dll"), b"not a PE image").unwrap();
+        let planned = PeExportTable {
+            ordinal_base: 1,
+            entries: Vec::new(),
+        };
+        let refused = checked_mirror(
+            &root.join("mirror.dll"),
+            &before,
+            &planned,
+            "zig".as_ref(),
+            false,
+        )
+        .expect_err("a DLL that is not a PE is refused");
+        assert!(
+            refused.starts_with(&format!(
+                "read the export table of {}: ",
+                root.join("mirror.dll").display()
+            )) && refused.ends_with("(what the link wrote was removed)"),
+            "{refused}"
+        );
+        assert!(
+            !root.join("mirror.dll").exists(),
+            "the DLL that could not be read was left on disk"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("found.txt")).unwrap(),
+            "as found"
+        );
         fs::remove_dir_all(&root).unwrap();
     }
 

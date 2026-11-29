@@ -7,6 +7,9 @@
     {"name": "M2 a file as found is removed too", "file": "p",
      "find": "        if before.contains(&found) {", "repl": "        if false {"},
     {"name": "M3 the listing holds nothing (every file counts as the link's)", "file": "p",
-     "find": "    found.sort_by(|a, b| a.name.cmp(&b.name));\n    Ok(found)", "repl": "    found.clear();\n    Ok(found)"}
+     "find": "    found.sort_by(|a, b| a.name.cmp(&b.name));\n    Ok(found)", "repl": "    found.clear();\n    Ok(found)"},
+    {"name": "M4 the read failure reports a removal it did not do (the DLL stays)", "file": "p",
+     "find": "            let removed = remove_linked(dll_path.parent().unwrap_or(dll_path), before);\n            return Err(format!(\"{reason} ({removed})\"));",
+     "repl": "            let removed = \"what the link wrote was removed\".to_string();\n            return Err(format!(\"{reason} ({removed})\"));"}
   ]
 }
