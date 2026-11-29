@@ -238,6 +238,24 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    /// A payload speaking the version every shipped C agent hard-codes. The host
+    /// refuses a handshake whose version differs, so this is the number an addition to
+    /// the protocol must not touch: a bump here would refuse every payload not
+    /// re-released with it. Additions travel as capabilities instead.
+    ///
+    /// mutate: version-bumped-for-an-addition (the host's constant moves to 4 and this
+    /// handshake is refused with `payload proto 3 != host proto 4`).
+    #[test]
+    fn a_shipped_agent_still_shakes_hands() {
+        let mut stream = framed(Frame::Response(Response::HelloAck(Handshake {
+            proto_version: 3,
+            abi_version: kotama::ABI_VERSION,
+            capabilities: vec![Capability::ListModules, Capability::ReadMemory],
+        })));
+        let theirs = handshake(&mut stream).expect("a version-3 payload is still spoken to");
+        assert_eq!(theirs.proto_version, 3);
+    }
+
     /// A stream whose writes go nowhere and whose reads come from a prepared reply:
     /// enough to test a request/response helper without a payload.
     struct Reply {

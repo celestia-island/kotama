@@ -143,7 +143,7 @@ pub(crate) fn dispatch(request: Request) -> Response {
 fn capabilities() -> Vec<kotama_proto::Capability> {
     let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
     capabilities.push(kotama_proto::Capability::StackSnapshot);
-    capabilities.extend(hook_capabilities());
+    capabilities.extend(hook_capabilities(&HOOK_TABLE));
     capabilities
 }
 
@@ -151,13 +151,16 @@ fn capabilities() -> Vec<kotama_proto::Capability> {
 #[cfg(target_os = "linux")]
 fn capabilities() -> Vec<kotama_proto::Capability> {
     let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
-    capabilities.extend(hook_capabilities());
+    capabilities.extend(hook_capabilities(&HOOK_TABLE));
     capabilities
 }
 
-/// `InstallHook` 当且仅当声明表非空——能力表必须诚实，宿主据它决定发不发。
-fn hook_capabilities() -> Vec<kotama_proto::Capability> {
-    if HOOK_TABLE.is_empty() {
+/// A table declares `InstallHook` if and only if it has a row: an empty table has
+/// nothing to install, so it promises nothing. The rule takes the table so both halves
+/// can be tested — `HOOK_TABLE` has a row, and a rule read only from it could never
+/// show what an empty one does.
+fn hook_capabilities<R>(table: &[HookEntry<R>]) -> Vec<kotama_proto::Capability> {
+    if table.is_empty() {
         Vec::new()
     } else {
         vec![kotama_proto::Capability::InstallHook]
@@ -378,13 +381,28 @@ mod tests {
         );
     }
 
-    /// The rule the capability keys on, on a table with no rows: nothing resolves, so
-    /// there is nothing to install and nothing to declare.
+    /// The capability follows the table in both directions. A table with a row
+    /// declares `InstallHook`; a table with none declares nothing, so a host never
+    /// sends the request to a payload that cannot answer it. The second half is the one
+    /// that matters, and the one a rule read only from `HOOK_TABLE` could not show: a
+    /// mutant that declared the capability unconditionally stayed green until this
+    /// test asserted on an empty table by name.
+    ///
+    /// mutate: capability-declared-whatever-the-table (dropping the `is_empty` branch
+    /// fails `an empty table declares nothing`).
     #[test]
-    fn an_empty_table_resolves_nothing() {
+    fn the_capability_follows_the_table_in_both_directions() {
         let empty: [HookEntry<u64>; 0] = [];
+        assert!(
+            hook_capabilities(&empty).is_empty(),
+            "an empty table declares nothing"
+        );
         assert!(HookEntry::find(&empty, "double-the-tick").is_none());
-        assert!(empty.is_empty(), "hook_capabilities() keys on exactly this");
+        assert_eq!(
+            hook_capabilities(&HOOK_TABLE),
+            vec![kotama_proto::Capability::InstallHook],
+            "a table with a row declares the capability"
+        );
     }
 
     /// Install is not a read-only capability: it is declared only because this payload

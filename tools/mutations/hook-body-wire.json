@@ -28,5 +28,6 @@
       "find": "        Response::Error { code, message } => Err(HostError::Proc(format!(\n            \"resolve hook body: {code} {message}\"\n        ))),\n        other => Err(HostError::Proc(format!(\n            \"unexpected hook body reply: {other:?}\"\n        ))),",
       "repl": "        other => Ok(0),"
     }
-  ]
+  ],
+  "note": "Not in this spec: a mutant that bumps PROTO_VERSION for an addition. It lives in kotama-proto and this selection runs kotama-host, so the engine cannot reach it; `wire::tests::a_shipped_agent_still_shakes_hands` was checked against that exact edit by hand (refused with `payload proto 3 != host proto 4`)."
 }

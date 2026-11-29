@@ -51,7 +51,13 @@
       "file": "g",
       "find": "        table.iter().find(|entry| entry.name == name)",
       "repl": "        table.iter().find(|entry| entry.name.starts_with(name))"
+    },
+    {
+      "name": "M8 the capability is declared whatever the table holds",
+      "file": "l",
+      "find": "    if table.is_empty() {\n        Vec::new()\n    } else {\n        vec![kotama_proto::Capability::InstallHook]\n    }",
+      "repl": "    let _ = table;\n    vec![kotama_proto::Capability::InstallHook]"
     }
   ],
-  "note": "One mutant is left out on purpose: declaring InstallHook whatever the table holds. With a row in HOOK_TABLE the guard's `is_empty()` is always false, so the mutant cannot differ from the original; the empty-table rule is asserted directly by `tests::an_empty_table_resolves_nothing` instead. The host-side resolver has its own spec, hook-body-wire.json: a cargo test selection is the conjunction of its filters, so one command cannot select tests in two crates."
+  "note": "M8 was left out of an earlier draft as equivalent while the rule read only the non-empty HOOK_TABLE; the rule takes a table now, so the mutant is observable and is in. The host-side resolver has its own spec, hook-body-wire.json: a cargo test selection is the conjunction of its filters, so one command cannot select tests in two crates."
 }

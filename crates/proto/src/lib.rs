@@ -3,8 +3,11 @@
 //! 四种调用形态（CLI 会话 / 库 / 服务面 / 远程节点）共用这一套帧——不存在
 //! 「CLI 一套、RPC 一套、远程又一套」（设计案 §3 地基三）。
 //!
-//! P2 第一版只有**只读**方法（模块枚举 + 内存读）；写方法随能力门禁（P3）再入表，
-//! 届时 `Request` 加变体、`PROTO_VERSION` 递增，握手不匹配一律拒绝。
+//! 版本与兼容：**加法**变更（`Request` / `Response` 加变体、`Capability` 加值）**不**递增
+//! `PROTO_VERSION`——能力表就是它的兼容机制：载荷只声明自己能应答的，宿主只发对端声明过的
+//! （[`Handshake::supports`]），旧载荷收到不认识的方法回错误而不是乱执行。
+//! `PROTO_VERSION` 只在**结构不兼容**时递增（字段改名/改型、帧格式变、语义反转），握手不匹配一律拒绝。
+//! 两者不能混：C agent 与各语言载荷各自硬编码这个数字，递增一次就拒连所有未同步的载荷。
 //!
 //! 帧格式：裸 msgpack 编码的 [`Frame`]；长度前缀帧（4 字节 LE）在传输层（管道 /
 //! socket）包一层，本 crate 只管单帧编解码。
@@ -12,7 +15,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-/// 协议版本（结构不兼容变更时递增；握手不匹配 = 拒绝，无回退）。
+/// 协议版本（只在**结构不兼容**变更时递增；加法变体靠能力表兼容，见 crate 文档。握手不匹配 = 拒绝，无回退）。
 pub const PROTO_VERSION: u16 = 3;
 
 /// 一个会话端点声明的能力。写类能力（写内存 / 冻结 / 注入）在 P3 随门禁引入，
@@ -235,6 +238,21 @@ mod tests {
     fn frame_roundtrip() {
         let bytes = encode(&sample_frame()).unwrap();
         assert_eq!(decode(&bytes).unwrap(), sample_frame());
+    }
+
+    /// The version is for incompatible changes, not for additive ones: `InstallHook`
+    /// was added as a variant and a capability without a bump, and this pins that it
+    /// stayed so. A C agent hard-codes this number, so a bump for an addition would
+    /// refuse every payload that has not been re-released.
+    ///
+    /// mutate: version-bumped-for-an-addition (the handshake with a version-3 payload
+    /// would refuse, and this test would be the first to say so).
+    #[test]
+    fn an_additive_variant_does_not_bump_the_version() {
+        assert_eq!(
+            PROTO_VERSION, 3,
+            "the version every shipped C agent hard-codes"
+        );
     }
 
     #[test]
