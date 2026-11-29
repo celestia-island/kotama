@@ -91,11 +91,14 @@ def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
     says which ones are stale and leaves the decision to the caller: the bench refuses
     and names `just dist-refresh` rather than rebuilding, because rebuilding here would
     hide exactly the staleness the check exists to catch.
+
+    An artefact is named the way `DIST_ARTEFACTS` names it, with `/`, on every host.
+    `Path` renders the host's own separator, and the self-test reads this name.
     """
     stale = []
     for artefact in artefacts:
         if not artefact.is_file():
-            stale.append(f"{artefact.relative_to(repo)}: missing")
+            stale.append(f"{artefact.relative_to(repo).as_posix()}: missing")
             continue
         sources = DIST_INPUTS.get(artefact.parent.name)
         if sources is None:
@@ -103,7 +106,7 @@ def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
         newest = newest_mtime([repo / source for source in sources])
         if newest is not None and artefact.stat().st_mtime < newest:
             latest = max(sources, key = lambda source: newest_mtime([repo / source]) or 0)
-            stale.append(f"{artefact.relative_to(repo)}: older than {latest}")
+            stale.append(f"{artefact.relative_to(repo).as_posix()}: older than {latest}")
     return stale
 
 
