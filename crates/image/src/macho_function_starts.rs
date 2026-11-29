@@ -403,7 +403,7 @@ mod tests {
     /// `0x2000`, which the earlier rule would have taken and shifted every address by).
     ///
     /// mutate: lowest-non-zero-base (taking the smallest non-zero segment puts the base
-    /// at `0x2000` and every start at `0x2370`-odd while the symbols stay at `0x3d0`).
+    /// at `0x2000` and every start at `0x23e0`-odd while the symbols stay at `0x3e0`).
     #[test]
     fn a_dylib_whose_text_is_at_zero_keeps_its_addresses() {
         let Some(lane) = starts_lane() else {

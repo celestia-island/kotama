@@ -405,6 +405,31 @@ def normalize_macho_build_identity(path: Path) -> bool:
                     data[entry + 8:entry + 16] = bytes(8)
     path.write_bytes(bytes(data))
     return saw_uuid
+def pagezero_shape(path: Path) -> tuple[int, int] | None:
+    """`(vmsize, filesize)` of a Mach-O's `__PAGEZERO`, or `None` if it has none.
+
+    The hardened sample exists so that a size-based base rule visibly fails; that only
+    holds while both fields are non-zero in the product, so the builder reads them back
+    instead of trusting the patch it just wrote.
+    """
+    data = path.read_bytes()
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return None
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return None
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return None
+        if command == LC_SEGMENT_64 and bytes(data[offset + 8:offset + 24]).rstrip(b"\0") == b"__PAGEZERO":
+            vmsize = int.from_bytes(data[offset + 32:offset + 40], "little")
+            filesize = int.from_bytes(data[offset + 48:offset + 56], "little")
+            return (vmsize, filesize)
+        offset += size
+    return None
+
 def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) -> int:
     """Link the Mach-O with a populated `LC_FUNCTION_STARTS` under fixtures/generated/cross/macho-fstarts/.
 
@@ -462,6 +487,15 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
     if not harden_pagezero(hardened):
         failures += 1
         print("FAIL cross/macho-fstarts: the executable has no __PAGEZERO to harden")
+    elif pagezero_shape(hardened) != (0x1_0000_0000, 0x1000):
+        # Read back rather than trust the patch: a size-based base rule only fails
+        # visibly while BOTH fields are non-zero, so a builder that quietly stopped
+        # setting one would leave the proof in place but hollow.
+        failures += 1
+        print(
+            "FAIL cross/macho-fstarts: hardened __PAGEZERO is "
+            f"{pagezero_shape(hardened)}, expected (0x100000000, 0x1000)"
+        )
     else:
         print(f"ok   cross/macho-fstarts/{hardened.name} ({hardened.stat().st_size} B)")
 
@@ -728,6 +762,40 @@ def selftest() -> int:
         refused("symlink", planted(tarfile.SYMTYPE, "/etc/passwd"))
         refused("hardlink", planted(tarfile.LNKTYPE, "lua-x/src/lib.c"))
         refused("fifo", planted(tarfile.FIFOTYPE))
+
+    # The hardened sample's whole purpose is that a size-based base rule fails on it,
+    # and that only holds while `__PAGEZERO` carries BOTH a non-zero vmsize and a
+    # non-zero file size. Check the reader that the builder asserts against, and the
+    # patch it makes, on a hand-built header: dropping either field must not pass.
+    def macho_with_pagezero(vmsize: int, filesize: int) -> bytes:
+        header = bytearray(0x100)
+        header[0:4] = (0xFEEDFACF).to_bytes(4, "little")
+        header[16:20] = (1).to_bytes(4, "little")  # ncmds
+        header[32:36] = LC_SEGMENT_64.to_bytes(4, "little")
+        header[36:40] = (72).to_bytes(4, "little")  # sizeofcmds
+        header[40:56] = b"__PAGEZERO".ljust(16, b"\0")
+        header[40 + 24:40 + 32] = (0).to_bytes(8, "little")  # vmaddr
+        header[40 + 32:40 + 40] = vmsize.to_bytes(8, "little")
+        header[40 + 48:40 + 56] = filesize.to_bytes(8, "little")
+        return bytes(header)
+
+    with tempfile.TemporaryDirectory(prefix = "kotama-pagezero-") as tmp:
+        sample = Path(tmp) / "image"
+        sample.write_bytes(macho_with_pagezero(0, 0))
+        harden_pagezero(sample)
+        check(
+            "hardening sets both the vmsize and the file size",
+            pagezero_shape(sample) == (0x1_0000_0000, 0x1000),
+            f"({pagezero_shape(sample)})",
+        )
+        sample.write_bytes(macho_with_pagezero(0x1_0000_0000, 0))
+        check(
+            "a half-hardened image is what the builder refuses",
+            pagezero_shape(sample) != (0x1_0000_0000, 0x1000),
+        )
+        plain = Path(tmp) / "plain"
+        plain.write_bytes(b"not a mach-o")
+        check("a non-Mach-O has no pagezero to report", pagezero_shape(plain) is None)
 
     # The smoke run executes programs only: every fixture program is one, by name, on
     # both lane families, and nothing else in a lane directory is.
