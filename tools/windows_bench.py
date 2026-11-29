@@ -91,11 +91,14 @@ def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
     says which ones are stale and leaves the decision to the caller: the bench refuses
     and names `just dist-refresh` rather than rebuilding, because rebuilding here would
     hide exactly the staleness the check exists to catch.
+
+    An artefact is named the way `DIST_ARTEFACTS` names it, with `/`, on every host.
+    `Path` renders the host's own separator, and the self-test reads this name.
     """
     stale = []
     for artefact in artefacts:
         if not artefact.is_file():
-            stale.append(f"{artefact.relative_to(repo)}: missing")
+            stale.append(f"{artefact.relative_to(repo).as_posix()}: missing")
             continue
         sources = DIST_INPUTS.get(artefact.parent.name)
         if sources is None:
@@ -103,7 +106,7 @@ def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
         newest = newest_mtime([repo / source for source in sources])
         if newest is not None and artefact.stat().st_mtime < newest:
             latest = max(sources, key = lambda source: newest_mtime([repo / source]) or 0)
-            stale.append(f"{artefact.relative_to(repo)}: older than {latest}")
+            stale.append(f"{artefact.relative_to(repo).as_posix()}: older than {latest}")
     return stale
 
 
@@ -370,13 +373,25 @@ def selftest() -> int:
         os.utime(source, (future + 120, future + 120))
         stale = stale_inputs(repo, [agent])
         check("a source newer than the artefact makes it stale", len(stale) == 1)
-        check("the report names the artefact", "dist/x86_64-pc-windows-gnu/kotama_agent.dll" in stale[0])
-        check("the report names the newer source", "support/windows-agent" in stale[0])
+        # The whole line: repo-relative, spelled the way DIST_ARTEFACTS spells it,
+        # and naming the source that outran it. A substring test here let a report
+        # of the absolute path through.
+        check(
+            "the report names the artefact",
+            stale == ["dist/x86_64-pc-windows-gnu/kotama_agent.dll: older than support/windows-agent"],
+            f"({stale})",
+        )
+        check("the report names the newer source", "support/windows-agent" in stale[0], f"({stale})")
 
-        # Missing is reported as missing, not as stale.
+        # Missing is reported as missing, not as stale — and by the same name as a
+        # stale one, which is the other place the report spells an artefact.
         missing = repo / "dist" / "i686-pc-windows-gnu" / "kotama_agent.dll"
         stale = stale_inputs(repo, [missing])
-        check("a missing artefact is reported as missing", len(stale) == 1 and "missing" in stale[0])
+        check(
+            "a missing artefact is reported as missing",
+            stale == ["dist/i686-pc-windows-gnu/kotama_agent.dll: missing"],
+            f"({stale})",
+        )
 
         # An artefact with no declared inputs is left alone rather than guessed at.
         unknown = repo / "dist" / "some-other-triple" / "x.dll"
@@ -424,13 +439,28 @@ def selftest() -> int:
                     f"dist/{triple}/{name}" in watched,
                 )
 
-        # The gate raises rather than letting a stale artefact through.
-        raised = False
+        # The gate raises rather than letting a stale artefact through, names the
+        # recipe, and lists every stale line under its name, one per line — that
+        # list is the one place the spelling above reaches the user. Two lines,
+        # so a report joined onto one line is told from the real one.
+        message = ""
         try:
-            require_fresh_dist(repo, [agent])
+            require_fresh_dist(repo, [agent, missing])
         except SystemExit as refusal:
-            raised = "just dist-refresh" in str(refusal)
-        check("a stale artefact refuses the run and names the recipe", raised)
+            message = str(refusal)
+        check(
+            "a stale artefact refuses the run and names the recipe",
+            "just dist-refresh" in message,
+            f"({message})",
+        )
+        check(
+            "the refusal lists each stale artefact under its name",
+            message.endswith(
+                "\n  dist/x86_64-pc-windows-gnu/kotama_agent.dll: older than support/windows-agent"
+                "\n  dist/i686-pc-windows-gnu/kotama_agent.dll: missing"
+            ),
+            f"({message})",
+        )
 
     return failures
 
