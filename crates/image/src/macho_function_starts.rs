@@ -359,6 +359,92 @@ mod tests {
         assert_eq!(starts, named, "starts and symbols are the same addresses");
     }
 
+    /// A layout whose code segment is not the one the header loads in: `__TEXT` is
+    /// `r--` at file offset 0 and a later `__TEXT_EXEC` is executable at 0x2000. Both
+    /// halves of the rule matter here — the header segment is the one at file offset 0
+    /// *and* executable — and a rule that keeps only the executable half takes the code
+    /// segment's address and shifts every start by 0x2000.
+    ///
+    /// mutate: header-by-execute-only (dropping `offset == 0` yields `0x1_0000_2000`
+    /// for the base and moves every start).
+    #[test]
+    fn the_base_is_the_header_segment_not_merely_an_executable_one() {
+        let dir = std::env::temp_dir().join(format!("kotama-macho-base-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("split-text");
+        std::fs::write(&path, split_text_image()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let module = crate::LoadedModule::parse(&bytes).unwrap();
+        assert_eq!(
+            module.image_base, 0x1_0000_0000,
+            "the header segment (`__TEXT`, r--) is the base"
+        );
+        assert_eq!(
+            function_starts(&bytes).unwrap().first().copied(),
+            Some(0x1_0000_03e0),
+            "a start is header-relative, added to the header's address"
+        );
+        assert_eq!(
+            module
+                .macho_function_starts
+                .iter()
+                .map(|symbol| symbol.rva)
+                .collect::<Vec<_>>(),
+            vec![0x3e0],
+            "and lands at its header offset once the base comes off"
+        );
+    }
+
+    /// A 64-bit Mach-O with `__TEXT` (r--, file offset 0) and a later executable
+    /// `__TEXT_EXEC`, one `LC_FUNCTION_STARTS` whose only delta is 0x3e0.
+    fn split_text_image() -> Vec<u8> {
+        const HEADER: usize = 32;
+        const SEGMENT: usize = 72;
+        const STARTS: usize = 16;
+        let mut image = vec![0u8; HEADER + 2 * SEGMENT + STARTS + 4];
+        image[0..4].copy_from_slice(&0xfeed_facfu32.to_le_bytes());
+        image[4..8].copy_from_slice(&0x0100_000cu32.to_le_bytes());
+        image[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        image[16..20].copy_from_slice(&3u32.to_le_bytes()); // ncmds
+        image[20..24].copy_from_slice(&((2 * SEGMENT + STARTS) as u32).to_le_bytes());
+        let mut segment =
+            |at: usize, name: &[u8], vmaddr: u64, fileoff: u64, size: u64, prot: i32| {
+                image[at..at + 4].copy_from_slice(&0x19u32.to_le_bytes());
+                image[at + 4..at + 8].copy_from_slice(&(SEGMENT as u32).to_le_bytes());
+                image[at + 8..at + 8 + name.len()].copy_from_slice(name);
+                image[at + 24..at + 32].copy_from_slice(&vmaddr.to_le_bytes());
+                image[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+                image[at + 40..at + 48].copy_from_slice(&fileoff.to_le_bytes());
+                image[at + 48..at + 56].copy_from_slice(&size.to_le_bytes());
+                image[at + 56..at + 60].copy_from_slice(&prot.to_le_bytes());
+                image[at + 60..at + 64].copy_from_slice(&prot.to_le_bytes());
+            };
+        segment(HEADER, b"__TEXT", 0x1_0000_0000, 0, 0x2000, 0x1);
+        segment(
+            HEADER + SEGMENT,
+            b"__TEXT_EXEC",
+            0x1_0000_2000,
+            0x2000,
+            0x2000,
+            0x5,
+        );
+        // LC_FUNCTION_STARTS after both segments: one delta of 0x3e0, then the terminator.
+        let at = HEADER + 2 * SEGMENT;
+        let dataoff = at + STARTS;
+        image[at..at + 4].copy_from_slice(&0x26u32.to_le_bytes());
+        image[at + 4..at + 8].copy_from_slice(&(STARTS as u32).to_le_bytes());
+        image[at + 8..at + 12].copy_from_slice(&(dataoff as u32).to_le_bytes());
+        image[at + 12..at + 16].copy_from_slice(&4u32.to_le_bytes()); // datasize
+                                                                      // 0x3e0 as ULEB128: low group 0x60 | 0x80, high group 0x07.
+        image[dataoff] = 0xE0;
+        image[dataoff + 1] = 0x07;
+        image[dataoff + 2] = 0x00; // terminator
+        image
+    }
+
     /// A hardened executable: `__PAGEZERO` with vmsize 0x100000000 and no file bytes,
     /// exactly like GHC and ThreadSanitizer produce. A "file offset 0 and size > 0"
     /// rule hands the base to `__PAGEZERO` and collapses it to zero; execute permission

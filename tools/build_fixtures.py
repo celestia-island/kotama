@@ -430,6 +430,7 @@ def pagezero_shape(path: Path) -> tuple[int, int] | None:
         offset += size
     return None
 
+
 def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) -> int:
     """Link the Mach-O with a populated `LC_FUNCTION_STARTS` under fixtures/generated/cross/macho-fstarts/.
 
