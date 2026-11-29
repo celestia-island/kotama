@@ -6,13 +6,13 @@
 pub mod hook_plan;
 pub mod sdk_presets;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use regex::Regex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use kotama_image::pe_export::{PeExportTable, PeExportTarget, PeForwardTarget};
+use kotama_image::pe_export::{PeExport, PeExportTable, PeExportTarget, PeForwardTarget};
 
 /// Errors produced while planning or rendering a mirror.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -521,6 +521,190 @@ pub fn mirror_def_with(
     Ok(out)
 }
 
+/// The export table a mirror built from this plan must declare.
+///
+/// An address export of the input becomes a forwarder to the backing's export
+/// of the same ordinal; the input's own forwarders are kept as they were; an
+/// override or a log stub is [`PeExportTarget::Address`] with the value 0. That
+/// zero stands for *some address* and [`mirror_drift`] never compares it: where
+/// the linker puts a stub is not the plan's to say. Names and ordinals are the
+/// input's. `options.backing` is taken as given, so this is meaningful for a
+/// plan [`mirror_def_with`] accepted.
+#[must_use]
+pub fn planned_table(
+    table: &PeExportTable,
+    options: &MirrorOptions,
+    actions: ExportActions<'_>,
+) -> PeExportTable {
+    let entries = table
+        .entries
+        .iter()
+        .map(|entry| {
+            let replaced = actions
+                .overrides
+                .is_some_and(|plan| plan.symbols().contains_key(&entry.ordinal))
+                || actions
+                    .logs
+                    .is_some_and(|plan| plan.symbols().contains_key(&entry.ordinal));
+            let target = if replaced {
+                PeExportTarget::Address(0)
+            } else {
+                match &entry.target {
+                    PeExportTarget::Address(_) => PeExportTarget::Forward {
+                        library: options.backing.as_bytes().to_vec(),
+                        target: PeForwardTarget::Ordinal(entry.ordinal),
+                    },
+                    forwarder => forwarder.clone(),
+                }
+            };
+            PeExport {
+                ordinal: entry.ordinal,
+                names: entry.names.clone(),
+                target,
+            }
+        })
+        .collect();
+    PeExportTable {
+        ordinal_base: table.ordinal_base,
+        entries,
+    }
+}
+
+/// One ordinal on which a built mirror is not the plan: what each side exports
+/// there, or `None` where that side exports nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorDrift {
+    /// The public ordinal.
+    pub ordinal: u16,
+    /// The plan's export, described; `None` when the plan has none here.
+    pub planned: Option<String>,
+    /// The built mirror's export, described; `None` when it has none here.
+    pub built: Option<String>,
+}
+
+impl std::fmt::Display for MirrorDrift {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "ordinal {}: the plan has {}; the built mirror has {}",
+            self.ordinal,
+            side(&self.planned),
+            side(&self.built)
+        )
+    }
+}
+
+fn side(text: &Option<String>) -> &str {
+    text.as_deref().unwrap_or("nothing")
+}
+
+fn describe(entry: &PeExport) -> String {
+    let names = if entry.names.is_empty() {
+        "no name".to_string()
+    } else {
+        entry
+            .names
+            .iter()
+            .map(|name| format!("`{}`", String::from_utf8_lossy(name.as_slice())))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let target = match &entry.target {
+        PeExportTarget::Address(_) => "an address in the mirror".to_string(),
+        PeExportTarget::Forward { library, target } => match target {
+            PeForwardTarget::Name(name) => format!(
+                "a forwarder to `{}.{}`",
+                String::from_utf8_lossy(library.as_slice()),
+                String::from_utf8_lossy(name.as_slice())
+            ),
+            PeForwardTarget::Ordinal(ordinal) => format!(
+                "a forwarder to `{}#{ordinal}`",
+                String::from_utf8_lossy(library.as_slice())
+            ),
+        },
+    };
+    format!("{names} → {target}")
+}
+
+/// Whether a built target is the planned one. Two addresses agree whatever
+/// their values: an override's or a stub's is the linker's to choose.
+fn same_target(planned: &PeExportTarget, built: &PeExportTarget) -> bool {
+    match (planned, built) {
+        (PeExportTarget::Address(_), PeExportTarget::Address(_)) => true,
+        _ => planned == built,
+    }
+}
+
+fn by_ordinal(table: &PeExportTable) -> BTreeMap<u16, &PeExport> {
+    table
+        .entries
+        .iter()
+        .map(|entry| (entry.ordinal, entry))
+        .collect()
+}
+
+/// Every ordinal on which a built mirror's export table is not the plan's, in
+/// ordinal order. The linker's exit status says it wrote a DLL; this says
+/// whether the DLL is the mirror that was asked for.
+#[must_use]
+pub fn mirror_drift(planned: &PeExportTable, built: &PeExportTable) -> Vec<MirrorDrift> {
+    let mut planned = by_ordinal(planned);
+    let mut built = by_ordinal(built);
+    let ordinals = planned
+        .keys()
+        .chain(built.keys())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    ordinals
+        .into_iter()
+        .filter_map(|ordinal| {
+            let plan = planned.remove(&ordinal);
+            let actual = built.remove(&ordinal);
+            match (plan, actual) {
+                (Some(plan), Some(actual)) => {
+                    let agrees =
+                        plan.names == actual.names && same_target(&plan.target, &actual.target);
+                    (!agrees).then(|| MirrorDrift {
+                        ordinal,
+                        planned: Some(describe(plan)),
+                        built: Some(describe(actual)),
+                    })
+                }
+                (Some(plan), None) => Some(MirrorDrift {
+                    ordinal,
+                    planned: Some(describe(plan)),
+                    built: None,
+                }),
+                (None, Some(actual)) => Some(MirrorDrift {
+                    ordinal,
+                    planned: None,
+                    built: Some(describe(actual)),
+                }),
+                (None, None) => None,
+            }
+        })
+        .collect()
+}
+
+/// How many ordinals [`drift_report`] lists before it says how many more there are.
+const DRIFT_LINES: usize = 8;
+
+/// The drift as indented lines for an error: each ordinal on its own, and a
+/// table that is wrong everywhere does not print all of it.
+#[must_use]
+pub fn drift_report(drift: &[MirrorDrift]) -> String {
+    let mut lines = drift
+        .iter()
+        .take(DRIFT_LINES)
+        .map(|entry| format!("  {entry}"))
+        .collect::<Vec<_>>();
+    let rest = drift.len().saturating_sub(DRIFT_LINES);
+    if rest > 0 {
+        lines.push(format!("  … and {rest} more"));
+    }
+    lines.join("\n")
+}
+
 /// Build the deterministic audit manifest for one input image.
 #[must_use]
 pub fn manifest(
@@ -622,7 +806,6 @@ pub fn manifest_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kotama_image::pe_export::PeExport;
 
     fn table() -> PeExportTable {
         PeExportTable {
@@ -806,5 +989,252 @@ mod tests {
             backing: "../original.dll".to_string(),
         };
         assert!(mirror_def(&table(), &options).is_err());
+    }
+
+    fn options() -> MirrorOptions {
+        MirrorOptions {
+            library: "mirror.dll".to_string(),
+            backing: "original_real.dll".to_string(),
+        }
+    }
+
+    fn entry(ordinal: u16, names: &[&[u8]], target: PeExportTarget) -> PeExport {
+        PeExport {
+            ordinal,
+            names: names.iter().map(|name| name.to_vec()).collect(),
+            target,
+        }
+    }
+
+    fn forwarder(library: &[u8], target: PeForwardTarget) -> PeExportTarget {
+        PeExportTarget::Forward {
+            library: library.to_vec(),
+            target,
+        }
+    }
+
+    fn tables(entries: &[PeExport]) -> PeExportTable {
+        PeExportTable {
+            ordinal_base: 5,
+            entries: entries.to_vec(),
+        }
+    }
+
+    fn drift(ordinal: u16, planned: Option<&str>, built: Option<&str>) -> MirrorDrift {
+        MirrorDrift {
+            ordinal,
+            planned: planned.map(str::to_string),
+            built: built.map(str::to_string),
+        }
+    }
+
+    /// The plan read as a table: an address export of the input forwards to the
+    /// backing's ordinal, the input's own forwarder is kept as it was, and an
+    /// override or a log stub is an address.
+    ///
+    /// mutate: input-address-kept (an address export left as an address makes
+    /// every real mirror, which forwards it, look wrong); override-forwarded
+    /// (an override left forwarding makes a mirror that implements it look wrong).
+    #[test]
+    fn planned_table_is_the_plan_read_as_a_table() {
+        let plain = planned_table(&table(), &options(), ExportActions::default());
+        let target = |planned: &PeExportTable, ordinal: u16| {
+            planned
+                .entries
+                .iter()
+                .find(|entry| entry.ordinal == ordinal)
+                .unwrap()
+                .target
+                .clone()
+        };
+        assert_eq!(
+            target(&plain, 5),
+            forwarder(b"original_real.dll", PeForwardTarget::Ordinal(5))
+        );
+        assert_eq!(
+            target(&plain, 6),
+            forwarder(b"original_real.dll", PeForwardTarget::Ordinal(6))
+        );
+        assert_eq!(target(&plain, 7), table().entries[2].target);
+
+        let overrides = plan_overrides(
+            &table(),
+            &OverrideSelection {
+                names: vec!["Alpha".to_string()],
+                ..OverrideSelection::default()
+            },
+        )
+        .unwrap();
+        let logs = plan_logs(
+            &table(),
+            &LogSelection {
+                ordinals: vec![6],
+                ..LogSelection::default()
+            },
+        )
+        .unwrap();
+        let acted = planned_table(
+            &table(),
+            &options(),
+            ExportActions {
+                overrides: Some(&overrides),
+                logs: Some(&logs),
+            },
+        );
+        assert_eq!(acted.ordinal_base, 5);
+        assert_eq!(target(&acted, 5), PeExportTarget::Address(0));
+        assert_eq!(target(&acted, 6), PeExportTarget::Address(0));
+        assert_eq!(target(&acted, 7), table().entries[2].target);
+        assert_eq!(acted.entries[0].names, table().entries[0].names);
+    }
+
+    /// A mirror that declares what the plan says has no drift, whatever addresses
+    /// the linker gave its override and its stub.
+    #[test]
+    fn mirror_drift_is_empty_when_the_built_table_is_the_plan() {
+        let planned = tables(&[
+            entry(5, &[b"Alpha"], PeExportTarget::Address(0)),
+            entry(
+                8,
+                &[b"Forwarded"],
+                forwarder(b"kernel32", PeForwardTarget::Name(b"Sleep".to_vec())),
+            ),
+        ]);
+        let built = tables(&[
+            entry(5, &[b"Alpha"], PeExportTarget::Address(0x1800)),
+            entry(
+                8,
+                &[b"Forwarded"],
+                forwarder(b"kernel32", PeForwardTarget::Name(b"Sleep".to_vec())),
+            ),
+        ]);
+        assert!(mirror_drift(&planned, &built).is_empty());
+    }
+
+    /// The shape zig 0.14.0's linker writes for an x86 `.def` forwarder: the
+    /// cdecl underscore goes on the whole string, naming a DLL the plan never
+    /// did. It must not pass for the planned forwarder.
+    ///
+    /// mutate: forwarder-library-ignored (comparing only the target lets
+    /// `_kernel32.Sleep` pass as `kernel32.Sleep`).
+    #[test]
+    fn mirror_drift_names_a_forwarder_the_linker_rewrote() {
+        let planned = tables(&[entry(
+            8,
+            &[b"Forwarded"],
+            forwarder(b"kernel32", PeForwardTarget::Name(b"Sleep".to_vec())),
+        )]);
+        let built = tables(&[entry(
+            8,
+            &[b"Forwarded"],
+            forwarder(b"_kernel32", PeForwardTarget::Name(b"Sleep".to_vec())),
+        )]);
+        assert_eq!(
+            mirror_drift(&planned, &built),
+            vec![drift(
+                8,
+                Some("`Forwarded` → a forwarder to `kernel32.Sleep`"),
+                Some("`Forwarded` → a forwarder to `_kernel32.Sleep`"),
+            )]
+        );
+    }
+
+    /// Every other way a table can differ, each on its own ordinal: a name the
+    /// mirror dropped, a name it gave a NONAME export, a forwarder it made an
+    /// address, an ordinal forwarder it made one by name, an export it dropped
+    /// and one it added.
+    ///
+    /// mutate: names-ignored (an export with the right target passes under any
+    /// names); target-kind-ignored (an address passes for a forwarder).
+    #[test]
+    fn mirror_drift_reports_each_difference_on_its_own_ordinal() {
+        let planned = tables(&[
+            entry(5, &[b"Alpha", b"Alias"], PeExportTarget::Address(0)),
+            entry(6, &[], PeExportTarget::Address(0)),
+            entry(
+                7,
+                &[],
+                forwarder(b"original.dll", PeForwardTarget::Ordinal(7)),
+            ),
+            entry(
+                8,
+                &[b"Forwarded"],
+                forwarder(b"kernel32", PeForwardTarget::Name(b"Sleep".to_vec())),
+            ),
+            entry(
+                9,
+                &[b"Other"],
+                forwarder(b"back.dll", PeForwardTarget::Ordinal(9)),
+            ),
+            entry(10, &[b"Gone"], PeExportTarget::Address(0)),
+        ]);
+        let built = tables(&[
+            entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000)),
+            entry(6, &[], PeExportTarget::Address(0x1010)),
+            entry(
+                7,
+                &[b"Plain"],
+                forwarder(b"original.dll", PeForwardTarget::Ordinal(7)),
+            ),
+            entry(8, &[b"Forwarded"], PeExportTarget::Address(0x1020)),
+            entry(
+                9,
+                &[b"Other"],
+                forwarder(b"back.dll", PeForwardTarget::Name(b"9".to_vec())),
+            ),
+            entry(11, &[b"Stray"], PeExportTarget::Address(0x1040)),
+        ]);
+        assert_eq!(
+            mirror_drift(&planned, &built),
+            vec![
+                drift(
+                    5,
+                    Some("`Alpha`, `Alias` → an address in the mirror"),
+                    Some("`Alpha` → an address in the mirror"),
+                ),
+                drift(
+                    7,
+                    Some("no name → a forwarder to `original.dll#7`"),
+                    Some("`Plain` → a forwarder to `original.dll#7`"),
+                ),
+                drift(
+                    8,
+                    Some("`Forwarded` → a forwarder to `kernel32.Sleep`"),
+                    Some("`Forwarded` → an address in the mirror"),
+                ),
+                drift(
+                    9,
+                    Some("`Other` → a forwarder to `back.dll#9`"),
+                    Some("`Other` → a forwarder to `back.dll.9`"),
+                ),
+                drift(10, Some("`Gone` → an address in the mirror"), None),
+                drift(11, None, Some("`Stray` → an address in the mirror")),
+            ]
+        );
+    }
+
+    /// The report is indented lines with both sides of each ordinal, and a
+    /// table that is wrong everywhere does not print all of it.
+    #[test]
+    fn drift_report_stops_at_eight_lines() {
+        let one = drift(
+            8,
+            Some("`Forwarded` → a forwarder to `kernel32.Sleep`"),
+            None,
+        );
+        assert_eq!(
+            one.to_string(),
+            "ordinal 8: the plan has `Forwarded` → a forwarder to `kernel32.Sleep`; \
+             the built mirror has nothing"
+        );
+        let many = (0..10)
+            .map(|ordinal| drift(ordinal, Some("`Gone` → an address in the mirror"), None))
+            .collect::<Vec<_>>();
+        let report = drift_report(&many);
+        let lines = report.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 9);
+        assert!(lines[..8].iter().all(|line| line.starts_with("  ordinal ")));
+        assert_eq!(lines[8], "  … and 2 more");
+        assert_eq!(drift_report(&[]), "");
     }
 }

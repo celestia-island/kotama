@@ -38,7 +38,7 @@
 `just gate` = `cargo fmt --check` → `cargo clippy --workspace --all-targets -- -D warnings`
 （外加 `kotama-resource` / `kotama-cli` / `kotama-engine-formats` 三个 `--all-features` 腿）→
 `just genericity`（作品名扫描 + 自测）→ `hook-body-lint` → `fixture-selftest` →
-`skip-audit-selftest` → `cargo test --workspace` → `cargo deny check licenses bans sources`。
+`skip-audit-selftest` → `bench-selftest` → `cargo test --workspace` → `cargo deny check licenses bans sources`。
 
 - **一台台架绿不等于另一台绿**（2026-11-29 实踩）：`#[cfg]` 出来的平台专属代码只在本平台编译——
   #192 的 `kotama-host` 在 Windows 全绿、在 Linux 编不过（`alloc_remote` 只有 `cfg(windows)` 函数体；
@@ -118,6 +118,14 @@
     Temurin 25 = `D:\源代码\工程项目\celestia\_scratch\kotama-tools\jdk25\jdk-25.0.5.1+2`；
     zig 0.17.1 = `D:\源代码\工程项目\celestia\_scratch\kotama-tools\zig-x86_64-windows-0.17.1\zig.exe`。
     分别经 `KOTAMA_GHIDRA_HOME` / `KOTAMA_JDK_HOME` / `KOTAMA_ZIG` 注入，不改全局 `JAVA_HOME`。
+  - ⚠️ **`PATH` 上还有一份别的 zig**（本机 chocolatey 的 0.14.0，`C:\ProgramData\chocolatey\bin\zig.exe`）：
+    凡是「`KOTAMA_ZIG`，否则 PATH」的查找，在没导出该变量的 shell 里拿到的都是它。2026-11-29 实测，
+    这就是 `mirror_forwards_exports_on_x86`「时好时坏」的全部原因——它从不随机，只是跟着解析到的
+    zig 走：0.14.0 的 lld 给 x86 `.def` 转发串**整串**加 cdecl 下划线（mirror 的每条转发都指向
+    `_original_real.dll#N`），0.17.1 不加。`kotama proxy generate --build` 现在**回读产物的导出表、
+    与计划逐序号比对**，不符即拒绝、删掉刚写出的 DLL、点名是哪份 zig（路径 / 版本 / 来自
+    `KOTAMA_ZIG` 还是 PATH）。裸 `cargo test` 因此仍在这一条上红，但红得有名字；跳过不是出路
+    （`tools/skip_audit.py` 的契约），要绿就注入 `KOTAMA_ZIG`。
   - Ghidra 12.2 的 `launch.bat` 会错码非 ASCII JDK 路径；backend 对这种路径直调官方
     `AnalyzeHeadless` 主类。Ghidra home 本身在非 ASCII 路径时还会出现 log4j XML include 警告，
     本机实测退出码与函数清单正常，但不能把该警告写成已修复。
@@ -132,8 +140,8 @@
   - 注入支持 x64→x64 与 x64→x86（WOW64）：跨位宽时按目标进程里的 32 位 kernel32 导出表
     解析 `LoadLibraryW`；x86 载荷 = `dist/i686-pc-windows-gnu/kotama_agent.dll`（目录名是
     Rust triple，由 `tools/build_windows_agent.py --target x86-windows-gnu` 产出；**`just dist-refresh`
-    一次刷新两个 C agent 与 Rust 载荷**——bench 只检查文件在不在，不重建，2026-11-28 实踩 e2e
-    对着三天前的产物通过），attach 矩阵与 host live e2e 各含一条 x86 目标车道
+    一次刷新两个 C agent 与 Rust 载荷**——bench 不重建，产物比源码旧即拒绝并点名本配方（#197）；
+    2026-11-28 实踩 e2e 对着三天前的产物通过），attach 矩阵与 host live e2e 各含一条 x86 目标车道
     （夹具 `x86-windows-gnu/-O2/spin.exe`）。
   - 符号无关对比（2026-11-25 实测）：把 PE 的 `IMAGE_DIRECTORY_ENTRY_DEBUG` 数据目录清零，
     IDA 就找不到伴生 PDB。同一份 `x86_64-windows-msvc/-O2/loops.exe` 上，无 PDB 的 kotama 覆盖

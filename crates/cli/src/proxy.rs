@@ -36,15 +36,21 @@
 //! one home. The smoke test in `proxy_cli.rs` builds the mirror with zig, loads
 //! it, and calls through it on both x64 and x86 — that is the proof the once
 //! start actually runs, which the source-shape tests cannot give.
+//!
+//! `--build` does not take the linker's word for the mirror either: it reads the
+//! DLL's export table back and refuses one that is not the plan's. The refused
+//! lane in `proxy_cli.rs` makes the two differ and proves the refusal runs.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use kotama_image::pe_export::{parse_pe_exports, PeExportTable};
 use kotama_proxy::{
-    manifest, manifest_with, mirror_def_with, plan_logs, plan_overrides, LogPlan, LogSelection,
-    MirrorExport, MirrorOptions, OverrideSelection,
+    drift_report, manifest, manifest_with, mirror_def_with, mirror_drift, plan_logs,
+    plan_overrides, planned_table, ExportActions, LogPlan, LogSelection, MirrorExport,
+    MirrorOptions, OverrideSelection,
 };
 use serde::Serialize;
 
@@ -106,6 +112,62 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     file.write_all(bytes)
         .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// The zig that built a refused mirror, for the error that says so: the command,
+/// its version, and which lookup supplied it. `KOTAMA_ZIG` names one; without it
+/// the bare name is whatever `PATH` answers, which is how two runs of one test
+/// on one machine came to disagree.
+fn toolchain(command: &OsStr, pinned: bool) -> String {
+    let version = Command::new(command)
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let version = if version.is_empty() {
+        "of an unknown version".to_string()
+    } else {
+        version
+    };
+    if pinned {
+        format!(
+            "`{}` {version} from KOTAMA_ZIG",
+            Path::new(command).display()
+        )
+    } else {
+        format!("`zig` {version} found on PATH; set KOTAMA_ZIG to choose one")
+    }
+}
+
+/// The bytes of the DLL the linker wrote, once its export table has been held to
+/// the plan. On drift the DLL is removed — it is this run's own output, and a
+/// mirror the plan did not ask for must not stay on disk under its final name —
+/// and the error gives both tables and the zig that built them.
+fn checked_mirror(
+    dll_path: &Path,
+    planned: &PeExportTable,
+    zig: &OsStr,
+    pinned: bool,
+) -> Result<Vec<u8>, String> {
+    let bytes = fs::read(dll_path).map_err(|error| format!("read built DLL: {error}"))?;
+    let built = parse_pe_exports(&bytes)
+        .map_err(|error| format!("read the export table of {}: {error}", dll_path.display()))?
+        .ok_or_else(|| format!("{} is not a PE image", dll_path.display()))?;
+    let drift = mirror_drift(planned, &built);
+    if drift.is_empty() {
+        return Ok(bytes);
+    }
+    let removed = match fs::remove_file(dll_path) {
+        Ok(()) => "it was removed".to_string(),
+        Err(error) => format!("it could not be removed: {error}"),
+    };
+    Err(format!(
+        "zig cc built a mirror that is not the plan's ({removed}):\n{}\nbuilt by {}",
+        drift_report(&drift),
+        toolchain(zig, pinned)
+    ))
 }
 
 const RUNTIME_TEMPLATE: &str = r#"#include <windows.h>
@@ -545,6 +607,12 @@ fn generate(args: &[String]) -> ExitCode {
             write_new(&runtime_path, runtime_source(&options.backing).as_bytes())?;
             write_new(&stubs_path, stubs_source(plan, machine).as_bytes())?;
         }
+        let actions = ExportActions {
+            overrides: plan.as_ref(),
+            logs: log_plan.as_ref(),
+        };
+        let pinned = std::env::var_os("KOTAMA_ZIG");
+        let zig = pinned.clone().unwrap_or_else(|| "zig".into());
         if build {
             let target = match pe_machine(&data)? {
                 0x014c => "x86-windows-gnu",
@@ -555,7 +623,6 @@ fn generate(args: &[String]) -> ExitCode {
                     ))
                 }
             };
-            let zig = std::env::var_os("KOTAMA_ZIG").unwrap_or_else(|| "zig".into());
             let mut command = Command::new(&zig);
             command
                 .arg("cc")
@@ -580,7 +647,8 @@ fn generate(args: &[String]) -> ExitCode {
             }
         }
         let built = if build {
-            Some(fs::read(&dll_path).map_err(|error| format!("read built DLL: {error}"))?)
+            let planned = planned_table(&table, &options, actions);
+            Some(checked_mirror(&dll_path, &planned, &zig, pinned.is_some())?)
         } else {
             None
         };
@@ -603,10 +671,7 @@ fn generate(args: &[String]) -> ExitCode {
             &table,
             &options,
             built.as_deref(),
-            kotama_proxy::ExportActions {
-                overrides: plan.as_ref(),
-                logs: log_plan.as_ref(),
-            },
+            actions,
             hooks_pair,
         );
         let text = serde_json::to_vec_pretty(&facts).map_err(|error| error.to_string())?;

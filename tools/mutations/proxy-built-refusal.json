@@ -1,0 +1,18 @@
+{
+  "test": ["-p", "kotama-cli", "--test", "proxy_cli", "--", "refused"],
+  "files": {"p": "crates/cli/src/proxy.rs"},
+  "mutations": [
+    {"name": "M1 drift accepted (the DLL stays and the manifest is written)", "file": "p",
+     "find": "    if drift.is_empty() {", "repl": "    if true {"},
+    {"name": "M2 the refused DLL is left on disk", "file": "p",
+     "find": "    let removed = match fs::remove_file(dll_path) {", "repl": "    let removed = match Ok::<(), std::io::Error>(()) {"},
+    {"name": "M3 the plan is held to the input's own table (it refuses the forwarded export)", "file": "p",
+     "find": "Some(checked_mirror(&dll_path, &planned, &zig, pinned.is_some())?)", "repl": "Some(checked_mirror(&dll_path, &table, &zig, pinned.is_some())?)"},
+    {"name": "M4 the error names the wrong lookup", "file": "p",
+     "find": "            \"`{}` {version} from KOTAMA_ZIG\",", "repl": "            \"`{}` {version} found on PATH\","},
+    {"name": "M5 the error does not say which zig version built it", "file": "p",
+     "find": "        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())", "repl": "        .map(|_| String::new())"},
+    {"name": "M6 the plan is read without the override and log actions", "file": "p",
+     "find": "            let planned = planned_table(&table, &options, actions);", "repl": "            let planned = planned_table(&table, &options, ExportActions::default());"}
+  ]
+}
