@@ -169,4 +169,62 @@ mod tests {
         let ret = lift(&[0x20, 0x00, 0x00, 0x4c], 0);
         assert_eq!(ret[0].flow, Flow::Return);
     }
+
+    /// A code section of `bl 8; move; target: ret` with its entry at 0: discovery
+    /// seeds the entry and the `bl`'s target, and sizes the entry to the gap between
+    /// them. Bytes from `llvm-mc` (`00 08 00 54`, `04 00 15 00`, `20 00 00 4c`). A
+    /// third round found the scan side of this lifter with no test that entered
+    /// discovery at all; this one does.
+    ///
+    /// mutate: router-skips-loongarch (with the arm gone the entry is not found and the
+    /// count is 0).
+    #[test]
+    fn discovery_seeds_the_entry_and_a_direct_call_target() {
+        use kotama::Evidence;
+        use kotama_image::{Container, SectionInfo};
+        let code: [u8; 12] = [
+            0x00, 0x08, 0x00, 0x54, // bl 8
+            0x04, 0x00, 0x15, 0x00, // move $a0, $zero
+            0x20, 0x00, 0x00, 0x4c, // ret
+        ];
+        struct Space<'a>(&'a [u8]);
+        impl AddressSpace for Space<'_> {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+                self.0
+                    .get(usize::try_from(rva).ok()?..usize::try_from(rva).ok()? + len)
+            }
+        }
+        let space = Space(&code);
+        let sections = [SectionInfo {
+            name: ".text".into(),
+            rva: 0,
+            size: code.len() as u64,
+            executable: true,
+        }];
+        let view = ScanView {
+            container: Container::Elf64,
+            arch: kotama_image::Arch::Other("loongarch64"),
+            image_base: 0,
+            entry_rva: Some(0),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let found = discover_loongarch(&view, &space);
+        assert_eq!(found.len(), 2, "the entry and the bl's target");
+        assert_eq!((found[0].rva, found[0].size), (0, 8));
+        assert!(found[0].evidence.contains(&Evidence::Entry));
+        assert_eq!(found[1].rva, 8);
+        assert!(
+            found[1].evidence.contains(&Evidence::CallTarget),
+            "{:?}",
+            found[1].evidence
+        );
+        assert_eq!(found[1].size, 4, "sized to the end of its section");
+    }
 }

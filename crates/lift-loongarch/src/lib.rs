@@ -189,8 +189,6 @@ fn decode(word: u32, address: u64) -> Lifted {
     let (rd, rj) = (REGS[f.rd], REGS[f.rj]);
     match f.op {
         // The 3R form: `rd`, `rj`, `rk` at [4:0], [9:5], [14:10]; the operation at
-        // [17:15] — `add.w` 4, `or` 5. `or $rd, $rj, $zero` prints as `move`.
-        // The 3R form: `rd`, `rj`, `rk` at [4:0], [9:5], [14:10]; the operation at
         // [20:15] — `add.w` 0x20, `or` 0x2a. `or $rd, $rj, $zero` prints as `move`.
         0x00 if f.format == 0 && (word >> 15) & 0x3f == 0x20 => {
             three_register(word, address, "add.w")
@@ -247,9 +245,9 @@ fn decode(word: u32, address: u64) -> Lifted {
                 target: None,
             }
         }
-        // `b` and `bl`: a 26-bit offset at [25:0], shifted left two. `bl` is the direct
-        // call. Both shift before the add; the sample's `b 8` and the oracle's `b -4`
-        // and `bl -131072` pin it.
+        // `b` and `bl`: a 16-bit offset at [25:10], shifted left two — the same field
+        // `jirl` and the conditional branches use. `bl` is the direct call. The sample's
+        // `b 8` and the oracle's `b -4` and `bl -131072` pin the field and the shift.
         0x14 => {
             let offs = f.offs16 << 2;
             let target = address.wrapping_add(i64::from(offs) as u64);

@@ -765,6 +765,9 @@ pub fn call_graph_with(
     if view.arch.is_arm32() {
         return arm::call_graph_arm(&view, space, functions);
     }
+    if view.arch.is_loongarch64() {
+        return loongarch::call_graph_loongarch(&view, space, functions);
+    }
     use std::collections::BTreeSet;
     let bitness = view.arch.bitness();
     let mut edges: BTreeSet<(u64, u64)> = BTreeSet::new();
@@ -861,6 +864,12 @@ pub fn string_xrefs_with(
     }
     if view.arch.is_arm32() {
         return arm::string_xrefs_arm(&view, space, functions);
+    }
+    // LoongArch64: no address-materialising reference is decoded yet, so there is no
+    // xref to report. Routed rather than left to the x86 fall-through, which would
+    // read these bytes as x86.
+    if view.arch.is_loongarch64() {
+        return Vec::new();
     }
     use std::collections::BTreeSet;
 
@@ -4848,6 +4857,10 @@ mod tests {
             ("arm", "arm-a32", "a32", 20),
             ("riscv64", "riscv64-norvc", "norvc", 4),
             ("riscv32", "riscv32-noc", "norvc", 4),
+            // The stripped LoongArch sample has no symbols: the entry alone, which is
+            // why the count is 1. A third round deleted this row's router arm and the
+            // suite stayed green — the one liftable name with no row here.
+            ("loongarch64", "loongarch64-elf", "elf", 1),
         ];
         for (name, lane, stem, want) in liftable {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
