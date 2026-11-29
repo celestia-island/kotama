@@ -75,7 +75,9 @@ impl Prefix {
     }
 }
 
-/// The bytes a five-byte `E9 rel32` must cover, evaluated for x86-64.
+/// The bytes a five-byte `E9 rel32` must cover, decoded for the target's bitness
+/// (16, 32 or 64 — this gate only reads the prefix; whether the planner can write a
+/// jump of that shape is `install::plan_for`'s decision).
 ///
 /// `code` is the function from its entry; `entries` are all known entry
 /// addresses **relative to the function's entry** (0 is the function itself and

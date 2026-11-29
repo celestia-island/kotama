@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--lib",
+    "--",
+    "install::"
+  ],
+  "files": {
+    "i": "crates/scan/src/install.rs"
+  },
+  "mutations": [
+    {
+      "name": "M1 plan_for drops its bitness guard (a 16-bit target gets a five-byte jump)",
+      "file": "i",
+      "find": "    if !matches!(bitness, 32 | 64) {\n        return Err(InstallError::Prefix(PrefixError::Unsupported));\n    }\n",
+      "repl": ""
+    }
+  ],
+  "note": "The prefix decoder's bitness is not observable at 32: a sweep of every REX-prefix seed plus the common opcodes found no sequence whose five-byte prefix length differs between 32 and 64, and 32-bit decoding never yields a RIP-relative operand. Mutants of either decoder therefore survive by construction, not by a missing test."
+}

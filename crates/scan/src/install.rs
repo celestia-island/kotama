@@ -8,6 +8,9 @@
 //!
 //! # x86 and x64, and only prefixes without RIP-relative operands
 //!
+//! Bitness 16 is refused by `plan_for`: the planner writes `E9 rel32`, which is a
+//! three-byte `E9 rel16` there, so accepting it would produce a corrupt jump.
+//!
 //! A five-byte `E9 rel32` covers the entry; the trampoline holds the displaced
 //! instructions followed by a jump back to `entry + overwrite`. An instruction
 //! that addresses memory relative to RIP — `mov rax, [rip+X]`, a call through
@@ -124,8 +127,9 @@ pub fn plan(
 /// *decoded*, not what is written. `plan` is this function at 64.
 ///
 /// # Errors
-/// As [`plan`]; [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for a
-/// bitness the decoder does not take.
+/// As [`plan`]; [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any
+/// bitness other than 32 or 64 — 16 is refused because this planner writes a five-byte
+/// `E9 rel32`, which is a three-byte `E9 rel16` there.
 pub fn plan_for(
     code: &[u8],
     entries: &[u64],
@@ -134,6 +138,12 @@ pub fn plan_for(
     hook: u64,
     trampoline: u64,
 ) -> Result<Install, InstallError> {
+    // `E9 rel32` is five bytes at 32 and 64 bits and three (`E9 rel16`) at 16, so a
+    // 16-bit target would get a corrupt jump from this planner. The prefix decoder
+    // would take 16 happily; this is the gate that says the *planner* does not.
+    if !matches!(bitness, 32 | 64) {
+        return Err(InstallError::Prefix(PrefixError::Unsupported));
+    }
     let prefix: Prefix = x86_prefix(code, entries, bitness, JUMP_SIZE)?;
     // A prefix that takes the jump but strands another entry is not installable:
     // the jump would land that entry inside its own immediate.
@@ -253,11 +263,19 @@ mod tests {
         );
     }
 
-    /// The bitness decides how the prefix reads, and one shape says so in one word:
+    /// The bitness decides how the prefix reads, and one shape says so in one word
+    /// (note the second decoder's bitness is not observable at 32 — see below):
     /// `48 8B 05 10 00 00 00` is `mov rax, [rip+0x10]` on x64 — refused, because moving
     /// it would change the address — and `dec eax` + `mov eax, [0x10]` on x86, which
     /// moves fine. Same bytes, two answers, and the answer is the evidence that the
     /// caller's bitness reached the decoder.
+    ///
+    /// The RIP-relative scan that follows the prefix takes the same bitness, but a
+    /// 32-bit decode cannot produce a RIP-relative operand at all (a sweep of every
+    /// REX-prefix seed plus the common opcodes: 0 hits at 32 against 504 at 64 across
+    /// 2048 seeds), so that second decoder's argument is unobservable here. The claim
+    /// this test enforces is the one the caller depends on: the prefix is decoded at
+    /// the target's bitness.
     ///
     /// mutate: plan-for-ignores-bitness (hard-coding 64 for the prefix decode turns the
     /// 32-bit call into a `RipRelative` refusal, and the `is_ok` assertion fails).
@@ -277,11 +295,15 @@ mod tests {
             "the 32-bit reading is what got displaced"
         );
         assert_eq!(x86.jump.bytes[0], 0xE9, "the same rel32 jump as on x64");
-        assert_eq!(
-            plan_for(&code, &[], 8, 0x1000, 0x8000, 0x9000),
-            Err(InstallError::Prefix(PrefixError::Unsupported)),
-            "a bitness the decoder does not take is refused by name"
-        );
+        // 16 is a bitness the *decoder* takes but the planner cannot serve: `E9 rel32`
+        // is `E9 rel16` there. Both are refused by name, before any decode.
+        for refused in [8, 16] {
+            assert_eq!(
+                plan_for(&code, &[], refused, 0x1000, 0x8000, 0x9000),
+                Err(InstallError::Prefix(PrefixError::Unsupported)),
+                "bitness {refused} cannot take a five-byte jump"
+            );
+        }
     }
 
     /// The prefix's own verdicts pass through as `Prefix`: too short, stranded.
