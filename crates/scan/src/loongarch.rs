@@ -184,7 +184,7 @@ mod tests {
     /// third round found the scan side of this lifter with no test that entered
     /// discovery at all; this one does.
     ///
-    /// mutate: router-skips-loongarch (with the arm gone the entry is not found and the
+    /// MUT: router-skips-loongarch (with the arm gone the entry is not found and the
     /// count is 0).
     #[test]
     fn discovery_seeds_the_entry_and_a_direct_call_target() {
@@ -241,7 +241,7 @@ mod tests {
     /// entered it: four mutants of it survived. Driven here over the same constructed
     /// section as discovery, through the router.
     ///
-    /// mutate: call-graph-draws-nothing (an empty result fails the first assertion).
+    /// MUT: call-graph-draws-nothing (an empty result fails the first assertion).
     #[test]
     fn the_call_graph_draws_a_direct_call() {
         use kotama::FunctionEntry;
@@ -385,7 +385,7 @@ mod tests {
     /// non-zero-caller test never reaches it, because its caller and callee differ.
     /// `bl 0` is `00 00 00 54` by `llvm-mc`.
     ///
-    /// mutate: self-loop-drawn (with the guard gone the edge `(0, 0)` appears).
+    /// MUT: self-loop-drawn (with the guard gone the edge `(0, 0)` appears).
     #[test]
     fn a_self_call_draws_no_edge() {
         use kotama_image::{Container, SectionInfo};
@@ -507,7 +507,7 @@ mod tests {
     /// inference subtracts a section end that is below the seed. The RISC-V path
     /// filters these before sizing; so does this one now.
     ///
-    /// mutate: no-is-code-filter (the seed survives and its size underflows).
+    /// MUT: no-is-code-filter (the seed survives and its size underflows).
     #[test]
     fn a_call_target_past_the_section_seeds_nothing() {
         use kotama_image::{Container, SectionInfo};

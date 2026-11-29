@@ -385,7 +385,7 @@ mod tests {
     /// not have, and a `pcalau12i` that was not the sample's word at all.
     /// Nothing in this crate is typed from memory; that is the rule the file enforces.
     ///
-    /// mutate: wrong-opcode (any opcode moved by one turns its instruction into `.word`
+    /// MUT: wrong-opcode (any opcode moved by one turns its instruction into `.word`
     /// and the first assertion fails).
     #[test]
     fn the_sample_instructions_decode_from_their_bytes() {
@@ -411,7 +411,7 @@ mod tests {
     /// A branch's target is its own address plus the offset it prints — read from the
     /// sample's `b` and `bge`, whose offsets are 8 and 48.
     ///
-    /// mutate: branch-target-off-by-four (the target is computed from the next address
+    /// MUT: branch-target-off-by-four (the target is computed from the next address
     /// instead of this one, and both assertions move by four).
     #[test]
     fn a_branch_has_a_static_target() {
@@ -465,7 +465,7 @@ mod tests {
     /// static target. Its bytes are `llvm-mc`'s encoding of `bl 8`, which the sample
     /// does not contain.
     ///
-    /// mutate: bl-read-as-b (the link opcode dropped, the call loses its flow and target).
+    /// MUT: bl-read-as-b (the link opcode dropped, the call loses its flow and target).
     #[test]
     fn bl_is_a_direct_call_with_a_static_target() {
         let bl = lift(&[0x00, 0x08, 0x00, 0x54], 0x1000).remove(0);
@@ -504,7 +504,7 @@ mod tests {
     /// This reads the same bytes and refuses to pass on any disagreement. It is the
     /// check the whole crate exists for, and the reason no opcode here was remembered.
     ///
-    /// mutate: wrong-register-table (moving `$fp` one place fails the first `$fp`
+    /// MUT: wrong-register-table (moving `$fp` one place fails the first `$fp`
     /// instruction with `$s0` printed for it).
     #[test]
     fn matches_the_reference_sample() {
