@@ -350,18 +350,24 @@ def strip_comment(text: str) -> str:
 def write_reference(objdump: str | None, exe: Path) -> str | None:
     """Write the reference disassembly beside a sample: bytes, then mnemonic.
 
-    One line per instruction, `bytes<TAB>mnemonic<TAB>operands`. The bytes are
-    objdump's own reading, checked against the image at the address before the line is
-    written, so a print and a binary that disagree yield no reference rather than a
-    wrong one. Addresses are dropped — a relink may move the text — and so is a
-    trailing comment, at the sigil the format actually uses. What is kept is what a
-    lifter must reproduce for each instruction, in order: an oracle a test can diff
-    against rather than prose a reviewer has to read.
+    One line per instruction, `bytes<TAB>mnemonic<TAB>operands`, in address order.
+    The **bytes are cut from the image**, not copied from objdump's byte column, and
+    the **mnemonic is objdump's**. That division is the point: llvm prints LoongArch
+    in memory order and A64, ARM and RISC-V as the instruction word — the same bytes
+    reversed — so a check of one against the other failed on five of six targets while
+    the parse was right all along. The image is the truth for bytes; objdump is the
+    truth for what they mean. The two are tied together by the shift, which has to
+    match the whole listing, and a line is written only where the image has the width
+    the address gap says.
 
-    An objdump that exists is not an objdump that knows the target: the system
-    llvm-14 answers `-d` on a LoongArch binary with nothing. So "no instructions" is
-    read as "no reference here", the same as a failure — a wrong reference is worse
-    than none.
+    Addresses are dropped — a relink may move the text — and so is a trailing comment,
+    at the sigil the format actually uses. What is kept is what a lifter must reproduce
+    for each instruction, in order: an oracle a test can diff against rather than prose
+    a reviewer has to read.
+
+    An objdump that exists is not an objdump that knows the target: the system llvm-14
+    answers `-d` on a LoongArch binary with nothing. So "no instructions" is read as
+    "no reference here", the same as a failure — a wrong reference is worse than none.
     """
     if objdump is None:
         return None
@@ -369,17 +375,29 @@ def write_reference(objdump: str | None, exe: Path) -> str | None:
     if proc.returncode != 0:
         return None
     lines = parse_objdump(proc.stdout)
-    if not lines:
+    if len(lines) < 2:
         return None
     image = exe.read_bytes()
     shift = _text_shift(image, lines)
     if shift is None:
         return None
+    # Every instruction's width is the address gap to the next — except the last,
+    # whose width is how many bytes objdump says it decoded. RISC-V compressed is
+    # variable-length, and a last `unimp` two bytes wide was cut as four when the gap
+    # before it was used, swallowing the start of whatever follows the text.
+    widths = [b[0] - a[0] for a, b in zip(lines, lines[1:])] + [len(lines[-1][1])]
+    if any(w <= 0 for w in widths):
+        return None
     out: "list[str]" = []
-    for address, raw, text in lines:
-        if image[address - shift:address - shift + len(raw)] != raw:
-            # objdump's bytes and the image disagree: the shift is wrong or the
-            # print is not of this file. Either way this is not a reference.
+    for (address, _printed, text), width in zip(lines, widths):
+        offset = address - shift
+        raw = image[offset:offset + width]
+        if width <= 0 or len(raw) != width:
+            return None
+        # The printed bytes are the instruction word; the image is memory order. For a
+        # fixed-width target they are the same bytes read forwards or backwards, so one
+        # of the two readings must equal the print — which is what ties mnemonic to bytes.
+        if raw != _printed and raw[::-1] != _printed:
             return None
         out.append(f"{raw.hex()}\t{strip_comment(text)}")
     ref = exe.with_name(exe.name + ".ref.txt")
@@ -388,20 +406,25 @@ def write_reference(objdump: str | None, exe: Path) -> str | None:
 
 
 def _text_shift(image: bytes, lines: "list[tuple[int, bytes, str]]") -> int | None:
-    """`vma - file offset` for the text, derived from the first two instructions.
+    """`vma - file offset` for the text, from the first two instructions.
 
     The pair has to land in the image exactly as the disassembly places it: the first
-    at some offset, the second at that offset plus the *address gap between them* —
-    which is not always the first instruction's width (a data island, an alignment
-    fill). Matching on the gap, not on adjacency, is what keeps a layout the image does
-    show from passing. If no offset fits, there is no reference.
+    at some offset, the second at that offset plus the *address gap between them*.
+    The printed bytes are matched in either order, because llvm prints some targets
+    as the instruction word and the image holds memory order. If no offset fits, there
+    is no reference.
     """
     (address, first, _), (second_address, second, _) = lines[0], lines[1]
     gap = second_address - address
     if gap <= 0 or gap > len(image):
         return None
+
+    def at(offset: int, shown: bytes) -> bool:
+        got = image[offset:offset + len(shown)]
+        return got == shown or got[::-1] == shown
+
     for offset in range(0, len(image) - gap - len(second) + 1):
-        if image[offset:offset + len(first)] == first and image[offset + gap:offset + gap + len(second)] == second:
+        if at(offset, first) and at(offset + gap, second):
             return address - offset
     return None
 
@@ -975,6 +998,52 @@ def selftest() -> int:
             check("a reference line is bytes, tab, mnemonic — and no address",
                   text.splitlines()[0] == "6380ff02\taddi.d\t$sp, $sp, -32", repr(text.splitlines()[0]))
             check("instructions are in address order", text.splitlines()[1].startswith("61a0c029"))
+        # llvm prints A64/ARM/RISC-V as the instruction word; the image holds memory
+        # order. The same bytes, reversed — and a byte check that knew one order wrote
+        # no reference for five of six targets while the parse was right all along.
+        word = Path(tmp) / "word"
+        word.write_bytes(b"\x7fELF" + bytes.fromhex("1d0080d200000014") + b"\x00" * 4)
+        listing = ("  1010590: d280001d \tmov\tx29, #0x0\n"
+                   "  1010594: 14000000 \tb\t0x1010590\n")
+        globals()["run"] = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing, "")
+        try:
+            written = write_reference("/fake/objdump", word)
+        finally:
+            globals()["run"] = real_run
+        check("a word-order print against a memory-order image writes a reference, bytes from the image",
+              written is not None and Path(written).read_text().splitlines()[0] == "1d0080d2\tmov\tx29, #0x0",
+              Path(written).read_text().splitlines()[0] if written else "none")
+        # A variable-length target: the last instruction is as wide as the print says,
+        # not as wide as the one before it. Two `unimp` bytes after a four-byte `addi`.
+        compressed = Path(tmp) / "compressed"
+        compressed.write_bytes(b"\x7fELF" + bytes.fromhex("ff010113" + "0000") + b"\xaa" * 6)
+        listing = ("  1001000: ff 01 01 13 \taddi\tsp, sp, -16\n"
+                   "  1001004: 00 00 \tunimp\n")
+        globals()["run"] = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing, "")
+        try:
+            written = write_reference("/fake/objdump", compressed)
+        finally:
+            globals()["run"] = real_run
+        tail = Path(written).read_text().splitlines()[-1] if written else ""
+        check("the last instruction's width is the print's, not its predecessor's",
+              tail == "0000\tunimp", repr(tail))
+        # A print that disagrees with the image yields no reference. The lying line is
+        # the THIRD: the first two are honest, so the shift is found and the per-line
+        # byte check is the only thing left to refuse — which is what a vacuous
+        # comparison (`if False:`) would let through. This is the mutant that survived
+        # every check before this one.
+        lying = Path(tmp) / "lying"
+        lying.write_bytes(b"\x7fELF" + bytes.fromhex("6380ff02" "61a0c029" "2000004c") + b"\x00" * 4)
+        listing = ("  1010240: 63 80 ff 02 \taddi.d\t$sp, $sp, -32\n"
+                   "  1010244: 61 a0 c0 29 \tst.d\t$ra, $sp, 24\n"
+                   "  1010248: ee ee ee ee \tret\n")
+        globals()["run"] = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, listing, "")
+        try:
+            written = write_reference("/fake/objdump", lying)
+        finally:
+            globals()["run"] = real_run
+        check("a line the image contradicts yields no reference, after an honest pair placed the shift",
+              written is None)
         # An empty reading writes nothing: a one-line file would be a false oracle.
         ghost = Path(tmp) / "ghost"; ghost.write_bytes(image)
         ghost.with_name(ghost.name + ".ref.txt").write_text("stale\n")
