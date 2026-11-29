@@ -102,6 +102,11 @@
   本机在 `/usr/bin`）。**`zig cc` 走同一个链接器但函数起始表恒为 `datasize=0`**（dylib 与可执行都一样），
   zig 0.17 也不再提供 `ld64.lld` 子命令——这就是需要独立二进制的原因；`-s` 在 lld 14 上不去局部符号，
   要 strip 用 `llvm-strip -x`。
+- **参照反汇编器 `llvm-objdump`（llvm-19）** = `/mnt/work/runner-shared/toolchains/llvm-19/llvm-objdump`（包装
+  脚本，自带 `LD_LIBRARY_PATH`）。lifter 的独立参照：系统 `llvm-objdump`（14）**未注册 LoongArch**（wasm /
+  powerpc / mips 它其实认——2026-11-29 R2 实测纠正），zig 0.17 无 objdump 子命令，crates.io 无合规的 LoongArch
+  反汇编 crate（`la64` = GPL-3.0，禁入）。`apt-get download` + `dpkg -x` 自 bookworm-backports 免 root 解出，
+  debs 与 sha256 在同目录 `dist/`。
 - ⚠️ **任务级 CARGO_HOME 的 registry 软链可能被 cargo 悄悄替换成真目录**（2026-11-23 实踩：
   pdb 首次拉取后 57M 卡在本地，容器车道离线解析不到）。处置：fetch 后 `ls -la` 核对软链仍在；
   被换就把 `cache/src/index` 三个子树 `cp -rn` 合并回 `/mnt/work/runner-shared/cargo-home/registry/`
