@@ -29,17 +29,31 @@ REPO = Path(__file__).resolve().parent.parent
 #: the agent's own source, and for the payload its crate plus the crates it compiles
 #: (`kotama-payload` depends on `kotama` and `kotama-proto`, so their edits change the
 #: bytes without touching `crates/payload`) and the workspace manifests.
-DIST_INPUTS = {
-    "x86_64-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
-    "i686-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
+#: dist directory -> (its sources, the artefacts the bench reads from it). One table:
+#: the freshness check, the up-front list and the self-test all derive from it, so an
+#: artefact nobody listed is the only way to be uncovered.
+DIST_LAYOUT = {
+    "x86_64-pc-windows-gnu": (
+        ("tools/build_windows_agent.py", "support/windows-agent"),
+        ("kotama_agent.dll", "kotama_load.exe"),
+    ),
+    "i686-pc-windows-gnu": (
+        ("tools/build_windows_agent.py", "support/windows-agent"),
+        ("kotama_agent.dll",),
+    ),
     "x86_64-pc-windows-msvc": (
-        "crates/payload",
-        "crates/proto",
-        "src",
-        "Cargo.toml",
-        "Cargo.lock",
+        ("crates/payload", "crates/proto", "src", "Cargo.toml", "Cargo.lock"),
+        ("kotama_payload.dll",),
     ),
 }
+
+#: Every artefact the check covers, repo-relative, derived from `DIST_LAYOUT`.
+DIST_ARTEFACTS = tuple(
+    f"dist/{triple}/{name}" for triple, (_sources, names) in DIST_LAYOUT.items() for name in names
+)
+
+#: The sources a given artefact's directory is built from. */
+DIST_INPUTS = {triple: sources for triple, (sources, _names) in DIST_LAYOUT.items()}
 
 
 def newest_mtime(paths: "list[Path]") -> float | None:
@@ -369,11 +383,10 @@ def selftest() -> int:
         payload.write_bytes(b"dll")
         os.utime(payload, (future, future))
         declared = DIST_INPUTS["x86_64-pc-windows-msvc"]
-        check(
-            "the payload's inputs name the crates it compiles",
-            {"crates/proto", "src", "Cargo.lock"} <= set(declared),
-            f"({declared})",
-        )
+        # Derived from the dependency graph rather than restated: `kotama-payload`
+        # compiles the root crate and `kotama-proto`, so both must be inputs.
+        for required in ("crates/payload", "crates/proto", "src"):
+            check(f"the payload's inputs include {required}", required in declared, f"({declared})")
         stamp = future
         for source in declared:
             target = repo / source
@@ -392,6 +405,23 @@ def selftest() -> int:
             # starts from a fresh baseline and only its own source can make it stale.
             stamp += 60
             os.utime(payload, (stamp, stamp))
+
+        # Every artefact the layout names is really watched: the up-front list is derived
+        # from the same table, so this checks the derivation, not a second copy.
+        watched = set(DIST_ARTEFACTS)
+        for triple, (_sources, names) in DIST_LAYOUT.items():
+            for name in names:
+                check(
+                    f"{triple}/{name} is watched from the start",
+                    f"dist/{triple}/{name}" in watched,
+                )
+        check(
+            "the loader and both agents are covered, not only the payload",
+            {"dist/x86_64-pc-windows-gnu/kotama_load.exe",
+             "dist/x86_64-pc-windows-gnu/kotama_agent.dll",
+             "dist/i686-pc-windows-gnu/kotama_agent.dll",
+             "dist/x86_64-pc-windows-msvc/kotama_payload.dll"} <= watched,
+        )
 
         # The gate raises rather than letting a stale artefact through.
         raised = False
@@ -452,17 +482,8 @@ def main() -> int:
     # Before any lane runs: the pack lane *rebuilds* dist and the live e2e reads it
     # directly, so checking inside each smoke would be checking after the write. One
     # check up front covers the whole run; a stale dist stops it here.
-    watched = [
-        REPO / "dist" / triple / name
-        for triple, name in (
-            ("x86_64-pc-windows-gnu", "kotama_agent.dll"),
-            ("i686-pc-windows-gnu", "kotama_agent.dll"),
-            ("x86_64-pc-windows-msvc", "kotama_payload.dll"),
-        )
-        if not args.skip_pack
-    ]
-    if watched:
-        require_fresh_dist(REPO, watched)
+    if not args.skip_pack:
+        require_fresh_dist(REPO, [REPO / path for path in DIST_ARTEFACTS])
 
     # pack/load 必须早于 gate：gate 本身不设 live 开关，但 host live e2e 依赖 dist 里的
     # C agent/loader 与 MSVC Rust payload；干净 worktree 没有历史 dist。
