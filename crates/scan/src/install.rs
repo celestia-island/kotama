@@ -270,12 +270,12 @@ mod tests {
     /// moves fine. Same bytes, two answers, and the answer is the evidence that the
     /// caller's bitness reached the decoder.
     ///
-    /// The RIP-relative scan that follows the prefix takes the same bitness, but a
-    /// 32-bit decode cannot produce a RIP-relative operand at all (a sweep of every
-    /// REX-prefix seed plus the common opcodes: 0 hits at 32 against 504 at 64 across
-    /// 2048 seeds), so that second decoder's argument is unobservable here. The claim
-    /// this test enforces is the one the caller depends on: the prefix is decoded at
-    /// the target's bitness.
+    /// The RIP-relative scan that follows the prefix takes the same bitness, but its
+    /// argument cannot be observed from this test: a 32-bit decode never yields a
+    /// RIP-relative operand (0 against 73 RIP-relative hits across a 2048-seed REX
+    /// sweep; the 64-bit count depends on the seed matrix, the zero at 32 does not).
+    /// The claim this test enforces is the one the caller depends on: the prefix is
+    /// decoded at the target's bitness.
     ///
     /// mutate: plan-for-ignores-bitness (hard-coding 64 for the prefix decode turns the
     /// 32-bit call into a `RipRelative` refusal, and the `is_ok` assertion fails).

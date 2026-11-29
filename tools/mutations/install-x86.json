@@ -17,5 +17,5 @@
       "repl": ""
     }
   ],
-  "note": "A prefix-decoder mutant survives at 32 for plan_for's own test, because for every input where 64's five-byte prefix differs from 32's, the 32-bit prefix comes back Undecodable; and a 32-bit decode never yields a RIP-relative operand. Both halves were measured with iced-x86 1.22.0. This is a limit of the shape, not a missing test."
+  "note": "Two mutants survive by construction. (1) The RIP-relative scan's bitness: a 32-bit decode never yields a RIP-relative operand (0 hits at 32 in a 2048-seed REX sweep). (2) The prefix decoder's bitness, as far as this test's single shape goes: other inputs plan at both bitnesses with different prefix lengths (for example A3 C2 5D D8 96 EB 4B 8F BE 4D gives overwrite 5 at 32 and 9 at 64), but none of them is asserted here. Neither is a missing assertion on a claim this PR makes; both are limits of what one shape can show."
 }
