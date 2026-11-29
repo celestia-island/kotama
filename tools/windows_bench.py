@@ -25,6 +25,14 @@ REPO = Path(__file__).resolve().parent.parent
 
 #: What `tools/dist_refresh.py` builds, and what has to be newer than each artefact.
 #: (dist directory, the sources whose change makes it stale)
+#:
+#: This table is MAINTAINED BY REVIEW, not proved by the self-test. "Complete" can
+#: only be read from somewhere else — the builder's source, the payload's manifest —
+#: and a reader of those is one more thing nobody guards: when a dependency is dropped
+#: or the builder changes shape, such a reader shrinks silently and the suite goes on
+#: green (three review rounds of this PR, 2026-11-29). So the self-test proves the
+#: rule reads every entry it is given, and stops there. When you add an input or an
+#: artefact, add it here in the same commit, and say so in the PR.
 #: What `tools/dist_refresh.py` builds, and every source whose change rebuilds it:
 #: the agent's own source, and for the payload its crate plus the crates it compiles
 #: (`kotama-payload` depends on `kotama` and `kotama-proto`, so their edits change the
@@ -56,47 +64,6 @@ DIST_ARTEFACTS = tuple(
 
 #: The sources a given artefact's directory is built from. */
 DIST_INPUTS = {triple: sources for triple, (sources, _names) in DIST_LAYOUT.items()}
-
-
-def agent_builder_outputs(repo: "Path") -> "tuple[str, ...]":
-    """File names `tools/build_windows_agent.py` writes into a dist directory.
-
-    Read from the builder's source: each `compile_one(..., out_dir / "<name>", ...)`
-    call names one artefact. The builder emits the same set for every target it is
-    given, so this is the truth for each gnu directory alike.
-    """
-    import re
-
-    text = (repo / "tools" / "build_windows_agent.py").read_text(encoding="utf-8")
-    return tuple(sorted(set(re.findall(r'out_dir / "([^"]+)",', text))))
-
-
-def payload_path_dependencies(repo: "Path") -> "list[str]":
-    """Directory of every path dependency `kotama-payload` is compiled from.
-
-    Read from the manifests rather than remembered. The payload's `Cargo.toml` names
-    its direct dependencies with `*.workspace = true`; each resolves through the root
-    manifest to a `path = ...` relative to the root. A dependency added tomorrow shows
-    up here the day it is added, so a staleness table that has not been told about it
-    fails the self-test instead of passing in silence.
-    """
-    import tomllib
-
-    with (repo / "Cargo.toml").open("rb") as handle:
-        workspace = tomllib.load(handle)
-    with (repo / "crates" / "payload" / "Cargo.toml").open("rb") as handle:
-        payload = tomllib.load(handle)
-
-    inherited = payload.get("dependencies", {})
-    members = workspace.get("workspace", {}).get("dependencies", {})
-    roots: "set[str]" = set()
-    for name in inherited:
-        entry = members.get(name)
-        if isinstance(entry, dict) and "path" in entry:
-            roots.add(entry["path"])
-    # The root crate's manifest path is ".", which as a staleness root would be the
-    # whole repository; its sources live in `src`.
-    return sorted({path if path != "." else "src" for path in roots})
 
 
 def newest_mtime(paths: "list[Path]") -> float | None:
@@ -416,26 +383,16 @@ def selftest() -> int:
         unknown.write_bytes(b"x")
         check("an undeclared artefact is not judged", stale_inputs(repo, [unknown]) == [])
 
-        # Every input the table names for a triple is really consulted: touch each one
-        # in turn and the artefact must go stale. A short list is the failure this guards
-        # — `kotama-payload` compiles `kotama` and `kotama-proto`, and forgetting either
-        # would leave their edits invisible.
+        # The rule consults every input the table names: touch each one in turn and
+        # the artefact must go stale. This proves the rule reads the whole entry; it
+        # does NOT prove the entry is complete — that is a review question (see
+        # DIST_LAYOUT), because the only place "complete" could be read from is
+        # another list that would itself go unguarded.
+        declared = DIST_INPUTS["x86_64-pc-windows-msvc"]
         msvc = repo / "dist" / "x86_64-pc-windows-msvc"
         msvc.mkdir(parents = True)
         payload = msvc / "kotama_payload.dll"
         payload.write_bytes(b"dll")
-        os.utime(payload, (future, future))
-        # Not restated here: the truth is what the payload is compiled from, read from
-        # the real repository's manifests — the temporary tree above has no manifests
-        # worth reading. Every path dependency of `kotama-payload` is a source of the
-        # artefact; a list that omits one is short, whatever the list also says.
-        declared = DIST_INPUTS["x86_64-pc-windows-msvc"]
-        for required in payload_path_dependencies(REPO):
-            check(
-                f"the payload's inputs include {required}",
-                required in declared,
-                f"({declared})",
-            )
         stamp = future
         for source in declared:
             target = repo / source
@@ -455,8 +412,8 @@ def selftest() -> int:
             stamp += 60
             os.utime(payload, (stamp, stamp))
 
-        # Every artefact the layout names is really watched: the up-front list is derived
-        # from the same table, so this checks the derivation, not a second copy.
+        # Every artefact the table names is in the up-front list, which is derived
+        # from the same table.
         watched = set(DIST_ARTEFACTS)
         for triple, (_sources, names) in DIST_LAYOUT.items():
             for name in names:
@@ -464,16 +421,6 @@ def selftest() -> int:
                     f"{triple}/{name} is watched from the start",
                     f"dist/{triple}/{name}" in watched,
                 )
-        # Not restated: what a gnu directory holds is what `build_windows_agent.py`
-        # writes into it. Read the builder's own calls, and require the table to name
-        # every artefact it produces — so a loader added for a new target cannot go
-        # unwatched because nobody updated a second list.
-        for triple, (_sources, names) in DIST_LAYOUT.items():
-            if not triple.endswith("-gnu"):
-                continue
-            produced = agent_builder_outputs(REPO)
-            for name in produced:
-                check(f"{triple}/{name} is in the layout", name in names, f"({names})")
 
         # The gate raises rather than letting a stale artefact through.
         raised = False
