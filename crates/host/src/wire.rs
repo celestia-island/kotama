@@ -201,10 +201,174 @@ where
     }
 }
 
+/// 向载荷解析一个已声明的钩子体：返回它在目标进程里的入口地址。
+///
+/// 与 [`stack_snapshot`] 同一条纪律：握手没声明 `install-hook` 就不发。拿到的地址是
+/// 给 [`crate::control::Session`](crate::control::Session) 的 `install_hook` 用的——
+/// **写跳转仍走宿主自己的 capability 门禁**，这一步只问「钩子代码在哪」。
+///
+/// # Errors
+/// 载荷未声明该能力、请求失败、载荷回 `Error`（例如没有这个名字的钩子体）。
+pub fn resolve_hook_body<S>(
+    stream: &mut S,
+    handshake: &Handshake,
+    body: &str,
+) -> Result<u64, HostError>
+where
+    S: Read + Write,
+{
+    if !handshake.supports(Capability::InstallHook) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability install-hook in the handshake; refusing to send a request it cannot serve",
+        ));
+    }
+    match request(stream, &Request::InstallHook { body: body.into() })? {
+        Response::HookBody { entry } => Ok(entry),
+        Response::Error { code, message } => Err(HostError::Proc(format!(
+            "resolve hook body: {code} {message}"
+        ))),
+        other => Err(HostError::Proc(format!(
+            "unexpected hook body reply: {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A payload speaking the version every shipped C agent hard-codes. The host
+    /// refuses a handshake whose version differs, so this is the number an addition to
+    /// the protocol must not touch: a bump here would refuse every payload not
+    /// re-released with it. Additions travel as capabilities instead.
+    ///
+    /// mutate: version-bumped-for-an-addition (the host's constant moves to 4 and this
+    /// handshake is refused with `payload proto 3 != host proto 4`).
+    #[test]
+    fn a_shipped_agent_still_shakes_hands() {
+        let mut stream = framed(Frame::Response(Response::HelloAck(Handshake {
+            proto_version: 3,
+            abi_version: kotama::ABI_VERSION,
+            capabilities: vec![Capability::ListModules, Capability::ReadMemory],
+        })));
+        let theirs = handshake(&mut stream).expect("a version-3 payload is still spoken to");
+        assert_eq!(theirs.proto_version, 3);
+    }
+
+    /// A stream whose writes go nowhere and whose reads come from a prepared reply:
+    /// enough to test a request/response helper without a payload.
+    struct Reply {
+        replies: Cursor<Vec<u8>>,
+        /// Bytes the helper wrote: what tells "did not send" from "sent and ignored".
+        sent: usize,
+    }
+
+    impl Write for Reply {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.sent += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Reply {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.replies.read(buf)
+        }
+    }
+
+    /// One framed reply, as a payload would send it.
+    fn framed(frame: Frame) -> Reply {
+        let bytes = kotama_proto::encode(&frame).expect("frame encodes");
+        let length = u32::try_from(bytes.len()).expect("small").to_le_bytes();
+        let mut stream = length.to_vec();
+        stream.extend_from_slice(&bytes);
+        Reply {
+            replies: Cursor::new(stream),
+            sent: 0,
+        }
+    }
+
+    fn handshake_with(capabilities: &[Capability]) -> Handshake {
+        Handshake {
+            proto_version: kotama_proto::PROTO_VERSION,
+            abi_version: kotama::ABI_VERSION,
+            capabilities: capabilities.to_vec(),
+        }
+    }
+
+    /// A payload that declared the capability answers with an address, and the host
+    /// hands that address back untouched — it is what `install_hook` will jump to.
+    ///
+    /// mutate: resolver-drops-the-address (answering `0` keeps the type happy and sends
+    /// the install at the null page).
+    #[test]
+    fn a_declared_hook_body_resolves_to_the_address_the_payload_gave() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::HookBody { entry: 0x7f00_1000 }));
+        assert!(
+            resolve_hook_body(&mut stream, &declared, "double-the-tick")
+                .is_ok_and(|entry| entry == 0x7f00_1000),
+            "the address must come back untouched"
+        );
+    }
+
+    /// The host does not send `InstallHook` to a payload that did not declare it —
+    /// the request never reaches the stream, which the stub's write counter can show.
+    #[test]
+    fn an_undeclared_capability_refuses_before_sending() {
+        let silent = handshake_with(&[]);
+        let mut stream = framed(Frame::Response(Response::HookBody { entry: 1 }));
+        let error = resolve_hook_body(&mut stream, &silent, "double-the-tick")
+            .expect_err("sent to a payload that cannot answer");
+        assert!(matches!(error, HostError::CapabilityDenied(_)), "{error:?}");
+        // Not sent, and the stub can tell: a send writes a length prefix and a frame,
+        // and `sent` counts both. A declared handshake, for contrast, does write.
+        assert_eq!(stream.sent, 0, "the request must not reach the stream");
+        assert_eq!(stream.replies.position(), 0, "nor read the reply");
+        let mut talking = framed(Frame::Response(Response::HookBody { entry: 1 }));
+        let declared = handshake_with(&[Capability::InstallHook]);
+        resolve_hook_body(&mut talking, &declared, "double-the-tick").expect("sends");
+        assert!(
+            talking.sent > 4,
+            "a real send is visible to the same counter"
+        );
+    }
+
+    /// A payload error — an unknown name, say — comes back as a `Proc` error carrying
+    /// the payload's code and message, not as an address of zero.
+    #[test]
+    fn a_payload_error_is_surfaced_not_swallowed() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::Error {
+            code: -32006,
+            message: "no hook body named \"x\" in this payload".into(),
+        }));
+        let error =
+            resolve_hook_body(&mut stream, &declared, "x").expect_err("an error is not an address");
+        let text = error.to_string();
+        assert!(
+            text.contains("-32006") && text.contains("no hook body named"),
+            "{text}"
+        );
+    }
+
+    /// A reply of the wrong shape is refused by name: the resolver does not guess
+    /// which number in an unrelated response might have been the address.
+    #[test]
+    fn an_unexpected_reply_shape_is_refused() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::Wrote(42)));
+        let error = resolve_hook_body(&mut stream, &declared, "double-the-tick")
+            .expect_err("a write count is not an address");
+        assert!(
+            error.to_string().contains("unexpected hook body reply"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn oversized_frame_is_rejected_before_allocation() {

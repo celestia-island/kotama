@@ -3,8 +3,11 @@
 //! 四种调用形态（CLI 会话 / 库 / 服务面 / 远程节点）共用这一套帧——不存在
 //! 「CLI 一套、RPC 一套、远程又一套」（设计案 §3 地基三）。
 //!
-//! P2 第一版只有**只读**方法（模块枚举 + 内存读）；写方法随能力门禁（P3）再入表，
-//! 届时 `Request` 加变体、`PROTO_VERSION` 递增，握手不匹配一律拒绝。
+//! 版本与兼容：**加法**变更（`Request` / `Response` 加变体、`Capability` 加值）**不**递增
+//! `PROTO_VERSION`——能力表就是它的兼容机制：载荷只声明自己能应答的，宿主只发对端声明过的
+//! （[`Handshake::supports`]），旧载荷收到不认识的方法回错误而不是乱执行。
+//! `PROTO_VERSION` 只在**结构不兼容**时递增（字段改名/改型、帧格式变、语义反转），握手不匹配一律拒绝。
+//! 两者不能混：C agent 与各语言载荷各自硬编码这个数字，递增一次就拒连所有未同步的载荷。
 //!
 //! 帧格式：裸 msgpack 编码的 [`Frame`]；长度前缀帧（4 字节 LE）在传输层（管道 /
 //! socket）包一层，本 crate 只管单帧编解码。
@@ -12,7 +15,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-/// 协议版本（结构不兼容变更时递增；握手不匹配 = 拒绝，无回退）。
+/// 协议版本（只在**结构不兼容**变更时递增；加法变体靠能力表兼容，见 crate 文档。握手不匹配 = 拒绝，无回退）。
 pub const PROTO_VERSION: u16 = 3;
 
 /// 一个会话端点声明的能力。写类能力（写内存 / 冻结 / 注入）在 P3 随门禁引入，
@@ -29,6 +32,9 @@ pub enum Capability {
     Freeze,
     /// 自抓当前线程的栈帧（载荷内 `RtlCaptureStackBackTrace`；加法能力，默认只授 Windows 载荷）。
     StackSnapshot,
+    /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
+    /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
+    InstallHook,
 }
 
 impl Capability {
@@ -41,6 +47,7 @@ impl Capability {
             Self::WriteMemory => "write-memory",
             Self::Freeze => "freeze",
             Self::StackSnapshot => "stack-snapshot",
+            Self::InstallHook => "install-hook",
         }
     }
 }
@@ -153,6 +160,14 @@ pub enum Request {
         /// 最多抓取的帧数（载荷按自身实现上限夹取；0 视为默认）。
         max_frames: u32,
     },
+    /// 解析一个已声明的钩子体：返回它在载荷内的入口地址（需 `InstallHook` 能力）。
+    ///
+    /// 载荷只回答「这段钩子代码在哪」，**不**写目标内存：把跳转写进入口仍由宿主的
+    /// `Session::install_hook` 完成，与写内存走同一道 capability 门禁。
+    InstallHook {
+        /// 声明表里的钩子体名。
+        body: String,
+    },
 }
 
 /// 目标侧 → 宿主的应答。
@@ -168,6 +183,11 @@ pub enum Response {
     Wrote(u32),
     /// 自抓栈快照（每项一个线程，线程按 ID 升序；未声明能力的载荷回 `Error`）。
     Stacks(Vec<ThreadStack>),
+    /// 一个已声明的钩子体的入口地址（载荷内绝对地址），及它被调用时会经过的分发器。
+    HookBody {
+        /// 钩子体在目标进程里的入口地址。
+        entry: u64,
+    },
     /// 错误。
     Error {
         /// 机器可读错误码（负数）。
@@ -220,6 +240,40 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap(), sample_frame());
     }
 
+    /// Both new variants survive the wire with their payload intact. A `#[serde(skip)]`
+    /// on either field leaves every suite green unless a test decodes what it encoded:
+    /// the request's name would arrive empty and every lookup would fail, and the
+    /// reply's address would arrive as zero and the host would jump to the null page.
+    ///
+    /// mutate: install-hook-body-skipped-on-the-wire (the name arrives empty and the
+    /// equality fails); mutate: hook-body-entry-skipped-on-the-wire (likewise).
+    #[test]
+    fn the_hook_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::InstallHook {
+            body: "double-the-tick".into(),
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::HookBody { entry: 0x7f00_1000 });
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
+
+    /// The version is for incompatible changes, not for additive ones: `InstallHook`
+    /// was added as a variant and a capability without a bump, and this pins that it
+    /// stayed so. A C agent hard-codes this number, so a bump for an addition would
+    /// refuse every payload that has not been re-released.
+    ///
+    /// mutate: version-bumped-for-an-addition (the handshake with a version-3 payload
+    /// would refuse, and this test would be the first to say so).
+    #[test]
+    fn an_additive_variant_does_not_bump_the_version() {
+        assert_eq!(
+            PROTO_VERSION, 3,
+            "the version every shipped C agent hard-codes"
+        );
+    }
+
     #[test]
     fn read_only_capability_names_are_stable() {
         let names: Vec<&str> = READ_ONLY_CAPABILITIES
@@ -230,6 +284,9 @@ mod tests {
         assert_eq!(Capability::WriteMemory.as_str(), "write-memory");
         assert_eq!(Capability::Freeze.as_str(), "freeze");
         assert_eq!(Capability::StackSnapshot.as_str(), "stack-snapshot");
+        // The wire name a C agent or a host may be asked for by string; it is not in the
+        // read-only set, but it is on the wire and must not drift.
+        assert_eq!(Capability::InstallHook.as_str(), "install-hook");
     }
 
     #[test]

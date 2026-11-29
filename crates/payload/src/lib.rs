@@ -26,6 +26,28 @@ use kotama_proto::Response;
 
 pub mod hook_guard;
 
+use hook_guard::{HookBody, HookEntry, HookSlot};
+
+/// Doubles the tick and stores it through the slot: the one hook body this payload
+/// declares. It is here so the install lane has a real row to resolve, and so a host
+/// that installs it sees a target whose output changes — the smallest honest proof
+/// that a declared body is reachable code, not a table of names.
+fn double_the_tick(slot: HookSlot) -> u64 {
+    let doubled = u64::from(slot.tick) * 2;
+    // SAFETY: the slot is the target's own return-value home, valid for the call.
+    unsafe { *slot.out = doubled };
+    doubled
+}
+
+/// The hook bodies this payload can hand a host. A `static` of `const`-constructible
+/// rows: nothing here allocates, registers, or runs at load — the table exists as
+/// data in the image, which is what lets a hook body be addressable before any
+/// service thread starts.
+static HOOK_TABLE: [HookEntry<u64>; 1] = [HookEntry {
+    name: "double-the-tick",
+    body: HookBody::new(double_the_tick as fn(HookSlot) -> u64),
+}];
+
 #[cfg(target_os = "linux")]
 pub mod linux_agent;
 #[cfg(target_os = "windows")]
@@ -88,6 +110,21 @@ pub(crate) fn dispatch(request: Request) -> Response {
             code: -32004,
             message: "payload write lane ships with the host capability gate (P4)".into(),
         },
+        // Resolve a declared hook body to its entry address. The payload does not write
+        // the target here: the host installs the jump through its own capability gate.
+        Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body) {
+            Some(entry) => {
+                // The entry is the function itself: a `fn` pointer is the body's address.
+                let entry_address = entry.body.entry_address();
+                Response::HookBody {
+                    entry: entry_address,
+                }
+            }
+            None => Response::Error {
+                code: -32006,
+                message: format!("no hook body named {body:?} in this payload"),
+            },
+        },
         Request::StackSnapshot { max_frames } => match stack_snapshot(max_frames) {
             Ok(stacks) => Response::Stacks(stacks),
             Err(message) => Response::Error {
@@ -98,21 +135,56 @@ pub(crate) fn dispatch(request: Request) -> Response {
     }
 }
 
-/// 本载荷在握手里声明的能力集。
+/// 本载荷在握手里声明的能力集：只读基线 + 本平台的额外项 + 声明表挣来的钩子能力。
 ///
-/// Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈）；Linux 载荷没有该实现，
-/// 不声明——能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`] 决定发不发。
-#[cfg(target_os = "windows")]
+/// 两个平台差异只在 [`platform_extras`]——Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈），
+/// Linux 载荷没有该实现、不声明。能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`]
+/// 决定发不发；钩子体与平台无关，照常声明。
 fn capabilities() -> Vec<kotama_proto::Capability> {
+    declared_capabilities(platform_extras(), &HOOK_TABLE)
+}
+
+/// 本平台在只读基线之外额外声明的能力。
+///
+/// 平台差异只经这一个 `cfg` 函数进入能力表：分支的「参数」因此落在 `cfg` 块里，
+/// 由编译期选择——在任何宿主上，错误的那个分支都**不可达**，而不是「可达但没人测」。
+#[cfg(target_os = "windows")]
+fn platform_extras() -> &'static [kotama_proto::Capability] {
+    &[kotama_proto::Capability::StackSnapshot]
+}
+
+/// 见 [`platform_extras`] 的平台说明：Linux 载荷没有自抓栈的实现，不声明。
+#[cfg(target_os = "linux")]
+fn platform_extras() -> &'static [kotama_proto::Capability] {
+    &[]
+}
+
+/// A payload's capability set as a pure function of its platform's extras and its table.
+///
+/// There is one arm and it calls this with [`platform_extras`]; the platform difference
+/// lives in that `cfg` function and nowhere else. What a Linux host cannot observe is
+/// an edit to the *Windows* extras — that arm is not compiled here — and the Windows
+/// bench's one assertion covers it; everything else is observable from either host.
+fn declared_capabilities<R>(
+    platform_extras: &[kotama_proto::Capability],
+    table: &[HookEntry<R>],
+) -> Vec<kotama_proto::Capability> {
     let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
-    capabilities.push(kotama_proto::Capability::StackSnapshot);
+    capabilities.extend_from_slice(platform_extras);
+    capabilities.extend(hook_capabilities(table));
     capabilities
 }
 
-/// 非 Windows 载荷：只读能力集，不含 `StackSnapshot`。
-#[cfg(target_os = "linux")]
-fn capabilities() -> Vec<kotama_proto::Capability> {
-    kotama_proto::READ_ONLY_CAPABILITIES.to_vec()
+/// A table declares `InstallHook` if and only if it has a row: an empty table has
+/// nothing to install, so it promises nothing. The rule takes the table so both halves
+/// can be tested — `HOOK_TABLE` has a row, and a rule read only from it could never
+/// show what an empty one does.
+fn hook_capabilities<R>(table: &[HookEntry<R>]) -> Vec<kotama_proto::Capability> {
+    if table.is_empty() {
+        Vec::new()
+    } else {
+        vec![kotama_proto::Capability::InstallHook]
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -275,5 +347,173 @@ fn read_self(address: u64, length: u32) -> Result<Vec<u8>, String> {
             return Err(format!("ReadProcessMemory at {address:#x} failed"));
         }
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The install lane, end to end on this side of the wire: a host names a body,
+    /// the payload answers with an address, and that address is the body.
+    ///
+    /// mutate: dispatch-returns-zero (answering `entry: 0` keeps every type happy and
+    /// sends the host to the null page).
+    #[test]
+    fn a_named_hook_body_resolves_to_its_entry() {
+        let Response::HookBody { entry } = dispatch(Request::InstallHook {
+            body: "double-the-tick".into(),
+        }) else {
+            panic!("a declared body must resolve, not error");
+        };
+        assert_ne!(entry, 0);
+        assert_eq!(entry, HOOK_TABLE[0].body.entry_address());
+        assert!(capabilities().contains(&kotama_proto::Capability::InstallHook));
+
+        // And it is the body, not merely a number: called through the address as the
+        // target would call it, it doubles the tick into the slot.
+        // SAFETY: `entry` is `HOOK_TABLE[0].body.entry_address()`, produced from the
+        // `fn(HookSlot) -> u64` the table holds, and the function is static.
+        let body = unsafe { std::mem::transmute::<u64, fn(HookSlot) -> u64>(entry) };
+        let mut out = 0u64;
+        assert_eq!(
+            body(HookSlot {
+                out: &mut out,
+                tick: 21
+            }),
+            42
+        );
+        assert_eq!(out, 42);
+    }
+
+    /// A body this payload does not declare is an error naming the request — never a
+    /// fallback row, never silence.
+    #[test]
+    fn an_unknown_hook_body_is_refused_by_name() {
+        // The empty name too: it is the one an exact-match resolver can quietly answer
+        // with its first row while looking exact on every other probe.
+        let empty = dispatch(Request::InstallHook {
+            body: String::new(),
+        });
+        let text = format!("{empty:?}");
+        assert!(text.contains("-32006"), "an empty name is refused: {text}");
+        let reply = dispatch(Request::InstallHook {
+            body: "format-the-disk".into(),
+        });
+        let text = format!("{reply:?}");
+        assert!(text.contains("-32006"), "{text}");
+        assert!(
+            text.contains("format-the-disk"),
+            "the error names what was asked: {text}"
+        );
+    }
+
+    /// The capability follows the table in both directions. A table with a row
+    /// declares `InstallHook`; a table with none declares nothing, so a host never
+    /// sends the request to a payload that cannot answer it. The second half is the one
+    /// that matters, and the one a rule read only from `HOOK_TABLE` could not show: a
+    /// mutant that declared the capability unconditionally stayed green until this
+    /// test asserted on an empty table by name.
+    ///
+    /// mutate: capability-declared-whatever-the-table (dropping the `is_empty` branch
+    /// fails `an empty table declares nothing`).
+    #[test]
+    fn the_capability_follows_the_table_in_both_directions() {
+        let empty: [HookEntry<u64>; 0] = [];
+        assert!(
+            hook_capabilities(&empty).is_empty(),
+            "an empty table declares nothing"
+        );
+        assert!(HookEntry::find(&empty, "double-the-tick").is_none());
+        assert_eq!(
+            hook_capabilities(&HOOK_TABLE),
+            vec![kotama_proto::Capability::InstallHook],
+            "a table with a row declares the capability"
+        );
+    }
+
+    /// What a payload declares, as a pure function of its extras and its table — and
+    /// the arm this host compiles is exactly that.
+    ///
+    /// A cap-round mutant deleted the Windows arm's hook line and every test on this
+    /// Linux host stayed green: the arm was `cfg`-compiled away here. The arms hold one
+    /// call now and their difference lives in `platform_extras`, a `cfg` function — so
+    /// there is no line inside an arm to delete, and a host that edits the *other*
+    /// platform's extras cannot compile that edit into the arm it tests. What remains
+    /// unobservable here is only the Windows extras themselves; that is the one thing
+    /// the Windows bench has to confirm, and it is one assertion there.
+    ///
+    /// mutate: windows-extras-lost (the Windows shape loses `StackSnapshot` and the
+    /// shape assertion fails); mutate: hook-line-dropped (both shapes lose `InstallHook`).
+    #[test]
+    fn both_platforms_declare_the_hook_capability() {
+        // The shape for each platform's extras, from the one function.
+        let linux = declared_capabilities(&[], &HOOK_TABLE);
+        let windows =
+            declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
+        for (name, set) in [("linux", &linux), ("windows", &windows)] {
+            assert!(
+                set.contains(&kotama_proto::Capability::InstallHook),
+                "{name} must declare install-hook"
+            );
+            assert!(set.contains(&kotama_proto::Capability::ListModules));
+        }
+        assert!(windows.contains(&kotama_proto::Capability::StackSnapshot));
+        assert!(!linux.contains(&kotama_proto::Capability::StackSnapshot));
+        // And in order: read-only baseline, then the platform's extras, then the hook.
+        // Nothing else pinned it — a reversed set passed every `contains` — and a host
+        // reading the handshake top to bottom should see the baseline first.
+        assert_eq!(
+            linux,
+            [
+                kotama_proto::Capability::ListModules,
+                kotama_proto::Capability::ReadMemory,
+                kotama_proto::Capability::InstallHook,
+            ]
+        );
+        assert_eq!(
+            windows,
+            [
+                kotama_proto::Capability::ListModules,
+                kotama_proto::Capability::ReadMemory,
+                kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::InstallHook,
+            ]
+        );
+        // And the arm this host compiles agrees with the function, with this host's
+        // extras — whatever those are.
+        assert_eq!(
+            capabilities(),
+            declared_capabilities(platform_extras(), &HOOK_TABLE)
+        );
+        assert!(capabilities().contains(&kotama_proto::Capability::InstallHook));
+        // Comparing the arm to the function fed with the same extras is a tautology for
+        // the extras themselves, so this host's extras are pinned by name as well.
+        #[cfg(target_os = "linux")]
+        assert!(
+            platform_extras().is_empty(),
+            "the Linux payload declares no extras (StackSnapshot is Windows-only)"
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            platform_extras(),
+            &[kotama_proto::Capability::StackSnapshot],
+            "the Windows payload declares exactly StackSnapshot on top"
+        );
+        // An empty table declares no hook on either platform.
+        let empty: [HookEntry<u64>; 0] = [];
+        assert!(
+            !declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &empty)
+                .contains(&kotama_proto::Capability::InstallHook)
+        );
+    }
+
+    /// Install is not a read-only capability: it is declared only because this payload
+    /// has a body to install. The read-only baseline stays what it was.
+    #[test]
+    fn install_hook_is_not_in_the_read_only_baseline() {
+        assert!(
+            !kotama_proto::READ_ONLY_CAPABILITIES.contains(&kotama_proto::Capability::InstallHook)
+        );
     }
 }
