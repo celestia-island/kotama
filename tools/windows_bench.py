@@ -23,23 +23,24 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 
-#: What `tools/dist_refresh.py` builds, and what has to be newer than each artefact.
-#: (dist directory, the sources whose change makes it stale)
+#: What `tools/dist_refresh.py` builds: dist directory -> (the sources whose change
+#: rebuilds it, the artefacts the bench reads from it).
 #:
-#: This table is MAINTAINED BY REVIEW, not proved by the self-test. "Complete" can
-#: only be read from somewhere else — the builder's source, the payload's manifest —
-#: and a reader of those is one more thing nobody guards: when a dependency is dropped
-#: or the builder changes shape, such a reader shrinks silently and the suite goes on
-#: green (three review rounds of this PR, 2026-11-29). So the self-test proves the
-#: rule reads every entry it is given, and stops there. When you add an input or an
-#: artefact, add it here in the same commit, and say so in the PR.
-#: What `tools/dist_refresh.py` builds, and every source whose change rebuilds it:
-#: the agent's own source, and for the payload its crate plus the crates it compiles
-#: (`kotama-payload` depends on `kotama` and `kotama-proto`, so their edits change the
-#: bytes without touching `crates/payload`) and the workspace manifests.
-#: dist directory -> (its sources, the artefacts the bench reads from it). One table:
-#: the freshness check, the up-front list and the self-test all derive from it, so an
-#: artefact nobody listed is the only way to be uncovered.
+#: The freshness check, the up-front list and the self-test all derive from this one
+#: table. What they prove is that the rule reads every entry it is given and that the
+#: up-front list names every artefact the table names — not that the table itself is
+#: right. An entry that is missing from the table is invisible to all of them.
+#:
+#: So the table is MAINTAINED BY REVIEW. "Complete" can only be read from somewhere
+#: else — the builder's source, the payload's manifest — and a reader of that place is
+#: one more thing nobody guards: when a dependency is dropped or the builder changes
+#: shape, such a reader shrinks silently and the suite goes on green. Three review
+#: rounds of this PR were spent learning that (2026-11-29). When you add an input or an
+#: artefact, add it here in the same commit and say so in the PR; nothing else will.
+#:
+#: For the reviewer, the facts the table rests on today: `kotama-payload` compiles the
+#: root crate (`src`) and `kotama-proto` (`crates/proto`), and `build_windows_agent.py`
+#: writes both `kotama_agent.dll` and `kotama_load.exe` for every gnu target it builds.
 DIST_LAYOUT = {
     "x86_64-pc-windows-gnu": (
         ("tools/build_windows_agent.py", "support/windows-agent"),
@@ -62,7 +63,7 @@ DIST_ARTEFACTS = tuple(
     f"dist/{triple}/{name}" for triple, (_sources, names) in DIST_LAYOUT.items() for name in names
 )
 
-#: The sources a given artefact's directory is built from. */
+#: The sources a given artefact's directory is built from.
 DIST_INPUTS = {triple: sources for triple, (sources, _names) in DIST_LAYOUT.items()}
 
 
@@ -412,8 +413,9 @@ def selftest() -> int:
             stamp += 60
             os.utime(payload, (stamp, stamp))
 
-        # Every artefact the table names is in the up-front list, which is derived
-        # from the same table.
+        # Every artefact the table names is in the up-front list. Both come from the
+        # table, so this proves the two agree — it says nothing about whether the table
+        # is right (see DIST_LAYOUT).
         watched = set(DIST_ARTEFACTS)
         for triple, (_sources, names) in DIST_LAYOUT.items():
             for name in names:
