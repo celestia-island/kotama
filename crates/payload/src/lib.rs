@@ -135,18 +135,36 @@ pub(crate) fn dispatch(request: Request) -> Response {
     }
 }
 
-/// 本载荷在握手里声明的能力集。
+/// 本载荷在握手里声明的能力集：只读基线 + 本平台的额外项 + 声明表挣来的钩子能力。
 ///
-/// Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈）；Linux 载荷没有该实现，
-/// 不声明——能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`] 决定发不发。
-/// What a payload declares: the read-only baseline, the platform's extras, and — for
-/// any platform — the hook capability its table earns.
+/// 两个平台差异只在 [`platform_extras`]——Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈），
+/// Linux 载荷没有该实现、不声明。能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`]
+/// 决定发不发；钩子体与平台无关，照常声明。
+fn capabilities() -> Vec<kotama_proto::Capability> {
+    declared_capabilities(platform_extras(), &HOOK_TABLE)
+}
+
+/// 本平台在只读基线之外额外声明的能力。
 ///
-/// Both `cfg` arms of [`capabilities`] are this function with their extras. A test on
-/// this host compiles only the arm it runs under, so a line written by hand in the other
-/// arm was unguarded: deleting it left every test green while the shipped Windows payload
-/// lost the capability. The arms hold nothing but their extras now, so there is no such
-/// line to delete.
+/// 平台差异只经这一个 `cfg` 函数进入能力表：分支的「参数」因此落在 `cfg` 块里，
+/// 由编译期选择——在任何宿主上，错误的那个分支都**不可达**，而不是「可达但没人测」。
+#[cfg(target_os = "windows")]
+fn platform_extras() -> &'static [kotama_proto::Capability] {
+    &[kotama_proto::Capability::StackSnapshot]
+}
+
+/// 见 [`platform_extras`] 的平台说明：Linux 载荷没有自抓栈的实现，不声明。
+#[cfg(target_os = "linux")]
+fn platform_extras() -> &'static [kotama_proto::Capability] {
+    &[]
+}
+
+/// A payload's capability set as a pure function of its platform's extras and its table.
+///
+/// There is one arm and it calls this with [`platform_extras`]; the platform difference
+/// lives in that `cfg` function and nowhere else. What a Linux host cannot observe is
+/// an edit to the *Windows* extras — that arm is not compiled here — and the Windows
+/// bench's one assertion covers it; everything else is observable from either host.
 fn declared_capabilities<R>(
     platform_extras: &[kotama_proto::Capability],
     table: &[HookEntry<R>],
@@ -155,19 +173,6 @@ fn declared_capabilities<R>(
     capabilities.extend_from_slice(platform_extras);
     capabilities.extend(hook_capabilities(table));
     capabilities
-}
-
-/// Windows 载荷额外声明 `StackSnapshot`（自抓服务线程栈）；Linux 载荷没有该实现，
-/// 不声明——能力表必须诚实，宿主据 [`kotama_proto::Handshake::supports`] 决定发不发。
-#[cfg(target_os = "windows")]
-fn capabilities() -> Vec<kotama_proto::Capability> {
-    declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE)
-}
-
-/// 非 Windows 载荷：只读能力集，不含 `StackSnapshot`；钩子体与平台无关，照常声明。
-#[cfg(target_os = "linux")]
-fn capabilities() -> Vec<kotama_proto::Capability> {
-    declared_capabilities(&[], &HOOK_TABLE)
 }
 
 /// A table declares `InstallHook` if and only if it has a row: an empty table has
@@ -427,20 +432,22 @@ mod tests {
         );
     }
 
-    /// What each platform's capability set is, asserted from either host.
+    /// What a payload declares, as a pure function of its extras and its table — and
+    /// the arm this host compiles is exactly that.
     ///
     /// A cap-round mutant deleted the Windows arm's hook line and every test on this
-    /// Linux host stayed green, because the arm is `cfg`-compiled away here. The arms
-    /// hold nothing but their extras now, so there is no such line to delete; what is
-    /// left to guard is the *shape* — read-only baseline, the platform's extras, the
-    /// table's hook — and this asserts both shapes from the one function.
+    /// Linux host stayed green: the arm was `cfg`-compiled away here. The arms hold one
+    /// call now and their difference lives in `platform_extras`, a `cfg` function — so
+    /// there is no line inside an arm to delete, and a host that edits the *other*
+    /// platform's extras cannot compile that edit into the arm it tests. What remains
+    /// unobservable here is only the Windows extras themselves; that is the one thing
+    /// the Windows bench has to confirm, and it is one assertion there.
     ///
-    /// What it cannot do: see an edit to the Windows arm's own arguments. On Linux that
-    /// arm is not compiled; a mutant handing it an empty table survives here. The test
-    /// carries a `cfg(windows)` assertion that would catch it, and only the Windows
-    /// bench can run it. That is a limit, stated, not a claim.
+    /// mutate: windows-extras-lost (the Windows shape loses `StackSnapshot` and the
+    /// shape assertion fails); mutate: hook-line-dropped (both shapes lose `InstallHook`).
     #[test]
     fn both_platforms_declare_the_hook_capability() {
+        // The shape for each platform's extras, from the one function.
         let linux = declared_capabilities(&[], &HOOK_TABLE);
         let windows =
             declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
@@ -453,17 +460,26 @@ mod tests {
         }
         assert!(windows.contains(&kotama_proto::Capability::StackSnapshot));
         assert!(!linux.contains(&kotama_proto::Capability::StackSnapshot));
-        // And the arm this host compiles is exactly this function's output for its extras.
+        // And the arm this host compiles agrees with the function, with this host's
+        // extras — whatever those are.
+        assert_eq!(
+            capabilities(),
+            declared_capabilities(platform_extras(), &HOOK_TABLE)
+        );
+        assert!(capabilities().contains(&kotama_proto::Capability::InstallHook));
+        // Comparing the arm to the function fed with the same extras is a tautology for
+        // the extras themselves, so this host's extras are pinned by name as well.
         #[cfg(target_os = "linux")]
-        assert_eq!(capabilities(), linux);
+        assert!(
+            platform_extras().is_empty(),
+            "the Linux payload declares no extras (StackSnapshot is Windows-only)"
+        );
         #[cfg(target_os = "windows")]
-        {
-            assert_eq!(capabilities(), windows);
-            assert!(
-                capabilities().contains(&kotama_proto::Capability::InstallHook),
-                "the Windows arm must hand the table through"
-            );
-        }
+        assert_eq!(
+            platform_extras(),
+            &[kotama_proto::Capability::StackSnapshot],
+            "the Windows payload declares exactly StackSnapshot on top"
+        );
         // An empty table declares no hook on either platform.
         let empty: [HookEntry<u64>; 0] = [];
         assert!(

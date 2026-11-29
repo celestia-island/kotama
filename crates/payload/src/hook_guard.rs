@@ -519,8 +519,10 @@ mod tests {
     }
 
     /// `entry_address` is the address a jump lands on, so calling through it must run
-    /// the same function with the same result. Measured by transmuting the integer
-    /// back to a `fn` and calling it — the round trip a host makes in the target.
+    /// the same function with the same result. Measured by transmuting the integer back
+    /// to a `fn` and calling it, twice, for the same body: this pins that one body's
+    /// address is its function and is stable across calls. The host's own round trip —
+    /// through `dispatch` and the wire — is `a_named_hook_body_resolves_to_its_entry`.
     ///
     /// mutate: entry-address-off-by-one (adding 1 lands in the middle of the first
     /// instruction; the call either crashes or returns something else).
