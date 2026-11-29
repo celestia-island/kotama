@@ -2,17 +2,23 @@
   "test": ["-p", "kotama-cli", "--test", "proxy_cli", "--", "refused"],
   "files": {"p": "crates/cli/src/proxy.rs"},
   "mutations": [
-    {"name": "M1 drift accepted (the DLL stays and the manifest is written)", "file": "p",
+    {"name": "M1 drift accepted (the link's output stays and the manifest is written)", "file": "p",
      "find": "    if drift.is_empty() {", "repl": "    if true {"},
-    {"name": "M2 the refused DLL is left on disk", "file": "p",
-     "find": "    let removed = match fs::remove_file(dll_path) {", "repl": "    let removed = match Ok::<(), std::io::Error>(()) {"},
+    {"name": "M2 nothing removed (the DLL, the import library and the PDB stay)", "file": "p",
+     "find": "        if let Err(error) = fs::remove_file(&path) {", "repl": "        if let Err(error) = Ok::<(), std::io::Error>(()) {"},
     {"name": "M3 the plan is held to the input's own table (it refuses the forwarded export)", "file": "p",
-     "find": "Some(checked_mirror(&dll_path, &planned, &zig, pinned.is_some())?)", "repl": "Some(checked_mirror(&dll_path, &table, &zig, pinned.is_some())?)"},
+     "find": "                before.as_deref().unwrap_or(&[]),\n                &planned,", "repl": "                before.as_deref().unwrap_or(&[]),\n                &table,"},
     {"name": "M4 the error names the wrong lookup", "file": "p",
      "find": "            \"`{}` {version} from KOTAMA_ZIG\",", "repl": "            \"`{}` {version} found on PATH\","},
     {"name": "M5 the error does not say which zig version built it", "file": "p",
      "find": "        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())", "repl": "        .map(|_| String::new())"},
     {"name": "M6 the plan is read without the override and log actions", "file": "p",
-     "find": "            let planned = planned_table(&table, &options, actions);", "repl": "            let planned = planned_table(&table, &options, ExportActions::default());"}
+     "find": "            let planned = planned_table(&table, &options, actions);", "repl": "            let planned = planned_table(&table, &options, ExportActions::default());"},
+    {"name": "M7 only the DLL is removed (the import library and the PDB stay)", "file": "p",
+     "find": "        if !path.is_file() || before.contains(&entry.file_name()) {", "repl": "        if !path.is_file() || before.contains(&entry.file_name()) || path.extension().is_some_and(|e| e != \"dll\") {"},
+    {"name": "M8 a file that was there before the link is removed too", "file": "p",
+     "find": "        if !path.is_file() || before.contains(&entry.file_name()) {", "repl": "        if false {"},
+    {"name": "M9 the listing is taken as empty (every file in the directory counts as the link's)", "file": "p",
+     "find": "            Some(listing_of(&output)?)", "repl": "            Some(Vec::new())"}
   ]
 }

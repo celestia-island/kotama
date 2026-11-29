@@ -468,11 +468,13 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 /// not — removing the DLL and writing no manifest.
 ///
 /// mutate: drift-ignored (a mirror accepted on drift leaves the DLL and writes
-/// the manifest); dll-left-behind (skipping the removal leaves mirror.dll on
-/// disk); wrong-table (the plan held to the input's own table refuses the
-/// forwarded export); actions-dropped (a plan read without the override refuses
-/// the overridden one); toolchain-unnamed (the error not saying where the zig
-/// came from).
+/// the manifest); nothing-removed (skipping the removal leaves the DLL, the
+/// import library and the PDB on disk); only-the-dll-removed (the import library
+/// and the PDB stay); pre-existing-removed (a file that was there before the
+/// link is deleted too); wrong-table (the plan held to the input's own table
+/// refuses the forwarded export); actions-dropped (a plan read without the
+/// override refuses the overridden one); toolchain-unnamed (the error not saying
+/// where the zig came from).
 ///
 /// The original has an export the plan overrides and one it forwards, so the
 /// accepted half is a mirror that differs from its input on both; the refused
@@ -545,6 +547,9 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
     );
 
     let out = root.join("mirror");
+    // A file that was in the directory before the run is not the run's to remove.
+    fs::create_dir_all(&out).unwrap();
+    write(&out.join("keep.txt"), "not this run's\n");
     let output = generate(&root.join("stray_hooks.c"), &out);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
@@ -552,7 +557,7 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
         "an export the plan never asked for was accepted:\n{stderr}"
     );
     assert!(
-        stderr.contains("built a mirror that is not the plan's (it was removed)"),
+        stderr.contains("built a mirror that is not the plan's (what the link wrote was removed)"),
         "{stderr}"
     );
     assert!(
@@ -575,13 +580,21 @@ fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
         stderr.contains(&lookup),
         "the error must name the zig that built it and say how it was found:\n{stderr}"
     );
-    assert!(
-        !out.join("mirror.dll").exists(),
-        "the refused DLL was left on disk"
+    // The link wrote the DLL, an import library and a PDB into a directory that
+    // held `keep.txt`, `proxy.def` and `proxy.c` when it started.
+    let mut left: Vec<std::ffi::OsString> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["keep.txt", "proxy.c", "proxy.def"].map(std::ffi::OsString::from),
+        "a refused mirror leaves what was there before the link and the sources, and nothing the link wrote"
     );
-    assert!(
-        !out.join("manifest.json").exists(),
-        "a manifest was written for a refused mirror"
+    assert_eq!(
+        fs::read_to_string(out.join("keep.txt")).unwrap(),
+        "not this run's\n"
     );
     fs::remove_dir_all(&root).unwrap();
 }

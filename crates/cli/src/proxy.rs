@@ -41,7 +41,7 @@
 //! DLL's export table back and refuses one that is not the plan's. The refused
 //! lane in `proxy_cli.rs` makes the two differ and proves the refusal runs.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -141,12 +141,67 @@ fn toolchain(command: &OsStr, pinned: bool) -> String {
     }
 }
 
+/// The names in a directory, sorted: what a build starts from.
+fn listing_of(directory: &Path) -> Result<Vec<OsString>, String> {
+    let mut names = fs::read_dir(directory)
+        .map_err(|error| format!("read {}: {error}", directory.display()))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name())
+                .map_err(|error| format!("read {}: {error}", directory.display()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+/// Removes what the link put in `directory` since `before`: the DLL and whatever
+/// the linker dropped beside it — an import library, a PDB, under whatever name.
+/// Those describe a mirror the plan did not ask for as much as the DLL does. A
+/// file that was there before the link is not touched.
+fn remove_linked(directory: &Path, before: &[OsString]) -> String {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return format!(
+            "what the link wrote could not be listed in {}",
+            directory.display()
+        );
+    };
+    let mut removed = 0usize;
+    let mut failed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failed.push(format!("{}: {error}", directory.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if !path.is_file() || before.contains(&entry.file_name()) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            failed.push(format!("{}: {error}", path.display()));
+        } else {
+            removed += 1;
+        }
+    }
+    if failed.is_empty() {
+        "what the link wrote was removed".to_string()
+    } else {
+        format!(
+            "of what the link wrote, {removed} file(s) were removed and these were not: {}",
+            failed.join("; ")
+        )
+    }
+}
+
 /// The bytes of the DLL the linker wrote, once its export table has been held to
-/// the plan. On drift the DLL is removed — it is this run's own output, and a
-/// mirror the plan did not ask for must not stay on disk under its final name —
-/// and the error gives both tables and the zig that built them.
+/// the plan. On drift everything the link wrote is removed, and the error gives
+/// both tables and the zig that built them.
 fn checked_mirror(
     dll_path: &Path,
+    before: &[OsString],
     planned: &PeExportTable,
     zig: &OsStr,
     pinned: bool,
@@ -159,10 +214,7 @@ fn checked_mirror(
     if drift.is_empty() {
         return Ok(bytes);
     }
-    let removed = match fs::remove_file(dll_path) {
-        Ok(()) => "it was removed".to_string(),
-        Err(error) => format!("it could not be removed: {error}"),
-    };
+    let removed = remove_linked(dll_path.parent().unwrap_or(dll_path), before);
     Err(format!(
         "zig cc built a mirror that is not the plan's ({removed}):\n{}\nbuilt by {}",
         drift_report(&drift),
@@ -613,6 +665,13 @@ fn generate(args: &[String]) -> ExitCode {
         };
         let pinned = std::env::var_os("KOTAMA_ZIG");
         let zig = pinned.clone().unwrap_or_else(|| "zig".into());
+        // Taken with the sources written and nothing linked, so that a refused
+        // link can be told from the files this run wrote before it.
+        let before = if build {
+            Some(listing_of(&output)?)
+        } else {
+            None
+        };
         if build {
             let target = match pe_machine(&data)? {
                 0x014c => "x86-windows-gnu",
@@ -648,7 +707,13 @@ fn generate(args: &[String]) -> ExitCode {
         }
         let built = if build {
             let planned = planned_table(&table, &options, actions);
-            Some(checked_mirror(&dll_path, &planned, &zig, pinned.is_some())?)
+            Some(checked_mirror(
+                &dll_path,
+                before.as_deref().unwrap_or(&[]),
+                &planned,
+                &zig,
+                pinned.is_some(),
+            )?)
         } else {
             None
         };
