@@ -324,6 +324,36 @@ def build_cross(zig: str | None) -> int:
 
 
 FUNCTION_STARTS_STEM = "macho_fstarts"
+LC_SEGMENT_64 = 0x19
+
+def harden_pagezero(path: Path) -> bool:
+    """Make `__PAGEZERO` look like a hardened image's, in place. Returns whether it did.
+
+    Two fields, both into the segment command: a vmsize of 0x100000000 and a non-zero
+    file size, which is the pair that makes a "file offset 0 and file size > 0" base rule
+    hand it the header. No linker here can be asked for this shape — hardening tools
+    produce it — and patching two fields is cheaper and more faithful than hand-writing
+    a whole Mach-O.
+    """
+    data = bytearray(path.read_bytes())
+    if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
+        return False
+    offset = 32
+    for _ in range(int.from_bytes(data[16:20], "little")):
+        if offset + 8 > len(data):
+            return False
+        command = int.from_bytes(data[offset:offset + 4], "little")
+        size = int.from_bytes(data[offset + 4:offset + 8], "little")
+        if size < 8:
+            return False
+        if command == LC_SEGMENT_64 and bytes(data[offset + 8:offset + 24]).rstrip(b"\0") == b"__PAGEZERO":
+            data[offset + 32:offset + 40] = (0x1_0000_0000).to_bytes(8, "little")  # vmsize
+            data[offset + 48:offset + 56] = (0x1000).to_bytes(8, "little")  # filesize
+            path.write_bytes(bytes(data))
+            return True
+        offset += size
+    return False
+
 LC_UUID = 0x1B
 LC_SYMTAB = 0x2
 N_OSO = 0x66  # N_EXT | N_OSO: a stab naming the object file, with its mtime as n_value
@@ -339,8 +369,10 @@ def normalize_macho_build_identity(path: Path) -> bool:
 
     The fixture lane promises byte-identical output across builds — the same promise
     under which the MSVC lane's PDB age is masked — and nothing reads either value: the
-    UUID identifies a build to a debugger, and this fixture has no debugger. Returns
-    whether the UUID was found, which is the one field every link here carries.
+    UUID identifies a build to a debugger, and this fixture has no debugger. The return
+    says whether an `LC_UUID` was found at all; every lld 14 link carries one, and a link
+    that did not would make the reproducibility check flatter than it should be, so the
+    caller reports it rather than assuming.
     """
     data = bytearray(path.read_bytes())
     if len(data) < 32 or data[0:4] != (0xFEEDFACF).to_bytes(4, "little"):
@@ -421,6 +453,18 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
         return failures
     for product in (exe, dylib):
         print(f"ok   cross/macho-fstarts/{product.name} ({product.stat().st_size} B)")
+    # A hardened executable (GHC, ThreadSanitizer, older clang) declares `__PAGEZERO`
+    # with vmsize 0x100000000 and no file bytes. It is the shape where "file offset 0
+    # and size > 0" picks `__PAGEZERO` and the base collapses to zero; the rule keeps
+    # execute permission as the discriminator, and this copy is what proves it.
+    hardened = out_dir / "fstarts-hardened"
+    shutil.copyfile(exe, hardened)
+    if not harden_pagezero(hardened):
+        failures += 1
+        print("FAIL cross/macho-fstarts: the executable has no __PAGEZERO to harden")
+    else:
+        print(f"ok   cross/macho-fstarts/{hardened.name} ({hardened.stat().st_size} B)")
+
     stripped = out_dir / "fstarts-stripped"
     if strip is None:
         print("skip cross/macho-fstarts/fstarts-stripped: no llvm-strip on this machine (pass --llvm-strip or set KOTAMA_LLVM_STRIP)")

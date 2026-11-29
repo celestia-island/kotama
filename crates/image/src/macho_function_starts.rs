@@ -359,6 +359,45 @@ mod tests {
         assert_eq!(starts, named, "starts and symbols are the same addresses");
     }
 
+    /// A hardened executable: `__PAGEZERO` with vmsize 0x100000000 and no file bytes,
+    /// exactly like GHC and ThreadSanitizer produce. A "file offset 0 and size > 0"
+    /// rule hands the base to `__PAGEZERO` and collapses it to zero; execute permission
+    /// is what tells the segment that carries the header from the one that reserves
+    /// address space.
+    ///
+    /// mutate: pagezero-by-size (matching on size instead of execute permission puts the
+    /// base at zero and every start at its header-relative value again).
+    #[test]
+    fn a_hardened_pagezero_does_not_become_the_base() {
+        let Some(lane) = starts_lane() else {
+            return;
+        };
+        let hardened = read_or_required(&lane.join("fstarts-hardened")).unwrap();
+        let plain = read_or_required(&lane.join("fstarts")).unwrap();
+        let module = crate::LoadedModule::parse(&hardened).unwrap();
+        assert_ne!(
+            module.image_base, 0,
+            "__PAGEZERO is not the header's segment"
+        );
+        assert_eq!(
+            module.image_base,
+            crate::LoadedModule::parse(&plain).unwrap().image_base,
+            "hardening address space does not move the header"
+        );
+        assert_eq!(
+            function_starts(&hardened).unwrap(),
+            function_starts(&plain).unwrap(),
+            "nor does it move a single function start"
+        );
+        assert!(
+            module
+                .macho_function_starts
+                .iter()
+                .all(|symbol| symbol.rva > 0),
+            "no entry collapses to zero"
+        );
+    }
+
     /// A dylib whose `__TEXT` sits at vmaddr 0: the base is the header segment's
     /// address, which is 0 here, not the lowest *non-zero* segment (`__DATA` at
     /// `0x2000`, which the earlier rule would have taken and shifted every address by).

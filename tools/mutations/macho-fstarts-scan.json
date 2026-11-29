@@ -1,0 +1,10 @@
+{
+  "test": ["-p", "kotama-scan", "--lib", "--", "a_stripped_locals_start_reaches_the_discovery"],
+  "files": {"s": "crates/scan/src/lib.rs"},
+  "mutations": [
+    {"name": "M6 a found entry does not gain the FunctionStarts evidence",
+     "file": "s",
+     "find": "                Some(entry) => {\n                    entry.evidence.insert(Evidence::FunctionStarts);\n                }",
+     "repl": "                Some(entry) => {\n                    let _ = entry;\n                }"}
+  ]
+}

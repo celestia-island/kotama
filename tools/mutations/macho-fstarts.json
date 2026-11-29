@@ -15,12 +15,12 @@
       "name": "M1 base left at object's relative address base (header-relative, the bug this lane found)",
       "file": "s",
       "find": "            let base = crate::macho_image_base(&file);",
-      "repl": "            let base = file.relative_address_base();"
+      "repl": "            let base = {\n                use object::Object as _;\n                file.relative_address_base()\n            };"
     },
     {
       "name": "M2 header segment matched by offset alone (__PAGEZERO's zero-size entry wins)",
       "file": "l",
-      "find": "        let (offset, size) = segment.file_range();\n        offset == 0 && size > 0",
+      "find": "        let (offset, _size) = segment.file_range();\n        let executable = match segment.flags() {\n            object::SegmentFlags::MachO { initprot, .. } => {\n                initprot.contains(object::macho::VM_PROT_EXECUTE)\n            }\n            _ => false,\n        };\n        offset == 0 && executable",
       "repl": "        let (offset, _size) = segment.file_range();\n        offset == 0"
     },
     {
@@ -34,6 +34,12 @@
       "file": "l",
       "find": "    header_segment.map_or_else(\n        || {\n            file.segments()\n                .map(|segment| segment.address())\n                .filter(|address| *address != 0)\n                .min()\n                .unwrap_or(0)\n        },\n        |segment| segment.address(),\n    )",
       "repl": "    let _ = header_segment;\n    file.segments()\n        .map(|segment| segment.address())\n        .filter(|address| *address != 0)\n        .min()\n        .unwrap_or(0)"
+    },
+    {
+      "name": "M5 a hardened __PAGEZERO wins the header-segment match (size-based rule)",
+      "file": "l",
+      "find": "        let (offset, _size) = segment.file_range();\n        let executable = match segment.flags() {\n            object::SegmentFlags::MachO { initprot, .. } => {\n                initprot.contains(object::macho::VM_PROT_EXECUTE)\n            }\n            _ => false,\n        };\n        offset == 0 && executable",
+      "repl": "        let (offset, size) = segment.file_range();\n        offset == 0 && size > 0"
     }
   ]
 }
