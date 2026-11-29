@@ -25,10 +25,20 @@ REPO = Path(__file__).resolve().parent.parent
 
 #: What `tools/dist_refresh.py` builds, and what has to be newer than each artefact.
 #: (dist directory, the sources whose change makes it stale)
+#: What `tools/dist_refresh.py` builds, and every source whose change rebuilds it:
+#: the agent's own source, and for the payload its crate plus the crates it compiles
+#: (`kotama-payload` depends on `kotama` and `kotama-proto`, so their edits change the
+#: bytes without touching `crates/payload`) and the workspace manifests.
 DIST_INPUTS = {
     "x86_64-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
     "i686-pc-windows-gnu": ("tools/build_windows_agent.py", "support/windows-agent"),
-    "x86_64-pc-windows-msvc": ("crates/payload", "Cargo.toml", "Cargo.lock"),
+    "x86_64-pc-windows-msvc": (
+        "crates/payload",
+        "crates/proto",
+        "src",
+        "Cargo.toml",
+        "Cargo.lock",
+    ),
 }
 
 
@@ -60,7 +70,7 @@ def stale_inputs(repo: "Path", artefacts: "list[Path]") -> "list[str]":
     stale = []
     for artefact in artefacts:
         if not artefact.is_file():
-            stale.append(f"{artefact}: missing")
+            stale.append(f"{artefact.relative_to(repo)}: missing")
             continue
         sources = DIST_INPUTS.get(artefact.parent.name)
         if sources is None:
@@ -305,9 +315,9 @@ def selftest() -> int:
 
     failures = 0
 
-    def check(name: str, condition: bool) -> None:
+    def check(name: str, condition: bool, detail: str = "") -> None:
         nonlocal failures
-        print(f"ok   {name}" if condition else f"FAIL {name}")
+        print(f"ok   {name}" if condition else f"FAIL {name} {detail}")
         failures += 0 if condition else 1
 
     with tempfile.TemporaryDirectory(prefix = "kotama-bench-") as tmp:
@@ -348,6 +358,40 @@ def selftest() -> int:
         unknown.parent.mkdir(parents = True)
         unknown.write_bytes(b"x")
         check("an undeclared artefact is not judged", stale_inputs(repo, [unknown]) == [])
+
+        # Every input the table names for a triple is really consulted: touch each one
+        # in turn and the artefact must go stale. A short list is the failure this guards
+        # — `kotama-payload` compiles `kotama` and `kotama-proto`, and forgetting either
+        # would leave their edits invisible.
+        msvc = repo / "dist" / "x86_64-pc-windows-msvc"
+        msvc.mkdir(parents = True)
+        payload = msvc / "kotama_payload.dll"
+        payload.write_bytes(b"dll")
+        os.utime(payload, (future, future))
+        declared = DIST_INPUTS["x86_64-pc-windows-msvc"]
+        check(
+            "the payload's inputs name the crates it compiles",
+            {"crates/proto", "src", "Cargo.lock"} <= set(declared),
+            f"({declared})",
+        )
+        stamp = future
+        for source in declared:
+            target = repo / source
+            if target.is_dir():
+                target.mkdir(parents = True, exist_ok = True)
+                probe = target / "touched.rs"
+            else:
+                probe = target
+                probe.parent.mkdir(parents = True, exist_ok = True)
+            probe.write_text("// touched")
+            stamp += 120
+            os.utime(probe, (stamp, stamp))
+            found = stale_inputs(repo, [payload])
+            check(f"an edit under {source} makes the payload stale", len(found) == 1, f"({found})")
+            # Keep the artefact newer than everything touched so far, so each probe
+            # starts from a fresh baseline and only its own source can make it stale.
+            stamp += 60
+            os.utime(payload, (stamp, stamp))
 
         # The gate raises rather than letting a stale artefact through.
         raised = False
@@ -404,6 +448,21 @@ def main() -> int:
 
     if not args.skip_live and args.skip_pack:
         raise SystemExit("windows-bench: live e2e needs the pack artifacts; drop --skip-pack or add --skip-live")
+
+    # Before any lane runs: the pack lane *rebuilds* dist and the live e2e reads it
+    # directly, so checking inside each smoke would be checking after the write. One
+    # check up front covers the whole run; a stale dist stops it here.
+    watched = [
+        REPO / "dist" / triple / name
+        for triple, name in (
+            ("x86_64-pc-windows-gnu", "kotama_agent.dll"),
+            ("i686-pc-windows-gnu", "kotama_agent.dll"),
+            ("x86_64-pc-windows-msvc", "kotama_payload.dll"),
+        )
+        if not args.skip_pack
+    ]
+    if watched:
+        require_fresh_dist(REPO, watched)
 
     # pack/load 必须早于 gate：gate 本身不设 live 开关，但 host live e2e 依赖 dist 里的
     # C agent/loader 与 MSVC Rust payload；干净 worktree 没有历史 dist。
