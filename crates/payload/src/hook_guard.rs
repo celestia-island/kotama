@@ -125,6 +125,90 @@ pub fn measure<R>(body: impl FnOnce() -> R) -> (R, usize) {
     (result, count)
 }
 
+/// A hook body the payload can install: a plain function pointer plus the value it
+/// is called with.
+///
+/// The pointer is a `fn`, not a boxed closure or a trait object, and that is the whole
+/// design. A capturing closure needs a heap allocation to hold its environment, a trait
+/// object needs a box, and both are exactly what a hook body may not do — so the type
+/// accepts neither. What is left is a function that takes a context by value and
+/// returns a value, which is what a hook installed at a target's entry can be.
+///
+/// [`HookBody::invoke`](Self::invoke) is the only way to run one, and it wraps the call
+/// in [`measure`]: every invocation reports how many allocations the body made on the
+/// calling thread, so a body that violates the contract is recorded at each call rather
+/// than trusted until review.
+///
+/// A body that needs to hand data out writes into a slot the caller reserved; the
+/// context is how it gets the slot's address without allocating for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookBody<C, R> {
+    function: fn(C) -> R,
+}
+
+impl<C, R> HookBody<C, R> {
+    /// Declare a body. Declaring it runs nothing and allocates nothing.
+    #[must_use]
+    pub const fn new(function: fn(C) -> R) -> Self {
+        Self { function }
+    }
+
+    /// Call the body with `context`, as a hook body, and report what it did.
+    ///
+    /// The count is this body's own: another hook on another thread, or the service
+    /// thread's work while this body is on the stack, is not charged to it.
+    pub fn invoke(&self, context: C) -> (R, usize) {
+        measure(|| (self.function)(context))
+    }
+
+    /// The body's entry address in this process — where a jump to it would land.
+    ///
+    /// This is what a host asks for with `Request::InstallHook`: the address it points
+    /// the overwritten entry at. It is the function itself, read through the pointer,
+    /// so it is valid for as long as the payload is loaded and the table is `static`.
+    #[must_use]
+    pub fn entry_address(&self) -> u64 {
+        self.function as usize as u64
+    }
+}
+
+/// One row of a payload's hook table: a stable name and the body it selects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookEntry<R> {
+    /// The name a host sends in `Request::InstallHook`.
+    pub name: &'static str,
+    /// The body that name selects.
+    pub body: HookBody<HookSlot, R>,
+}
+
+/// The context a payload hook body is invoked with: where to put its result.
+///
+/// A hook body installed at a target's entry cannot return a value the way a call
+/// does — the target's own calling convention decides what comes back — so it writes
+/// through the slot instead. The slot is the target's own return-value home, which
+/// the host knows; the payload only hands the body its address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HookSlot {
+    /// Where the body's result goes.
+    pub out: *mut u64,
+    /// The tick the body was called on, for a body whose result depends on it.
+    pub tick: u32,
+}
+
+// SAFETY: a slot is a raw address and an integer; it crosses threads only as a copy,
+// and the body that dereferences it runs on the thread the target entered.
+unsafe impl Send for HookSlot {}
+// SAFETY: as above; nothing behind the pointer is shared mutably.
+unsafe impl Sync for HookSlot {}
+
+impl<R> HookEntry<R> {
+    /// Resolve `name` against a table, `None` when the table has no such row.
+    #[must_use]
+    pub fn find<'a>(table: &'a [Self], name: &str) -> Option<&'a Self> {
+        table.iter().find(|entry| entry.name == name)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +378,177 @@ mod tests {
         assert_eq!(
             outer, 3,
             "own, the inner's, and own after the inner returned"
+        );
+    }
+
+    /// A context carrying a slot's address: the body writes through it instead of
+    /// returning a value that would need a home.
+    use HookSlot as Slot;
+
+    fn record(slot: Slot) -> u64 {
+        let doubled = u64::from(slot.tick) * 2;
+        // SAFETY: the slot is a valid pointer for the duration of the call; the tests
+        // below only ever pass a pointer to a live local.
+        unsafe { *slot.out = doubled };
+        doubled
+    }
+
+    /// A body that breaks the contract, for the tests that need to see it noticed.
+    fn leaky(_: ()) -> usize {
+        Vec::<u8>::with_capacity(64).len()
+    }
+
+    /// The one shape that matters: a declared body that touches memory only through
+    /// the context it was given reports zero allocations, on every call.
+    ///
+    /// mutate: invoke-skips-measure (calling the function directly leaves the count at
+    /// whatever the last body left, and the zero below cannot be told from a stale one
+    /// — see `an_unmeasured_call_cannot_be_told_from_a_clean_one` for the negative side).
+    #[test]
+    fn a_declared_body_reports_its_own_allocations_per_call() {
+        let body = HookBody::new(record as fn(Slot) -> u64);
+        let mut out = 0u64;
+        let (value, allocations) = body.invoke(Slot {
+            out: &mut out,
+            tick: 21,
+        });
+        assert_eq!((value, out, allocations), (42, 42, 0));
+        // Twice: the count is per call, not accumulated.
+        let (_, again) = body.invoke(Slot {
+            out: &mut out,
+            tick: 1,
+        });
+        assert_eq!(again, 0);
+    }
+
+    /// A body that allocates is seen to allocate — the count is a reading, not a
+    /// formality that always says zero.
+    #[test]
+    fn a_body_that_allocates_is_recorded_as_such() {
+        let (_, allocations) = HookBody::new(leaky as fn(()) -> usize).invoke(());
+        assert!(allocations >= 1, "a Vec inside the body must be counted");
+    }
+
+    /// The negative side of the first test: without `measure`, a clean reading is
+    /// indistinguishable from a stale one. This is what makes `invoke` more than a
+    /// function call — it resets the count so each body starts from zero.
+    #[test]
+    fn an_unmeasured_call_cannot_be_told_from_a_clean_one() {
+        let dirty = HookBody::new(leaky as fn(()) -> usize);
+        let _ = dirty.invoke(()); // leaves a non-zero count on this thread
+        assert!(hook_allocations() >= 1);
+        // The same function called directly does not go through the guard, so the
+        // reader still shows the dirty body's count.
+        let _ = leaky(());
+        assert!(hook_allocations() >= 1, "a direct call is not a hook call");
+        // Whereas a declared body's invocation does reset it.
+        let (_, allocations) = HookBody::new(record as fn(Slot) -> u64).invoke(Slot {
+            out: &mut 0u64,
+            tick: 0,
+        });
+        assert_eq!(allocations, 0);
+    }
+
+    /// Declaring a body allocates nothing: the type is two words and `new` is `const`.
+    #[test]
+    fn declaring_a_body_is_free() {
+        hook_allocations();
+        let guard = HookGuard::enter();
+        let since = hook_allocations();
+        let body = HookBody::new(record as fn(Slot) -> u64);
+        let count = hook_allocations() - since;
+        drop(guard);
+        let _ = body;
+        assert_eq!(count, 0, "declaring must not allocate");
+    }
+
+    /// Two bodies on two threads each read their own count: the same guarantee the
+    /// module makes for `measure`, held for the type that will be installed.
+    #[test]
+    fn bodies_on_other_threads_do_not_share_a_count() {
+        static START: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        let neighbor = std::thread::spawn(move || {
+            wait_for(&START);
+            let (length, allocations) = HookBody::new(leaky as fn(()) -> usize).invoke(());
+            assert_eq!(length, 0, "with_capacity does not change len");
+            DONE.store(true, Ordering::Release);
+            allocations
+        });
+        START.store(true, Ordering::Release);
+        let (_, mine) = HookBody::new(record as fn(Slot) -> u64).invoke(Slot {
+            out: &mut 0u64,
+            tick: 3,
+        });
+        wait_for(&DONE);
+        let theirs = neighbor.join().unwrap();
+        assert_eq!(mine, 0, "my clean body is not charged for theirs");
+        assert!(theirs >= 1, "their allocating body is charged for its own");
+    }
+
+    /// The context reaches the body by value, so a body cannot outlive the slot it was
+    /// given — the pointer is copied in, not borrowed from the type.
+    #[test]
+    fn the_context_is_taken_by_value() {
+        fn takes_address(slot: Slot) -> usize {
+            slot.out as usize
+        }
+        let mut out = 0u64;
+        let address = &mut out as *mut u64 as usize;
+        let (seen, _) = HookBody::new(takes_address as fn(Slot) -> usize).invoke(Slot {
+            out: &mut out,
+            tick: 0,
+        });
+        assert_eq!(seen, address);
+    }
+
+    /// `entry_address` is the address a jump lands on, so calling through it must run
+    /// the same function with the same result. Measured by transmuting the integer
+    /// back to a `fn` and calling it — the round trip a host makes in the target.
+    ///
+    /// mutate: entry-address-off-by-one (adding 1 lands in the middle of the first
+    /// instruction; the call either crashes or returns something else).
+    #[test]
+    fn the_entry_address_is_the_function() {
+        let body = HookBody::new(record as fn(Slot) -> u64);
+        let address = body.entry_address();
+        assert_ne!(address, 0, "a static function has an address");
+        // SAFETY: `address` was produced from a `fn(Slot) -> u64` one line up, and the
+        // function is static, so the pointer is valid for the call.
+        let back = unsafe { std::mem::transmute::<u64, fn(Slot) -> u64>(address) };
+        let mut out = 0u64;
+        assert_eq!(
+            back(Slot {
+                out: &mut out,
+                tick: 5
+            }),
+            10
+        );
+        assert_eq!(out, 10);
+        // And it is stable: the same body gives the same address every time.
+        assert_eq!(body.entry_address(), address);
+    }
+
+    /// The table resolves a name to its row and refuses a name it does not hold —
+    /// no fallback row, no "closest match".
+    #[test]
+    fn a_table_resolves_by_exact_name() {
+        static TABLE: [HookEntry<u64>; 1] = [HookEntry {
+            name: "record",
+            body: HookBody::new(record as fn(Slot) -> u64),
+        }];
+        assert_eq!(
+            HookEntry::find(&TABLE, "record").map(|entry| entry.name),
+            Some("record")
+        );
+        assert!(
+            HookEntry::find(&TABLE, "Record").is_none(),
+            "names are exact"
+        );
+        assert!(HookEntry::find(&TABLE, "rec").is_none(), "no prefix match");
+        assert!(
+            HookEntry::<u64>::find(&[], "record").is_none(),
+            "an empty table holds nothing"
         );
     }
 

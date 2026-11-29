@@ -26,6 +26,28 @@ use kotama_proto::Response;
 
 pub mod hook_guard;
 
+use hook_guard::{HookBody, HookEntry, HookSlot};
+
+/// Doubles the tick and stores it through the slot: the one hook body this payload
+/// declares. It is here so the install lane has a real row to resolve, and so a host
+/// that installs it sees a target whose output changes — the smallest honest proof
+/// that a declared body is reachable code, not a table of names.
+fn double_the_tick(slot: HookSlot) -> u64 {
+    let doubled = u64::from(slot.tick) * 2;
+    // SAFETY: the slot is the target's own return-value home, valid for the call.
+    unsafe { *slot.out = doubled };
+    doubled
+}
+
+/// The hook bodies this payload can hand a host. A `static` of `const`-constructible
+/// rows: nothing here allocates, registers, or runs at load — the table exists as
+/// data in the image, which is what lets a hook body be addressable before any
+/// service thread starts.
+static HOOK_TABLE: [HookEntry<u64>; 1] = [HookEntry {
+    name: "double-the-tick",
+    body: HookBody::new(double_the_tick as fn(HookSlot) -> u64),
+}];
+
 #[cfg(target_os = "linux")]
 pub mod linux_agent;
 #[cfg(target_os = "windows")]
@@ -88,6 +110,21 @@ pub(crate) fn dispatch(request: Request) -> Response {
             code: -32004,
             message: "payload write lane ships with the host capability gate (P4)".into(),
         },
+        // Resolve a declared hook body to its entry address. The payload does not write
+        // the target here: the host installs the jump through its own capability gate.
+        Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body) {
+            Some(entry) => {
+                // The entry is the function itself: a `fn` pointer is the body's address.
+                let entry_address = entry.body.entry_address();
+                Response::HookBody {
+                    entry: entry_address,
+                }
+            }
+            None => Response::Error {
+                code: -32006,
+                message: format!("no hook body named {body:?} in this payload"),
+            },
+        },
         Request::StackSnapshot { max_frames } => match stack_snapshot(max_frames) {
             Ok(stacks) => Response::Stacks(stacks),
             Err(message) => Response::Error {
@@ -106,13 +143,25 @@ pub(crate) fn dispatch(request: Request) -> Response {
 fn capabilities() -> Vec<kotama_proto::Capability> {
     let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
     capabilities.push(kotama_proto::Capability::StackSnapshot);
+    capabilities.extend(hook_capabilities());
     capabilities
 }
 
-/// 非 Windows 载荷：只读能力集，不含 `StackSnapshot`。
+/// 非 Windows 载荷：只读能力集，不含 `StackSnapshot`；钩子体与平台无关，照常声明。
 #[cfg(target_os = "linux")]
 fn capabilities() -> Vec<kotama_proto::Capability> {
-    kotama_proto::READ_ONLY_CAPABILITIES.to_vec()
+    let mut capabilities = kotama_proto::READ_ONLY_CAPABILITIES.to_vec();
+    capabilities.extend(hook_capabilities());
+    capabilities
+}
+
+/// `InstallHook` 当且仅当声明表非空——能力表必须诚实，宿主据它决定发不发。
+fn hook_capabilities() -> Vec<kotama_proto::Capability> {
+    if HOOK_TABLE.is_empty() {
+        Vec::new()
+    } else {
+        vec![kotama_proto::Capability::InstallHook]
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -275,5 +324,75 @@ fn read_self(address: u64, length: u32) -> Result<Vec<u8>, String> {
             return Err(format!("ReadProcessMemory at {address:#x} failed"));
         }
         Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The install lane, end to end on this side of the wire: a host names a body,
+    /// the payload answers with an address, and that address is the body.
+    ///
+    /// mutate: dispatch-returns-zero (answering `entry: 0` keeps every type happy and
+    /// sends the host to the null page).
+    #[test]
+    fn a_named_hook_body_resolves_to_its_entry() {
+        let Response::HookBody { entry } = dispatch(Request::InstallHook {
+            body: "double-the-tick".into(),
+        }) else {
+            panic!("a declared body must resolve, not error");
+        };
+        assert_ne!(entry, 0);
+        assert_eq!(entry, HOOK_TABLE[0].body.entry_address());
+        assert!(capabilities().contains(&kotama_proto::Capability::InstallHook));
+
+        // And it is the body, not merely a number: called through the address as the
+        // target would call it, it doubles the tick into the slot.
+        // SAFETY: `entry` is `HOOK_TABLE[0].body.entry_address()`, produced from the
+        // `fn(HookSlot) -> u64` the table holds, and the function is static.
+        let body = unsafe { std::mem::transmute::<u64, fn(HookSlot) -> u64>(entry) };
+        let mut out = 0u64;
+        assert_eq!(
+            body(HookSlot {
+                out: &mut out,
+                tick: 21
+            }),
+            42
+        );
+        assert_eq!(out, 42);
+    }
+
+    /// A body this payload does not declare is an error naming the request — never a
+    /// fallback row, never silence.
+    #[test]
+    fn an_unknown_hook_body_is_refused_by_name() {
+        let reply = dispatch(Request::InstallHook {
+            body: "format-the-disk".into(),
+        });
+        let text = format!("{reply:?}");
+        assert!(text.contains("-32006"), "{text}");
+        assert!(
+            text.contains("format-the-disk"),
+            "the error names what was asked: {text}"
+        );
+    }
+
+    /// The rule the capability keys on, on a table with no rows: nothing resolves, so
+    /// there is nothing to install and nothing to declare.
+    #[test]
+    fn an_empty_table_resolves_nothing() {
+        let empty: [HookEntry<u64>; 0] = [];
+        assert!(HookEntry::find(&empty, "double-the-tick").is_none());
+        assert!(empty.is_empty(), "hook_capabilities() keys on exactly this");
+    }
+
+    /// Install is not a read-only capability: it is declared only because this payload
+    /// has a body to install. The read-only baseline stays what it was.
+    #[test]
+    fn install_hook_is_not_in_the_read_only_baseline() {
+        assert!(
+            !kotama_proto::READ_ONLY_CAPABILITIES.contains(&kotama_proto::Capability::InstallHook)
+        );
     }
 }

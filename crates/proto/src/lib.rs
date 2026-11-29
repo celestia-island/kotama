@@ -29,6 +29,9 @@ pub enum Capability {
     Freeze,
     /// 自抓当前线程的栈帧（载荷内 `RtlCaptureStackBackTrace`；加法能力，默认只授 Windows 载荷）。
     StackSnapshot,
+    /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
+    /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
+    InstallHook,
 }
 
 impl Capability {
@@ -41,6 +44,7 @@ impl Capability {
             Self::WriteMemory => "write-memory",
             Self::Freeze => "freeze",
             Self::StackSnapshot => "stack-snapshot",
+            Self::InstallHook => "install-hook",
         }
     }
 }
@@ -153,6 +157,14 @@ pub enum Request {
         /// 最多抓取的帧数（载荷按自身实现上限夹取；0 视为默认）。
         max_frames: u32,
     },
+    /// 解析一个已声明的钩子体：返回它在载荷内的入口地址（需 `InstallHook` 能力）。
+    ///
+    /// 载荷只回答「这段钩子代码在哪」，**不**写目标内存：把跳转写进入口仍由宿主的
+    /// `Session::install_hook` 完成，与写内存走同一道 capability 门禁。
+    InstallHook {
+        /// 声明表里的钩子体名。
+        body: String,
+    },
 }
 
 /// 目标侧 → 宿主的应答。
@@ -168,6 +180,11 @@ pub enum Response {
     Wrote(u32),
     /// 自抓栈快照（每项一个线程，线程按 ID 升序；未声明能力的载荷回 `Error`）。
     Stacks(Vec<ThreadStack>),
+    /// 一个已声明的钩子体的入口地址（载荷内绝对地址），及它被调用时会经过的分发器。
+    HookBody {
+        /// 钩子体在目标进程里的入口地址。
+        entry: u64,
+    },
     /// 错误。
     Error {
         /// 机器可读错误码（负数）。

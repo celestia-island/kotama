@@ -201,10 +201,139 @@ where
     }
 }
 
+/// 向载荷解析一个已声明的钩子体：返回它在目标进程里的入口地址。
+///
+/// 与 [`stack_snapshot`] 同一条纪律：握手没声明 `install-hook` 就不发。拿到的地址是
+/// 给 [`crate::control::Session::install_hook`](crate::control::Session) 用的——
+/// **写跳转仍走宿主自己的 capability 门禁**，这一步只问「钩子代码在哪」。
+///
+/// # Errors
+/// 载荷未声明该能力、请求失败、载荷回 `Error`（例如没有这个名字的钩子体）。
+pub fn resolve_hook_body<S>(
+    stream: &mut S,
+    handshake: &Handshake,
+    body: &str,
+) -> Result<u64, HostError>
+where
+    S: Read + Write,
+{
+    if !handshake.supports(Capability::InstallHook) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability install-hook in the handshake; refusing to send a request it cannot serve",
+        ));
+    }
+    match request(stream, &Request::InstallHook { body: body.into() })? {
+        Response::HookBody { entry } => Ok(entry),
+        Response::Error { code, message } => Err(HostError::Proc(format!(
+            "resolve hook body: {code} {message}"
+        ))),
+        other => Err(HostError::Proc(format!(
+            "unexpected hook body reply: {other:?}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A stream whose writes go nowhere and whose reads come from a prepared reply:
+    /// enough to test a request/response helper without a payload.
+    struct Reply(Cursor<Vec<u8>>);
+
+    impl Write for Reply {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Reply {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    /// One framed reply, as a payload would send it.
+    fn framed(frame: Frame) -> Reply {
+        let bytes = kotama_proto::encode(&frame).expect("frame encodes");
+        let length = u32::try_from(bytes.len()).expect("small").to_le_bytes();
+        let mut stream = length.to_vec();
+        stream.extend_from_slice(&bytes);
+        Reply(Cursor::new(stream))
+    }
+
+    fn handshake_with(capabilities: &[Capability]) -> Handshake {
+        Handshake {
+            proto_version: kotama_proto::PROTO_VERSION,
+            abi_version: kotama::ABI_VERSION,
+            capabilities: capabilities.to_vec(),
+        }
+    }
+
+    /// A payload that declared the capability answers with an address, and the host
+    /// hands that address back untouched — it is what `install_hook` will jump to.
+    ///
+    /// mutate: resolver-drops-the-address (answering `0` keeps the type happy and sends
+    /// the install at the null page).
+    #[test]
+    fn a_declared_hook_body_resolves_to_the_address_the_payload_gave() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::HookBody { entry: 0x7f00_1000 }));
+        assert!(
+            resolve_hook_body(&mut stream, &declared, "double-the-tick")
+                .is_ok_and(|entry| entry == 0x7f00_1000),
+            "the address must come back untouched"
+        );
+    }
+
+    /// The host does not send `InstallHook` to a payload that did not declare it —
+    /// the request never reaches the stream.
+    #[test]
+    fn an_undeclared_capability_refuses_before_sending() {
+        let silent = handshake_with(&[]);
+        let mut stream = framed(Frame::Response(Response::HookBody { entry: 1 }));
+        let error = resolve_hook_body(&mut stream, &silent, "double-the-tick")
+            .expect_err("sent to a payload that cannot answer");
+        assert!(matches!(error, HostError::CapabilityDenied(_)), "{error:?}");
+        // Nothing was consumed: the reply is still sitting there in full.
+        assert_eq!(stream.0.position(), 0);
+    }
+
+    /// A payload error — an unknown name, say — comes back as a `Proc` error carrying
+    /// the payload's code and message, not as an address of zero.
+    #[test]
+    fn a_payload_error_is_surfaced_not_swallowed() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::Error {
+            code: -32006,
+            message: "no hook body named \"x\" in this payload".into(),
+        }));
+        let error =
+            resolve_hook_body(&mut stream, &declared, "x").expect_err("an error is not an address");
+        let text = error.to_string();
+        assert!(
+            text.contains("-32006") && text.contains("no hook body named"),
+            "{text}"
+        );
+    }
+
+    /// A reply of the wrong shape is refused by name: the resolver does not guess
+    /// which number in an unrelated response might have been the address.
+    #[test]
+    fn an_unexpected_reply_shape_is_refused() {
+        let declared = handshake_with(&[Capability::InstallHook]);
+        let mut stream = framed(Frame::Response(Response::Wrote(42)));
+        let error = resolve_hook_body(&mut stream, &declared, "double-the-tick")
+            .expect_err("a write count is not an address");
+        assert!(
+            error.to_string().contains("unexpected hook body reply"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn oversized_frame_is_rejected_before_allocation() {

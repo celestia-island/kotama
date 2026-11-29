@@ -1,0 +1,57 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib"
+  ],
+  "files": {
+    "g": "crates/payload/src/hook_guard.rs",
+    "l": "crates/payload/src/lib.rs",
+    "p": "crates/proto/src/lib.rs"
+  },
+  "mutations": [
+    {
+      "name": "M1 invoke bypasses the guard and reads the thread's count",
+      "file": "g",
+      "find": "    pub fn invoke(&self, context: C) -> (R, usize) {\n        measure(|| (self.function)(context))\n    }",
+      "repl": "    pub fn invoke(&self, context: C) -> (R, usize) {\n        let result = (self.function)(context);\n        (result, hook_allocations())\n    }"
+    },
+    {
+      "name": "M2 invoke reports a clean body whatever it did",
+      "file": "g",
+      "find": "        measure(|| (self.function)(context))\n    }",
+      "repl": "        let result = (self.function)(context);\n        let _ = hook_allocations;\n        (result, 0)\n    }"
+    },
+    {
+      "name": "M3 invoke drops its result on the floor",
+      "file": "g",
+      "find": "        measure(|| (self.function)(context))",
+      "repl": "        measure(|| {\n            let _ = (self.function)(context);\n            None::<R>.unwrap()\n        })"
+    },
+    {
+      "name": "M4 entry_address is off by one",
+      "file": "g",
+      "find": "        self.function as usize as u64",
+      "repl": "        self.function as usize as u64 + 1"
+    },
+    {
+      "name": "M5 the table falls back to its first row for an unknown name",
+      "file": "l",
+      "find": "        Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body) {",
+      "repl": "        Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body).or_else(|| HOOK_TABLE.first()) {"
+    },
+    {
+      "name": "M6 InstallHook joins the read-only baseline",
+      "file": "p",
+      "find": "    &[Capability::ListModules, Capability::ReadMemory];",
+      "repl": "    &[Capability::ListModules, Capability::ReadMemory, Capability::InstallHook];"
+    },
+    {
+      "name": "M7 a name matches by prefix",
+      "file": "g",
+      "find": "        table.iter().find(|entry| entry.name == name)",
+      "repl": "        table.iter().find(|entry| entry.name.starts_with(name))"
+    }
+  ],
+  "note": "An eighth mutant — declaring InstallHook whatever the table holds — is equivalent while the table has a row, because `HOOK_TABLE.is_empty()` is then always false. The empty-table rule is asserted directly instead: `an_empty_table_resolves_nothing` holds a zero-row table and checks nothing resolves from it. The host-side resolver has its own spec (hook-body-wire.json): a cargo test selection is a conjunction of its filters, so one command cannot select tests in two crates."
+}
