@@ -3,8 +3,9 @@
 
 Nothing else does. build_windows_agent.py writes dist/ but nothing calls it on a
 change; cargo writes target/<triple>/release/ but nothing copies it to dist/;
-and bench-windows only checks the files exist. So the live e2e can pass against
-a payload built days before the source it is testing — it did, for three days.
+and the bench refuses a dist/ older than its sources rather than rebuilding it.
+Before that refusal the live e2e passed for three days against a payload built
+before the source it was testing.
 
 Run by `just dist-refresh`, then the live e2e (`KOTAMA_LIVE_E2E=1`). Prints the
 hash of each artefact so two runs can be compared.

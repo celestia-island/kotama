@@ -17,6 +17,13 @@ fn zig() -> Option<PathBuf> {
         .map(|_| PathBuf::from("zig"))
 }
 
+/// What a child is told about the zig this test resolved: `KOTAMA_ZIG` when the
+/// environment named one, nothing when `PATH` answered. Forwarding the bare name
+/// as `KOTAMA_ZIG` had the child report a `PATH` lookup as a pinned one.
+fn pinned_zig(zig: &Path) -> Option<(&'static str, &Path)> {
+    std::env::var_os("KOTAMA_ZIG").map(|_| ("KOTAMA_ZIG", zig))
+}
+
 fn run(command: &mut Command) {
     let output = command.output().expect("run command");
     assert!(
@@ -82,7 +89,7 @@ fn exercise(target: &str) {
         .arg("--backing")
         .arg("original_real.dll")
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate mirror");
     assert!(
@@ -139,7 +146,7 @@ int main(void) {
         .arg("--output")
         .arg(&out)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("overwrite refusal");
     assert!(
@@ -167,7 +174,7 @@ int main(void) {
         .arg("--hooks")
         .arg(&hooks)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate override mirror");
     assert!(
@@ -222,7 +229,7 @@ int main(void) {
         .arg("--backing")
         .arg("original_real.dll")
         .args(["--log", "Alpha", "--log-ordinal", "7", "--build"])
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate log mirror");
     assert!(
@@ -295,7 +302,7 @@ int main(void) {
         .args(["--override", "Alpha", "--log-ordinal", "6", "--hooks"])
         .arg(&hooks)
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate mixed mirror");
     assert!(
@@ -413,7 +420,7 @@ fn a_forward_from_another_dllmain_under_the_loader_lock_succeeds() {
         .arg("--log")
         .arg("Alpha")
         .arg("--build")
-        .env("KOTAMA_ZIG", &zig)
+        .envs(pinned_zig(&zig))
         .output()
         .expect("generate log mirror");
     assert!(
@@ -441,8 +448,9 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
 "#,
     );
     write(&out.join("main.c"), "int main(void) { return 0; }\n");
-    // dependent.dll resolves the mirror at run time: the generated mirror ships
-    // no import library, and the point is the DllMain call path, not linking.
+    // dependent.dll resolves the mirror at run time: the point is the DllMain
+    // call path, not linking against the import library the link writes beside
+    // the mirror.
     run(cc(&zig, "x86_64-windows-gnu")
         .arg("-shared")
         .arg("-o")
@@ -454,4 +462,150 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
         .arg(out.join("main.c"))
         .arg(out.join("dependent.dll")));
     run(Command::new(out.join("client.exe")).current_dir(&out));
+}
+
+/// `--build` does not take the linker's word for the mirror: it reads the DLL's
+/// export table back, accepts one that is the plan's and refuses one that is
+/// not — removing what the link wrote and writing no manifest.
+///
+/// mutate: drift-ignored (a mirror accepted on drift leaves the DLL and writes
+/// the manifest); nothing-removed (skipping the removal leaves the DLL, the
+/// import library and the PDB on disk); only-the-dll-removed (the import library
+/// and the PDB stay); pre-existing-removed (a file that was there before the
+/// link is deleted too); rewritten-kept (an earlier build's import library or
+/// PDB that the link overwrote is kept); listing-empty (the listing taken as
+/// empty removes the sources too); wrong-table (the plan held to the input's
+/// own table refuses the forwarded export); actions-dropped (a plan read
+/// without the override refuses the overridden one); toolchain-unnamed (the
+/// error not saying where the zig came from); version-unnamed (the error not
+/// saying which zig version built it).
+///
+/// The original has an export the plan overrides and one it forwards, so the
+/// accepted half is a mirror that differs from its input on both; the refused
+/// half is the same mirror with a hooks file that exports a helper of its own.
+/// The case that found the hole needed no help from the hooks: zig 0.14.0's
+/// linker prefixes every x86 `.def` forwarder with the cdecl underscore, so a
+/// mirror's exports all pointed at `_original_real.dll`, and the command still
+/// exited 0 with a manifest that named `original_real.dll`.
+#[test]
+fn a_built_mirror_whose_exports_are_not_the_plan_s_is_refused() {
+    let Some(zig) = zig() else {
+        eprintln!("skip: Zig is unavailable");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!("kotama-proxy-refused-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let original = root.join("original.dll");
+    write(
+        &root.join("original.c"),
+        "int __cdecl Alpha(void) { return 42; }\nint __cdecl Plain(void) { return 7; }\n",
+    );
+    write(
+        &root.join("original.def"),
+        "LIBRARY original\nEXPORTS\n    Alpha @5\n    Plain @6\n",
+    );
+    run(cc(&zig, "x86_64-windows-gnu")
+        .arg("-shared")
+        .arg("-o")
+        .arg(&original)
+        .arg(root.join("original.c"))
+        .arg(root.join("original.def")));
+    write(
+        &root.join("hooks.c"),
+        "int __cdecl KOTAMA_OVERRIDE_5(void) { return 99; }\n",
+    );
+    write(
+        &root.join("stray_hooks.c"),
+        "int __cdecl KOTAMA_OVERRIDE_5(void) { return 99; }\n__declspec(dllexport) int __cdecl KOTAMA_STRAY(void) { return 1; }\n",
+    );
+    let generate = |hooks: &Path, out: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_kotama"))
+            .args(["proxy", "generate"])
+            .arg(&original)
+            .arg("--output")
+            .arg(out)
+            .args(["--override", "Alpha", "--hooks"])
+            .arg(hooks)
+            .arg("--build")
+            .envs(pinned_zig(&zig))
+            .output()
+            .expect("generate a mirror")
+    };
+
+    // The same plan from a hooks file that exports nothing of its own: ordinal
+    // 5 overridden, 6 forwarded, and the mirror accepted.
+    let faithful = root.join("faithful");
+    let output = generate(&root.join("hooks.c"), &faithful);
+    assert!(
+        output.status.success(),
+        "a mirror that is its plan was refused:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(faithful.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["built_dll_sha256"].as_str().map(str::len),
+        Some(64),
+        "the manifest must hash the DLL it checked"
+    );
+
+    let out = root.join("mirror");
+    // Files that were in the directory before the run: one the link leaves
+    // alone, and an earlier build's import library and PDB, which it overwrites.
+    fs::create_dir_all(&out).unwrap();
+    write(&out.join("keep.txt"), "not this run's\n");
+    write(
+        &out.join("proxy.lib"),
+        "an earlier build's import library\n",
+    );
+    write(&out.join("mirror.pdb"), "an earlier build's PDB\n");
+    let output = generate(&root.join("stray_hooks.c"), &out);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "an export the plan never asked for was accepted:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("built a mirror that is not the plan's (what the link wrote was removed)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "the plan has nothing; the built mirror has `KOTAMA_STRAY` → an address in the mirror"
+        ),
+        "{stderr}"
+    );
+    let version = Command::new(&zig)
+        .arg("version")
+        .output()
+        .expect("zig version");
+    let version = String::from_utf8_lossy(&version.stdout).trim().to_string();
+    let lookup = if std::env::var_os("KOTAMA_ZIG").is_some() {
+        format!("built by `{}` {version} from KOTAMA_ZIG", zig.display())
+    } else {
+        format!("built by `zig` {version} found on PATH; set KOTAMA_ZIG to choose one")
+    };
+    assert!(
+        stderr.contains(&lookup),
+        "the error must name the zig that built it and say how it was found:\n{stderr}"
+    );
+    // The link wrote the DLL and rewrote the import library and the PDB in a
+    // directory that held `keep.txt`, `proxy.def`, `proxy.c` and older copies of
+    // those two when it started. What is left is what the build found.
+    let mut left: Vec<std::ffi::OsString> = fs::read_dir(&out)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        ["keep.txt", "proxy.c", "proxy.def"].map(std::ffi::OsString::from),
+        "a refused mirror leaves what the build found as it found it, and nothing the link wrote or rewrote"
+    );
+    assert_eq!(
+        fs::read_to_string(out.join("keep.txt")).unwrap(),
+        "not this run's\n"
+    );
+    fs::remove_dir_all(&root).unwrap();
 }

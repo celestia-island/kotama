@@ -36,15 +36,21 @@
 //! one home. The smoke test in `proxy_cli.rs` builds the mirror with zig, loads
 //! it, and calls through it on both x64 and x86 — that is the proof the once
 //! start actually runs, which the source-shape tests cannot give.
+//!
+//! `--build` does not take the linker's word for the mirror either: it reads the
+//! DLL's export table back and refuses one that is not the plan's. The refused
+//! lane in `proxy_cli.rs` makes the two differ and proves the refusal runs.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use kotama_image::pe_export::{parse_pe_exports, PeExportTable};
 use kotama_proxy::{
-    manifest, manifest_with, mirror_def_with, plan_logs, plan_overrides, LogPlan, LogSelection,
-    MirrorExport, MirrorOptions, OverrideSelection,
+    drift_report, manifest, manifest_with, mirror_def_with, mirror_drift, plan_logs,
+    plan_overrides, planned_table, ExportActions, LogPlan, LogSelection, MirrorExport,
+    MirrorOptions, OverrideSelection,
 };
 use serde::Serialize;
 
@@ -106,6 +112,159 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     file.write_all(bytes)
         .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// The zig that built a refused mirror, for the error that says so: the command,
+/// its version, and which lookup supplied it. `KOTAMA_ZIG` names one; without it
+/// the bare name is whatever `PATH` answers, which is how two runs of one test
+/// on one machine came to disagree.
+fn toolchain(command: &OsStr, pinned: bool) -> String {
+    let version = Command::new(command)
+        .arg("version")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let version = if version.is_empty() {
+        "of an unknown version".to_string()
+    } else {
+        version
+    };
+    if pinned {
+        format!(
+            "`{}` {version} from KOTAMA_ZIG",
+            Path::new(command).display()
+        )
+    } else {
+        format!("`zig` {version} found on PATH; set KOTAMA_ZIG to choose one")
+    }
+}
+
+/// A file as the build found it before the link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Found {
+    name: OsString,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// The files in a directory as a build starts, sorted by name.
+fn listing_of(directory: &Path) -> Result<Vec<Found>, String> {
+    let mut found = Vec::new();
+    for entry in
+        fs::read_dir(directory).map_err(|error| format!("read {}: {error}", directory.display()))?
+    {
+        let entry = entry.map_err(|error| format!("read {}: {error}", directory.display()))?;
+        let path = entry.path();
+        let metadata = entry
+            .metadata()
+            .map_err(|error| format!("read {}: {error}", path.display()))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        found.push(Found {
+            name: entry.file_name(),
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        });
+    }
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(found)
+}
+
+/// Removes what the link changed in `directory` since `before`: every file that
+/// appeared, and every file that was there and now has another length or
+/// modification time — the length as well, for a rewrite that lands in the
+/// same tick of the clock as the listing. The link drops an import library and
+/// a PDB beside the DLL, and overwrites those of an earlier build; either way
+/// they describe a mirror the plan did not ask for as much as the DLL does. A
+/// file that is as the build found it is not touched.
+fn remove_linked(directory: &Path, before: &[Found]) -> String {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return format!(
+            "what the link wrote could not be listed in {}",
+            directory.display()
+        );
+    };
+    let mut removed = 0usize;
+    let mut failed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failed.push(format!("{}: {error}", directory.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let found = match entry.metadata() {
+            Ok(metadata) if metadata.is_file() => Found {
+                name: entry.file_name(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+            },
+            Ok(_) => continue,
+            Err(error) => {
+                failed.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        if before.contains(&found) {
+            continue;
+        }
+        if let Err(error) = fs::remove_file(&path) {
+            failed.push(format!("{}: {error}", path.display()));
+        } else {
+            removed += 1;
+        }
+    }
+    if failed.is_empty() {
+        "what the link wrote was removed".to_string()
+    } else {
+        format!(
+            "of what the link wrote, {removed} file(s) were removed and these were not: {}",
+            failed.join("; ")
+        )
+    }
+}
+
+/// The bytes of the DLL the linker wrote, once its export table has been held to
+/// the plan. When the DLL cannot be read as one, or when it is not the plan's,
+/// everything the link wrote is removed, and the error lists the drifting
+/// ordinals, both sides of each, and the zig that built them.
+fn checked_mirror(
+    dll_path: &Path,
+    before: &[Found],
+    planned: &PeExportTable,
+    zig: &OsStr,
+    pinned: bool,
+) -> Result<Vec<u8>, String> {
+    let read = (|| -> Result<_, String> {
+        let bytes = fs::read(dll_path)
+            .map_err(|error| format!("read built DLL {}: {error}", dll_path.display()))?;
+        let built = parse_pe_exports(&bytes)
+            .map_err(|error| format!("read the export table of {}: {error}", dll_path.display()))?
+            .ok_or_else(|| format!("{} is not a PE image", dll_path.display()))?;
+        Ok((bytes, built))
+    })();
+    let (bytes, built) = match read {
+        Ok(read) => read,
+        Err(reason) => {
+            let removed = remove_linked(dll_path.parent().unwrap_or(dll_path), before);
+            return Err(format!("{reason} ({removed})"));
+        }
+    };
+    let drift = mirror_drift(planned, &built);
+    if drift.is_empty() {
+        return Ok(bytes);
+    }
+    let removed = remove_linked(dll_path.parent().unwrap_or(dll_path), before);
+    Err(format!(
+        "zig cc built a mirror that is not the plan's ({removed}):\n{}\nbuilt by {}",
+        drift_report(&drift),
+        toolchain(zig, pinned)
+    ))
 }
 
 const RUNTIME_TEMPLATE: &str = r#"#include <windows.h>
@@ -545,6 +704,19 @@ fn generate(args: &[String]) -> ExitCode {
             write_new(&runtime_path, runtime_source(&options.backing).as_bytes())?;
             write_new(&stubs_path, stubs_source(plan, machine).as_bytes())?;
         }
+        let actions = ExportActions {
+            overrides: plan.as_ref(),
+            logs: log_plan.as_ref(),
+        };
+        let pinned = std::env::var_os("KOTAMA_ZIG");
+        let zig = pinned.clone().unwrap_or_else(|| "zig".into());
+        // Taken with the sources written and nothing linked: what the link then
+        // adds or rewrites is this run's, what was already there is not.
+        let before = if build {
+            Some(listing_of(&output)?)
+        } else {
+            None
+        };
         if build {
             let target = match pe_machine(&data)? {
                 0x014c => "x86-windows-gnu",
@@ -555,7 +727,6 @@ fn generate(args: &[String]) -> ExitCode {
                     ))
                 }
             };
-            let zig = std::env::var_os("KOTAMA_ZIG").unwrap_or_else(|| "zig".into());
             let mut command = Command::new(&zig);
             command
                 .arg("cc")
@@ -580,7 +751,14 @@ fn generate(args: &[String]) -> ExitCode {
             }
         }
         let built = if build {
-            Some(fs::read(&dll_path).map_err(|error| format!("read built DLL: {error}"))?)
+            let planned = planned_table(&table, &options, actions);
+            Some(checked_mirror(
+                &dll_path,
+                before.as_deref().unwrap_or(&[]),
+                &planned,
+                &zig,
+                pinned.is_some(),
+            )?)
         } else {
             None
         };
@@ -603,10 +781,7 @@ fn generate(args: &[String]) -> ExitCode {
             &table,
             &options,
             built.as_deref(),
-            kotama_proxy::ExportActions {
-                overrides: plan.as_ref(),
-                logs: log_plan.as_ref(),
-            },
+            actions,
             hooks_pair,
         );
         let text = serde_json::to_vec_pretty(&facts).map_err(|error| error.to_string())?;
@@ -637,6 +812,90 @@ fn generate(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refusal removes what the link changed and leaves the rest as it was: a
+    /// file that appeared goes, a file that was there and was rewritten goes,
+    /// and a file left as found and a directory stay. Checked on a plain
+    /// directory, so it does not lean on what any linker names its files.
+    ///
+    /// mutate: rewritten-kept (matching by name alone keeps the rewritten
+    /// file); found-removed (a file as found is removed too); listing-empty
+    /// (the listing holds nothing, so every file counts as the link's).
+    #[test]
+    fn remove_linked_removes_what_changed_and_leaves_what_it_found() {
+        let root =
+            std::env::temp_dir().join(format!("kotama-remove-linked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("found.txt"), "as found").unwrap();
+        fs::write(root.join("old.lib"), "old").unwrap();
+        let before = listing_of(&root).unwrap();
+        assert_eq!(
+            before
+                .iter()
+                .map(|found| found.name.clone())
+                .collect::<Vec<_>>(),
+            ["found.txt", "old.lib"].map(OsString::from),
+            "the listing holds the two files, sorted, and not the directory"
+        );
+        fs::write(root.join("new.dll"), "new").unwrap();
+        fs::write(root.join("old.lib"), "rewritten, and longer").unwrap();
+        assert_eq!(
+            remove_linked(&root, &before),
+            "what the link wrote was removed"
+        );
+        let mut left: Vec<OsString> = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["found.txt", "sub"].map(OsString::from));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A DLL the reader cannot take as a PE with an export table is refused the
+    /// way a drifting one is: what the link wrote is removed, and the error
+    /// gives the reader's reason and then says so.
+    ///
+    /// mutate: read-failure-kept (the read failure reports a removal it did
+    /// not do).
+    #[test]
+    fn remove_linked_runs_when_the_built_dll_cannot_be_read() {
+        let root = std::env::temp_dir().join(format!("kotama-unreadable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("found.txt"), "as found").unwrap();
+        let before = listing_of(&root).unwrap();
+        fs::write(root.join("mirror.dll"), b"not a PE image").unwrap();
+        let planned = PeExportTable {
+            ordinal_base: 1,
+            entries: Vec::new(),
+        };
+        let refused = checked_mirror(
+            &root.join("mirror.dll"),
+            &before,
+            &planned,
+            "zig".as_ref(),
+            false,
+        )
+        .expect_err("a DLL that is not a PE is refused");
+        assert!(
+            refused.starts_with(&format!(
+                "read the export table of {}: ",
+                root.join("mirror.dll").display()
+            )) && refused.ends_with("(what the link wrote was removed)"),
+            "{refused}"
+        );
+        assert!(
+            !root.join("mirror.dll").exists(),
+            "the DLL that could not be read was left on disk"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("found.txt")).unwrap(),
+            "as found"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     /// The generated runtime's contract after lazy start: DllMain registers
     /// only, the one-time starter is the only place a file is opened, a thread
