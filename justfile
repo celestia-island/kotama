@@ -19,8 +19,14 @@ lint:
 # A missing fixture fails the tests that read one instead of skipping them: the
 # LoongArch lifter's reference check is one, and a bare `just gate` that skipped it
 # would pass on a clean checkout with the crate's reason for existing unrun.
+#
+# The variable is set with just's `export`, not a `VAR=1 cmd` prefix: that prefix
+# is POSIX shell syntax, and under the windows shell it becomes a command name.
+# `export` emits the right form for either shell.
+export KOTAMA_REQUIRE_FIXTURES := "1"
+
 test:
-    KOTAMA_REQUIRE_FIXTURES=1 cargo test --workspace
+    cargo test --workspace
     cargo test -p kotama-resource --all-features
     cargo test -p kotama-cli --all-features
     cargo test -p kotama-engine-formats --all-features

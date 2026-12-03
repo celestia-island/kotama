@@ -349,6 +349,16 @@ mod tests {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/generated/cross/loongarch64-elf/elf.ref.txt");
         if !path.exists() {
+            // A `.ref.unavailable` beside the sample is the builder's own verdict that
+            // this host cannot produce the reference — its objdump lacks the target
+            // (LLVM 20's Windows build has no LoongArch backend). That is a different
+            // fact from a checkout that never built the fixtures, and it skips by name
+            // even under KOTAMA_REQUIRE_FIXTURES, which exists to catch the latter.
+            let marker = path.with_extension("unavailable");
+            if let Ok(why) = std::fs::read_to_string(&marker) {
+                eprintln!("skip: reference unavailable on this host: {}", why.trim());
+                return None;
+            }
             if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
                 panic!(
                     "required fixture missing: {}; run tools/build_fixtures.py",
