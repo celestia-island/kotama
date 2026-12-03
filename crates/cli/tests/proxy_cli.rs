@@ -7,7 +7,18 @@ use std::process::Command;
 
 fn zig() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("KOTAMA_ZIG") {
-        return Some(PathBuf::from(path));
+        let path = PathBuf::from(path);
+        // An explicit pin that is not there is an error, never a skip: the variable
+        // names the operator's intent, and a silently absent zig would otherwise
+        // surface as a NotFound deep inside `run` with no path in the message.
+        // mutate: pin-trusted (returning the path unchecked brings back the bare
+        // NotFound; the panic text above is the assertion that catches it).
+        assert!(
+            path.is_file(),
+            "KOTAMA_ZIG points at a file that is not there: {}",
+            path.display()
+        );
+        return Some(path);
     }
     Command::new("zig")
         .arg("version")
