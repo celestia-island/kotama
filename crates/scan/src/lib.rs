@@ -4819,6 +4819,10 @@ mod tests {
         ("powerpc", false),
         ("powerpc64", false),
         ("s390x", false),
+        // No sample source: zig has no `sbf` or `x86_64_x32` target (its `targets`
+        // list, checked 2026-12-04), so neither can get the real cross-compiled
+        // binary a lifter is validated against. They stay in the table because
+        // `image` can name them; they stay `false` until a toolchain appears.
         ("sbf", false),
         ("sparc64", false),
         ("wasm32", false),
