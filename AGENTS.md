@@ -114,10 +114,20 @@
   DNS 直接红。
 
 - **Windows 原生台架（2026-11-23，Win10 Pro x64）**：
-  - Ghidra 12.2 = `D:\源代码\工程项目\celestia\_scratch\kotama-tools\ghidra_12.2_PUBLIC`；
-    Temurin 25 = `D:\源代码\工程项目\celestia\_scratch\kotama-tools\jdk25\jdk-25.0.5.1+2`；
-    zig 0.17.1 = `D:\源代码\工程项目\celestia\_scratch\kotama-tools\zig-x86_64-windows-0.17.1\zig.exe`。
-    分别经 `KOTAMA_GHIDRA_HOME` / `KOTAMA_JDK_HOME` / `KOTAMA_ZIG` 注入，不改全局 `JAVA_HOME`。
+  - ⚠️ **2026-12-04 核对：`_scratch/kotama-tools/` 曾被整目录清空**（根因未查，同 Linux 侧 zig 的
+    磁盘回收模式）。当前状态：**zig 0.17.1 已恢复** =
+    `D:\源代码\工程项目\celestia\_scratch\kotama-tools\zig-x86_64-windows-0.17.1\zig.exe`
+    （自 ziglang.org 重下，zip sha256 `b03f477a…`，95.7 MB；`Invoke-WebRequest` 会截断，
+    要 `curl.exe -C -`）；**Ghidra 12.2 与 Temurin 25 仍不在位**——`--oracle` 差分在本机跑不了，
+    恢复时解回同目录并回填这里。三者分别经 `KOTAMA_GHIDRA_HOME` / `KOTAMA_JDK_HOME` /
+    `KOTAMA_ZIG` 注入，不改全局 `JAVA_HOME`。
+  - **LoongArch 的 llvm 参照在本机造不出来**：LLVM 20.1.4（`C:\Program Files\LLVM\bin\`）的
+    Windows 官方构建未注册 loongarch 目标（`-d` 对 loongarch 二进制报 `can't find target`）。
+    `build_fixtures.py` 因此写 `elf.ref.unavailable` 标记，`lift-loongarch` 的测试按标记 skip
+    （#208）；要参照，在 Linux 台架用 llvm-19 backport 生成后拷过来。
+  - 夹具重建的完整配方（2026-12-04 实测，542 文件）：`build_fixtures.py --targets x86_64-linux-gnu
+    x86_64-windows-gnu x86-windows-gnu --opt all` + `--targets x86_64-windows-msvc x86-windows-msvc
+    --opt all`——`--opt` 是单值 `choices`，写 `--opt O2 --opt O0` 只取最后一个。
   - ⚠️ **`PATH` 上还有一份别的 zig**（本机 chocolatey 的 0.14.0，`C:\ProgramData\chocolatey\bin\zig.exe`）：
     凡是「`KOTAMA_ZIG`，否则 PATH」的查找，在没导出该变量的 shell 里拿到的都是它。2026-11-29 实测，
     这就是 `mirror_forwards_exports_on_x86`「时好时坏」的全部原因——它从不随机，只是跟着解析到的
