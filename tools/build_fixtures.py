@@ -472,8 +472,15 @@ def build_cross(zig: str | None, objdump: str | None = None) -> int:
                 if reference is None:
                     # No reference, no oracle: the sample stays, the lifter's test will
                     # say it has nothing to check against rather than pass unseen.
+                    # The marker is what separates "not built" from "cannot be built
+                    # here": a host whose objdump lacks the target (LLVM 20's Windows
+                    # build has no LoongArch backend) is not a checkout that forgot to
+                    # build, and the test reads the marker to skip by name instead of
+                    # failing under KOTAMA_REQUIRE_FIXTURES.
                     exe.with_name(exe.name + ".ref.txt").unlink(missing_ok = True)
-                    print(f"skip cross/{name}/{out_stem}.ref.txt: no llvm-objdump that knows this target (pass --objdump or set KOTAMA_LLVM_OBJDUMP)")
+                    why = "no llvm-objdump that knows this target" if objdump else "no llvm-objdump found"
+                    exe.with_name(exe.name + ".ref.unavailable").write_text(why + "\n", encoding = "utf-8")
+                    print(f"skip cross/{name}/{out_stem}.ref.txt: {why} (pass --objdump or set KOTAMA_LLVM_OBJDUMP)")
                 else:
                     print(f"ok   cross/{name}/{out_stem}.ref.txt")
     return failures
