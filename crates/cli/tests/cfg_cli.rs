@@ -319,56 +319,39 @@ fn parse_hex(value: &str) -> u64 {
     u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap()
 }
 
-/// **`--page-size` 与 `--limit` 是同一个旋钮，不许互相静默钳制。**
+/// **S1-2 回归钉**：`--page-size` 不被 `--limit` 默认值钳制。
 ///
-/// 旧缺陷：`take = limit.min(page_size)`，且 `limit` 默认 256 —— `--page-size 1000`
-/// 对 656 块的函数只回 256 块且 `complete:false`，用户毫无提示。
+/// 这条必须跑在**块数大于默认页**的函数上：旧版用的是只含 1 块函数的夹具，
+/// 于是 `> 4 blocks` 的前置条件永远不满足、测试永远 skip，变异全绿。这里用
+/// host-samples/true 的 0x2a70（415 块）。
 ///
-/// MUT:cli-limit-clamps-pagesize — restoring `limit.min(page_size)` reds this test.
-/// 该变异实测：恢复旧表达式后本用例失败（返回 256 而非 blocks_total）。
+/// 变异证据（复现命令 = `cargo test -p kotama-cli --test cfg_cli`）：
+/// mutate:cli-limit-clamps-pagesize — 把 `let take = options.page_size;` 改成
+/// `let take = options.limit.min(options.page_size);` 后本测试失败（回 256 而非 415）。
 #[test]
 fn page_size_is_not_silently_clamped_by_limit() {
-    let Some(path) = fixture("x86_64-linux-gnu/-O2/libexports.so") else {
+    let Some(path) = fixture("host-samples/true") else {
         eprintln!("skip: fixtures not built");
         return;
     };
-    // 找一个块数超过默认 256 的函数，才能证明钳制会不会发生。
-    let report = kotama().arg("analyze").arg(&path).output().unwrap();
-    let document: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
-    let mut picked = None;
-    for entry in document["functions"].as_array().unwrap() {
-        let rva = entry["rva"].as_str().unwrap();
-        let out = kotama()
-            .args(["cfg"])
-            .arg(&path)
-            .args(["--function", rva, "--page-size", "4"])
-            .output()
-            .unwrap();
-        if !out.status.success() {
-            continue;
-        }
-        let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        if page["page"]["blocks_total"].as_u64().unwrap() > 4 {
-            picked = Some((
-                rva.to_string(),
-                page["page"]["blocks_total"].as_u64().unwrap(),
-            ));
-            break;
-        }
-    }
-    let Some((rva, total)) = picked else {
-        eprintln!("skip: no function with more than 4 blocks");
-        return;
-    };
-    // 要一大页就应当拿到一整页，而不是被另一个旗标的默认值压住。
+    let target = "0x2a70";
     let big = kotama()
         .args(["cfg"])
         .arg(&path)
-        .args(["--function", &rva, "--page-size", "1000"])
+        .args(["--function", target, "--page-size", "1000"])
         .output()
-        .unwrap();
-    assert!(big.status.success());
+        .expect("kotama cfg runs");
+    assert!(
+        big.status.success(),
+        "{}",
+        String::from_utf8_lossy(&big.stderr)
+    );
     let page: serde_json::Value = serde_json::from_slice(&big.stdout).unwrap();
+    let total = page["page"]["blocks_total"].as_u64().unwrap();
+    assert!(
+        total > 256,
+        "this fixture must exceed the default page or the test proves nothing (got {total})"
+    );
     assert_eq!(
         page["page"]["blocks_returned"].as_u64().unwrap(),
         total,
@@ -379,9 +362,9 @@ fn page_size_is_not_silently_clamped_by_limit() {
     let conflict = kotama()
         .args(["cfg"])
         .arg(&path)
-        .args(["--function", &rva, "--page-size", "10", "--limit", "20"])
+        .args(["--function", target, "--page-size", "10", "--limit", "20"])
         .output()
-        .unwrap();
+        .expect("kotama cfg runs");
     assert!(
         !conflict.status.success(),
         "disagreeing knobs must be rejected"
@@ -390,6 +373,133 @@ fn page_size_is_not_silently_clamped_by_limit() {
     assert!(stderr.contains("disagree"), "got: {stderr}");
 }
 
+/// **S1-3 回归钉**：`symbols` 按**解析后的 u64** 排序，不是十六进制字符串。
+///
+/// 变异证据（复现命令 = `cargo test -p kotama-cli --test cfg_cli`）：
+/// mutate:symbols-string-sort — 把比较改回 `(&a.addr, &a.name).cmp(...)` 后本测试失败
+/// （0xb0d0 会排到 0x289d0 之后）。
+#[test]
+fn symbols_are_sorted_by_numeric_address() {
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/vtable") else {
+        eprintln!("skip: fixtures not built");
+        return;
+    };
+    let output = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", "0xb0d0", "--page-size", "4096"])
+        .output()
+        .expect("kotama cfg runs");
+    assert!(output.status.success());
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let symbols = document["symbols"].as_array().unwrap();
+    assert!(symbols.len() >= 2, "this fixture has several call targets");
+    let addresses: Vec<u64> = symbols
+        .iter()
+        .map(|symbol| parse_hex(symbol["addr"].as_str().unwrap()))
+        .collect();
+    for pair in addresses.windows(2) {
+        assert!(
+            pair[0] <= pair[1],
+            "symbols must be addr-ascending as integers, got {addresses:?}"
+        );
+    }
+    // 函数自身的入口一般是最小地址：至少它必须在首位或与最小者相等。
+    let first = parse_hex(symbols[0]["addr"].as_str().unwrap());
+    assert_eq!(first, *addresses.iter().min().unwrap());
+    // 每个 symbol 的 kind 都是契约词汇里的字面量（S3：symbols.kind 也要钉）。
+    for symbol in symbols {
+        assert_eq!(
+            symbol["kind"].as_str().unwrap(),
+            "function",
+            "symbols.kind currently only emits 'function'"
+        );
+    }
+}
+
+/// **S1-5 / S3 回归钉**：`layout` 是**真分层**，不是退化的地址序。
+///
+/// 变异证据（复现命令 = `cargo test -p kotama-cli --test cfg_cli`）：
+/// mutate:layout-longest-path — 把 `rank` 换回 DFS 发现序后本测试失败
+/// （switch.main 会从 8 层变成 17 层，10 个 arm 散到不同层）。
+#[test]
+fn layout_ranks_are_real_layers_not_address_order() {
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/switch") else {
+        eprintln!("skip: fixtures not built");
+        return;
+    };
+    let output = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", "0x1510", "--page-size", "4096"])
+        .output()
+        .expect("kotama cfg runs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rank = document["layout"]["rank"].as_object().unwrap();
+    let nodes: Vec<&str> = document["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    // rank 的键必须恰好是 node id 集合（不许多、不许少）。
+    let keys: std::collections::BTreeSet<&str> = rank.keys().map(String::as_str).collect();
+    let ids: std::collections::BTreeSet<&str> = nodes.iter().copied().collect();
+    assert_eq!(keys, ids, "layout.rank keys must be exactly the node ids");
+    // 真分层：不同层数必须显著少于块数（地址序会等于块数）。
+    let layers: std::collections::BTreeSet<u64> =
+        rank.values().map(|value| value.as_u64().unwrap()).collect();
+    assert!(
+        layers.len() < nodes.len(),
+        "layers ({}) must be fewer than blocks ({}); equal means address order",
+        layers.len(),
+        nodes.len()
+    );
+    // switch 的十个跳转表手臂必须落在**同一层**（它们都跳回同一个汇合点）。
+    let arms: Vec<&str> = document["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|edge| edge["via"].as_str() == Some("jump-table"))
+        .map(|edge| edge["to"].as_str().unwrap())
+        .collect();
+    assert_eq!(arms.len(), 10, "ten switch arms");
+    let arm_layers: std::collections::BTreeSet<u64> = arms
+        .iter()
+        .map(|arm| {
+            rank.get(*arm)
+                .and_then(|v| v.as_u64())
+                .expect("arm has a rank")
+        })
+        .collect();
+    assert_eq!(
+        arm_layers.len(),
+        1,
+        "sibling switch arms share one layer, got {arm_layers:?}"
+    );
+    // order 必须是层内按地址升序。
+    let order: Vec<u64> = document["layout"]["order"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|value| parse_hex(value.as_str().unwrap()))
+        .collect();
+    let mut expected = order.clone();
+    expected.sort_by_key(|address| {
+        (
+            rank.get(&format!("0x{address:x}"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            *address,
+        )
+    });
+    assert_eq!(order, expected, "layout.order must be layer-then-address");
+}
 /// **每条边的 `to` 都必须是一个 node id**（除非显式标了 `external`）。
 ///
 /// 旧缺陷：跳转表手臂直接发源表里的精确地址，8/8927 条边的 `to` 落在某个块
@@ -401,7 +511,13 @@ fn page_size_is_not_silently_clamped_by_limit() {
 /// 后本用例失败。
 #[test]
 fn every_edge_lands_on_a_node_unless_it_is_external() {
-    for lane in ["x86_64-linux-gnu/-O2/switch", "x86_64-linux-gnu/-O2/loops"] {
+    // vtable 是唯一真正含「手臂目标落在块内部」的夹具（复核实测：10 个夹具里
+    // 228 条 mid-block 手臂全在它身上）；只跑 switch/loops 时归一化变异是绿的。
+    for lane in [
+        "x86_64-linux-gnu/-O2/switch",
+        "x86_64-linux-gnu/-O2/loops",
+        "x86_64-linux-gnu/-O2/vtable",
+    ] {
         let Some(path) = fixture(lane) else {
             eprintln!("skip: fixtures not built");
             return;

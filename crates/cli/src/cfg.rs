@@ -652,8 +652,8 @@ fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
     // 环里的块（如果回边检测漏了）按地址接在最后，保证每个块都有层号。
     let mut tail = rank.values().copied().max().map_or(0, |max| max + 1);
     for block in &cfg.blocks {
-        if !rank.contains_key(&block.start) {
-            rank.insert(block.start, tail);
+        if let std::collections::btree_map::Entry::Vacant(entry) = rank.entry(block.start) {
+            entry.insert(tail);
             tail += 1;
         }
     }

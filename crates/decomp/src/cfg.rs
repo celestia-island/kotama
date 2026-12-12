@@ -487,7 +487,6 @@ pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, &'static str, u64, u64, &'stat
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     /// **S2-3 回归钉**：四个枚举的 JSON 短名逐个钉死。
     ///

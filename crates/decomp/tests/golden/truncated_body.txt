@@ -1,0 +1,7 @@
+void f(void)  /* truncated at invalid instruction */
+{
+L_12c0:
+    /* 12c0: push rbp */ ;
+    /* 12c1: mov rbp,rsp */ ;
+    /* falls through end of discovered body */
+}
