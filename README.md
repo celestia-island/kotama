@@ -24,48 +24,9 @@
 
 </div>
 
-The name comes from **Kotama** (音瀬コタマ) of the Veritas club at Millennium Science School in
-*Blue Archive* — the club's communications and intelligence specialist, an expert listener.
-For this repository it reads as: *see the program clearly, and record what it says.*
-Both a CLI and a library — and a view inside shittim-chest / hikari.
-
-## Status
-
-**The P0 static pipeline is working** (first commit 2026-11-23, single `master` trunk).
-`kotama analyze <file>` loads an ELF/PE file → discovers functions → decompiles them to
-basic-block-level pseudo-C.
-
-**The native Windows lanes are implemented** (2026-11-23, Win10 Pro x64): native host
-attach/scan/write/freeze, LoadLibrary injection over named pipes or loopback TCP, PE
-exception/unwind and MSVC RTTI recovery, RSDS-authenticated PDBs cross-checked with dbghelp,
-and GNU/MSVC fixture plus packaging lanes. Run `just bench-windows` on Windows (append
-`--oracle` for the real Ghidra differential, `--ida` plus `KOTAMA_IDA` for the IDA one).
-
-Remaining for this phase: a persistent Windows CI runner (not registered yet) and the
-GUI/service surface (P5–P6). Tasks are tracked in PR #1.
-
-Proven scope:
-
-| Dimension | State |
-| --- | --- |
-| Containers | ELF32 / ELF64 / PE32 / PE64 (x86 and x64) |
-| Function discovery | Five evidence channels (symtab / dynsym / PE exception directory or `.pdata` / entry / direct call targets), each row carries provenance |
-| PE metadata | Exception directory + `.xdata` unwind/handler/chain facts, MSVC vtable/RTTI classes and inheritance offsets, RSDS-authenticated companion PDBs, resource directory leaves (type/name/id/language/code page/RVA/size), RT_VERSION fixed file/product version + StringFileInfo |
-| Live Windows | Toolhelp modules, native memory scan/freeze, LoadLibrary injection over named pipes or loopback TCP, thread stacks walked with StackWalk64 + dbghelp |
-| Boundaries | Exact boundaries first (symbol lengths, exception directory, PDB); inferred boundaries refined by linear sweep — shared tail blocks no longer truncate real functions |
-| Decompilation | Basic blocks + address-anchor comments; **jump tables of dense switches are recovered** (10/10 branches on the ELF64 fixture matrix, 100% confidence) |
-| Determinism | Same input, byte-identical output on every run (the precondition for diffing and knowledge reuse) |
-| Verified on | the full fixture matrix plus stripped system binaries such as `/bin/true` and `/bin/ls` |
-
-Known limits: type inference and struct recovery are still P1; PDB-less PE boundaries rely on
-the exception directory plus call targets; the generic vtable scan stays narrower than MSVC
-RTTI; Windows injection is x64-to-x64; `--pid` attach is same-user, expects no non-empty
-`KOTAMA_PAYLOAD_*` in the target, and resolves the main `.exe` by path; the pure forwarding
-mirror preserves exports, ordinals and original forwarders but hook overrides/logging are not
-implemented yet; the GUI/service surface is not started.
-
-Design decisions and process records live in pull-request descriptions (design documents do
-not enter the source tree).
+A reverse-engineering toolkit: load an ELF or PE file, discover its functions and decompile
+them to readable pseudo-C, then read, scan and freeze live sessions through per-platform
+injection libraries. Both a CLI and a library — and a view inside shittim-chest / hikari.
 
 ## Capability map
 
@@ -156,6 +117,44 @@ Fixture matrix: `x86_64-linux-gnu / x86-linux-gnu / x86_64-windows-gnu / x86-win
 ELF runs natively; PE runs under wine on Linux (`KOTAMA_WINE`) or natively on Windows.
 See the repository AGENTS for local runtime dependencies.
 
+## Status
+
+**The P0 static pipeline is working** (first commit 2026-11-23, single `master` trunk).
+`kotama analyze <file>` loads an ELF/PE file → discovers functions → decompiles them to
+basic-block-level pseudo-C.
+
+**The native Windows lanes are implemented** (2026-11-23, Win10 Pro x64): native host
+attach/scan/write/freeze, LoadLibrary injection over named pipes or loopback TCP, PE
+exception/unwind and MSVC RTTI recovery, RSDS-authenticated PDBs cross-checked with dbghelp,
+and GNU/MSVC fixture plus packaging lanes. Run `just bench-windows` on Windows (append
+`--oracle` for the real Ghidra differential, `--ida` plus `KOTAMA_IDA` for the IDA one).
+
+Remaining for this phase: a persistent Windows CI runner (not registered yet) and the
+GUI/service surface (P5–P6). Tasks are tracked in PR #1.
+
+Proven scope:
+
+| Dimension | State |
+| --- | --- |
+| Containers | ELF32 / ELF64 / PE32 / PE64 (x86 and x64) |
+| Function discovery | Five evidence channels (symtab / dynsym / PE exception directory or `.pdata` / entry / direct call targets), each row carries provenance |
+| PE metadata | Exception directory + `.xdata` unwind/handler/chain facts, MSVC vtable/RTTI classes and inheritance offsets, RSDS-authenticated companion PDBs, resource directory leaves (type/name/id/language/code page/RVA/size), RT_VERSION fixed file/product version + StringFileInfo |
+| Live Windows | Toolhelp modules, native memory scan/freeze, LoadLibrary injection over named pipes or loopback TCP, thread stacks walked with StackWalk64 + dbghelp |
+| Boundaries | Exact boundaries first (symbol lengths, exception directory, PDB); inferred boundaries refined by linear sweep — shared tail blocks no longer truncate real functions |
+| Decompilation | Basic blocks + address-anchor comments; **jump tables of dense switches are recovered** (10/10 branches on the ELF64 fixture matrix, 100% confidence) |
+| Determinism | Same input, byte-identical output on every run (the precondition for diffing and knowledge reuse) |
+| Verified on | the full fixture matrix plus stripped system binaries such as `/bin/true` and `/bin/ls` |
+
+Known limits: type inference and struct recovery are still P1; PDB-less PE boundaries rely on
+the exception directory plus call targets; the generic vtable scan stays narrower than MSVC
+RTTI; Windows injection is x64-to-x64; `--pid` attach is same-user, expects no non-empty
+`KOTAMA_PAYLOAD_*` in the target, and resolves the main `.exe` by path; the pure forwarding
+mirror preserves exports, ordinals and original forwarders but hook overrides/logging are not
+implemented yet; the GUI/service surface is not started.
+
+Design decisions and process records live in pull-request descriptions (design documents do
+not enter the source tree).
+
 ## Boundaries
 
 Use it only on authorized targets: your own software, your own devices, or research samples
@@ -167,6 +166,12 @@ default and require an explicit capability grant — read-only analysis is the d
 
 High merge bar; focused contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 For security issues do **not** open public issues — see [SECURITY.md](SECURITY.md).
+
+## The name
+
+The name comes from **Kotama** (音瀬コタマ) of the Veritas club at Millennium Science School in
+*Blue Archive* — the club's communications and intelligence specialist, an expert listener.
+For this repository it reads as: *see the program clearly, and record what it says.*
 
 ## License
 
