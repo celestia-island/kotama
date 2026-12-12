@@ -2020,6 +2020,75 @@ mod tests {
             "a truncated body must match the pre-split golden byte for byte"
         );
     }
+    /// **紧凑金样**：漂移车道上跳转表手臂数的清单。
+    ///
+    /// 契约已收窄为「除跳转表手臂恢复率提升外，伪 C 与拆分前逐字节相同」。
+    /// 那个例外面就是这里钉的东西：`-O0` 全族 + `-O2/{vtable,msvc_rtti}` 的抽样函数，
+    /// 逐表记录 `base:arms`。清单是当前实现的实测值——**它防的是「前探逻辑再变」**，
+    /// 不是「与拆分前的差异」（那个差异本身就是被接受的改进）。
+    ///
+    /// 之所以用「手臂数」而不是全文哈希：能漂移的就是这个维度，钉住它既可读又能定位；
+    /// 全文进仓对 `-O0` 是 400–600KB/函数，不现实。
+    ///
+    /// MUT:jump-table-lookahead-window-zero — 把 `RELATIVE_GAP_LOOKAHEAD` 改成 0
+    /// （等于关掉前探）后，`-O0` 与 `-O2/vtable` 的手臂数变化，本测试失败。
+    #[test]
+    fn the_jump_table_arm_counts_on_drift_lanes_are_pinned() {
+        let manifest = include_str!("../tests/golden/arm_manifest.txt");
+        let mut checked = 0usize;
+        for line in manifest.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut fields = line.split(' ');
+            let lane = fields.next().expect("lane");
+            let rva = fields.next().expect("rva");
+            let expected = fields.next().expect("tables");
+            let Some(path) = fixture(&format!("x86_64-linux-gnu/{lane}")) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let functions = kotama_scan::discover(&module);
+            let address = u64::from_str_radix(rva.trim_start_matches("0x"), 16).unwrap();
+            let Some(function) = functions.iter().find(|entry| entry.rva == address) else {
+                panic!("{lane}: no function at {rva}");
+            };
+            let cfg = build_cfg(
+                &module.address_space(),
+                module.module_id(),
+                module.arch,
+                function,
+                None,
+                &[],
+            )
+            .expect("x86 has a graph");
+            // 复算本函数每张表的手臂数。
+            let mut arms: std::collections::BTreeMap<u64, usize> = Default::default();
+            for edge in &cfg.edges {
+                if edge.via != EdgeVia::JumpTable {
+                    continue;
+                }
+                let Some(table) = cfg.tables.iter().find(|table| table.at == edge.insn) else {
+                    continue;
+                };
+                *arms.entry(table.base).or_insert(0) += 1;
+            }
+            let observed = arms
+                .iter()
+                .map(|(base, count)| format!("0x{base:x}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(
+                observed, expected,
+                "{lane} @ {rva}: jump-table arm counts drifted"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 40, "manifest should cover all drift lanes, got {checked}");
+    }
+
     #[test]
     fn emission_is_deterministic() {
         let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
