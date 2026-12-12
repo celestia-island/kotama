@@ -2086,7 +2086,10 @@ mod tests {
             );
             checked += 1;
         }
-        assert!(checked >= 40, "manifest should cover all drift lanes, got {checked}");
+        assert!(
+            checked >= 40,
+            "manifest should cover all drift lanes, got {checked}"
+        );
     }
 
     #[test]
