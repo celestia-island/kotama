@@ -1,0 +1,433 @@
+//! 基本块与边的结构模型：**已经算出来的控制流事实**，与伪 C 文本无关。
+//!
+//! 这里只有数据：没有坐标、没有像素、没有画法。发射文本是 ctx 另一侧的事
+//! （[`super::emit`]），两者吃同一份 [`FunctionCfg`]，所以文本与边永远对得上。
+//!
+//! 三条不变量：
+//!
+//! 1. **无损**：[start, end) 连续覆盖函数体，块之间无缝无叠；每个洞都在
+//!    [`FunctionCfg::incomplete`] 里显式声明，不靠「没有边」暗示。
+//! 2. **诚实的边**：条件分支必须成对给出 cond-true / cond-false 两条边（未跳支
+//!    今天在伪 C 里根本不存在）；调用与异常各有自己的边，不伪装成普通跳转。
+//! 3. **确定性**：块按地址升序、边按 (from, kind, to, insn) 升序，同一输入两次
+//!    构造逐字节相同。
+//!
+//! 边界：只覆盖 x86 / x86_64（iced-x86 解码）。其余架构走
+//! [`super::decompile_function`] 的指令清单，不产生 CFG。
+
+/// 一条边的语义类别。
+///
+/// 与设计契约一一对应：fallthrough = 控制流默认延续；cond-true / cond-false =
+/// 条件分支的两支；jump = 无条件直接跳转；indirect = 间接跳转（含跳转表手臂）；
+/// call = 调用（可能指向函数外）；exception = 异常 / SEH handler。
+///
+/// `Return` / `Trap` **不发边**：没有可寻址目标，只体现在 terminator 里。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum EdgeKind {
+    /// 顺序执行到下一条块。
+    Fallthrough,
+    /// 条件分支命中（taken）的一支。
+    CondTrue,
+    /// 条件分支未命中（not taken）的一支，即块内最后一条指令之后的地址。
+    CondFalse,
+    /// 无条件直接跳转。
+    Jump,
+    /// 间接跳转：跳转表恢复出的手臂，或恢复失败的未知目标。
+    Indirect,
+    /// 调用：目标通常在本函数体之外。
+    Call,
+    /// 异常 / SEH handler 转移。
+    Exception,
+}
+
+impl EdgeKind {
+    /// 稳定短名（进 JSON，也是排序键的一部分）。
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Fallthrough => "fallthrough",
+            Self::CondTrue => "cond-true",
+            Self::CondFalse => "cond-false",
+            Self::Jump => "jump",
+            Self::Indirect => "indirect",
+            Self::Call => "call",
+            Self::Exception => "exception",
+        }
+    }
+}
+
+/// 一条边的产生方式。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum EdgeVia {
+    /// 指令里直接编码的目标。
+    Direct,
+    /// 跳转表恢复出来的手臂。
+    JumpTable,
+    /// 调用目标来自寄存器 / 内存，静态不可知（`call rax`）。
+    Indirect,
+    /// 异常目录（`.pdata` / `.xdata`）给出的 handler。
+    ExceptionDirectory,
+}
+
+impl EdgeVia {
+    /// 稳定短名（进 JSON）。
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::JumpTable => "jump-table",
+            Self::Indirect => "indirect",
+            Self::ExceptionDirectory => "exception-directory",
+        }
+    }
+}
+
+/// 一条后继边。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Edge {
+    /// 源块首地址。
+    pub from: u64,
+    /// 目标地址；目标可能不在本函数体内（`external` 为真）。
+    pub to: u64,
+    /// 边的语义类别。
+    pub kind: EdgeKind,
+    /// 产生这条边的指令地址（GUI 高亮 / 引用用的锚点）。
+    pub insn: u64,
+    /// 产生方式。
+    pub via: EdgeVia,
+    /// 目标是否落在本函数体之外（跨函数调用、尾调用、外部 handler）。
+    pub external: bool,
+    /// 跳转表手臂的槽位序号；只有 `via == JumpTable` 时有值。
+    pub table_index: Option<u32>,
+    /// 跳转表的置信度（0–100）；只有 `via == JumpTable` 时有值。
+    pub confidence: Option<u8>,
+}
+
+/// 块的终结符类别。闭合枚举，覆盖 iced `FlowControl` 的并集。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum TerminatorKind {
+    /// 块尾没有控制流指令，顺序落到下一块 / 函数尾。
+    Fallthrough,
+    /// 条件分支。
+    CondBranch,
+    /// 无条件直接跳转。
+    Jump,
+    /// 间接跳转（寄存器 / 内存目标）。
+    IndirectJump,
+    /// 调用；返回后继续顺序执行。
+    Call,
+    /// 间接调用。
+    IndirectCall,
+    /// 返回。
+    Return,
+    /// 中断 / trap 类（`int3`、`ud2` 之外的硬停）。
+    Trap,
+    /// 解码出无效指令。
+    Invalid,
+}
+
+impl TerminatorKind {
+    /// 该类终结符是否「控制流到此为止」——块尾不终结就到函数体末尾时用的判据。
+    #[must_use]
+    pub const fn is_open_ended(self) -> bool {
+        matches!(
+            self,
+            Self::Fallthrough
+                | Self::CondBranch
+                | Self::Call
+                | Self::IndirectCall
+                | Self::IndirectJump
+        )
+    }
+
+    /// 稳定短名（进 JSON）。
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::Fallthrough => "fallthrough",
+            Self::CondBranch => "cond-branch",
+            Self::Jump => "jump",
+            Self::IndirectJump => "indirect-jump",
+            Self::Call => "call",
+            Self::IndirectCall => "indirect-call",
+            Self::Return => "return",
+            Self::Trap => "trap",
+            Self::Invalid => "invalid",
+        }
+    }
+}
+
+/// 块内一条指令的锚（伪 C 与 JSON 共用同一份格式化文本）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Insn {
+    /// 指令地址。
+    pub addr: u64,
+    /// 指令字节长度（宽度可变架构下不能由地址差推）。
+    pub size: u8,
+    /// 反汇编原文（`push rbp` / `jne 0x1060`）。
+    pub text: String,
+}
+
+/// 一个基本块的终结信息。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Terminator {
+    /// 终结符类别。
+    pub kind: TerminatorKind,
+    /// 终结指令的地址（块尾那条；`Fallthrough` 时 = 块内最后一条指令）。
+    pub insn: u64,
+    /// 助记符原文（`jne` / `call` / `jmp`），给学名与着色用，不规定画法。
+    pub mnemonic: Option<String>,
+    /// 静态可定的直接目标（条件 / 无条件直接跳转、直接调用）。
+    pub target: Option<u64>,
+}
+
+/// 一个基本块：`[start, end)` 半开区间 + 指令条数 + 终结符。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Block {
+    /// 块首地址（也是全文档唯一的块 id）。
+    pub start: u64,
+    /// 块尾地址（不含）。
+    pub end: u64,
+    /// 块内指令条数（宽度可变架构下不能由长度推出）。
+    pub insn_count: u32,
+    /// 终结符。
+    pub terminator: Terminator,
+    /// 条件分支的条件码原文（`jne` / `je`）；非条件分支块为 `None`。
+    pub branch_cond: Option<String>,
+    /// 块内指令，按地址升序（发射文本与 JSON `insns` 段都读它）。
+    pub insns: Vec<Insn>,
+    /// 该块是否在伪 C 里打出 `L_…:` 标签。
+    ///
+    /// 真基本块与历史标签集合**不是**同一个集合：历史上的领头算法不在间接跳转
+    /// 之后切块，所以 `jmp reg` 后面的指令还挂在同一个标签下。CFG 按真基本块切
+    /// （间接跳转是块尾），文本只在该打标签处打标签——两者靠这一位对齐，
+    /// 于是「边是真的」与「文本逐字节不变」可以同时成立。
+    pub labelled: bool,
+}
+
+impl Block {
+    /// 块是否非空。
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.end <= self.start
+    }
+}
+
+/// 函数体边界的事实与可信度。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bounds {
+    /// 函数体绝对下界（= 函数入口 RVA）。
+    pub start: u64,
+    /// 函数体绝对上界（不含）。
+    pub limit: u64,
+    /// 长度是否来自「到下一个条目的距离」推断（而非符号 / `.pdata` 精确边界）。
+    pub inferred: bool,
+}
+
+impl Bounds {
+    /// 地址是否落在函数体内。
+    #[must_use]
+    pub const fn contains(&self, address: u64) -> bool {
+        address >= self.start && address < self.limit
+    }
+}
+
+/// 一个洞的原因。闭合枚举，机器可读，不靠注释。
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub enum HoleReason {
+    /// 间接跳转没能恢复出跳转表：后继未知。
+    IndirectJumpUnrecovered,
+    /// 解码在无效指令处停下。
+    DecodeStopInvalid,
+    /// 分支 / 跳转目标落在函数体上界之外（常见于推断边界偏小）。
+    BranchOutsideBody,
+    /// 跳转表只恢复出部分手臂（有目标落在体外而被丢弃）。
+    JumpTablePartial,
+    /// 块尾没有终结指令就到了已发现函数体的末尾。
+    FallsThroughEnd,
+    /// 函数体读不出来（越界 / 不可读）。
+    BodyUnreadable,
+}
+
+impl HoleReason {
+    /// 稳定短名（进 JSON）。
+    #[must_use]
+    pub const fn short(self) -> &'static str {
+        match self {
+            Self::IndirectJumpUnrecovered => "indirect-jump-unrecovered",
+            Self::DecodeStopInvalid => "decode-stop-invalid",
+            Self::BranchOutsideBody => "branch-outside-body",
+            Self::JumpTablePartial => "jump-table-partial",
+            Self::FallsThroughEnd => "falls-through-end",
+            Self::BodyUnreadable => "body-unreadable",
+        }
+    }
+}
+
+/// 一个洞：地址 + 原因 + 可选的相关指令锚点。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Hole {
+    /// 洞所在的地址（块内未知后继的位置，或截断点）。
+    pub at: u64,
+    /// 原因。
+    pub reason: HoleReason,
+    /// 相关指令地址（`at` 本身通常就是那条指令）。
+    pub insn: Option<u64>,
+}
+
+/// 一个恢复出的跳转表（从 [`super::jump_table`] 原样透传，供调用方判读）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Table {
+    /// 发起间接跳转的指令地址。
+    pub at: u64,
+    /// 表在映像里的基址。
+    pub base: u64,
+    /// 恢复出的目标（升序、去重、全部落在函数体内）。
+    pub targets: Vec<u64>,
+    /// 置信度（0–100）。
+    pub confidence: u8,
+}
+
+/// SEH / 异常事实的结构化形态（今天只出现在伪 C 注释里）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ExceptionFacts {
+    /// 受保护的 `[begin, end)` 区间。
+    pub begin: u64,
+    /// 区间上界（不含）。
+    pub end: u64,
+    /// `.xdata` 里的 `UNWIND_INFO` 地址；0 = 无展开数据。
+    pub unwind_info: u64,
+    /// 异常处理例程地址（EHANDLER / UHANDLER）。
+    pub handler: Option<u64>,
+    /// 解析成功时的展开信息；`unwind_info` 非 0 但解析失败时仍为 `None`。
+    pub unwind: Option<UnwindFacts>,
+}
+
+/// `UNWIND_INFO` 的展开事实（伪 C 的 `seh: unwind ...` 注释由它发射）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UnwindFacts {
+    /// `UNWIND_INFO.Version`。
+    pub version: u8,
+    /// `UNWIND_INFO.Flags` 原始位。
+    pub flags: u8,
+    /// 函数 prolog 字节数。
+    pub prolog_size: u8,
+    /// 展开操作码数量。
+    pub unwind_code_count: u8,
+    /// 帧寄存器编号（0 = 无帧寄存器）。
+    pub frame_register: u8,
+    /// 帧寄存器缩放前的偏移。
+    pub frame_offset: u8,
+    /// `CHAININFO` 尾随的链式 `RUNTIME_FUNCTION`。
+    pub chained: Option<ChainedFacts>,
+}
+
+/// `CHAININFO` 里的一条链式记录。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ChainedFacts {
+    /// 链式条目的起始地址。
+    pub begin: u64,
+    /// 链式条目的结束地址（不含）。
+    pub end: u64,
+    /// 链式条目的 `UNWIND_INFO` 地址。
+    pub unwind_info: u64,
+}
+
+impl ExceptionFacts {
+    /// 从 PE64 异常目录条目构造（类型转换集中在 cfg 模块，decomp 只认结构）。
+    #[must_use]
+    pub fn from_exception(exception: &kotama_image::ExceptionFunction) -> Self {
+        let runtime = exception.runtime;
+        Self {
+            begin: u64::from(runtime.begin_rva),
+            end: u64::from(runtime.end_rva),
+            unwind_info: u64::from(runtime.unwind_info_rva),
+            handler: exception
+                .unwind
+                .and_then(|unwind| unwind.handler_rva)
+                .map(u64::from),
+            unwind: exception.unwind.map(|unwind| UnwindFacts {
+                version: unwind.version,
+                flags: unwind.flags,
+                prolog_size: unwind.prolog_size,
+                unwind_code_count: unwind.unwind_code_count,
+                frame_register: unwind.frame_register,
+                frame_offset: unwind.frame_offset,
+                chained: unwind.chained.map(|chained| ChainedFacts {
+                    begin: u64::from(chained.begin_rva),
+                    end: u64::from(chained.end_rva),
+                    unwind_info: u64::from(chained.unwind_info_rva),
+                }),
+            }),
+        }
+    }
+}
+
+/// 一个函数的完整控制流图（**不含**任何文本或坐标）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct FunctionCfg {
+    /// 函数身份的 URI 形式（`kotama://<模块指纹>/<rva>`）。
+    pub uri: String,
+    /// 函数入口 RVA。
+    pub rva: u64,
+    /// 函数名（已知时）。
+    pub name: Option<String>,
+    /// 证据短名，升序（`sym` / `pdata` / …）。
+    pub evidence: Vec<&'static str>,
+    /// 函数体边界。
+    pub bounds: Bounds,
+    /// 基本块，按 `start` 升序。
+    pub blocks: Vec<Block>,
+    /// 边，按 (from, kind, to, insn) 升序。
+    pub edges: Vec<Edge>,
+    /// 恢复出的跳转表，按 `at` 升序。
+    pub tables: Vec<Table>,
+    /// 洞清单，按 `(at, reason)` 升序。
+    pub incomplete: Vec<Hole>,
+    /// 异常目录事实（PE64 `.pdata`）；没有就是 `None`。
+    pub exception: Option<ExceptionFacts>,
+    /// 函数体是否因为首条非法指令而被截断。
+    pub truncated: bool,
+    /// 函数体是否压根读不出来（越界 / 不可读）。
+    pub unreadable: bool,
+}
+
+impl FunctionCfg {
+    /// 找块（按 `start`）。
+    #[must_use]
+    pub fn block(&self, start: u64) -> Option<&Block> {
+        self.blocks.iter().find(|block| block.start == start)
+    }
+
+    /// 给定边类别与源块，列出目标（测试与人工核对用）。
+    #[must_use]
+    pub fn successors(&self, from: u64, kind: EdgeKind) -> Vec<u64> {
+        self.edges
+            .iter()
+            .filter(|edge| edge.from == from && edge.kind == kind)
+            .map(|edge| edge.to)
+            .collect()
+    }
+}
+
+/// 边排序键：确定性输出的唯一权威。
+///
+/// 先 (from, kind, to, insn, via)，再按目标 / 槽位，最后按 external ——同一条指令
+/// 产生的多条边因此有稳定次序，两次构造逐字节相同。
+/// 从结构里取跳转表（发射与 JSON 都走这一条，不重新恢复）。
+#[must_use]
+pub fn table_of(cfg: &FunctionCfg, at: u64) -> Option<&Table> {
+    cfg.tables.iter().find(|table| table.at == at)
+}
+
+/// 边排序键的比较函数（确定性输出的唯一权威）。
+pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, EdgeKind, u64, u64, EdgeVia, u32) {
+    (
+        edge.from,
+        edge.kind,
+        edge.to,
+        edge.insn,
+        edge.via,
+        edge.table_index.unwrap_or(u32::MAX),
+    )
+}
