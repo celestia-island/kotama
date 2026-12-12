@@ -51,8 +51,8 @@ const MAX_ENTRIES: usize = 256;
 /// 回看窗口：找 `add base` / `movsxd` 时最多往回扫多少条指令。
 /// 循环内的 switch 与表基址的 `lea` 之间可能隔着整段循环体，窗口要放宽。
 const LOOKBACK: usize = 96;
-/// 相对表「中段空洞」前探窗口：跨过第一个越界项后再看几项，
-/// 若能重新命中体内目标就说明表被解错了若干槽位（真·部分恢复）。
+/// 相对表「中段空洞」前探窗口：越过第一个越界项后再看几项，
+/// 若能重新命中体内目标就说明这是表中段的空洞而不是表尾。
 const RELATIVE_GAP_LOOKAHEAD: usize = 8;
 
 /// 从 `base` 读到所在段尾，最多 `max_entries * entry_size` 字节。
@@ -186,15 +186,15 @@ fn writes_register(instruction: &Instruction, register: Register) -> bool {
 
 /// 从 `base` 处读 4 字节相对表项，解出目标并统计命中。
 ///
-/// **表尾判据**：相对表后面紧跟的是别的东西（例如 `"switch: %d %d\\n"` 这类
-/// 格式串，它的前 4 字节解码成一个越界「偏移」）。所以「第一个越界项」是**表尾**，
-/// 不是「丢了一条手臂」——把它计成 `arms_dropped` 会让每张完整恢复的表都变成
-/// 「部分恢复」（实测：58 张表里 18 张这样误报）。
+/// **中段前探**（相对表专有）：越过第一个越界项后再看有限几项。若能重新命中
+/// 体内目标，说明这不是表尾而是**表中段的空洞**（表里有解不出的槽位），于是继续
+/// 收下后续手臂。这提高了恢复率（`-O2/vtable` 11 → 20 targets、PE 15 → 17），
+/// 也是 `arms_dropped` 唯一会有非零值的来源。
 ///
-/// **真正的部分恢复**：表**中段**有越界项、其后又继续出现体内目标。这里用有界
-/// 前探识别它：跨过第一个越界项再看一小段，若能重新命中体内目标，说明表被解错
-/// 了若干槽位，此时才记 `arms_dropped` 并让调用方发 `jump-table-partial`。
-pub(crate) fn probe_relative(
+/// **代价（已收窄契约，见 emit_text 文档）**：多恢复的手臂会改变伪 C 里
+/// `goto L_…; /* switch arm */` 的条数。所以「与拆分前逐字节相同」这个性质
+/// **只在跳转表手臂恢复率不变的夹具上成立**；漂移车道由金样单独钉住。
+fn probe_relative(
     space: &dyn AddressSpace,
     at: u64,
     base: u64,
@@ -204,14 +204,11 @@ pub(crate) fn probe_relative(
     let bytes = read_table(space, base, 4, MAX_ENTRIES)?;
     let mut targets = BTreeSet::new();
     let mut hit = 0usize;
-    // 中段空洞里被跳过的槽位数（只有其后重新命中体内目标才作数）。
-    let mut gap = 0usize;
     let mut dropped = 0usize;
     let mut entries = bytes.as_chunks::<4>().0.iter();
     while let Some(chunk) = entries.next() {
         let offset = i64::from(i32::from_le_bytes(*chunk));
         let Some(target) = base.checked_add_signed(offset) else {
-            // 算不出目标：当作表尾。
             break;
         };
         if target < func_start || target >= func_end {
@@ -219,7 +216,7 @@ pub(crate) fn probe_relative(
                 // 第一项就不像样：这不是表。
                 break;
             }
-            // 遇到越界项：先按「表尾」记账，再有限前探看是不是中段空洞。
+            // 越界项：可能是表尾，也可能是中段空洞。有限前探区分两者。
             let mut probe = 0usize;
             let mut resumed = false;
             for lookahead in entries.by_ref() {
@@ -239,26 +236,23 @@ pub(crate) fn probe_relative(
                 }
             }
             if resumed {
-                // 中段空洞：这一项与它到下一命中之间的槽位都是丢掉的手臂。
-                gap += probe;
+                // 真·中段空洞：越界项与它到下一命中之间的槽位都是解不出的手臂。
+                dropped += probe;
                 continue;
             }
-            // 干净的表尾。
+            // 干净的表尾：后面是别的东西（格式串等），不计入 dropped。
             break;
         }
         hit += 1;
         targets.insert(target);
     }
-    dropped += gap;
     (hit >= 2).then(|| JumpTable {
         at,
         base,
         targets: targets.into_iter().collect(),
-        // **相对表的 confidence 恒为 100，这是历史事实**：原实现的分母是
-        // `hit.max(decoded)`，而两者在这里同步自增，等价于恒等。它会被印进伪 C
-        // 的「confidence N%」注释，改动分母就改了文本（本 PR 的逐字节契约）。
-        // 「丢了多少手臂」由 arms_dropped 表达，不靠这个数字。
-        confidence: 100, // 相对表恒 100：见上方注释（历史语义，被印进伪 C）
+        // 原实现的分母是 `hit.max(decoded)`，两者在这里同步自增。恒为 100 是
+        // 历史语义，且会被印进伪 C 的「confidence N%」注释，不能改。
+        confidence: 100,
         arms_dropped: u32::try_from(dropped).unwrap_or(u32::MAX),
     })
 }

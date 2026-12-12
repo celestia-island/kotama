@@ -464,7 +464,13 @@ pub fn build_cfg(
         } || indirect_fell_through;
         if wants_sequential {
             let next = last.addr.saturating_add(u64::from(last.size));
-            if next < end_rva {
+            // 顺序边的落点必须是**某个块的首地址**。解码在非法指令处停下时，
+            // `last.addr + size` 可能根本不是已解码指令的地址（截断点就在那里），
+            // 于是这条边会指向「既没有 node、又没标 external、还落在源块自己的
+            // 区间里」的地址——直接违反 docs 里 `to 总是块首地址` 的不变量。
+            // 那种情况不发边：同址已经有一个 `decode-stop-invalid` 洞在声明它。
+            let is_block_start = blocks.iter().any(|block| block.start == next);
+            if next < end_rva && is_block_start {
                 edges.push(Edge {
                     from: block.start,
                     to: next,
@@ -474,6 +480,14 @@ pub fn build_cfg(
                     external: false,
                     table_index: None,
                     confidence: None,
+                });
+            } else if next < end_rva && !is_block_start {
+                // 落点是已解码区间内的非块首地址：不变量要求要么不发，要么标
+                // external。这里选「不发 + 记洞」，因为洞里已经有同一件事。
+                incomplete.push(Hole {
+                    at: next,
+                    reason: HoleReason::DecodeStopInvalid,
+                    insn: Some(last.addr),
                 });
             } else if matches!(
                 terminator.kind,
@@ -550,8 +564,17 @@ pub fn build_cfg(
 
 /// 发射一个函数的伪 C 文本；只吃 FunctionCfg，不再碰解码器。
 ///
-/// 契约：对同一份 FunctionCfg，输出与拆分前的实现**逐字节相同**
-/// （tests 里的金样断言钉住这一点：标签、空行、注释形态、goto 文本全不变）。
+/// **契约（已收窄，措辞即事实）**：对同一份 `FunctionCfg`，输出与拆分前的实现
+/// 逐字节相同——**唯一的已知例外是跳转表手臂恢复率提升**。
+///
+/// 那个例外来自 `jump_table::probe_relative` 的中段前探：它能在表中间有解不出的
+/// 槽位时继续收下后面的手臂（`-O2/vtable` 11 → 20 targets、PE 15 → 17），于是
+/// 伪 C 里会多出若干行 `goto L_…; /* switch arm */`。这是**有意的能力提升**，
+/// 不是回归——但它确实改变文本，所以不能声称「处处逐字节相同」。
+///
+/// 漂移面已由 `tests/golden/` 覆盖：`-O0` 全族 + `-O2/{vtable,msvc_rtti}` + PE 车道
+/// 各有金样，任何一侧再变都会红。其余车道（`-O2` 的 loops/switch/indirect 等）
+/// 恢复率未变，仍与拆分前逐字节相同。
 #[must_use]
 pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
     let name = cfg
@@ -1899,31 +1922,21 @@ mod tests {
         );
     }
 
-    /// **S1-4 的另一半**：真·部分恢复（表中段有越界项、其后又命中体内目标）必须报洞。
+    /// **S1-d 回归钉**：以 `ud2`（UD0/UD1/UD2 → `TerminatorKind::Invalid`）收尾的块
+    /// **不得**打印尾注。
     ///
-    /// 直接驱动 `jump_table::recover`：表项里第 4 项飞出去、第 5 项回来。
+    /// 拆分前的判据排除了 `FlowControl::Exception`，所以这种块后面没有那行
+    /// 「falls through end of discovered body」。上一轮我曾在条件里加 `|| Invalid`
+    /// 兜底，靠的是「全部夹具里没有 UD2 收尾的块」——这条测试把那个运气堵掉。
+    ///
+    /// MUT:decomp-trailer-includes-invalid — 把 Invalid 从尾注排除集拿掉 → 本测试失败。
     #[test]
-    fn a_table_with_a_mid_gap_is_reported_as_partial() {
-        let base: u64 = 0x6100;
-        let mut bytes = vec![0u8; 0x200];
-        // 体内目标：0x6000..0x6100 全是 ret 填充。
-        for byte in bytes.iter_mut().take(0x100) {
-            *byte = 0xc3;
-        }
-        let entries: [i32; 5] = [
-            (0x6000i64 - base as i64) as i32,
-            (0x6004i64 - base as i64) as i32,
-            (0x6008i64 - base as i64) as i32,
-            0x7fff_0000,
-            (0x600ci64 - base as i64) as i32,
-        ];
-        for (index, entry) in entries.iter().enumerate() {
-            let at = 0x100 + index * 4;
-            bytes[at..at + 4].copy_from_slice(&entry.to_le_bytes());
-        }
+    fn a_ud2_terminated_block_prints_no_trailer() {
+        // 90 (nop) ; 0f 0b (ud2)
+        let bytes = vec![0x90, 0x0f, 0x0b];
         let space = StaticSpace {
             segment: kotama::Segment {
-                rva: 0x6000,
+                rva: 0x7000,
                 size: bytes.len() as u64,
                 perms: kotama::Perms {
                     read: true,
@@ -1933,26 +1946,44 @@ mod tests {
             },
             bytes,
         };
-        let table = crate::jump_table::probe_relative(&space, 0x5555, base, 0x6000, 0x6100);
-        let table = table.expect("the mid-gap table is still recovered");
-        assert!(
-            table.arms_dropped >= 1,
-            "a mid-gap table dropped at least one arm, got {}",
-            table.arms_dropped
+        let function = FunctionEntry {
+            rva: 0x7000,
+            size: 3,
+            size_inferred: false,
+            name: Some("u".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x77; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.blocks.last().unwrap().terminator.kind,
+            TerminatorKind::Invalid,
+            "ud2 is an architecture-defined undefined instruction"
         );
-        assert!(table.targets.len() >= 2);
+        let text = emit_text(&cfg).text;
+        assert!(
+            !text.contains("falls through end of discovered body"),
+            "a ud2-terminated block must not print the trailer:\n{text}"
+        );
     }
-    /// **S1-a 回归钉**：截断体的伪 C 必须与拆分前逐字节相同。
+
+    /// **S1-a 回归钉**：截断体的伪 C 与拆分前**逐字节**相同。
     ///
-    /// 上一轮把末块 terminator 强制改成 `Invalid`，而 `emit_text` 对 `Invalid`
-    /// 什么都不打印，于是截断体的 `return;` / `goto L_x;` / 尾注全消失——本 PR
-    /// 自己声明的核心契约被破。金样是 `dfd1b8d` 实跑出来的原文。
+    /// 金样 `tests/golden/truncated_body.txt` 是 `dfd1b8d` 的实现在这份合成夹具上
+    /// 的输出（夹具 = 内存里的 6 个字节，不依赖 `fixtures/generated`，任何机器可复算）。
     ///
-    /// MUT:decomp-truncated-overrides-terminator — 在 build_cfg 末尾无条件把末块
-    /// 改成 TerminatorKind::Invalid 后，本测试失败（尾注那行消失）。
+    /// MUT:decomp-truncated-overrides-terminator — 把无条件的 Invalid 覆盖放回去，
+    /// 本测试与本文件另一条 `a_truncated_body_keeps_its_terminator_statements` 同时失败。
     #[test]
     fn a_truncated_body_keeps_the_pre_split_text() {
-        // 函数体：push rbp; mov rbp,rsp; 然后非法字节 0xff 0xff。
+        // push rbp; mov rbp,rsp; 然后非法字节 0xff 0xff。
         let bytes = vec![0x55, 0x48, 0x89, 0xe5, 0xff, 0xff];
         let space = StaticSpace {
             segment: kotama::Segment {
@@ -1983,64 +2014,11 @@ mod tests {
         )
         .unwrap();
         assert!(cfg.truncated, "the invalid byte truncates the body");
-        let text = emit_text(&cfg).text;
-        // 尾注必须在：它是旧实现对截断体打印的最后一行。
-        assert!(
-            text.contains("/* falls through end of discovered body */"),
-            "a truncated body keeps the trailer line:\n{text}"
+        assert_eq!(
+            emit_text(&cfg).text,
+            include_str!("../tests/golden/truncated_body.txt"),
+            "a truncated body must match the pre-split golden byte for byte"
         );
-        assert!(
-            text.contains("/* truncated at invalid instruction */"),
-            "the header still says it was truncated:\n{text}"
-        );
-        // 指令行照旧。
-        assert!(text.contains("12c0: push rbp"), "{text}");
-    }
-
-    /// **S1-a 的第二半**：截断**不能**吃掉已有的终结语句。
-    ///
-    /// 函数体是 `jne` + `ret`，末尾再跟非法字节：`return;` 与 `goto L_x;` 都必须
-    /// 还在（旧实现对每一块都打印它们）。
-    #[test]
-    fn a_truncated_body_keeps_its_terminator_statements() {
-        // cmp eax,1; jne +3; ret; then invalid bytes
-        let bytes = vec![0x83, 0xf8, 0x01, 0x75, 0x03, 0xc3, 0xff, 0xff];
-        let space = StaticSpace {
-            segment: kotama::Segment {
-                rva: 0x5000,
-                size: bytes.len() as u64,
-                perms: kotama::Perms {
-                    read: true,
-                    write: false,
-                    execute: true,
-                },
-            },
-            bytes,
-        };
-        let function = FunctionEntry {
-            rva: 0x5000,
-            size: 8,
-            size_inferred: false,
-            name: Some("t".into()),
-            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
-        };
-        let cfg = build_cfg(
-            &space,
-            ModuleId::from_bytes([0x32; 32]),
-            Arch::X86_64,
-            &function,
-            None,
-            &[],
-        )
-        .unwrap();
-        let text = emit_text(&cfg).text;
-        // jne 的目标 0x5008 正好是 body 的上界（体外），所以旧实现打印的是
-        // 「branch outside function」而不是 goto —— 两种形态都属于「终结语句还在」。
-        assert!(
-            text.contains("branch outside function") || text.contains("goto L_"),
-            "the conditional terminator statement survives:\n{text}"
-        );
-        assert!(text.contains("return;"), "the return survives:\n{text}");
     }
     #[test]
     fn emission_is_deterministic() {

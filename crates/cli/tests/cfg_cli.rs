@@ -330,11 +330,14 @@ fn parse_hex(value: &str) -> u64 {
 /// `let take = options.limit.min(options.page_size);` 后本测试失败（回 256 而非 415）。
 #[test]
 fn page_size_is_not_silently_clamped_by_limit() {
-    let Some(path) = fixture("host-samples/true") else {
+    // 用**自建**夹具（vtable@0xc840，361 块），不用 host-samples：后者是
+    // build_fixtures.py 从宿主的 /usr/bin/true 拷来的，未钉版本/未钉 sha，
+    // 换 distro 或 coreutils 版本就会从绿变红，Windows 台架上则直接 skip。
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/vtable") else {
         eprintln!("skip: fixtures not built");
         return;
     };
-    let target = "0x2a70";
+    let target = "0xc840";
     let big = kotama()
         .args(["cfg"])
         .arg(&path)
@@ -545,6 +548,13 @@ fn layout_ranks_are_real_layers_not_address_order() {
         arm_layers.len(),
         1,
         "sibling switch arms share one layer, got {arm_layers:?}"
+    );
+    // 复核判据：十臂都在**第 4 层**（不是「随便同一层」）。
+    // 分层算法一改，这条会红。
+    assert_eq!(
+        arm_layers.iter().copied().collect::<Vec<u64>>(),
+        vec![4],
+        "the ten switch arms sit on layer 4"
     );
     // order 必须是层内按地址升序。
     let order: Vec<u64> = document["layout"]["order"]

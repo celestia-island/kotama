@@ -56,11 +56,15 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `call` | 直接调用 |
 | `indirect-call` | 间接调用 |
 | `return` | 返回 |
-| `trap` | 显式陷阱（`int3`、`ud0/ud1/ud2` 一类） |
-| `invalid` | 解码因非法字节而截断 |
+| `trap` | 显式陷阱（`int3` 一类） |
+| `invalid` | 架构定义的未定义指令（`ud0/ud1/ud2`）；**解码截断不产出本值** |
 
-`terminator.insn` 一般 = 终结指令地址。两个例外：`exception` 边的锚点取受保护区间
-起点（函数入口）；`truncated` 时末块的 `insn` 是块尾地址（非法字节没有被解码成指令）。
+`terminator.insn` 一般 = 终结指令地址。两个例外：
+
+1. `exception` 边的锚点取受保护区间起点（函数入口），不是某条 call。
+2. `truncated` 时末块的 `terminator.insn` 是**最后一条已解码指令的地址**
+   （例如 `node 0x1120 end 0x112d terminator.insn=0x1120`）。它**不是**块尾地址，
+   因为非法字节本身没有被解码成指令。
 
 ## edge
 
@@ -77,6 +81,8 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
   来了」。部分恢复这个事实看 `arms_dropped` 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
+  解码截断**不**产生 `invalid`：它只置 `function.truncated` 与 
+  `incomplete[]` 的 `decode-stop-invalid` 洞，末块终结符保持解码到的东西。
 
 ## incomplete
 

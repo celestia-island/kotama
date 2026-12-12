@@ -1,3 +1,4 @@
+/* kotama://3131313131313131313131313131313131313131313131313131313131313131/12c0 name=f evidence=[sym] */
 void f(void)  /* truncated at invalid instruction */
 {
 L_12c0:
