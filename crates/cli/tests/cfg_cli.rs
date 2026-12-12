@@ -460,6 +460,70 @@ fn layout_ranks_are_real_layers_not_address_order() {
         layers.len(),
         nodes.len()
     );
+    // 复核判据一：`switch.main` 恰好 8 层（不是「少于块数」那么松）。
+    assert_eq!(
+        layers.len(),
+        8,
+        "switch.main has exactly 8 layers, got {:?}",
+        layers
+    );
+    // 复核判据二：入口块在第 0 层。
+    assert_eq!(
+        rank.get("0x1510").and_then(|v| v.as_u64()),
+        Some(0),
+        "the entry block sits on layer 0"
+    );
+    // 复核判据三：非环边一律 rank(to) > rank(from)。
+    // 环边 = to 能沿前向边回到 from 的那些；这里用「反向可达」判。
+    let mut forward: std::collections::BTreeMap<u64, Vec<u64>> = Default::default();
+    for edge in document["edges"].as_array().unwrap() {
+        if edge["external"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let from = parse_hex(edge["from"].as_str().unwrap());
+        let to = parse_hex(edge["to"].as_str().unwrap());
+        forward.entry(from).or_default().push(to);
+    }
+    let reaches = |start: u64, goal: u64| -> bool {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if node == goal {
+                return true;
+            }
+            if !seen.insert(node) {
+                continue;
+            }
+            if let Some(next) = forward.get(&node) {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    };
+    let mut checked = 0;
+    for (from, targets) in &forward {
+        let Some(from_rank) = rank.get(&format!("0x{from:x}")).and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        for to in targets {
+            // 回边（to 能回到 from）不参与分层，跳过。
+            if reaches(*to, *from) {
+                continue;
+            }
+            let Some(to_rank) = rank.get(&format!("0x{to:x}")).and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            assert!(
+                to_rank > from_rank,
+                "a forward edge must go to a deeper layer: {from:x}({from_rank}) -> {to:x}({to_rank})"
+            );
+            checked += 1;
+        }
+    }
+    assert!(
+        checked >= 5,
+        "enough forward edges to be meaningful, got {checked}"
+    );
     // switch 的十个跳转表手臂必须落在**同一层**（它们都跳回同一个汇合点）。
     let arms: Vec<&str> = document["edges"]
         .as_array()

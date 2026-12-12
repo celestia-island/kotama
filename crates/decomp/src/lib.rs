@@ -652,11 +652,21 @@ pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
         }
     }
     // 稀疏尾：块没终结就到头了。
-    // 截断体（末块被记成 `invalid`）在旧实现里走的就是这条尾部注释：`invalid`
-    // 不是「控制流到此处为止」，而是「解码没能继续」，所以它与 fallthrough 同样
-    // 输出这句话。少了它，截断体的伪 C 就不再逐字节不变。
+    //
+    // 条件必须与拆分前**逐字**等价。旧实现判的是「最后一条指令不是
+    // Return / UnconditionalBranch / Interrupt / Exception」——注意它把
+    // 普通指令（`Next`）也算进「没终结」，所以以 `nop` 之类收尾的块同样打印这句。
+    // 这里用同一组排除，而不是复用 `is_open_ended()`：后者回答的是「是否会落到
+    // 下一条指令」，与「旧实现在这里打不打印」不是同一个问题（`Jump` 就不在其中，
+    // 而旧实现也不打印；`Fallthrough` 两者一致）。
     if cfg.blocks.last().is_some_and(|block| {
-        block.terminator.kind.is_open_ended() || block.terminator.kind == TerminatorKind::Invalid
+        !matches!(
+            block.terminator.kind,
+            TerminatorKind::Return
+                | TerminatorKind::Jump
+                | TerminatorKind::Trap
+                | TerminatorKind::Invalid
+        )
     }) {
         let _ = writeln!(out, "    /* falls through end of discovered body */");
     }
