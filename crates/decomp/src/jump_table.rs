@@ -219,11 +219,12 @@ fn probe_relative(
         at,
         base,
         targets: targets.into_iter().collect(),
-        // **confidence 的分母保持原样**（原实现的 `hit / hit.max(decoded)`，两者恒等
-        // 于 hit）——它会被印进伪 C 文本的「confidence N%」注释里，改动分母就改了
-        // 文本，违反本 PR 的逐字节契约。「部分恢复」这个事实由 arms_dropped 结构化
-        // 表达，不靠置信度数字（这也正是旧实现在这里恒为 100 的原因）。
-        confidence: percentage(hit, hit.max(hit)),
+        // **相对表的 confidence 恒为 100，这是历史事实**：原实现的分母是
+        // `hit.max(decoded)`，而两者在这里同步自增，等价于恒等。它会被印进伪 C
+        // 的「confidence N%」注释，改动分母就改了文本（本 PR 的逐字节契约）。
+        // 「部分恢复了多少」这个事实由 arms_dropped 表达，不靠这个数字；
+        // 对相对表，confidence 只有「表被认出来了」这一层含义。
+        confidence: percentage(hit, hit),
         arms_dropped: u32::try_from(if stopped { dropped } else { 0 }).unwrap_or(u32::MAX),
     })
 }

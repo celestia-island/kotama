@@ -1,15 +1,30 @@
 //! `kotama cfg <path>`：把函数的基本块与边发成 `kotama.cfg/1` 的 JSON 文档。
 //!
-//! 契约（唯一家 = crates/decomp/src/cfg.rs 的文档与 PR 描述）：
+//! **契约的唯一家 = 本仓代码与 `docs/` 里的规格（不是 PR 描述）**：PR 描述不可
+//! 版本化、不可 diff、会在合并后失去上下文，所以它只复述，不定义。字段与枚举的
+//! 权威声明在 `kotama-decomp` 的 `cfg` 模块文档与本节。
+//!
+//! 不变量：
 //!
 //! * **无损**：函数体每个字节属于恰好一个节点；洞写在 `incomplete[]` 里，
-//!   不靠「没有边」暗示。
-//! * **渲染器无关**：不出现坐标、像素、宽高、颜色。`layout` 段是**可丢弃的建议**，
-//!   删掉不影响语义。
-//! * **确定性**：节点按地址、边按 (from, kind, to, insn)、洞按 (at, reason) 升序；
-//!   同一输入两次输出逐字节相同。
+//!   不靠「没有边」暗示。除 `return` / `trap` / `invalid` 外，每个终结符都必须有
+//!   出边或一个洞。
+//! * **渲染器无关**：不出现坐标、像素、宽高、颜色。`layout` 段是**可丢弃的建议**
+//!   （最长路径分层 + 层内地址序），删掉不影响语义。
+//! * **确定性**：节点按地址、边按 (from, kind 短名, to, insn)、洞按 (at, reason)
+//!   升序；同一输入两次输出逐字节相同。
 //! * **诚实截断**：条件分支必须成对给出 cond-true / cond-false；调用与异常各有
 //!   自己的边，不伪装成普通跳转。
+//!
+//! **前向兼容**（`kotama.cfg/1` 的演进规则）：
+//!
+//! 1. 消费者**必须忽略不认识的成员**；
+//! 2. 不认识的枚举值一律按 `unknown` 渲染，不得拒绝整个文档；
+//! 3. 只有「删字段 / 改语义 / 改类型」才升 `/N`。加字段、加枚举值**不升版**。
+//!
+//! 因此 `terminator.kind` / `edge.kind` / `edge.via` / `incomplete.reason` /
+//! `symbols.kind` 这五个字段都是 **open enum**：值域会增长，消费者按上面的规则
+//! 兜底。
 //!
 //! 地址一律是小写 `0x%x` 字符串（与 analyze 报告同构）：JS 的 53 位安全整数装不下
 //! 64 位 RVA。
@@ -134,7 +149,12 @@ struct EdgeJson {
 /// 跳转表手臂的槽位来源。
 #[derive(Serialize)]
 struct TableSlotJson {
+    /// 表在映像里的基址。
     base: String,
+    /// 手臂序号（**去重排序后**的序号，不是源表槽位偏移）。
+    ///
+    /// 同一张表里多个槽位指向同一目标时只产生一个手臂，因此这个序号不等于
+    /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
     index: u32,
     /// 这张表尾之后被丢弃的槽位数（>0 即「部分恢复」，对应 `incomplete` 里的
     /// `jump-table-partial`）。
@@ -168,7 +188,9 @@ struct HoleJson {
 struct Options {
     path: String,
     function: Option<u64>,
-    limit: usize,
+    /// 一页返回多少块。`--page-size` 与 `--limit` 是**同一个**旋钮的两个拼写：
+    /// 两个都给且不一致时直接报错，绝不静默取较小值（那会让 `--page-size 1000`
+    /// 在 656 块的函数上只回 256 块且没有任何提示）。
     page_size: usize,
     cursor: Option<u64>,
 }
@@ -241,8 +263,9 @@ pub fn run(args: &[String]) -> ExitCode {
 fn parse(args: &[String]) -> Option<Options> {
     let mut path: Option<String> = None;
     let mut function: Option<u64> = None;
-    let mut limit = DEFAULT_PAGE_SIZE;
-    let mut page_size = DEFAULT_PAGE_SIZE;
+    // 两个旗标写同一格；`None` 表示「这条没出现」，用于检测冲突。
+    let mut page_size: Option<usize> = None;
+    let mut limit: Option<usize> = None;
     let mut cursor: Option<u64> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -260,7 +283,7 @@ fn parse(args: &[String]) -> Option<Options> {
                     eprintln!("kotama: --page-size wants a positive number");
                     return None;
                 }
-                Some(value) => page_size = value,
+                Some(value) => page_size = Some(value),
             },
             "--cursor" => match iter.next().and_then(|value| parse_address(value)) {
                 Some(value) => cursor = Some(value),
@@ -274,7 +297,7 @@ fn parse(args: &[String]) -> Option<Options> {
                     eprintln!("kotama: --limit wants a positive number");
                     return None;
                 }
-                Some(value) => limit = value,
+                Some(value) => limit = Some(value),
             },
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
@@ -287,10 +310,21 @@ fn parse(args: &[String]) -> Option<Options> {
             }
         }
     }
+    // `--page-size` 与 `--limit` 是同一个旋钮；不一致就明说，不替用户选。
+    let page_size = match (page_size, limit) {
+        (Some(left), Some(right)) if left != right => {
+            eprintln!(
+                "kotama: --page-size {left} and --limit {right} disagree; \
+                 they are the same knob, pass one"
+            );
+            return None;
+        }
+        (Some(value), _) | (_, Some(value)) => value,
+        (None, None) => DEFAULT_PAGE_SIZE,
+    };
     Some(Options {
         path: path?,
         function,
-        limit,
         page_size,
         cursor,
     })
@@ -352,7 +386,7 @@ fn project(
             }
         }
     };
-    let take = options.limit.min(options.page_size);
+    let take = options.page_size;
     let last = (first + take).min(blocks_total);
     let page = &cfg.blocks[first..last];
     let page_ids: std::collections::BTreeSet<u64> = page.iter().map(|b| b.start).collect();
@@ -500,64 +534,142 @@ fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
     symbols
 }
 
-/// 布局建议：从入口块出发的 DFS 深度作层号。
+/// 布局**建议**：最长路径分层（layered / sugiyama 的 rank 阶段）。
 ///
-/// 后继 = 出边 ∪ **地址相邻**。地址相邻这一半是必需的：只沿出边走的话，任何
-/// 一块只要没有入边（历史领头算法造成的孤立块）就永远排不到层号，rank 会在
-/// 大多数函数上塌成一片 0。消费方应当把它当作**提示**而不是约束。
+/// 契约里 `rank` 是**层号**，不是发现序：同一层的块并列（渲染器把它们摆在同一行），
+/// 层的推进沿数据流方向。做法是教科书的有向图分层：
 ///
-/// **纯建议**，消费方可整段丢弃；这里不出现任何坐标。
-/// `rank` 的键是十六进制地址字符串，**键序无语义**（不是数值序）——要按地址
-/// 排序必须自己解析成整数。
+/// 1. 只沿**非回边**的前向边推进（回边由 DFS 环检测识别，不参与分层）；
+/// 2. 块的层 = 到它为止的最长路径长度（不是最短——最短会把汇聚点压到上游层，
+///    边就会往回折）；
+/// 3. 边到不了的块（孤立块 / handler）接在可达部分之后，各占一层。
+///
+/// `order` 是**层内**的稳定次序（同层按地址升序），不是「DFS 发现序」，也不等于
+/// 地址序——只有当分层退化（全函数单层）时才恰好与地址序一致。
+///
+/// **纯建议**：消费方可整段丢弃并自行布局，语义不受影响。这里不出现任何坐标；
+/// `rank` 的键是十六进制地址字符串，**键序无语义**（不是数值序）。
 fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
-    let mut rank: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut order: Vec<u64> = Vec::new();
-    let mut stack: Vec<(u64, u32)> = vec![(cfg.rva, 0)];
-    while let Some((block, depth)) = stack.pop() {
-        if rank.contains_key(&block) {
-            continue;
-        }
-        rank.insert(block, depth);
-        order.push(block);
-        // 后继按 (kind, to) 升序压栈，弹出顺序因此稳定。
-        let mut next: Vec<(EdgeKind, u64)> = cfg
+    use std::collections::BTreeSet;
+    let nodes: BTreeSet<u64> = cfg.blocks.iter().map(|block| block.start).collect();
+    // 后继：出边（页内）+ 地址相邻。地址相邻这一半保证线性扫过去时不会有块
+    // 永远排不到层号（历史领头算法会造出没有入边的块）。
+    // 分层**只沿真实出边**。地址相邻刻意不参与：它会把本该并列的兄弟块
+    // （switch 的 10 个 arm 都跳回同一个汇合点）串成一条阶梯，层号退化成地址序。
+    // 地址相邻只在最后兜底，给「没有任何入边」的块找一个落点。
+    let successors = |block: u64| -> Vec<u64> {
+        let mut next: Vec<u64> = cfg
             .edges
             .iter()
-            .filter(|edge| edge.from == block && !edge.external)
-            .map(|edge| (edge.kind, edge.to))
+            .filter(|edge| edge.from == block && !edge.external && nodes.contains(&edge.to))
+            .map(|edge| edge.to)
             .collect();
-        // 地址相邻也是一条后继：块按 start 升序排，下一块就是布局上的下一个。
-        if let Some(index) = cfg.blocks.iter().position(|entry| entry.start == block) {
-            if let Some(after) = cfg.blocks.get(index + 1) {
-                next.push((EdgeKind::Fallthrough, after.start));
-            }
-        }
         next.sort_unstable();
         next.dedup();
-        for (_, target) in next.into_iter().rev() {
-            if !rank.contains_key(&target) {
-                stack.push((target, depth + 1));
+        next
+    };
+
+    // --- 回边检测：DFS 里指向「当前栈上」节点的边就是回边 ---
+    let mut back: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut colour: BTreeMap<u64, u8> = BTreeMap::new(); // 0 白 / 1 灰 / 2 黑
+    let roots = std::iter::once(cfg.rva).chain(cfg.blocks.iter().map(|b| b.start));
+    for root in roots {
+        if colour.get(&root).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        // 显式栈，避免深函数递归爆栈。
+        let mut stack: Vec<(u64, usize)> = vec![(root, 0)];
+        colour.insert(root, 1);
+        while let Some((node, index)) = stack.pop() {
+            let next = successors(node);
+            if index < next.len() {
+                let target = next[index];
+                stack.push((node, index + 1));
+                match colour.get(&target).copied().unwrap_or(0) {
+                    1 => {
+                        back.insert((node, target));
+                    }
+                    0 => {
+                        colour.insert(target, 1);
+                        stack.push((target, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                colour.insert(node, 2);
             }
         }
     }
-    // 边到不了但真实存在的块（例如 handler 之外的孤立块）也要有层号：按地址接在后面。
-    for block in &cfg.blocks {
-        if let std::collections::btree_map::Entry::Vacant(entry) = rank.entry(block.start) {
-            entry.insert(0);
-            order.push(block.start);
+
+    // --- 分层：沿非回边做最长路径（Kahn 拓扑序 + 松弛） ---
+    let forward = |block: u64| -> Vec<u64> {
+        successors(block)
+            .into_iter()
+            .filter(|target| !back.contains(&(block, *target)))
+            .collect()
+    };
+    let mut indegree: BTreeMap<u64, usize> = cfg
+        .blocks
+        .iter()
+        .map(|block| (block.start, 0usize))
+        .collect();
+    for block in nodes.iter().copied() {
+        for target in forward(block) {
+            if let Some(slot) = indegree.get_mut(&target) {
+                *slot += 1;
+            }
         }
     }
+    let mut rank: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut ready: Vec<u64> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(block, _)| *block)
+        .collect();
+    ready.sort_unstable();
+    for block in &ready {
+        rank.insert(*block, 0);
+    }
+    let mut cursor = 0usize;
+    while cursor < ready.len() {
+        let node = ready[cursor];
+        cursor += 1;
+        let base = rank.get(&node).copied().unwrap_or(0);
+        for target in forward(node) {
+            let candidate = base + 1;
+            let slot = rank.entry(target).or_insert(0);
+            if candidate > *slot {
+                *slot = candidate;
+            }
+            if let Some(degree) = indegree.get_mut(&target) {
+                *degree = degree.saturating_sub(1);
+                if *degree == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+    }
+    // 环里的块（如果回边检测漏了）按地址接在最后，保证每个块都有层号。
+    let mut tail = rank.values().copied().max().map_or(0, |max| max + 1);
+    for block in &cfg.blocks {
+        if !rank.contains_key(&block.start) {
+            rank.insert(block.start, tail);
+            tail += 1;
+        }
+    }
+    // order = 层内按地址升序（稳定、可复现），不是发现序。
+    let mut order: Vec<(u32, u64)> = rank.iter().map(|(block, depth)| (*depth, *block)).collect();
+    order.sort_unstable();
     LayoutJson {
         rank: rank
             .into_iter()
             .map(|(block, depth)| (hex(block), depth))
             .collect(),
-        order: order.into_iter().map(hex).collect(),
+        order: order.into_iter().map(|(_, block)| hex(block)).collect(),
     }
 }
-
 /// 供 `main.rs` 复用的用法串片段。
-pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph of one function as kotama.cfg/1 JSON\n                           --function <rva>   which function (default: the first discovered)\n                           --page-size <N>    blocks per page (default 256)\n                           --cursor <rva>     start page at this block\n                           --limit <N>        cap blocks returned";
+pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph of one function as kotama.cfg/1 JSON\n                           --function <rva>   which function (default: the first discovered)\n                           --page-size <N>    blocks per page (default 256)\n                           --cursor <rva>     start page at this block\n                           --limit <N>        alias for --page-size (same knob; must agree if both given)";
 
 #[cfg(test)]
 mod tests {

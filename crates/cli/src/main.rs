@@ -69,7 +69,7 @@ Commands:
                              --function <rva>   which function (default: the first discovered)
                              --page-size <N>    blocks per page (default 256)
                              --cursor <rva>     start the page at this block
-                             --limit <N>        cap how many blocks one page returns
+                             --limit <N>        alias for --page-size (must agree if both given)
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]

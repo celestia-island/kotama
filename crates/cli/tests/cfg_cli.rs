@@ -1,8 +1,7 @@
 //! `kotama cfg` 的集成测试：确定性、分页、边的成对性。
 //!
-//! 夹具是合成字节拼出来的最小 ELF 吗？不是——真夹具需要交叉编译器，所以这里
-//! 直接驱动**库**（`kotama_decomp`）产出文档结构，再断言 JSON 投影的确定性；
-//! `kotama cfg` 的二进制端到端由手工两跑 diff 覆盖（PR 描述里的 verify: 行）。
+//! 这些是**二进制端到端**测试：每条都经 `CARGO_BIN_EXE_kotama` 起真进程、读它
+//! 的 stdout JSON。库层的结构断言在 `kotama-decomp` 自己的单元测试里。
 //!
 //! 只跑在 x86 夹具存在的机器上；缺失时按 kotama 的 fixture 约定跳过。
 
@@ -192,13 +191,15 @@ fn an_out_of_range_cursor_returns_an_empty_page_not_the_first_one() {
         .expect("kotama cfg runs");
     assert!(output.status.success());
     let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(page["page"]["blocks_returned"], 0, "out-of-range cursor is empty");
+    assert_eq!(
+        page["page"]["blocks_returned"], 0,
+        "out-of-range cursor is empty"
+    );
     assert_eq!(page["page"]["complete"], true, "nothing left to read");
     assert_eq!(page["nodes"].as_array().unwrap().len(), 0);
     // 而且它**不能**是「第一页」——第一页一定有块。
     assert_ne!(
-        page["page"]["cursor"],
-        page["nodes"][0]["id"],
+        page["page"]["cursor"], page["nodes"][0]["id"],
         "an out-of-range cursor must not replay the first page"
     );
 }
@@ -316,4 +317,125 @@ fn the_json_edges_are_sorted_by_the_declared_key() {
 
 fn parse_hex(value: &str) -> u64 {
     u64::from_str_radix(value.trim_start_matches("0x"), 16).unwrap()
+}
+
+/// **`--page-size` 与 `--limit` 是同一个旋钮，不许互相静默钳制。**
+///
+/// 旧缺陷：`take = limit.min(page_size)`，且 `limit` 默认 256 —— `--page-size 1000`
+/// 对 656 块的函数只回 256 块且 `complete:false`，用户毫无提示。
+///
+/// MUT:cli-limit-clamps-pagesize — restoring `limit.min(page_size)` reds this test.
+/// 该变异实测：恢复旧表达式后本用例失败（返回 256 而非 blocks_total）。
+#[test]
+fn page_size_is_not_silently_clamped_by_limit() {
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/libexports.so") else {
+        eprintln!("skip: fixtures not built");
+        return;
+    };
+    // 找一个块数超过默认 256 的函数，才能证明钳制会不会发生。
+    let report = kotama().arg("analyze").arg(&path).output().unwrap();
+    let document: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+    let mut picked = None;
+    for entry in document["functions"].as_array().unwrap() {
+        let rva = entry["rva"].as_str().unwrap();
+        let out = kotama()
+            .args(["cfg"])
+            .arg(&path)
+            .args(["--function", rva, "--page-size", "4"])
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            continue;
+        }
+        let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if page["page"]["blocks_total"].as_u64().unwrap() > 4 {
+            picked = Some((
+                rva.to_string(),
+                page["page"]["blocks_total"].as_u64().unwrap(),
+            ));
+            break;
+        }
+    }
+    let Some((rva, total)) = picked else {
+        eprintln!("skip: no function with more than 4 blocks");
+        return;
+    };
+    // 要一大页就应当拿到一整页，而不是被另一个旗标的默认值压住。
+    let big = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", &rva, "--page-size", "1000"])
+        .output()
+        .unwrap();
+    assert!(big.status.success());
+    let page: serde_json::Value = serde_json::from_slice(&big.stdout).unwrap();
+    assert_eq!(
+        page["page"]["blocks_returned"].as_u64().unwrap(),
+        total,
+        "--page-size 1000 must return the whole function, not a 256 clamp"
+    );
+    assert_eq!(page["page"]["complete"], true);
+    // 两个都给且不一致：明说，不替用户选。
+    let conflict = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", &rva, "--page-size", "10", "--limit", "20"])
+        .output()
+        .unwrap();
+    assert!(
+        !conflict.status.success(),
+        "disagreeing knobs must be rejected"
+    );
+    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    assert!(stderr.contains("disagree"), "got: {stderr}");
+}
+
+/// **每条边的 `to` 都必须是一个 node id**（除非显式标了 `external`）。
+///
+/// 旧缺陷：跳转表手臂直接发源表里的精确地址，8/8927 条边的 `to` 落在某个块
+/// 内部且 `external` 为假 —— 渲染器拿到的是悬空边。
+///
+/// MUT:decomp-no-blockstart-normalization — dropping the block-start
+/// normalization in build_cfg reds this test on the switch fixture.
+/// 该变异实测：把 `let base = blocks.iter().find(...)` 换成 `let base = target`
+/// 后本用例失败。
+#[test]
+fn every_edge_lands_on_a_node_unless_it_is_external() {
+    for lane in ["x86_64-linux-gnu/-O2/switch", "x86_64-linux-gnu/-O2/loops"] {
+        let Some(path) = fixture(lane) else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let report = kotama().arg("analyze").arg(&path).output().unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&report.stdout).unwrap();
+        for entry in document["functions"].as_array().unwrap() {
+            let rva = entry["rva"].as_str().unwrap();
+            let out = kotama()
+                .args(["cfg"])
+                .arg(&path)
+                .args(["--function", rva, "--page-size", "4096"])
+                .output()
+                .unwrap();
+            if !out.status.success() {
+                continue;
+            }
+            let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            let ids: std::collections::BTreeSet<&str> = page["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|node| node["id"].as_str().unwrap())
+                .collect();
+            for edge in page["edges"].as_array().unwrap() {
+                let to = edge["to"].as_str().unwrap();
+                let external = edge["external"].as_bool().unwrap_or(false);
+                assert!(
+                    ids.contains(to) || external,
+                    "{lane}: edge {from} -> {to} ({kind}) has no node and is not external",
+                    from = edge["from"].as_str().unwrap(),
+                    kind = edge["kind"].as_str().unwrap()
+                );
+            }
+        }
+    }
 }

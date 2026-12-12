@@ -370,30 +370,43 @@ pub fn build_cfg(
                     });
                 }
             }
-            TerminatorKind::Jump => {
-                if let Some(target) = terminator.target {
-                    edges.push(Edge {
-                        from: block.start,
-                        to: target,
-                        kind: EdgeKind::Jump,
-                        insn: last.addr,
-                        via: EdgeVia::Direct,
-                        external: !bounds.contains(target),
-                        table_index: None,
-                        confidence: None,
-                    });
-                }
-            }
+            TerminatorKind::Jump => match terminator.target {
+                Some(target) => edges.push(Edge {
+                    from: block.start,
+                    to: target,
+                    kind: EdgeKind::Jump,
+                    insn: last.addr,
+                    via: EdgeVia::Direct,
+                    external: !bounds.contains(target),
+                    table_index: None,
+                    confidence: None,
+                }),
+                // jmp far ptr16:32 一类：EA 形态没有可静态解码的近转移目标。
+                // 与 call far 对称地记一个洞，不静默悬空。
+                None => incomplete.push(Hole {
+                    at: last.addr,
+                    reason: HoleReason::JumpTargetUnresolved,
+                    insn: Some(last.addr),
+                }),
+            },
             TerminatorKind::IndirectJump => match table_at(last.addr) {
                 Some(table) => {
                     for (index, target) in table.targets.iter().copied().enumerate() {
+                        // 手臂目标必须落在**块首**：渲染器的 node id 就是块首地址，
+                        // 直接发原始地址会造出指向块内部、又没标 external 的悬空边。
+                        // 归到包含它的块；确实不在任何块里才算函数外。
+                        let base = blocks
+                            .iter()
+                            .find(|b| b.start <= target && target < b.end)
+                            .map_or(target, |b| b.start);
+                        let (to, external) = (base, !bounds.contains(base));
                         edges.push(Edge {
                             from: block.start,
-                            to: target,
+                            to,
                             kind: EdgeKind::Indirect,
                             insn: last.addr,
                             via: EdgeVia::JumpTable,
-                            external: false,
+                            external,
                             table_index: Some(u32::try_from(index).unwrap_or(u32::MAX)),
                             confidence: Some(table.confidence),
                         });
@@ -1127,6 +1140,10 @@ mod tests {
                 "x86_64-linux-gnu/-O2/indirect",
                 include_str!("../tests/golden/x86_64-linux-gnu_-O2_indirect.txt"),
             ),
+            (
+                "x86_64-linux-gnu/-O2/libexports.so",
+                include_str!("../tests/golden/x86_64-linux-gnu_-O2_libexports.txt"),
+            ),
         ] {
             let Some(path) = fixture(lane) else {
                 eprintln!("skip: fixtures not built");
@@ -1134,11 +1151,11 @@ mod tests {
             };
             let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
             let functions = kotama_scan::discover(&module);
-            // 金样是按 `main` 取的。
+            // 金样按 `main` 取；共享库夹具没有 `main`，取第一个导出函数。
             let target = functions
                 .iter()
                 .find(|entry| entry.name.as_deref() == Some("main"))
-                .unwrap_or_else(|| panic!("{lane}: no main"));
+                .unwrap_or_else(|| functions.first().expect("a function"));
             let limit = functions
                 .iter()
                 .find(|entry| entry.rva > target.rva)
@@ -1465,7 +1482,9 @@ mod tests {
             .expect("x86 has a graph");
             assert!(!cfg.blocks.is_empty(), "{lane}");
             for block in &cfg.blocks {
-                if !block.terminator.kind.is_open_ended() {
+                // 用**宽**谓词：只有 return / trap / invalid 可以没有后继。
+                // jmp far 悬空这类缺陷只有宽谓词抓得到（is_open_ended 不含 Jump）。
+                if !block.terminator.kind.requires_successor() {
                     continue;
                 }
                 let out_edges = cfg
@@ -1771,6 +1790,95 @@ mod tests {
         for pair in cfg.edges.windows(2) {
             assert!(pair[0].from <= pair[1].from, "from must be the primary key");
         }
+    }
+
+    /// **S2-5 回归钉**：`jmp far`（EA 形态，无近转移目标）必须有洞或出边，
+    /// 不许静默悬空——与 `call far` 对称。
+    #[test]
+    fn a_far_jump_without_a_near_target_records_a_hole() {
+        // ea 00 00 00 00 08 00 = jmp far 0008:00000000（ptr16:32）
+        let bytes = vec![0xea, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x5000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x5000,
+            size: 7,
+            size_inferred: false,
+            name: Some("far".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x9a; 32]),
+            Arch::X86,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        let block = cfg.block(0x5000).expect("the entry block");
+        assert_eq!(block.terminator.kind, TerminatorKind::Jump);
+        assert!(
+            block.terminator.target.is_none(),
+            "the EA form has no near target"
+        );
+        let out = cfg.edges.iter().filter(|e| e.from == 0x5000).count();
+        let hole = cfg
+            .incomplete
+            .iter()
+            .any(|h| h.reason == HoleReason::JumpTargetUnresolved);
+        assert!(
+            out > 0 || hole,
+            "a far jump with no near target must not dangle: edges={:?} holes={:?}",
+            cfg.edges,
+            cfg.incomplete
+        );
+    }
+
+    /// **S2-4 回归钉**：`jump-table-partial` 的精确断言（另一种只在特定语料上出现）。
+    #[test]
+    fn a_partial_jump_table_records_its_hole() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/switch") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let main = functions
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("main"))
+            .unwrap();
+        let cfg = build_cfg(
+            &module.address_space(),
+            module.module_id(),
+            module.arch,
+            main,
+            None,
+            &[],
+        )
+        .unwrap();
+        let partial: Vec<&Hole> = cfg
+            .incomplete
+            .iter()
+            .filter(|hole| hole.reason == HoleReason::JumpTablePartial)
+            .collect();
+        assert_eq!(partial.len(), 1, "the dense switch drops arms at the tail");
+        let table = cfg
+            .tables
+            .iter()
+            .find(|table| table.at == partial[0].at)
+            .expect("the hole points at a recovered table");
+        assert!(table.arms_dropped > 0, "partial means arms were dropped");
     }
 
     #[test]

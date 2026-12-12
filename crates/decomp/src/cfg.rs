@@ -92,12 +92,24 @@ pub struct Edge {
     /// 边的语义类别。
     pub kind: EdgeKind,
     /// 产生这条边的指令地址（GUI 高亮 / 引用用的锚点）。
+    ///
+    /// 两个**例外**，都在契约里写明而不是靠猜：
+    ///
+    /// * `kind == Exception`：异常边是函数级事实，没有「产生它的指令」，取受保护
+    ///   区间起点（即函数入口，= `from`）。它不是某条 call 的锚点。
+    /// * `kind` 无关的截断块：`terminator.insn` 在 `truncated` 时给的是块尾地址
+    ///   （开区间末尾），因为非法指令本身没有被解码成一个 `Insn`。
     pub insn: u64,
     /// 产生方式。
     pub via: EdgeVia,
     /// 目标是否落在本函数体之外（跨函数调用、尾调用、外部 handler）。
     pub external: bool,
-    /// 跳转表手臂的槽位序号；只有 `via == JumpTable` 时有值。
+    /// 跳转表手臂的序号；只有 `via == JumpTable` 时有值。
+    ///
+    /// **不是源表里的槽位偏移量**：目标是去重**并排序**后的地址（`BTreeSet`），
+    /// 所以同一张表里两个槽位指向同一目标时只有一个手臂，序号也随之重新编号。
+    /// 按「表项下标」读会读错分支编号。要以源表偏移定位，读 `table.base` +
+    /// 自己按架构的字宽遍历，不要用这个字段。
     pub table_index: Option<u32>,
     /// 跳转表的置信度（0–100）；只有 `via == JumpTable` 时有值。
     pub confidence: Option<u8>,
@@ -138,6 +150,16 @@ impl TerminatorKind {
                 | Self::IndirectCall
                 | Self::IndirectJump
         )
+    }
+
+    /// 不变量谓词：这一类终结符必须有出边或一个洞。
+    ///
+    /// 只有 Return / Trap / Invalid 可以没有后继（控制流到此为止或没有可寻址目标）。
+    /// 其余一切——含无条件跳转——悬空都是缺陷。比 is_open_ended 宽：后者判
+    /// 「是否会落到下一条指令」，前者判「是否必须后继证据」。
+    #[must_use]
+    pub const fn requires_successor(self) -> bool {
+        !matches!(self, Self::Return | Self::Trap | Self::Invalid)
     }
 
     /// 稳定短名（进 JSON）。
@@ -251,6 +273,8 @@ pub enum HoleReason {
     /// 与 `call far` 都归到 `FlowControl::Call`，其中只有近转移带可直接解码的目标。
     /// 这类块**不静默悬空**：后继无法枚举这件事必须写在洞清单里。
     CallTargetUnresolved,
+    /// 无条件跳转没有静态目标（jmp far 一类的 EA 形态：选择子 + 偏移，不是近转移目标）。
+    JumpTargetUnresolved,
 }
 
 impl HoleReason {
@@ -265,6 +289,7 @@ impl HoleReason {
             Self::FallsThroughEnd => "falls-through-end",
             Self::BodyUnreadable => "body-unreadable",
             Self::CallTargetUnresolved => "call-target-unresolved",
+            Self::JumpTargetUnresolved => "jump-target-unresolved",
         }
     }
 }
@@ -406,6 +431,19 @@ impl FunctionCfg {
         self.blocks.iter().find(|block| block.start == start)
     }
 
+    /// 找到**包含**该地址的块首（`[start, end)` 半开区间）。
+    ///
+    /// 边的 `to` 必须落在块首：消费方的 node id 就是块首地址，指向块内部
+    /// 会造出悬空边。跳转表手臂尤其需要这一步——表里存的是精确目标地址，
+    /// 而它常常落在某个块的中间指令上。
+    #[must_use]
+    pub fn block_at(&self, address: u64) -> Option<u64> {
+        self.blocks
+            .iter()
+            .find(|block| block.start <= address && address < block.end)
+            .map(|block| block.start)
+    }
+
     /// 给定边类别与源块，列出目标（测试与人工核对用）。
     #[must_use]
     pub fn successors(&self, from: u64, kind: EdgeKind) -> Vec<u64> {
@@ -445,4 +483,102 @@ pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, &'static str, u64, u64, &'stat
         edge.via.short(),
         edge.table_index.unwrap_or(u32::MAX),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// **S2-3 回归钉**：四个枚举的 JSON 短名逐个钉死。
+    ///
+    /// 这些字符串是跨语言契约的全部词汇表：消费者按字面量 switch。改一个值
+    /// （`indirect-call` → `indcall` 之类）不会有任何 Rust 调用点报错，只有下游
+    /// 第一次读到旧值时才炸。所以这里逐值断言，新加变体也会在这里被迫登记。
+    #[test]
+    fn the_contract_vocabulary_is_pinned() {
+        use crate::cfg::HoleReason as H;
+        use crate::cfg::TerminatorKind as T;
+        // terminator.kind —— 闭合枚举，9 值。
+        assert_eq!(
+            [
+                T::Fallthrough,
+                T::CondBranch,
+                T::Jump,
+                T::IndirectJump,
+                T::Call,
+                T::IndirectCall,
+                T::Return,
+                T::Trap,
+                T::Invalid,
+            ]
+            .map(T::short),
+            [
+                "fallthrough",
+                "cond-branch",
+                "jump",
+                "indirect-jump",
+                "call",
+                "indirect-call",
+                "return",
+                "trap",
+                "invalid",
+            ]
+        );
+        // edge.kind —— 七值。
+        assert_eq!(
+            [
+                crate::cfg::EdgeKind::Fallthrough,
+                crate::cfg::EdgeKind::CondTrue,
+                crate::cfg::EdgeKind::CondFalse,
+                crate::cfg::EdgeKind::Jump,
+                crate::cfg::EdgeKind::Indirect,
+                crate::cfg::EdgeKind::Call,
+                crate::cfg::EdgeKind::Exception,
+            ]
+            .map(crate::cfg::EdgeKind::short),
+            [
+                "fallthrough",
+                "cond-true",
+                "cond-false",
+                "jump",
+                "indirect",
+                "call",
+                "exception",
+            ]
+        );
+        // edge.via —— 三值（死变体 Indirect 已删）。
+        assert_eq!(
+            [
+                crate::cfg::EdgeVia::Direct,
+                crate::cfg::EdgeVia::JumpTable,
+                crate::cfg::EdgeVia::ExceptionDirectory,
+            ]
+            .map(crate::cfg::EdgeVia::short),
+            ["direct", "jump-table", "exception-directory"]
+        );
+        // incomplete.reason —— 八值，全部有生产者。
+        assert_eq!(
+            [
+                H::IndirectJumpUnrecovered,
+                H::DecodeStopInvalid,
+                H::BranchOutsideBody,
+                H::JumpTablePartial,
+                H::FallsThroughEnd,
+                H::BodyUnreadable,
+                H::CallTargetUnresolved,
+                H::JumpTargetUnresolved,
+            ]
+            .map(H::short),
+            [
+                "indirect-jump-unrecovered",
+                "decode-stop-invalid",
+                "branch-outside-body",
+                "jump-table-partial",
+                "falls-through-end",
+                "body-unreadable",
+                "call-target-unresolved",
+                "jump-target-unresolved",
+            ]
+        );
+    }
 }
