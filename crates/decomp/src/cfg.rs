@@ -63,9 +63,10 @@ pub enum EdgeVia {
     Direct,
     /// 跳转表恢复出来的手臂。
     JumpTable,
-    /// 调用目标来自寄存器 / 内存，静态不可知（`call rax`）。
-    Indirect,
     /// 异常目录（`.pdata` / `.xdata`）给出的 handler。
+    ///
+    /// 这是 `via` 值域的第三个（也是最后一个）成员：契约里 `via` 只有
+    /// **direct / jump-table / exception-directory** 三个值，全部有生产者。
     ExceptionDirectory,
 }
 
@@ -76,7 +77,6 @@ impl EdgeVia {
         match self {
             Self::Direct => "direct",
             Self::JumpTable => "jump-table",
-            Self::Indirect => "indirect",
             Self::ExceptionDirectory => "exception-directory",
         }
     }
@@ -247,6 +247,10 @@ pub enum HoleReason {
     FallsThroughEnd,
     /// 函数体读不出来（越界 / 不可读）。
     BodyUnreadable,
+    /// 调用指令没有静态目标：iced 把 `syscall` / `sysenter` / `vmcall` / `seamcall`
+    /// 与 `call far` 都归到 `FlowControl::Call`，其中只有近转移带可直接解码的目标。
+    /// 这类块**不静默悬空**：后继无法枚举这件事必须写在洞清单里。
+    CallTargetUnresolved,
 }
 
 impl HoleReason {
@@ -260,6 +264,7 @@ impl HoleReason {
             Self::JumpTablePartial => "jump-table-partial",
             Self::FallsThroughEnd => "falls-through-end",
             Self::BodyUnreadable => "body-unreadable",
+            Self::CallTargetUnresolved => "call-target-unresolved",
         }
     }
 }
@@ -284,8 +289,10 @@ pub struct Table {
     pub base: u64,
     /// 恢复出的目标（升序、去重、全部落在函数体内）。
     pub targets: Vec<u64>,
-    /// 置信度（0–100）。
+    /// 置信度（0–100）；分母含被丢弃的槽位，见 `jump_table::JumpTable::confidence`。
     pub confidence: u8,
+    /// 表尾之后被丢弃、因而没有成为手臂的槽位数（0 = 完整恢复）。
+    pub arms_dropped: u32,
 }
 
 /// SEH / 异常事实的结构化形态（今天只出现在伪 C 注释里）。
@@ -420,14 +427,22 @@ pub fn table_of(cfg: &FunctionCfg, at: u64) -> Option<&Table> {
     cfg.tables.iter().find(|table| table.at == at)
 }
 
-/// 边排序键的比较函数（确定性输出的唯一权威）。
-pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, EdgeKind, u64, u64, EdgeVia, u32) {
+/// 边排序键：确定性输出的唯一权威。
+///
+/// 次序 = (from, kind 的**契约短名**, to, insn, via 短名, 槽位)。用短名而不是
+/// 枚举判别值：JSON 里消费者看到的是 `"cond-false"` / `"cond-true"`，契约声明的
+/// 「按 (from, kind, to) 升序」也就必须是短名字典序——否则 `cond-true` 会排到
+/// `cond-false` 前面（枚举顺序），序列化出来的数组与文档说的不是一回事。
+///
+/// 同一条指令产生的多条边因此有稳定次序，两次构造逐字节相同。
+#[allow(clippy::type_complexity)]
+pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, &'static str, u64, u64, &'static str, u32) {
     (
         edge.from,
-        edge.kind,
+        edge.kind.short(),
         edge.to,
         edge.insn,
-        edge.via,
+        edge.via.short(),
         edge.table_index.unwrap_or(u32::MAX),
     )
 }

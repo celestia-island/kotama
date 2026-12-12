@@ -1,0 +1,153 @@
+/* kotama://f79a77c716f7a22234d2e50793af71e4bec21d75cd4716278a9b8f83fa4ab36b/1510 name=main evidence=[sym,dwarf,eh_frame,prologue] */
+void main(void)
+{
+L_1510:
+    /* 1510: push rbp */ ;
+    /* 1511: mov rbp,rsp */ ;
+    /* 1514: push r15 */ ;
+    /* 1516: push r14 */ ;
+    /* 1518: push r13 */ ;
+    /* 151a: push r12 */ ;
+    /* 151c: push rbx */ ;
+    /* 151d: sub rsp,18h */ ;
+    /* 1521: xor esi,esi */ ;
+    /* 1523: cmp edi,0FFFFFFF8h */ ;
+    /* 1526: jl near 00000000000015F1h */ ;
+    goto L_15f1;
+
+L_152c:
+    /* 152c: lea eax,[rdi+7] */ ;
+    /* 152f: mov ebx,0FFFFFFF8h */ ;
+    /* 1534: sub ebx,edi */ ;
+    /* 1536: mov edx,0FFFFFFF9h */ ;
+    /* 153b: sub edx,edi */ ;
+    /* 153d: mov r8d,eax */ ;
+    /* 1540: sar r8d,1 */ ;
+    /* 1543: lea ecx,[rdi*2+0Eh] */ ;
+    /* 154a: mov [rbp-34h],ecx */ ;
+    /* 154d: mov r10d,eax */ ;
+    /* 1550: and r10d,66h */ ;
+    /* 1554: mov r11d,eax */ ;
+    /* 1557: or r11d,55h */ ;
+    /* 155b: mov ecx,eax */ ;
+    /* 155d: shl ecx,6 */ ;
+    /* 1560: lea ecx,[rcx+rdi*4] */ ;
+    /* 1563: add ecx,1Ch */ ;
+    /* 1566: mov [rbp-30h],ecx */ ;
+    /* 1569: lea ecx,[rdi-2Ch] */ ;
+    /* 156c: mov [rbp-2Ch],ecx */ ;
+    /* 156f: xor eax,22h */ ;
+    /* 1572: lea r15d,[rdi+8] */ ;
+    /* 1576: xor esi,esi */ ;
+    /* 1578: test r15d,r15d */ ;
+    /* 157b: cmovle r15d,esi */ ;
+    /* 157f: lea r12d,[rdi+18h] */ ;
+    /* 1583: add r15d,1 */ ;
+    /* 1587: lea r13,[rel 3C0h] */ ;
+    /* 158e: xor r9d,r9d */ ;
+    /* 1591: jmp short 00000000000015ABh */ ;
+    goto L_15ab;
+
+L_1593:
+    /* 1593: mov ecx,r11d */ ;
+    /* 1596: nop word [rax+rax] */ ;
+
+L_15a0:
+    /* 15a0: add esi,ecx */ ;
+    /* 15a2: add r9d,1 */ ;
+    /* 15a6: cmp r15d,r9d */ ;
+    /* 15a9: je short 00000000000015F1h */ ;
+    goto L_15f1;
+
+L_15ab:
+    /* 15ab: mov r14d,r9d */ ;
+    /* 15ae: and r14d,0Fh */ ;
+    /* 15b2: mov ecx,0 */ ;
+    /* 15b7: cmp r14d,9 */ ;
+    /* 15bb: ja short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15bd:
+    /* 15bd: movsxd rcx,[r13+r14*4] */ ;
+    /* 15c2: add rcx,r13 */ ;
+    /* 15c5: jmp rcx */ ;
+    /* switch via jump table 3c0 (confidence 100%, 10 targets) */
+    goto L_1593; /* switch arm */
+    goto L_15c7; /* switch arm */
+    goto L_15cc; /* switch arm */
+    goto L_15d0; /* switch arm */
+    goto L_15d5; /* switch arm */
+    goto L_15da; /* switch arm */
+    goto L_15df; /* switch arm */
+    goto L_15e3; /* switch arm */
+    goto L_15e8; /* switch arm */
+    goto L_15ed; /* switch arm */
+
+L_15c7:
+    /* 15c7: mov ecx,r12d */ ;
+    /* 15ca: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15cc:
+    /* 15cc: mov ecx,ebx */ ;
+    /* 15ce: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15d0:
+    /* 15d0: mov ecx,[rbp-2Ch] */ ;
+    /* 15d3: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15d5:
+    /* 15d5: mov ecx,[rbp-30h] */ ;
+    /* 15d8: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15da:
+    /* 15da: mov ecx,r8d */ ;
+    /* 15dd: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15df:
+    /* 15df: mov ecx,eax */ ;
+    /* 15e1: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15e3:
+    /* 15e3: mov ecx,r10d */ ;
+    /* 15e6: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15e8:
+    /* 15e8: mov ecx,[rbp-34h] */ ;
+    /* 15eb: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15ed:
+    /* 15ed: mov ecx,edx */ ;
+    /* 15ef: jmp short 00000000000015A0h */ ;
+    goto L_15a0;
+
+L_15f1:
+    /* 15f1: xor ebx,ebx */ ;
+    /* 15f3: cmp edi,1 */ ;
+    /* 15f6: setne bl */ ;
+    /* 15f9: mov edx,ebx */ ;
+    /* 15fb: neg edx */ ;
+    /* 15fd: or edx,0C8h */ ;
+    /* 1603: lea rdi,[rel 3E8h] */ ;
+    /* 160a: xor eax,eax */ ;
+    /* 160c: call 00000000000016C0h */ ;
+
+L_1611:
+    /* 1611: mov eax,ebx */ ;
+    /* 1613: add rsp,18h */ ;
+    /* 1617: pop rbx */ ;
+    /* 1618: pop r12 */ ;
+    /* 161a: pop r13 */ ;
+    /* 161c: pop r14 */ ;
+    /* 161e: pop r15 */ ;
+    /* 1620: pop rbp */ ;
+    /* 1621: ret */ ;
+    return;
+}

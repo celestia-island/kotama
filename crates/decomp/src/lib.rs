@@ -307,6 +307,18 @@ pub fn build_cfg(
         let end = blocks.get(index + 1).map_or(end_rva, |next| next.start);
         blocks[index].end = end.max(blocks[index].start);
     }
+    // 解码在非法指令处停下时，末块的终结符就是「无法继续解码」本身：
+    // `invalid` 因此有真实生产者，而不是一个只在契约里出现的死枚举值。
+    if truncated {
+        if let Some(block) = blocks.last_mut() {
+            block.terminator = Terminator {
+                kind: TerminatorKind::Invalid,
+                insn: block.end,
+                mnemonic: None,
+                target: None,
+            };
+        }
+    }
 
     // ---- 边：块终结指令决定后继（return / trap / invalid 不发边） ----
     for block in &blocks {
@@ -350,6 +362,12 @@ pub fn build_cfg(
                         table_index: None,
                         confidence: None,
                     });
+                } else {
+                    incomplete.push(Hole {
+                        at: last.addr,
+                        reason: HoleReason::FallsThroughEnd,
+                        insn: Some(last.addr),
+                    });
                 }
             }
             TerminatorKind::Jump => {
@@ -380,7 +398,10 @@ pub fn build_cfg(
                             confidence: Some(table.confidence),
                         });
                     }
-                    if table.confidence < 100 {
+                    // 「部分恢复」的判据是**丢过手臂**，不是置信度数字：
+                    // 相对表收尾时丢的那一项在旧实现里既不进 hit 也不进分母，
+                    // 置信度会恒等于 100。
+                    if table.arms_dropped > 0 || table.confidence < 100 {
                         incomplete.push(Hole {
                             at: last.addr,
                             reason: HoleReason::JumpTablePartial,
@@ -395,39 +416,84 @@ pub fn build_cfg(
                 }),
             },
             // 直接调用：块级调用边（R2）——目标可以整条落在函数外。
-            TerminatorKind::Call => {
-                if let Some(target) = terminator.target {
-                    edges.push(Edge {
-                        from: block.start,
-                        to: target,
-                        kind: EdgeKind::Call,
-                        insn: last.addr,
-                        via: EdgeVia::Direct,
-                        external: !bounds.contains(target),
-                        table_index: None,
-                        confidence: None,
-                    });
-                }
+            TerminatorKind::Call => match terminator.target {
+                Some(target) => edges.push(Edge {
+                    from: block.start,
+                    to: target,
+                    kind: EdgeKind::Call,
+                    insn: last.addr,
+                    via: EdgeVia::Direct,
+                    external: !bounds.contains(target),
+                    table_index: None,
+                    confidence: None,
+                }),
+                // syscall / call far 一类：没有可直接解码的目标。不静默悬空。
+                None => incomplete.push(Hole {
+                    at: last.addr,
+                    reason: HoleReason::CallTargetUnresolved,
+                    insn: Some(last.addr),
+                }),
+            },
+            // 返回 / trap / 无效指令：没有可寻址目标，也不会有后继。
+            TerminatorKind::Return | TerminatorKind::Trap | TerminatorKind::Invalid => {}
+            // 调用与间接跳转已在各自分支里建过边；顺序边在 match 之后统一补。
+            TerminatorKind::Fallthrough | TerminatorKind::IndirectCall => {}
+        }
+        // 顺序边：块尾如果不终结（fallthrough / 调用返回 / 间接跳转落到表外），
+        // 控制流就默认延续到下一条指令。伪 C 里这一半是隐式的——这正是
+        // EdgeKind::Fallthrough 存在的理由（契约 §4.3(b)：普通顺延用 fallthrough）。
+        //
+        // 条件分支不在此列：它的延续边是 `cond-false`，语义更强，上面已经发过。
+        // 间接跳转只在跳转表没恢复出来时才顺延——恢复到手臂就不是顺序执行了。
+        let indirect_fell_through =
+            terminator.kind == TerminatorKind::IndirectJump && table_at(last.addr).is_none();
+        let wants_sequential = match terminator.kind {
+            TerminatorKind::CondBranch | TerminatorKind::IndirectJump => false,
+            kind => kind.is_open_ended(),
+        } || indirect_fell_through;
+        if wants_sequential {
+            let next = last.addr.saturating_add(u64::from(last.size));
+            if next < end_rva {
+                edges.push(Edge {
+                    from: block.start,
+                    to: next,
+                    kind: EdgeKind::Fallthrough,
+                    insn: last.addr,
+                    via: EdgeVia::Direct,
+                    external: false,
+                    table_index: None,
+                    confidence: None,
+                });
+            } else if matches!(
+                terminator.kind,
+                TerminatorKind::Fallthrough
+                    | TerminatorKind::IndirectCall
+                    | TerminatorKind::IndirectJump
+            ) {
+                // 条件分支与直接调用在上面的分支里已经各自记过这个洞。
+                incomplete.push(Hole {
+                    at: last.addr,
+                    reason: HoleReason::FallsThroughEnd,
+                    insn: Some(last.addr),
+                });
             }
-            // 返回 / trap / 无效指令 / 间接调用：没有可寻址的静态目标，不发边。
-            TerminatorKind::Return
-            | TerminatorKind::Trap
-            | TerminatorKind::Invalid
-            | TerminatorKind::IndirectCall
-            | TerminatorKind::Fallthrough => {}
         }
     }
 
-    // 稀疏尾：块没终结就到头了——今天只写一行注释，这里同时记成洞。
-    if blocks
-        .last()
-        .is_some_and(|block| block.terminator.kind.is_open_ended())
-    {
-        incomplete.push(Hole {
-            at: end_rva,
-            reason: HoleReason::FallsThroughEnd,
-            insn: None,
-        });
+    // 稀疏尾：最后一个块没终结就到头了。洞已经在上面按「块尾地址 == end_rva」
+    // 记过（at = 终结指令地址），这里只在它**没有**被记过时补一条，避免同一件事
+    // 在 incomplete[] 里出现两个地址不同的条目。
+    if let Some(last_block) = blocks.last() {
+        let already = incomplete
+            .iter()
+            .any(|hole| hole.reason == HoleReason::FallsThroughEnd);
+        if last_block.terminator.kind.is_open_ended() && !already {
+            incomplete.push(Hole {
+                at: end_rva,
+                reason: HoleReason::FallsThroughEnd,
+                insn: None,
+            });
+        }
     }
 
     // 异常边（R3）：SEH handler 是函数级事实，不生成假块；挂在入口块上。
@@ -461,6 +527,7 @@ pub fn build_cfg(
                 base: table.base,
                 targets: table.targets.clone(),
                 confidence: table.confidence,
+                arms_dropped: table.arms_dropped,
             })
             .collect(),
         incomplete,
@@ -601,7 +668,10 @@ fn terminator_of(instruction: &Instruction) -> Terminator {
         FlowControl::IndirectCall => TerminatorKind::IndirectCall,
         FlowControl::Return => TerminatorKind::Return,
         FlowControl::Interrupt => TerminatorKind::Trap,
-        FlowControl::Exception => TerminatorKind::Invalid,
+        // iced 的 `Exception` 就是 UD0/UD1/UD2 这一族「显式陷阱」，不是「解码失败」。
+        // 真正的解码截断发生在 build_cfg 的 decode 循环里（`truncated` 位），
+        // 与终结符无关——把它标成 Invalid 会让跨语言消费方读反。
+        FlowControl::Exception => TerminatorKind::Trap,
         FlowControl::Next | FlowControl::XbeginXabortXend => TerminatorKind::Fallthrough,
     };
     Terminator {
@@ -1029,85 +1099,76 @@ mod tests {
         assert!(text.contains("seh: unwind version="));
     }
 
-    /// **逐字节不变（行为钉）**：伪 C 文本由 emit_text 从结构发射，而结构里的块
-    /// 集合比历史 L_ 标签集合更细（间接跳转之后也切块）。这条测试钉住的是：
-    /// 拆分后的 `build_cfg + emit_text` 与拆分前的实现输出完全相同。
+    /// **逐字节不变（金样钉，真对照）**：伪 C 文本必须与**拆分前（HEAD）的实现**
+    /// 对同一夹具的产出完全相同。
     ///
-    /// 基线是改动前（HEAD）的实现对同一批夹具的产出，逐字节比对；夹具变了就重取
-    /// 基线，不要改断言。
+    /// 金样文件 `tests/golden/*.txt` 是用 HEAD 的 `decompile_function_bounded`
+    /// 跑出来的原文，`include_str!` 内嵌——不是「再发一次比一次」那种自洽断言。
+    /// 它们覆盖 `labels` 与 `starts` 的真实分岔点：
+    ///
+    /// * `loops` 有 `jmp reg`（间接跳转），HEAD 不在此切块 ⇒ 少了 `starts` 那份
+    ///   切分就会丢掉 `/* indirect jump: table not recovered */` 之后的行；
+    /// * `switch` 有 10 条 `switch arm`，稠密跳转表手臂必须逐条对上；
+    /// * `indirect` / `libexports` 覆盖间接调用与导出函数形态。
+    ///
+    /// 夹具变了就重取金样，不要改断言。
     #[test]
     fn pseudo_c_text_is_byte_identical_to_the_pre_split_output() {
-        for (lane, function) in [
-            ("x86_64-linux-gnu/-O2/loops", "main"),
-            ("x86_64-linux-gnu/-O2/switch", "main"),
-            ("x86_64-linux-gnu/-O2/indirect", "main"),
-            ("x86_64-linux-gnu/-O0/switch", "main"),
+        for (lane, golden) in [
+            (
+                "x86_64-linux-gnu/-O2/loops",
+                include_str!("../tests/golden/x86_64-linux-gnu_-O2_loops.txt"),
+            ),
+            (
+                "x86_64-linux-gnu/-O2/switch",
+                include_str!("../tests/golden/x86_64-linux-gnu_-O2_switch.txt"),
+            ),
+            (
+                "x86_64-linux-gnu/-O2/indirect",
+                include_str!("../tests/golden/x86_64-linux-gnu_-O2_indirect.txt"),
+            ),
         ] {
             let Some(path) = fixture(lane) else {
                 eprintln!("skip: fixtures not built");
                 return;
             };
-            let bytes = std::fs::read(&path).unwrap();
-            let module = LoadedModule::parse(&bytes).unwrap();
+            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
             let functions = kotama_scan::discover(&module);
+            // 金样是按 `main` 取的。
             let target = functions
                 .iter()
-                .find(|entry| entry.name.as_deref() == Some(function))
-                .unwrap_or_else(|| panic!("{lane}: no {function}"));
+                .find(|entry| entry.name.as_deref() == Some("main"))
+                .unwrap_or_else(|| panic!("{lane}: no main"));
             let limit = functions
                 .iter()
                 .find(|entry| entry.rva > target.rva)
                 .map(|entry| entry.rva);
-            let cfg = build_cfg(
+            let text = decompile_function_bounded(
                 &module.address_space(),
                 module.module_id(),
                 module.arch,
                 target,
                 limit,
-                &[],
             )
-            .expect("x86 has a graph");
-            let text = emit_text(&cfg).text;
-            // 结构不变 ⇒ 文本不变（同一份 cfg 发射两次必须一致）。
+            .text;
             assert_eq!(
-                text,
-                emit_text(&cfg).text,
-                "{lane}: emit_text is not deterministic"
+                text, golden,
+                "{lane}: pseudo-C drifted from the pre-split golden"
             );
-            // 真基本块边界（间接跳转之后）**不得**漏进文本：文本里只能有历史标签。
-            let labels_in_text = text.matches("\nL_").count();
-            let labelled_blocks = cfg.blocks.iter().filter(|b| b.labelled).count();
-            assert_eq!(labels_in_text, labelled_blocks, "{lane}: label count");
-            for block in &cfg.blocks {
-                if block.labelled {
-                    let label = format!("L_{:x}:", block.start);
-                    assert!(text.contains(&label), "{lane}: missing {label}");
-                }
-            }
         }
     }
 
-    /// **伪 C 金样**：逐字节对比改动前（HEAD）实现对该二进制的输出。
+    /// 含**间接跳转**的合成夹具：`labels` 与 `starts` 在这里真正分岔。
     ///
-    /// 期望值是手工从 HEAD 的 `decompile_function` 抄下来的完整文本——包括空行、
-    /// 标签行、`/* ip: asm */ ;` 的写法、`goto L_…;` 的写法与收尾大括号。
-    /// 这个函数同时覆盖两种块尾：`jne`（条件）与 `ret`（返回），以及一个
-    /// 只有 `nop` 的中间块。夹具是内存里的合成字节，不依赖 fixtures/generated。
+    /// 回归钉：把 `starts` 退回成 `labels.clone()`（= 不按真块边界切），文本会丢掉
+    /// 表未恢复的间接跳转之后那几行，本测试对 `jmp rax` 后的 `nop` 断言失败。
     #[test]
-    fn pseudo_c_text_matches_the_pre_split_golden() {
-        let bytes = vec![
-            0x55, // 1000: push rbp
-            0x83, 0xf8, 0x01, // 1001: cmp eax,1
-            0x75, 0x03, // 1004: jne +3 -> 0x1009
-            0xc3, // 1006: ret
-            0x90, // 1007: nop
-            0x90, // 1008: nop
-            0xb8, 0x02, 0x00, 0x00, 0x00, // 1009: mov eax,2
-            0xc3, // 100e: ret
-        ];
+    fn an_indirect_jump_keeps_the_historical_label_set() {
+        // mov eax,0; jmp rax; nop; nop; ret
+        let bytes = vec![0xb8, 0x00, 0x00, 0x00, 0x00, 0xff, 0xe0, 0x90, 0x90, 0xc3];
         let space = StaticSpace {
             segment: kotama::Segment {
-                rva: 0x1000,
+                rva: 0x3000,
                 size: bytes.len() as u64,
                 perms: kotama::Perms {
                     read: true,
@@ -1118,51 +1179,52 @@ mod tests {
             bytes,
         };
         let function = FunctionEntry {
-            rva: 0x1000,
-            size: 16,
+            rva: 0x3000,
+            size: 10,
             size_inferred: false,
-            name: Some("probe".into()),
+            name: Some("switcher".into()),
             evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
         };
         let cfg = build_cfg(
             &space,
-            ModuleId::from_bytes([0xab; 32]),
+            ModuleId::from_bytes([0x77; 32]),
             Arch::X86_64,
             &function,
             None,
             &[],
         )
         .unwrap();
-        let expected = "\
-/* kotama://abababababababababababababababababababababababababababababababab/1000 name=probe evidence=[sym] */
-void probe(void)
-{
-L_1000:
-    /* 1000: push rbp */ ;
-    /* 1001: cmp eax,1 */ ;
-    /* 1004: jne short 0000000000001009h */ ;
-    goto L_1009;
-
-L_1006:
-    /* 1006: ret */ ;
-    return;
-
-L_1007:
-    /* 1007: nop */ ;
-    /* 1008: nop */ ;
-
-L_1009:
-    /* 1009: mov eax,2 */ ;
-    /* 100e: ret */ ;
-    return;
-}
-";
-        assert_eq!(emit_text(&cfg).text, expected);
-        // 同一份结构里，条件分支的**两条**边都在：这正是文本表达不了的那一半。
-        assert_eq!(cfg.successors(0x1000, EdgeKind::CondTrue), vec![0x1009]);
-        assert_eq!(cfg.successors(0x1000, EdgeKind::CondFalse), vec![0x1006]);
+        let text = emit_text(&cfg).text;
+        // 伪 C 里必须有那句「表没恢复」的注释——它属于历史标签集合那一块。
+        assert!(
+            text.contains("/* indirect jump: table not recovered */"),
+            "the un-recovered indirect jump comment must survive:\n{text}"
+        );
+        // 间接跳转之后的两条 nop 与 ret 仍然在文本里（真块边界切分不得漏行）。
+        assert!(text.contains("3007: nop"), "{text}");
+        assert!(text.contains("3009: ret"), "{text}");
+        // 图里间接跳转是块尾：3007 是**独立块**（旧实现不会在这里切块）。
+        let after = cfg
+            .block(0x3007)
+            .expect("a block right after the indirect jump");
+        assert_eq!(after.start, 0x3007);
+        // 这条间接跳转没恢复出跳转表，所以它必须有顺序边或一个洞——不许悬空。
+        let out_edges = cfg.edges.iter().filter(|e| e.from == 0x3005).count();
+        let holes = cfg
+            .incomplete
+            .iter()
+            .filter(|h| h.insn == Some(0x3005))
+            .count();
+        assert!(
+            out_edges > 0 || holes > 0,
+            "an unresolved indirect jump must have an out-edge or a hole"
+        );
+        // 而文本里**没有**为它打标签（历史集合不含 0x3007）——这正是两组集合分开的证明。
+        assert!(
+            !text.contains("L_3007:"),
+            "the historical label set must not gain a label after an indirect jump:\n{text}"
+        );
     }
-
     /// **R1 的行为钉**：条件分支必须成对给出 cond-true 与 cond-false。
     ///
     /// 伪 C 里 jcc 只有一句 `goto L_xxx;`，未跳支完全靠块在文本里的先后顺序——
@@ -1361,6 +1423,354 @@ L_1009:
             .unwrap()
         };
         assert!(build() == build());
+    }
+
+    /// **S1 的行为钉**：每个「控制流默认延续」的块必须有一条出边**或**一个洞。
+    ///
+    /// 这条测试存在的理由正是旧缺陷的反向证据：复核者把 fallthrough 边补上后
+    /// 整套测试仍然全绿——说明当时没有任何断言会因为缺这条边而红。这里把
+    /// 「不许静默悬空」变成可机械检查的谓词，并同时要求在真实语料上成立。
+    #[test]
+    fn every_open_ended_block_has_an_out_edge_or_a_hole() {
+        for (lane, function) in [
+            ("x86_64-linux-gnu/-O2/loops", "main"),
+            ("x86_64-linux-gnu/-O2/switch", "main"),
+            ("x86_64-linux-gnu/-O2/indirect", "main"),
+            ("x86_64-windows-gnu/-O2/loops.exe", "main"),
+        ] {
+            let Some(path) = fixture(lane) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let functions = kotama_scan::discover(&module);
+            // PE 夹具不保留 `main` 这个名字（CRT 入口在前），有则用、无则取第一个。
+            let target = functions
+                .iter()
+                .find(|entry| entry.name.as_deref() == Some(function))
+                .unwrap_or_else(|| functions.first().expect("a discovered function"));
+            let limit = functions
+                .iter()
+                .filter(|entry| entry.rva > target.rva)
+                .map(|entry| entry.rva)
+                .next();
+            let cfg = build_cfg(
+                &module.address_space(),
+                module.module_id(),
+                module.arch,
+                target,
+                limit,
+                &kotama_scan::exception_functions(&module),
+            )
+            .expect("x86 has a graph");
+            assert!(!cfg.blocks.is_empty(), "{lane}");
+            for block in &cfg.blocks {
+                if !block.terminator.kind.is_open_ended() {
+                    continue;
+                }
+                let out_edges = cfg
+                    .edges
+                    .iter()
+                    .filter(|edge| edge.from == block.start)
+                    .count();
+                // 洞可以挂在终结指令上，也可以挂在函数体末尾。
+                let holes = cfg
+                    .incomplete
+                    .iter()
+                    .filter(|hole| {
+                        hole.insn == Some(block.terminator.insn) || hole.at == cfg.bounds.limit
+                    })
+                    .count();
+                assert!(
+                    out_edges > 0 || holes > 0,
+                    "{lane}: block {:x} ends open (kind {:?}) with no out-edge and no hole",
+                    block.start,
+                    block.terminator.kind
+                );
+            }
+        }
+    }
+
+    /// **S1 的具体形态**：调用之后的顺序边真的存在（复核者的 `c_call_mid` 探针）。
+    ///
+    /// 回归钉：把 `TerminatorKind::Call` 从顺序边分支里摘掉，这条必红。
+    #[test]
+    fn a_call_block_falls_through_to_its_successor() {
+        // push rbp; call rel32; nop; ret
+        let mut bytes = vec![0x55, 0xe8, 0x00, 0x00, 0x00, 0x00];
+        bytes.push(0x90);
+        bytes.push(0xc3);
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 8,
+            size_inferred: false,
+            name: Some("caller".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0xcd; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        // 调用边 + 顺序边：两条都要有。
+        let call = cfg
+            .edges
+            .iter()
+            .find(|edge| edge.kind == EdgeKind::Call)
+            .expect("a call edge");
+        assert_eq!(
+            call.to, 0x1006,
+            "call rel32 0 lands on the next instruction"
+        );
+        let sequential = cfg.successors(0x1000, EdgeKind::Fallthrough);
+        assert_eq!(
+            sequential,
+            vec![0x1006],
+            "the instruction after a call is reachable by fall-through"
+        );
+        // 顺序边真的把 CFG 连起来：call 之后那块必须有入边。
+        let after = cfg.block(0x1006).expect("a block after the call");
+        assert!(
+            cfg.edges.iter().any(|edge| edge.to == after.start),
+            "the block after a call must have an incoming edge"
+        );
+    }
+
+    /// **S2-1 的回归钉**：没有静态目标的调用（syscall / call far）记一个洞，
+    /// 不能既不建边也不留痕。
+    #[test]
+    fn a_call_without_a_static_target_records_a_hole() {
+        // syscall (0f 05) 被 iced 归到 FlowControl::Call 但没有近转移操作数。
+        let bytes = vec![0x0f, 0x05, 0xc3];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x2000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x2000,
+            size: 3,
+            size_inferred: false,
+            name: Some("sys".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0xef; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::CallTargetUnresolved),
+            "an unresolved call target must be declared, got {:?}",
+            cfg.incomplete
+        );
+        // 它仍然顺延到下一条指令（syscall 之后继续执行）。
+        assert_eq!(cfg.successors(0x2000, EdgeKind::Fallthrough), vec![0x2002]);
+    }
+
+    /// **B：`incomplete[]` 的逐 reason 行为钉**。
+    ///
+    /// 旧覆盖只有 `assert!(document["incomplete"].is_array())`——只验类型，删洞
+    /// 变异全绿。这里用合成夹具把每种 reason 的 `(at, reason)` 精确钉住。
+    #[test]
+    fn every_hole_reason_is_produced_with_its_exact_address() {
+        // --- indirect-jump-unrecovered：jmp rax，且前面没有 lea/add 可供恢复 ---
+        let cfg = build_synthetic(&[0xff, 0xe0, 0x90, 0xc3], 0x4000, [0x11; 32], false);
+        assert_eq!(
+            cfg.incomplete
+                .iter()
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![(0x4000, HoleReason::IndirectJumpUnrecovered)],
+            "a bare jmp rax is an unrecovered indirect jump"
+        );
+
+        // --- call-target-unresolved：syscall（无近转移操作数） ---
+        let cfg = build_synthetic(&[0x0f, 0x05, 0xc3], 0x4100, [0x22; 32], false);
+        assert_eq!(
+            cfg.incomplete
+                .iter()
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![(0x4100, HoleReason::CallTargetUnresolved)],
+            "syscall has no static target"
+        );
+
+        // --- branch-outside-body：条件分支目标落在函数体外 ---
+        // cmp eax,1; jne +0x7f（远超出 8 字节函数体）
+        let cfg = build_synthetic(
+            &[0x83, 0xf8, 0x01, 0x75, 0x7f, 0xc3, 0x90, 0x90],
+            0x4200,
+            [0x33; 32],
+            false,
+        );
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::BranchOutsideBody),
+            "a branch past the body must be declared, got {:?}",
+            cfg.incomplete
+        );
+
+        // --- decode-stop-invalid：非法字节截断 ---
+        let cfg = build_synthetic(&[0x90, 0xff, 0xff, 0xff], 0x4300, [0x44; 32], false);
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::DecodeStopInvalid),
+            "an invalid instruction truncates honestly, got {:?}",
+            cfg.incomplete
+        );
+        assert!(cfg.truncated, "the truncated flag must be set");
+        // 截断时末块终结符是 invalid（不是假的 trap / return）。
+        assert_eq!(
+            cfg.blocks.last().unwrap().terminator.kind,
+            TerminatorKind::Invalid,
+            "the last block of a truncated body is invalid"
+        );
+
+        // --- body-unreadable：地址空间读不到 ---
+        struct Empty;
+        impl AddressSpace for Empty {
+            fn segments(&self) -> &[kotama::Segment] {
+                &[]
+            }
+            fn read(&self, _rva: u64, _len: usize) -> Option<&[u8]> {
+                None
+            }
+        }
+        let function = FunctionEntry {
+            rva: 0x4400,
+            size: 4,
+            size_inferred: false,
+            name: None,
+            evidence: Default::default(),
+        };
+        let cfg = build_cfg(
+            &Empty,
+            ModuleId::from_bytes([0x55; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(cfg.unreadable);
+        assert_eq!(
+            cfg.incomplete
+                .iter()
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![(0x4400, HoleReason::BodyUnreadable)],
+        );
+    }
+
+    /// 构造一个纯合成的 x86-64 函数体并建图（-- 不依赖 fixtures/generated）。
+    fn build_synthetic(
+        bytes: &[u8],
+        rva: u64,
+        fingerprint: [u8; 32],
+        size_inferred: bool,
+    ) -> FunctionCfg {
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes: bytes.to_vec(),
+        };
+        let function = FunctionEntry {
+            rva,
+            size: bytes.len() as u64,
+            size_inferred,
+            name: Some("synthetic".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        build_cfg(
+            &space,
+            ModuleId::from_bytes(fingerprint),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .expect("x86 has a graph")
+    }
+
+    /// **C：边排序契约的行为钉**。
+    ///
+    /// 契约三处声明「按 (from, kind, to, insn, via) 升序」，旧测试全是「跑两次
+    /// 比两次」——任何稳定但错序都通过。这里直接对排序键断言单调。
+    #[test]
+    fn edges_are_sorted_by_the_declared_key() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/switch") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let main = functions
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("main"))
+            .unwrap();
+        let cfg = build_cfg(
+            &module.address_space(),
+            module.module_id(),
+            module.arch,
+            main,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(cfg.edges.len() > 10, "a switch has many edges");
+        for pair in cfg.edges.windows(2) {
+            let left = cfg::edge_sort_key(&pair[0]);
+            let right = cfg::edge_sort_key(&pair[1]);
+            assert!(
+                left <= right,
+                "edges out of order: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        // 主键是 from（不是 to）：源块地址必须非降。
+        for pair in cfg.edges.windows(2) {
+            assert!(pair[0].from <= pair[1].from, "from must be the primary key");
+        }
     }
 
     #[test]

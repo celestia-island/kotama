@@ -64,8 +64,17 @@ struct FunctionMetaJson {
     uri: String,
     rva: String,
     name: Option<String>,
+    /// `FunctionEntry` 声称的长度（`size_inferred` 时是推断值，常常偏小）。
     size: u64,
+    /// CFG **实际覆盖**的字节数 = `bounds.limit - rva`。
+    ///
+    /// `size_inferred` 为真时 `size` 可能与 `covered` 不一致（推断值偏小时
+    /// 调用方会传入更宽的 `bounds.limit`）。两个数都发出来，消费方不用猜
+    /// 到底哪一个是函数体。
+    covered: u64,
     size_inferred: bool,
+    /// 函数体是否因首条非法指令而被截断（真截断，不是 UD0 一类的显式陷阱）。
+    truncated: bool,
     evidence: Vec<&'static str>,
     bounds: BoundsJson,
 }
@@ -127,6 +136,9 @@ struct EdgeJson {
 struct TableSlotJson {
     base: String,
     index: u32,
+    /// 这张表尾之后被丢弃的槽位数（>0 即「部分恢复」，对应 `incomplete` 里的
+    /// `jump-table-partial`）。
+    arms_dropped: u32,
 }
 
 #[derive(Serialize)]
@@ -242,12 +254,13 @@ fn parse(args: &[String]) -> Option<Options> {
                     return None;
                 }
             },
-            "--page-size" => match iter.next().and_then(|value| value.parse().ok()) {
-                Some(value) => page_size = value,
-                None => {
-                    eprintln!("kotama: --page-size wants a number");
+            "--page-size" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                // 0 页不是一个请求，是一个笔误：显式拒绝，不要静默钳成 1。
+                Some(0) | None => {
+                    eprintln!("kotama: --page-size wants a positive number");
                     return None;
                 }
+                Some(value) => page_size = value,
             },
             "--cursor" => match iter.next().and_then(|value| parse_address(value)) {
                 Some(value) => cursor = Some(value),
@@ -256,12 +269,12 @@ fn parse(args: &[String]) -> Option<Options> {
                     return None;
                 }
             },
-            "--limit" => match iter.next().and_then(|value| value.parse().ok()) {
-                Some(value) => limit = value,
-                None => {
-                    eprintln!("kotama: --limit wants a number");
+            "--limit" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                Some(0) | None => {
+                    eprintln!("kotama: --limit wants a positive number");
                     return None;
                 }
+                Some(value) => limit = value,
             },
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
@@ -317,13 +330,29 @@ fn project(
     options: &Options,
 ) -> CfgJson {
     let blocks_total = cfg.blocks.len();
-    // 游标 = 本页首块地址；`--cursor` 指向的块就是本页起点（找不到则退到第一个）。
-    let first = options
-        .cursor
-        .and_then(|cursor| cfg.blocks.iter().position(|block| block.start >= cursor))
-        .unwrap_or(0)
-        .min(blocks_total);
-    let take = options.limit.min(options.page_size).max(1);
+    // 游标 = 本页首块地址。三种情形必须分开，不能都退化成第 0 页：
+    //   1. 没有游标          → 第一页
+    //   2. 游标落在某块内      → 回退到**包含**它的那块（丢掉它等于丢代码）
+    //   3. 游标 >= 最后一个块尾 → 空页 + complete:true（越界不是「再来一遍第一页」）
+    let first = match options.cursor {
+        None => 0,
+        Some(cursor) => {
+            match cfg
+                .blocks
+                .iter()
+                .position(|block| block.start <= cursor && cursor < block.end)
+            {
+                Some(index) => index,
+                // 地址落在块之间的空洞，或等于某个块首：取第一个 start >= cursor。
+                None => cfg
+                    .blocks
+                    .iter()
+                    .position(|block| block.start >= cursor)
+                    .unwrap_or(blocks_total),
+            }
+        }
+    };
+    let take = options.limit.min(options.page_size);
     let last = (first + take).min(blocks_total);
     let page = &cfg.blocks[first..last];
     let page_ids: std::collections::BTreeSet<u64> = page.iter().map(|b| b.start).collect();
@@ -349,7 +378,9 @@ fn project(
             rva: hex(cfg.rva),
             name: cfg.name.clone(),
             size: function.size,
+            covered: cfg.bounds.limit.saturating_sub(cfg.bounds.start),
             size_inferred: function.size_inferred,
+            truncated: cfg.truncated,
             evidence: cfg.evidence.clone(),
             bounds: BoundsJson {
                 trust: if cfg.bounds.inferred {
@@ -361,7 +392,13 @@ fn project(
             },
         },
         page: PageJson {
-            cursor: hex(page.first().map_or(cfg.rva, |block| block.start)),
+            // 空页也给出「这次请求的游标」：没有块可回显时退回调用方给的值，
+            // 再没有就是函数入口——绝不假装成第一页的地址。
+            cursor: hex(page
+                .first()
+                .map(|block| block.start)
+                .or(options.cursor)
+                .unwrap_or(cfg.rva)),
             blocks_total,
             blocks_returned: page.len(),
             complete,
@@ -399,6 +436,7 @@ fn edge_json(cfg: &FunctionCfg, edge: &Edge) -> EdgeJson {
             kotama_decomp::cfg::table_of(cfg, edge.insn).map(|table: &Table| TableSlotJson {
                 base: hex(table.base),
                 index,
+                arms_dropped: table.arms_dropped,
             })
         }
         _ => None,
@@ -452,12 +490,25 @@ fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
             source: "sym",
         });
     }
-    symbols.sort_by(|a, b| (&a.addr, &a.name).cmp(&(&b.addr, &b.name)));
+    // 按**解析后的地址**升序：地址是十六进制字符串，按字符串排会把 0x900 排到
+    // 0x1000 后面。同地址再按名字，保证确定性。
+    symbols.sort_by(|a, b| {
+        let left = (parse_address(&a.addr).unwrap_or(u64::MAX), &a.name);
+        let right = (parse_address(&b.addr).unwrap_or(u64::MAX), &b.name);
+        left.cmp(&right)
+    });
     symbols
 }
 
-/// 布局建议：从入口块出发的 DFS 深度作层号，前向边优先、回边不参与分层。
+/// 布局建议：从入口块出发的 DFS 深度作层号。
+///
+/// 后继 = 出边 ∪ **地址相邻**。地址相邻这一半是必需的：只沿出边走的话，任何
+/// 一块只要没有入边（历史领头算法造成的孤立块）就永远排不到层号，rank 会在
+/// 大多数函数上塌成一片 0。消费方应当把它当作**提示**而不是约束。
+///
 /// **纯建议**，消费方可整段丢弃；这里不出现任何坐标。
+/// `rank` 的键是十六进制地址字符串，**键序无语义**（不是数值序）——要按地址
+/// 排序必须自己解析成整数。
 fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
     let mut rank: BTreeMap<u64, u32> = BTreeMap::new();
     let mut order: Vec<u64> = Vec::new();
@@ -475,6 +526,12 @@ fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
             .filter(|edge| edge.from == block && !edge.external)
             .map(|edge| (edge.kind, edge.to))
             .collect();
+        // 地址相邻也是一条后继：块按 start 升序排，下一块就是布局上的下一个。
+        if let Some(index) = cfg.blocks.iter().position(|entry| entry.start == block) {
+            if let Some(after) = cfg.blocks.get(index + 1) {
+                next.push((EdgeKind::Fallthrough, after.start));
+            }
+        }
         next.sort_unstable();
         next.dedup();
         for (_, target) in next.into_iter().rev() {

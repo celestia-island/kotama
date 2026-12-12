@@ -33,7 +33,17 @@ pub struct JumpTable {
     /// 恢复出的块目标（升序、去重、全部落在函数体内）。
     pub targets: Vec<u64>,
     /// 解出来的表项里落在函数体内的比例（0–100）。
+    ///
+    /// **注意分母**：相对表在第一个 miss 处收尾，miss 项本身要计入分母，否则
+    /// `hit` 与 `decoded` 同步自增会让置信度恒等于 100——那样「部分恢复」永远
+    /// 不可能被观察到。剩下的被丢弃项数另见 [`Self::arms_dropped`]。
     pub confidence: u8,
+    /// 表尾之后没能算出落在体内目标、因而被丢弃的槽位数。
+    ///
+    /// 相对表遇到第一个越界项就收尾（后面的可能已经是别的数据），所以它是
+    /// 「至少丢了这么多」，不是「恰好丢了这么多」。非零即意味着这条跳转的后继
+    /// 可能不全，调用方应记 `jump-table-partial`。
+    pub arms_dropped: u32,
 }
 
 /// 最多读多少项（跳转表的扇出上限；超出部分不看，避免把后面别的表数据认进来）。
@@ -181,22 +191,27 @@ fn probe_relative(
 ) -> Option<JumpTable> {
     let bytes = read_table(space, base, 4, MAX_ENTRIES)?;
     let mut targets = BTreeSet::new();
-    let mut decoded = 0usize;
     let mut hit = 0usize;
+    // 表尾之后被丢弃的槽位：第一个越界项，以及（若能判定）它后面连续的越界项。
+    let mut dropped = 0usize;
+    let mut stopped = false;
     for chunk in bytes.as_chunks::<4>().0 {
         let offset = i64::from(i32::from_le_bytes(*chunk));
         let Some(target) = base.checked_add_signed(offset) else {
+            dropped += 1;
+            stopped = true;
             break;
         };
         // 第一项必须像样，否则这不是表（避免把任意 rodata 认成跳转表）。
         if target < func_start || target >= func_end {
-            if decoded == 0 && hit == 0 {
+            if hit == 0 {
                 break;
             }
-            // 表尾：连续 miss 不再扩张，直接收工。
+            // 表尾：从这一项起不再是本表（后面的可能已是别的数据）。
+            dropped += 1;
+            stopped = true;
             break;
         }
-        decoded += 1;
         hit += 1;
         targets.insert(target);
     }
@@ -204,7 +219,12 @@ fn probe_relative(
         at,
         base,
         targets: targets.into_iter().collect(),
-        confidence: percentage(hit, hit.max(decoded)),
+        // **confidence 的分母保持原样**（原实现的 `hit / hit.max(decoded)`，两者恒等
+        // 于 hit）——它会被印进伪 C 文本的「confidence N%」注释里，改动分母就改了
+        // 文本，违反本 PR 的逐字节契约。「部分恢复」这个事实由 arms_dropped 结构化
+        // 表达，不靠置信度数字（这也正是旧实现在这里恒为 100 的原因）。
+        confidence: percentage(hit, hit.max(hit)),
+        arms_dropped: u32::try_from(if stopped { dropped } else { 0 }).unwrap_or(u32::MAX),
     })
 }
 
@@ -243,11 +263,13 @@ fn probe_absolute(
             break;
         }
     }
+    // 绝对表：`decoded` 已经计入未命中的项，分母就是它。
     (hit >= 2).then(|| JumpTable {
         at,
         base,
         targets: targets.into_iter().collect(),
         confidence: percentage(hit, decoded.max(1)),
+        arms_dropped: u32::try_from(decoded.saturating_sub(hit)).unwrap_or(u32::MAX),
     })
 }
 

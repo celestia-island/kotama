@@ -1,0 +1,17 @@
+/* kotama://5544d276c16102e1497f51630385597c40a0d647d360de95267ae097019da5bb/14e0 name=main evidence=[sym,dwarf,eh_frame,prologue] */
+void main(void)
+{
+L_14e0:
+    /* 14e0: push rbp */ ;
+    /* 14e1: mov rbp,rsp */ ;
+    /* 14e4: lea rdi,[rel 3C0h] */ ;
+    /* 14eb: mov esi,4Ah */ ;
+    /* 14f0: xor eax,eax */ ;
+    /* 14f2: call 0000000000001590h */ ;
+
+L_14f7:
+    /* 14f7: xor eax,eax */ ;
+    /* 14f9: pop rbp */ ;
+    /* 14fa: ret */ ;
+    return;
+}

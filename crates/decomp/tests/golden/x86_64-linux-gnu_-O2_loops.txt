@@ -1,0 +1,41 @@
+/* kotama://e924df2d31d7ee85084ded0b755b3d3b389e2b3f4fff80705f52fb674f64bcbb/14e0 name=main evidence=[sym,dwarf,eh_frame,prologue] */
+void main(void)
+{
+L_14e0:
+    /* 14e0: push rbp */ ;
+    /* 14e1: mov rbp,rsp */ ;
+    /* 14e4: push rbx */ ;
+    /* 14e5: push rax */ ;
+    /* 14e6: mov eax,1Bh */ ;
+    /* 14eb: xor ebx,ebx */ ;
+    /* 14ed: nop dword [rax] */ ;
+
+L_14f0:
+    /* 14f0: mov ecx,eax */ ;
+    /* 14f2: shr ecx,1 */ ;
+    /* 14f4: test al,1 */ ;
+    /* 14f6: lea eax,[rax+rax*2+1] */ ;
+    /* 14fa: cmove eax,ecx */ ;
+    /* 14fd: add ebx,0FFFFFFFFh */ ;
+    /* 1500: cmp eax,1 */ ;
+    /* 1503: ja short 00000000000014F0h */ ;
+    goto L_14f0;
+
+L_1505:
+    /* 1505: mov edx,ebx */ ;
+    /* 1507: neg edx */ ;
+    /* 1509: lea rdi,[rel 3C0h] */ ;
+    /* 1510: mov esi,183h */ ;
+    /* 1515: xor eax,eax */ ;
+    /* 1517: call 00000000000015C0h */ ;
+
+L_151c:
+    /* 151c: xor eax,eax */ ;
+    /* 151e: cmp ebx,0FFFFFF91h */ ;
+    /* 1521: setne al */ ;
+    /* 1524: add rsp,8 */ ;
+    /* 1528: pop rbx */ ;
+    /* 1529: pop rbp */ ;
+    /* 152a: ret */ ;
+    return;
+}
