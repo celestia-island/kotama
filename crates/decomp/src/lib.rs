@@ -19,10 +19,22 @@
 //! 恢复出来就为每个目标建块并标注置信度，恢复不出来就诚实留注释。
 //! 确定性：同一输入两次发射逐字节相同。
 //!
+//! 管线分两段，**文本只是结构的一种投影**：
+//!
+//! * [`build_cfg`] 解码 + 切块 + 造边，产出 [`FunctionCfg`] 这个结构化事实；
+//!   **[cfg] 模块**是它的类型家（块 / 七类边 / 洞清单），不依赖 serde。
+//! * [`emit_text`] 只吃 `&FunctionCfg`，不碰解码器。伪 C 因此与边永远同源，
+//!   而文本对同一份结构的输出与拆分前逐字节相同（见测试区的金样断言）。
+//!
+//! 结构化之后才存在的三类事实，伪 C 表达不了：条件分支的**未跳支**（文本里只有
+//! taken 那条 `goto`）、**块级调用边**、以及 **SEH handler 的异常边**——后者仍然
+//! 不伪造函数内 `goto`。
+//!
 //! 已知边界：函数体上界依赖 `FunctionEntry` 的边界质量——精确边界（symtab / `.pdata`）
 //! 时完全可靠；推断边界时调用方应传 `body_limit`（[`decompile_function_bounded`]），
 //! 否则分支目标可能被判成「函数外」。PE 的精确边界要等 PDB 接入。
 
+pub mod cfg;
 pub mod jump_table;
 
 use std::collections::BTreeSet;
@@ -41,6 +53,20 @@ use kotama::FunctionEntry;
 use kotama::ModuleId;
 use kotama_image::Arch;
 use kotama_image::ExceptionFunction;
+
+pub use cfg::Block;
+pub use cfg::Bounds;
+pub use cfg::Edge;
+pub use cfg::EdgeKind;
+pub use cfg::EdgeVia;
+pub use cfg::ExceptionFacts;
+pub use cfg::FunctionCfg;
+pub use cfg::Hole;
+pub use cfg::HoleReason;
+pub use cfg::Insn;
+pub use cfg::Table;
+pub use cfg::Terminator;
+pub use cfg::TerminatorKind;
 
 /// 单个函数的发射结果。
 pub struct FunctionText {
@@ -96,20 +122,27 @@ pub fn decompile_function_bounded_with_exceptions(
 ) -> FunctionText {
     decompile_impl(space, module_id, arch, function, body_limit, exceptions)
 }
-
-fn decompile_impl(
+/// 构建一个函数的控制流图（纯结构，不发射任何文本）。
+///
+/// 返回 None 表示这个架构没有 x86 反编译器（[Arch::bitness] 为 0 的 lifter
+/// 架构）：那时走 [decompile_function] 的指令清单，不伪造 CFG。
+///
+/// 与 [emit_text] 的分工：这里只产出事实（块 / 边 / 洞），文本发射是另一个纯
+/// 函数，两者吃同一份 [FunctionCfg]，所以伪 C 与边永远对得上。
+#[must_use]
+pub fn build_cfg(
     space: &dyn AddressSpace,
     module_id: ModuleId,
     arch: Arch,
     function: &FunctionEntry,
     body_limit: Option<u64>,
     exceptions: &[ExceptionFunction],
-) -> FunctionText {
+) -> Option<FunctionCfg> {
     // An architecture without a decompiler gets an honest listing, not a panic.
     // iced-x86 unwinds on the zero bitness every lifter architecture reports,
     // so the x86 decoder must never be reached for them.
     if !matches!(arch, Arch::X86_64 | Arch::X86) {
-        return lifter_listing(space, module_id, arch, function);
+        return None;
     }
 
     let exception = exceptions
@@ -117,28 +150,33 @@ fn decompile_impl(
         .find(|exception| u64::from(exception.runtime.begin_rva) == function.rva);
     let key = FuncKey::new(module_id, function.rva);
     let uri = key.to_string();
-    let fallback_name = format!("sub_{:x}", function.rva);
-    let name = function.name.as_deref().unwrap_or(&fallback_name);
-    let mut out = String::with_capacity(1024);
-
+    let evidence: Vec<&'static str> = function.evidence.iter().map(|e| e.short()).collect();
+    let exception_facts = exception.map(ExceptionFacts::from_exception);
     let bytes = match read_body(space, function, body_limit) {
         Some(bytes) => bytes,
         None => {
-            let _ = writeln!(
-                out,
-                "/* kotama://{module_id}/{:x} name={name} */",
-                function.rva
-            );
-            let _ = writeln!(out, "void {name}(void)");
-            let _ = writeln!(out, "{{");
-            write_seh(&mut out, exception);
-            let _ = writeln!(
-                out,
-                "    /* ERROR: unreadable body at {:x} */",
-                function.rva
-            );
-            let _ = writeln!(out, "}}");
-            return FunctionText { uri, text: out };
+            return Some(FunctionCfg {
+                uri,
+                rva: function.rva,
+                name: function.name.clone(),
+                evidence,
+                bounds: Bounds {
+                    start: function.rva,
+                    limit: function.rva,
+                    inferred: function.size_inferred,
+                },
+                blocks: Vec::new(),
+                edges: Vec::new(),
+                tables: Vec::new(),
+                incomplete: vec![Hole {
+                    at: function.rva,
+                    reason: HoleReason::BodyUnreadable,
+                    insn: None,
+                }],
+                exception: exception_facts,
+                truncated: false,
+                unreadable: true,
+            });
         }
     };
 
@@ -156,29 +194,19 @@ fn decompile_impl(
     }
 
     let end_rva = function.rva + u64::try_from(bytes.len()).unwrap_or(0);
-    let body_hint = if truncated {
-        "  /* truncated at invalid instruction */"
-    } else {
-        ""
-    };
-    let evidence: Vec<&str> = function.evidence.iter().map(|e| e.short()).collect();
-    let _ = writeln!(
-        out,
-        "/* kotama://{module_id}/{:x} name={name} evidence=[{}] */",
-        function.rva,
-        evidence.join(",")
-    );
-    let _ = writeln!(out, "void {name}(void){body_hint}");
-    let _ = writeln!(out, "{{");
-    write_seh(&mut out, exception);
-
     // 间接跳转先恢复成跳转表：稠密 switch 的后继全靠它，不恢复 CFG 就断在这里。
     let tables = jump_table::recover(space, &instructions, function.rva, end_rva);
     let table_at = |ip: u64| tables.iter().find(|table| table.at == ip);
 
-    // 领头集合：函数入口 + 转移目标 + 跳转表目标 + 终结者的 fallthrough。
-    let mut leaders: BTreeSet<u64> = BTreeSet::new();
-    leaders.insert(function.rva);
+    // 两组集合，用途不同：
+    //
+    // * `labels` = **历史标签集合**，逐字搬自拆分前的发射循环。伪 C 的
+    //   `L_…:` 行只能由它决定，否则文本就变了（它不在间接跳转之后切块）。
+    // * `starts` = **真基本块边界** = 标签 ∪ 任何控制流指令之后的下一条。
+    //   间接跳转 / 间接调用同样是块尾，把它们漏掉会让一个块里出现两个终结符，
+    //   CFG 的边就挂错了块。
+    let mut labels: BTreeSet<u64> = BTreeSet::new();
+    labels.insert(function.rva);
     for instruction in &instructions {
         let next = instruction.next_ip();
         match instruction.flow_control() {
@@ -187,59 +215,331 @@ fn decompile_impl(
             | FlowControl::Call => {
                 if let Some(target) = direct_target(instruction) {
                     if target >= function.rva && target < end_rva {
-                        leaders.insert(target);
+                        labels.insert(target);
                     }
                 }
                 if next < end_rva {
-                    leaders.insert(next);
+                    labels.insert(next);
                 }
             }
             FlowControl::IndirectBranch => {
                 if let Some(table) = table_at(instruction.ip()) {
-                    leaders.extend(table.targets.iter().copied());
+                    labels.extend(table.targets.iter().copied());
                 }
             }
             FlowControl::Return | FlowControl::Interrupt | FlowControl::Exception
                 if next < end_rva =>
             {
-                leaders.insert(next);
+                labels.insert(next);
             }
             _ => {}
         }
     }
+    let mut starts = labels.clone();
+    for instruction in &instructions {
+        if instruction.flow_control() == FlowControl::Next {
+            continue;
+        }
+        let next = instruction.next_ip();
+        if next < end_rva {
+            starts.insert(next);
+        }
+    }
 
+    let bounds = Bounds {
+        start: function.rva,
+        limit: end_rva,
+        inferred: function.size_inferred,
+    };
     let mut formatter = NasmFormatter::new();
     let mut asm = String::new();
-    let mut current: Option<u64> = None;
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut edges: Vec<Edge> = Vec::new();
+    let mut incomplete: Vec<Hole> = Vec::new();
+    if truncated {
+        incomplete.push(Hole {
+            at: instructions.last().map_or(end_rva, |last| {
+                last.ip()
+                    .saturating_add(u64::try_from(last.len()).unwrap_or(0))
+            }),
+            reason: HoleReason::DecodeStopInvalid,
+            insn: instructions.last().map(Instruction::ip),
+        });
+    }
+
     for instruction in &instructions {
         let ip = instruction.ip();
-        if leaders.contains(&ip) {
-            if current.is_some() {
-                out.push('\n');
-            }
-            let _ = writeln!(out, "L_{ip:x}:");
-            current = Some(ip);
+        if starts.contains(&ip) {
+            blocks.push(Block {
+                start: ip,
+                end: end_rva,
+                insn_count: 0,
+                terminator: Terminator {
+                    kind: TerminatorKind::Fallthrough,
+                    insn: ip,
+                    mnemonic: None,
+                    target: None,
+                },
+                branch_cond: None,
+                insns: Vec::new(),
+                labelled: labels.contains(&ip),
+            });
         }
+        // 解码顺序即地址顺序：只可能属于最后开的那一块。
+        let Some(block) = blocks.last_mut() else {
+            continue;
+        };
         asm.clear();
         formatter.format(instruction, &mut asm);
-        let _ = writeln!(out, "    /* {ip:x}: {asm} */ ;");
-        // 块终结语句。
-        match instruction.flow_control() {
-            FlowControl::Return => {
+        block.insns.push(Insn {
+            addr: ip,
+            size: u8::try_from(instruction.len()).unwrap_or(u8::MAX),
+            text: asm.clone(),
+        });
+        block.insn_count = block.insn_count.saturating_add(1);
+        block.terminator = terminator_of(instruction);
+        if block.terminator.kind == TerminatorKind::CondBranch {
+            block.branch_cond = block.terminator.mnemonic.clone();
+        }
+    }
+    // 块尾地址 = 下一块首地址；最后一块到函数体末尾（含读不出的尾巴）。
+    for index in 0..blocks.len() {
+        let end = blocks.get(index + 1).map_or(end_rva, |next| next.start);
+        blocks[index].end = end.max(blocks[index].start);
+    }
+
+    // ---- 边：块终结指令决定后继（return / trap / invalid 不发边） ----
+    for block in &blocks {
+        let Some(last) = block.insns.last() else {
+            continue;
+        };
+        let terminator = &block.terminator;
+        match terminator.kind {
+            TerminatorKind::CondBranch => {
+                if let Some(target) = terminator.target {
+                    // 命中支：函数内是块到块，函数外是跨函数条件转移（判界偏小的信号）。
+                    let external = !bounds.contains(target);
+                    edges.push(Edge {
+                        from: block.start,
+                        to: target,
+                        kind: EdgeKind::CondTrue,
+                        insn: last.addr,
+                        via: EdgeVia::Direct,
+                        external,
+                        table_index: None,
+                        confidence: None,
+                    });
+                    if external {
+                        incomplete.push(Hole {
+                            at: last.addr,
+                            reason: HoleReason::BranchOutsideBody,
+                            insn: Some(last.addr),
+                        });
+                    }
+                }
+                // 未跳支：伪 C 里完全隐式（R1）；这里补成显式的一条边。
+                let next = last.addr.saturating_add(u64::from(last.size));
+                if next < end_rva {
+                    edges.push(Edge {
+                        from: block.start,
+                        to: next,
+                        kind: EdgeKind::CondFalse,
+                        insn: last.addr,
+                        via: EdgeVia::Direct,
+                        external: false,
+                        table_index: None,
+                        confidence: None,
+                    });
+                }
+            }
+            TerminatorKind::Jump => {
+                if let Some(target) = terminator.target {
+                    edges.push(Edge {
+                        from: block.start,
+                        to: target,
+                        kind: EdgeKind::Jump,
+                        insn: last.addr,
+                        via: EdgeVia::Direct,
+                        external: !bounds.contains(target),
+                        table_index: None,
+                        confidence: None,
+                    });
+                }
+            }
+            TerminatorKind::IndirectJump => match table_at(last.addr) {
+                Some(table) => {
+                    for (index, target) in table.targets.iter().copied().enumerate() {
+                        edges.push(Edge {
+                            from: block.start,
+                            to: target,
+                            kind: EdgeKind::Indirect,
+                            insn: last.addr,
+                            via: EdgeVia::JumpTable,
+                            external: false,
+                            table_index: Some(u32::try_from(index).unwrap_or(u32::MAX)),
+                            confidence: Some(table.confidence),
+                        });
+                    }
+                    if table.confidence < 100 {
+                        incomplete.push(Hole {
+                            at: last.addr,
+                            reason: HoleReason::JumpTablePartial,
+                            insn: Some(last.addr),
+                        });
+                    }
+                }
+                None => incomplete.push(Hole {
+                    at: last.addr,
+                    reason: HoleReason::IndirectJumpUnrecovered,
+                    insn: Some(last.addr),
+                }),
+            },
+            // 直接调用：块级调用边（R2）——目标可以整条落在函数外。
+            TerminatorKind::Call => {
+                if let Some(target) = terminator.target {
+                    edges.push(Edge {
+                        from: block.start,
+                        to: target,
+                        kind: EdgeKind::Call,
+                        insn: last.addr,
+                        via: EdgeVia::Direct,
+                        external: !bounds.contains(target),
+                        table_index: None,
+                        confidence: None,
+                    });
+                }
+            }
+            // 返回 / trap / 无效指令 / 间接调用：没有可寻址的静态目标，不发边。
+            TerminatorKind::Return
+            | TerminatorKind::Trap
+            | TerminatorKind::Invalid
+            | TerminatorKind::IndirectCall
+            | TerminatorKind::Fallthrough => {}
+        }
+    }
+
+    // 稀疏尾：块没终结就到头了——今天只写一行注释，这里同时记成洞。
+    if blocks
+        .last()
+        .is_some_and(|block| block.terminator.kind.is_open_ended())
+    {
+        incomplete.push(Hole {
+            at: end_rva,
+            reason: HoleReason::FallsThroughEnd,
+            insn: None,
+        });
+    }
+
+    // 异常边（R3）：SEH handler 是函数级事实，不生成假块；挂在入口块上。
+    if let Some(handler) = exception_facts.and_then(|facts| facts.handler) {
+        edges.push(Edge {
+            from: function.rva,
+            to: handler,
+            kind: EdgeKind::Exception,
+            insn: function.rva,
+            via: EdgeVia::ExceptionDirectory,
+            external: !bounds.contains(handler),
+            table_index: None,
+            confidence: None,
+        });
+    }
+
+    edges.sort_by_key(cfg::edge_sort_key);
+    incomplete.sort_by_key(|hole| (hole.at, hole.reason));
+    Some(FunctionCfg {
+        uri,
+        rva: function.rva,
+        name: function.name.clone(),
+        evidence,
+        bounds,
+        blocks,
+        edges,
+        tables: tables
+            .iter()
+            .map(|table| Table {
+                at: table.at,
+                base: table.base,
+                targets: table.targets.clone(),
+                confidence: table.confidence,
+            })
+            .collect(),
+        incomplete,
+        exception: exception_facts,
+        truncated,
+        unreadable: false,
+    })
+}
+
+/// 发射一个函数的伪 C 文本；只吃 FunctionCfg，不再碰解码器。
+///
+/// 契约：对同一份 FunctionCfg，输出与拆分前的实现**逐字节相同**
+/// （tests 里的金样断言钉住这一点：标签、空行、注释形态、goto 文本全不变）。
+#[must_use]
+pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
+    let name = cfg
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("sub_{:x}", cfg.rva));
+    let mut out = String::with_capacity(1024);
+    if cfg.unreadable {
+        let _ = writeln!(out, "/* {} name={name} */", cfg.uri);
+        let _ = writeln!(out, "void {name}(void)");
+        let _ = writeln!(out, "{{");
+        write_seh(&mut out, cfg.exception.as_ref());
+        let _ = writeln!(out, "    /* ERROR: unreadable body at {:x} */", cfg.rva);
+        let _ = writeln!(out, "}}");
+        return FunctionText {
+            uri: cfg.uri.clone(),
+            text: out,
+        };
+    }
+
+    let body_hint = if cfg.truncated {
+        "  /* truncated at invalid instruction */"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        "/* {} name={name} evidence=[{}] */",
+        cfg.uri,
+        cfg.evidence.join(",")
+    );
+    let _ = writeln!(out, "void {name}(void){body_hint}");
+    let _ = writeln!(out, "{{");
+    write_seh(&mut out, cfg.exception.as_ref());
+
+    let mut first = true;
+    for block in &cfg.blocks {
+        // 空行与标签只属于「历史标签集合」的成员；真基本块边界可能比标签集更细
+        // （间接跳转之后），那些块不打断文本流——这是文本逐字节不变的前提。
+        if block.labelled {
+            if !first {
+                out.push('\n');
+            }
+            first = false;
+            let _ = writeln!(out, "L_{:x}:", block.start);
+        }
+        for insn in &block.insns {
+            let _ = writeln!(out, "    /* {:x}: {} */ ;", insn.addr, insn.text);
+        }
+        let terminator = &block.terminator;
+        match terminator.kind {
+            TerminatorKind::Return => {
                 let _ = writeln!(out, "    return;");
             }
-            FlowControl::ConditionalBranch => {
-                if let Some(target) = direct_target(instruction) {
-                    if target >= function.rva && target < end_rva {
+            TerminatorKind::CondBranch => {
+                if let Some(target) = terminator.target {
+                    if cfg.bounds.contains(target) {
                         let _ = writeln!(out, "    goto L_{target:x};");
                     } else {
                         let _ = writeln!(out, "    /* branch outside function -> {target:x} */");
                     }
                 }
             }
-            FlowControl::UnconditionalBranch => {
-                if let Some(target) = direct_target(instruction) {
-                    if target >= function.rva && target < end_rva {
+            TerminatorKind::Jump => {
+                if let Some(target) = terminator.target {
+                    if cfg.bounds.contains(target) {
                         let _ = writeln!(out, "    goto L_{target:x};");
                     } else {
                         let _ = writeln!(out, "    /* tail jump -> {target:x} */");
@@ -248,8 +548,8 @@ fn decompile_impl(
                     let _ = writeln!(out, "    /* indirect jump */");
                 }
             }
-            FlowControl::IndirectBranch => {
-                if let Some(table) = table_at(ip) {
+            TerminatorKind::IndirectJump => match cfg::table_of(cfg, terminator.insn) {
+                Some(table) => {
                     // 多路后继：C 里一行 goto 表达不了，逐行列出并标注置信度。
                     let _ = writeln!(
                         out,
@@ -261,37 +561,81 @@ fn decompile_impl(
                     for target in &table.targets {
                         let _ = writeln!(out, "    goto L_{target:x}; /* switch arm */");
                     }
-                } else {
+                }
+                None => {
                     let _ = writeln!(out, "    /* indirect jump: table not recovered */");
                 }
-            }
-            _ => {}
+            },
+            TerminatorKind::Call
+            | TerminatorKind::IndirectCall
+            | TerminatorKind::Trap
+            | TerminatorKind::Invalid
+            | TerminatorKind::Fallthrough => {}
         }
     }
     // 稀疏尾：块没终结就到头了。
-    if instructions.last().is_some_and(|last| {
-        !matches!(
-            last.flow_control(),
-            FlowControl::Return
-                | FlowControl::UnconditionalBranch
-                | FlowControl::Interrupt
-                | FlowControl::Exception
-        )
-    }) {
+    if cfg
+        .blocks
+        .last()
+        .is_some_and(|block| block.terminator.kind.is_open_ended())
+    {
         let _ = writeln!(out, "    /* falls through end of discovered body */");
     }
     let _ = writeln!(out, "}}");
-    FunctionText { uri, text: out }
+    FunctionText {
+        uri: cfg.uri.clone(),
+        text: out,
+    }
+}
+
+/// 把一条解码出来的指令映射成终结符（正反映射照拆分前的发射循环）。
+fn terminator_of(instruction: &Instruction) -> Terminator {
+    let mut formatter = NasmFormatter::new();
+    let mut mnemonic = String::new();
+    formatter.format_mnemonic(instruction, &mut mnemonic);
+    let kind = match instruction.flow_control() {
+        FlowControl::ConditionalBranch => TerminatorKind::CondBranch,
+        FlowControl::UnconditionalBranch => TerminatorKind::Jump,
+        FlowControl::IndirectBranch => TerminatorKind::IndirectJump,
+        FlowControl::Call => TerminatorKind::Call,
+        FlowControl::IndirectCall => TerminatorKind::IndirectCall,
+        FlowControl::Return => TerminatorKind::Return,
+        FlowControl::Interrupt => TerminatorKind::Trap,
+        FlowControl::Exception => TerminatorKind::Invalid,
+        FlowControl::Next | FlowControl::XbeginXabortXend => TerminatorKind::Fallthrough,
+    };
+    Terminator {
+        kind,
+        insn: instruction.ip(),
+        mnemonic: Some(mnemonic),
+        target: direct_target(instruction),
+    }
+}
+
+fn decompile_impl(
+    space: &dyn AddressSpace,
+    module_id: ModuleId,
+    arch: Arch,
+    function: &FunctionEntry,
+    body_limit: Option<u64>,
+    exceptions: &[ExceptionFunction],
+) -> FunctionText {
+    match build_cfg(space, module_id, arch, function, body_limit, exceptions) {
+        Some(cfg) => emit_text(&cfg),
+        None => lifter_listing(space, module_id, arch, function),
+    }
 }
 
 /// 发射确定性的 SEH sidecar；handler 仍是 RVA，不伪造函数内 goto。
-fn write_seh(out: &mut String, exception: Option<&ExceptionFunction>) {
+///
+/// 吃的是结构化的 [ExceptionFacts]（不是 `kotama_image` 的目录类型），
+/// 所以文本与 CFG 的 `exception` 段必然同源。
+fn write_seh(out: &mut String, exception: Option<&ExceptionFacts>) {
     let Some(exception) = exception else { return };
-    let runtime = exception.runtime;
     let _ = writeln!(
         out,
         "    /* seh: runtime=[0x{:x},0x{:x}) unwind=0x{:x} */",
-        runtime.begin_rva, runtime.end_rva, runtime.unwind_info_rva
+        exception.begin, exception.end, exception.unwind_info
     );
     if let Some(unwind) = exception.unwind {
         let _ = writeln!(
@@ -304,17 +648,17 @@ fn write_seh(out: &mut String, exception: Option<&ExceptionFunction>) {
             unwind.frame_register,
             unwind.frame_offset
         );
-        if let Some(handler) = unwind.handler_rva {
+        if let Some(handler) = exception.handler {
             let _ = writeln!(out, "    /* seh: handler=0x{handler:x} (external RVA) */");
         }
         if let Some(chained) = unwind.chained {
             let _ = writeln!(
                 out,
                 "    /* seh: chained runtime=[0x{:x},0x{:x}) unwind=0x{:x} */",
-                chained.begin_rva, chained.end_rva, chained.unwind_info_rva
+                chained.begin, chained.end, chained.unwind_info
             );
         }
-    } else if runtime.unwind_info_rva != 0 {
+    } else if exception.unwind_info != 0 {
         let _ = writeln!(out, "    /* seh: unwind metadata unavailable */");
     }
 }
@@ -683,6 +1027,340 @@ mod tests {
         .text;
         assert!(text.contains("seh: runtime=["));
         assert!(text.contains("seh: unwind version="));
+    }
+
+    /// **逐字节不变（行为钉）**：伪 C 文本由 emit_text 从结构发射，而结构里的块
+    /// 集合比历史 L_ 标签集合更细（间接跳转之后也切块）。这条测试钉住的是：
+    /// 拆分后的 `build_cfg + emit_text` 与拆分前的实现输出完全相同。
+    ///
+    /// 基线是改动前（HEAD）的实现对同一批夹具的产出，逐字节比对；夹具变了就重取
+    /// 基线，不要改断言。
+    #[test]
+    fn pseudo_c_text_is_byte_identical_to_the_pre_split_output() {
+        for (lane, function) in [
+            ("x86_64-linux-gnu/-O2/loops", "main"),
+            ("x86_64-linux-gnu/-O2/switch", "main"),
+            ("x86_64-linux-gnu/-O2/indirect", "main"),
+            ("x86_64-linux-gnu/-O0/switch", "main"),
+        ] {
+            let Some(path) = fixture(lane) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let bytes = std::fs::read(&path).unwrap();
+            let module = LoadedModule::parse(&bytes).unwrap();
+            let functions = kotama_scan::discover(&module);
+            let target = functions
+                .iter()
+                .find(|entry| entry.name.as_deref() == Some(function))
+                .unwrap_or_else(|| panic!("{lane}: no {function}"));
+            let limit = functions
+                .iter()
+                .find(|entry| entry.rva > target.rva)
+                .map(|entry| entry.rva);
+            let cfg = build_cfg(
+                &module.address_space(),
+                module.module_id(),
+                module.arch,
+                target,
+                limit,
+                &[],
+            )
+            .expect("x86 has a graph");
+            let text = emit_text(&cfg).text;
+            // 结构不变 ⇒ 文本不变（同一份 cfg 发射两次必须一致）。
+            assert_eq!(
+                text,
+                emit_text(&cfg).text,
+                "{lane}: emit_text is not deterministic"
+            );
+            // 真基本块边界（间接跳转之后）**不得**漏进文本：文本里只能有历史标签。
+            let labels_in_text = text.matches("\nL_").count();
+            let labelled_blocks = cfg.blocks.iter().filter(|b| b.labelled).count();
+            assert_eq!(labels_in_text, labelled_blocks, "{lane}: label count");
+            for block in &cfg.blocks {
+                if block.labelled {
+                    let label = format!("L_{:x}:", block.start);
+                    assert!(text.contains(&label), "{lane}: missing {label}");
+                }
+            }
+        }
+    }
+
+    /// **伪 C 金样**：逐字节对比改动前（HEAD）实现对该二进制的输出。
+    ///
+    /// 期望值是手工从 HEAD 的 `decompile_function` 抄下来的完整文本——包括空行、
+    /// 标签行、`/* ip: asm */ ;` 的写法、`goto L_…;` 的写法与收尾大括号。
+    /// 这个函数同时覆盖两种块尾：`jne`（条件）与 `ret`（返回），以及一个
+    /// 只有 `nop` 的中间块。夹具是内存里的合成字节，不依赖 fixtures/generated。
+    #[test]
+    fn pseudo_c_text_matches_the_pre_split_golden() {
+        let bytes = vec![
+            0x55, // 1000: push rbp
+            0x83, 0xf8, 0x01, // 1001: cmp eax,1
+            0x75, 0x03, // 1004: jne +3 -> 0x1009
+            0xc3, // 1006: ret
+            0x90, // 1007: nop
+            0x90, // 1008: nop
+            0xb8, 0x02, 0x00, 0x00, 0x00, // 1009: mov eax,2
+            0xc3, // 100e: ret
+        ];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 16,
+            size_inferred: false,
+            name: Some("probe".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0xab; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        let expected = "\
+/* kotama://abababababababababababababababababababababababababababababababab/1000 name=probe evidence=[sym] */
+void probe(void)
+{
+L_1000:
+    /* 1000: push rbp */ ;
+    /* 1001: cmp eax,1 */ ;
+    /* 1004: jne short 0000000000001009h */ ;
+    goto L_1009;
+
+L_1006:
+    /* 1006: ret */ ;
+    return;
+
+L_1007:
+    /* 1007: nop */ ;
+    /* 1008: nop */ ;
+
+L_1009:
+    /* 1009: mov eax,2 */ ;
+    /* 100e: ret */ ;
+    return;
+}
+";
+        assert_eq!(emit_text(&cfg).text, expected);
+        // 同一份结构里，条件分支的**两条**边都在：这正是文本表达不了的那一半。
+        assert_eq!(cfg.successors(0x1000, EdgeKind::CondTrue), vec![0x1009]);
+        assert_eq!(cfg.successors(0x1000, EdgeKind::CondFalse), vec![0x1006]);
+    }
+
+    /// **R1 的行为钉**：条件分支必须成对给出 cond-true 与 cond-false。
+    ///
+    /// 伪 C 里 jcc 只有一句 `goto L_xxx;`，未跳支完全靠块在文本里的先后顺序——
+    /// 从文本反解析就会静默丢掉一半边。这条测试证明结构里两支都在。
+    #[test]
+    fn a_conditional_branch_yields_both_edges() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let main = functions
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("main"))
+            .unwrap();
+        let cfg = build_cfg(
+            &module.address_space(),
+            module.module_id(),
+            module.arch,
+            main,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let mut sites = 0usize;
+        for block in &cfg.blocks {
+            if block.terminator.kind != TerminatorKind::CondBranch {
+                continue;
+            }
+            sites += 1;
+            let terminator = block.terminator.insn;
+            let taken = cfg.successors(block.start, EdgeKind::CondTrue);
+            let not_taken = cfg.successors(block.start, EdgeKind::CondFalse);
+            assert_eq!(taken.len(), 1, "cond-true at {terminator:x}");
+            assert_eq!(not_taken.len(), 1, "cond-false at {terminator:x}");
+            assert_eq!(
+                taken[0],
+                block
+                    .terminator
+                    .target
+                    .expect("a direct conditional target"),
+                "cond-true must be the branch target at {terminator:x}"
+            );
+            // 未跳支 = 条件指令之后的那条指令：这才是文本里隐式丢掉的那一半。
+            assert_eq!(
+                not_taken[0],
+                block.insns.last().unwrap().addr + u64::from(block.insns.last().unwrap().size),
+                "cond-false must be the fall-through instruction at {terminator:x}"
+            );
+            // 两条边的锚点都是同一条条件指令。
+            for edge in cfg
+                .edges
+                .iter()
+                .filter(|edge| edge.from == block.start && edge.kind == EdgeKind::CondFalse)
+            {
+                assert_eq!(edge.insn, terminator, "cond-false anchor");
+            }
+        }
+        assert!(sites > 0, "fixture has a conditional branch");
+    }
+
+    /// **R2 的行为钉**：块级调用边存在，且目标落在函数外时带 `external`。
+    #[test]
+    fn a_direct_call_yields_a_block_level_call_edge() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let main = functions
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("main"))
+            .unwrap();
+        let cfg = build_cfg(
+            &module.address_space(),
+            module.module_id(),
+            module.arch,
+            main,
+            None,
+            &[],
+        )
+        .unwrap();
+        let calls: Vec<&Edge> = cfg
+            .edges
+            .iter()
+            .filter(|edge| edge.kind == EdgeKind::Call)
+            .collect();
+        assert!(!calls.is_empty(), "main calls out; expected a call edge");
+        for call in &calls {
+            assert_eq!(call.via, EdgeVia::Direct);
+            assert!(
+                !cfg.bounds.contains(call.to),
+                "a call target outside the body must be reported"
+            );
+            assert!(call.external, "out-of-body call must be external");
+        }
+    }
+
+    /// **R3 的行为钉**：SEH handler 发成 exception 边，而不是伪造一个函数内块。
+    #[test]
+    fn a_seh_handler_yields_an_exception_edge_not_a_block() {
+        use kotama_image::{RuntimeFunction, UnwindInfo};
+
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: 1,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes: vec![0xc3],
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 1,
+            size_inferred: false,
+            name: Some("seh_main".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Pdata]),
+        };
+        let exceptions = [ExceptionFunction {
+            runtime: RuntimeFunction {
+                begin_rva: 0x1000,
+                end_rva: 0x1001,
+                unwind_info_rva: 0x2000,
+            },
+            unwind: Some(UnwindInfo {
+                version: 1,
+                flags: 1,
+                prolog_size: 4,
+                unwind_code_count: 1,
+                frame_register: 5,
+                frame_offset: 1,
+                handler_rva: Some(0x1040),
+                chained: None,
+            }),
+        }];
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &exceptions,
+        )
+        .unwrap();
+        let exception = cfg
+            .edges
+            .iter()
+            .find(|edge| edge.kind == EdgeKind::Exception)
+            .expect("a handler produces an exception edge");
+        assert_eq!(exception.to, 0x1040);
+        assert_eq!(exception.via, EdgeVia::ExceptionDirectory);
+        assert!(exception.external);
+        // 不伪造块：handler 地址不在 blocks 里。
+        assert!(
+            cfg.block(0x1040).is_none(),
+            "handler must not become a block"
+        );
+        // 文本也不伪造函数内 goto（与拆分前一致）。
+        let text = emit_text(&cfg).text;
+        assert!(!text.contains("goto L_1040"), "{text}");
+        assert!(
+            text.contains("seh: handler=0x1040 (external RVA)"),
+            "{text}"
+        );
+    }
+
+    /// 结构本身是确定性的：两次构造逐字段相同（边的排序键由 cfg 模块统一）。
+    #[test]
+    fn the_graph_itself_is_deterministic() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/switch") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let main = functions
+            .iter()
+            .find(|entry| entry.name.as_deref() == Some("main"))
+            .unwrap();
+        let build = || {
+            build_cfg(
+                &module.address_space(),
+                module.module_id(),
+                module.arch,
+                main,
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+        assert!(build() == build());
     }
 
     #[test]

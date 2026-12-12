@@ -21,6 +21,7 @@ use kotama_scan::string_xrefs;
 use kotama_scan::vtables_with_rtti;
 use serde::Serialize;
 
+mod cfg;
 mod hook;
 mod proxy;
 mod resource;
@@ -64,6 +65,11 @@ Commands:
                              --exclude <name> / --exclude-ordinal <n>     deny wins over include
                              --log-all / --log <name> / --log-ordinal <n> / --log-regex <re>
                              --log-exclude*                               entry logging; deny wins
+  cfg <path>               Emit the control-flow graph of one function as kotama.cfg/1 JSON
+                             --function <rva>   which function (default: the first discovered)
+                             --page-size <N>    blocks per page (default 256)
+                             --cursor <rva>     start the page at this block
+                             --limit <N>        cap how many blocks one page returns
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
@@ -90,6 +96,7 @@ fn main() -> ExitCode {
         }
         Some("analyze") => analyze(&args.collect::<Vec<_>>()),
         Some("oracle") => oracle(&args.collect::<Vec<_>>()),
+        Some("cfg") => cfg::run(&args.collect::<Vec<_>>()),
         Some("export") => export(&args.collect::<Vec<_>>()),
         Some("live") => live(&args.collect::<Vec<_>>()),
         Some("pack") => pack(&args.collect::<Vec<_>>()),
@@ -1560,7 +1567,7 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
 }
 
 /// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败）。
-fn load_module(path: &str) -> Result<LoadedModule, String> {
+pub(crate) fn load_module(path: &str) -> Result<LoadedModule, String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
     let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
     if let Some(pdb) = companion_pdb(path) {
