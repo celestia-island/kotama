@@ -93,7 +93,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表尾部丢过手臂（`arms_dropped > 0`） |
+| `jump-table-partial` | 跳转表**中段**有解不出的槽位（`arms_dropped > 0`）；干净表尾不计入 |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`） |

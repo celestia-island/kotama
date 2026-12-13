@@ -24,7 +24,8 @@
 //! * [`build_cfg`] 解码 + 切块 + 造边，产出 [`FunctionCfg`] 这个结构化事实；
 //!   **[cfg] 模块**是它的类型家（块 / 七类边 / 洞清单），不依赖 serde。
 //! * [`emit_text`] 只吃 `&FunctionCfg`，不碰解码器。伪 C 因此与边永远同源，
-//!   而文本对同一份结构的输出与拆分前逐字节相同（见测试区的金样断言）。
+//!   而文本对同一份结构的输出与拆分前逐字节相同——**唯一例外是跳转表手臂
+//!   恢复率提升**（见 [`emit_text`] 的文档与 `tests/golden/arm_manifest.txt`）。
 //!
 //! 结构化之后才存在的三类事实，伪 C 表达不了：条件分支的**未跳支**（文本里只有
 //! taken 那条 `goto`）、**块级调用边**、以及 **SEH handler 的异常边**——后者仍然
@@ -535,7 +536,33 @@ pub fn build_cfg(
         });
     }
 
+    // ---- 统一归一化：每条边的 to 必须是块首，否则标 external ----
+    //
+    // 契约（docs/kotama.cfg.md）：「`to` 总是块首地址，除非 `external: true`」。
+    // 之前只有 IndirectJump 与 sequential 两路做了这件事，cond-true / cond-false /
+    // call / jump 的目标在**推断函数体边界**下都可能落在某个块的中间指令上或体外，
+    // 于是渲染器拿到既没有 node、`external` 又是 false 的悬空边。
+    //
+    // 放在发边循环之后统一处理，而不是在每个分支里各写一遍：新增发边点时不会漏。
+    let block_starts: BTreeSet<u64> = blocks.iter().map(|block| block.start).collect();
+    for edge in &mut edges {
+        if block_starts.contains(&edge.to) {
+            continue;
+        }
+        match blocks
+            .iter()
+            .find(|block| block.start <= edge.to && edge.to < block.end)
+        {
+            // 落在本函数某个块的中段：归到该块首（语义上仍是函数内转移）。
+            Some(block) => edge.to = block.start,
+            // 不在任何块里：函数外（尾调用 / 跨函数条件转移 / 表项指向别处）。
+            None => edge.external = true,
+        }
+    }
+    // 归一化可能把多条边折到同一个目标（同块内的两个手臂），去重保持确定性。
     edges.sort_by_key(cfg::edge_sort_key);
+    edges.dedup_by(|a, b| cfg::edge_sort_key(a) == cfg::edge_sort_key(b));
+
     incomplete.sort_by_key(|hole| (hole.at, hole.reason));
     Some(FunctionCfg {
         uri,
@@ -572,9 +599,11 @@ pub fn build_cfg(
 /// 伪 C 里会多出若干行 `goto L_…; /* switch arm */`。这是**有意的能力提升**，
 /// 不是回归——但它确实改变文本，所以不能声称「处处逐字节相同」。
 ///
-/// 漂移面已由 `tests/golden/` 覆盖：`-O0` 全族 + `-O2/{vtable,msvc_rtti}` + PE 车道
-/// 各有金样，任何一侧再变都会红。其余车道（`-O2` 的 loops/switch/indirect 等）
-/// 恢复率未变，仍与拆分前逐字节相同。
+/// **覆盖到什么程度（诚实口径）**：`tests/golden/arm_manifest.txt` 钉住 18 条漂移车道
+/// （`-O0` 全族 + `-O2/{vtable,msvc_rtti}` + 4 条 PE）抽样函数的**手臂数**。
+/// 它防的是「前探逻辑再变」；**全文金样仍无覆盖**——若前探改动让手臂数不变而落点变化，
+/// 这个 manifest 不会红。其余车道（`-O2` 的 loops/switch/indirect 等）恢复率未变，
+/// 仍与拆分前逐字节相同。
 #[must_use]
 pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
     let name = cfg
@@ -2045,7 +2074,8 @@ mod tests {
             let lane = fields.next().expect("lane");
             let rva = fields.next().expect("rva");
             let expected = fields.next().expect("tables");
-            let Some(path) = fixture(&format!("x86_64-linux-gnu/{lane}")) else {
+            // lane 是相对 `fixtures/generated/` 的**全路径**（ELF 与 PE 混装）。
+            let Some(path) = fixture(lane) else {
                 eprintln!("skip: fixtures not built");
                 return;
             };
@@ -2090,6 +2120,59 @@ mod tests {
             checked >= 40,
             "manifest should cover all drift lanes, got {checked}"
         );
+    }
+
+    /// **S1-b 回归钉**：截断体的**所有**边（不只 sequential）都必须落在块首或标 external。
+    ///
+    /// 复核者的最小复现：7 字节 `48 85 c0 74 02 ff ff`。旧实现产出
+    /// `EDGE 0x1000 -> 0x1005 CondFalse external=false`，而 0x1005 既不是块首
+    /// （唯一块是 0x1000..0x1007）又是函数内地址——直接违反契约。
+    ///
+    /// MUT:decomp-edge-no-normalization — 删掉发边循环之后那段统一归一化，本测试失败。
+    #[test]
+    fn every_edge_from_a_truncated_body_lands_on_a_block_start() {
+        // test eax,eax ; je +2 ; <invalid> <invalid>
+        let bytes = vec![0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xff];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 7,
+            size_inferred: false,
+            name: Some("trunc_branch".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x1b; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(cfg.truncated);
+        let starts: std::collections::BTreeSet<u64> =
+            cfg.blocks.iter().map(|block| block.start).collect();
+        for edge in &cfg.edges {
+            assert!(
+                starts.contains(&edge.to) || edge.external,
+                "edge {:x} -> {:x} ({:?}) is neither a block start nor external",
+                edge.from,
+                edge.to,
+                edge.kind
+            );
+        }
     }
 
     #[test]
