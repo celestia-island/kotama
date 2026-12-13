@@ -399,9 +399,9 @@ pub fn build_cfg(
                             kind: EdgeKind::Indirect,
                             insn: last.addr,
                             via: EdgeVia::JumpTable,
-                            // `external` 由发边循环之后的**统一归一化**唯一负责：
-                            // 这里再算一次就是两处都做，单点变异会被另一处兜住
-                            // （同一个论证先用在块首折叠上，也适用于 external）。
+                            // 这里发 `false`，让后置归一化统一判定 —— 与块首折叠用同一条
+                            // 设计（一个判定点）。注意：这条**没有变异测试**证明它必要
+                            // （两枪都绿），它只是让职责单一，不是可证伪的契约约束。
                             external: false,
                             table_index: Some(u32::try_from(index).unwrap_or(u32::MAX)),
                             confidence: Some(table.confidence),
@@ -467,7 +467,10 @@ pub fn build_cfg(
             // 于是这条边会指向「既没有 node、又没标 external、还落在源块自己的
             // 区间里」的地址——直接违反 docs 里 `to 总是块首地址` 的不变量。
             let is_block_start = blocks.iter().any(|block| block.start == next);
-            if next < end_rva && is_block_start {
+            // `next < end_rva` 是死集项：块首一定 < end_rva（块由已解码指令构成），
+            // 所以 `is_block_start` 已蕴含它。两路复核实测删掉它 31/31 全绿。
+            debug_assert!(!is_block_start || next < end_rva);
+            if is_block_start {
                 edges.push(Edge {
                     from: block.start,
                     to: next,
@@ -486,15 +489,13 @@ pub fn build_cfg(
             ) {
                 // 落点不是块首（截断点就在那里）：**不发边**，记这个洞。
                 //
-                // 这里有两个**独立**的守卫，各有各的变异与变红测试：
+                // 实测归属（上一版凭想象写的三种归属都是错的）：
                 //
-                // 1. `next < end_rva` —— 去掉它，顺序边会越过函数体。
-                //    MUT:decomp-sequential-past-body → every_hole_reason_is_produced_with_its_exact_address
-                // 2. `is_block_start` —— 去掉它（把非块首目标也发出去），
-                //    落点不再是块首，归一化会把条件边折回源块，产生自环。
-                //    MUT:decomp-undecoded-tail-folds-to-block-start → a_truncated_body_never_emits_a_self_loop
-                //
-                // 两者都不在时才会同时红；单点各红一条，所以注释分开写。
+                // * `is_block_start`：去掉它 → every_hole_reason_is_produced_with_its_exact_address 红。
+                //   MUT:decomp-sequential-ignores-block-start
+                // * `next < end_rva`：被 `is_block_start` 蕴含，删掉 31/31 全绿 —— 死集项，已删。
+                // * 自环的真正守卫是上面 `retain_mut` 里的 `decoded_end` 过滤器。
+                //   MUT:decomp-undecoded-tail-folds-to-block-start → a_truncated_body_never_emits_a_self_loop 红。
                 //
                 // 不为「落在未解码尾巴」单独补 `decode-stop-invalid`：截断本身已在
                 // `truncated` 分支于同址记过一条，再推一次就是 `(at, reason)` 完全
@@ -556,12 +557,17 @@ pub fn build_cfg(
         .last()
         .map_or(function.rva, |last| last.next_ip());
     let block_starts: BTreeSet<u64> = blocks.iter().map(|block| block.start).collect();
+    // 被丢掉的边必须留下一个洞，否则那一块就成了「既无边、也无洞」的悬空块。
+    // 这条曾经漏掉 `Jump`：`jmp +0x0d` 的目标落进未解码尾巴时边被删、补洞分支又不覆盖
+    // Jump，于是 build_cfg 在**合法输入**上触发 debug_assert panic。
+    let mut dropped: Vec<(u64, u64)> = Vec::new();
     edges.retain_mut(|edge| {
         if block_starts.contains(&edge.to) {
             return true;
         }
         // 未解码区间（截断掉的尾巴）：目标地址不是任何一条已解码指令的地址。
         if edge.to >= decoded_end && edge.to < end_rva {
+            dropped.push((edge.to, edge.insn));
             return false;
         }
         match blocks
@@ -580,6 +586,13 @@ pub fn build_cfg(
             }
         }
     });
+    for (at, insn) in dropped {
+        incomplete.push(Hole {
+            at,
+            reason: HoleReason::JumpTargetUnresolved,
+            insn: Some(insn),
+        });
+    }
     // 归一化可能把多条边折到同一个目标（同块内的两个手臂），去重保持确定性。
     // 生产调用点（此前这个谓词只有单元测试、零调用者，等于「写了不用的法律」）：
     // 除 return / trap / invalid 外，每个终结符都必须有出边或一个洞。
@@ -598,8 +611,7 @@ pub fn build_cfg(
         }),
         "every non-terminal block must carry an out-edge or a hole"
     );
-    edges.sort_by_key(cfg::edge_sort_key);
-    edges.dedup_by(|a, b| cfg::edge_sort_key(a) == cfg::edge_sort_key(b));
+    cfg::sort_and_dedup_edges(&mut edges);
 
     // 洞序与边序用同一条论证：契约的排序键是**契约短名**，不是枚举判别值。
     // 消费者在 JSON 里看到的是 `"falls-through-end"` / `"indirect-jump-unrecovered"`，
@@ -2264,39 +2276,92 @@ mod tests {
         assert!(seen > 10, "enough functions to be meaningful, got {seen}");
     }
 
-    /// **dedupe 的结构断言**：归一化会把多条边折到同一目标，去重后同一
-    /// `(from, kind, to, insn, via, slot)` 至多一条。此前 `dedup_by` 零测试。
+    /// **dedupe 的直接测试**：向 `sort_and_dedup_edges` 喂**整键相同的合成边**。
     ///
-    /// MUT:decomp-drop-edge-dedupe — 删掉 `edges.dedup_by(...)`，本测试在 switch 上失败。
+    /// 上一版这条测试跑真夹具并断言「无重复键」——归一化在全部语料上从不产出重复键，
+    /// 所以删掉 `dedup_by` 它照样绿，是空钉。这里直接构造重复边，去重与否可观测。
+    ///
+    /// MUT:decomp-drop-edge-dedupe — 删掉 `edges.dedup_by(...)`，本测试失败（剩 2 条）。
     #[test]
-    fn no_two_edges_share_the_whole_sort_key() {
-        for lane in ["x86_64-linux-gnu/-O2/switch", "x86_64-linux-gnu/-O2/vtable"] {
-            let Some(path) = fixture(lane) else {
-                eprintln!("skip: fixtures not built");
-                return;
-            };
-            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
-            let functions = kotama_scan::discover(&module);
-            let mut seen_any = 0usize;
-            for function in functions.iter().take(40) {
-                let Some(cfg) = build_cfg(
-                    &module.address_space(),
-                    module.module_id(),
-                    module.arch,
-                    function,
-                    None,
-                    &[],
-                ) else {
-                    continue;
-                };
-                let keys: Vec<_> = cfg.edges.iter().map(cfg::edge_sort_key).collect();
-                for pair in keys.windows(2) {
-                    assert_ne!(pair[0], pair[1], "{lane}: duplicate edge key {:?}", pair[0]);
-                }
-                seen_any += cfg.edges.len();
-            }
-            assert!(seen_any > 10, "{lane}: enough edges to be meaningful");
-        }
+    fn dedup_folds_identical_edges() {
+        let edge = Edge {
+            from: 0x1000,
+            to: 0x1010,
+            kind: EdgeKind::Jump,
+            insn: 0x1004,
+            via: EdgeVia::Direct,
+            external: false,
+            table_index: None,
+            confidence: None,
+        };
+        let mut edges = vec![edge.clone(), edge.clone(), edge.clone()];
+        cfg::sort_and_dedup_edges(&mut edges);
+        assert_eq!(edges.len(), 1, "identical edges must fold to one");
+
+        // 只差 `table_index` 的两条边**不能**被折叠（不同手臂，键不同）。
+        let mut arms = vec![
+            Edge {
+                table_index: Some(0),
+                ..edge.clone()
+            },
+            Edge {
+                table_index: Some(1),
+                ..edge.clone()
+            },
+        ];
+        cfg::sort_and_dedup_edges(&mut arms);
+        assert_eq!(arms.len(), 2, "distinct table arms must survive");
+    }
+
+    /// **panic 回归钉**：`Jump` 目标落进未解码尾巴时，必须留下一个洞。
+    ///
+    /// 复核的最小复现：`eb 0d` + 12×`90` + `ff ff`。`jmp +0x0d` 的目标
+    /// (`0x1002+0x0d = 0x100f`) 落在未解码尾巴里，边被过滤器删掉；补洞分支那时只覆盖
+    /// `Fallthrough|IndirectCall|IndirectJump`，于是该块既无边也无洞，
+    /// `build_cfg` 的 debug_assert 在**合法输入**上 panic。
+    ///
+    /// MUT:decomp-dropped-edge-leaves-no-hole — 删掉 `dropped` 那段补洞，本测试失败。
+    #[test]
+    fn a_jump_into_an_undecoded_tail_leaves_a_hole() {
+        let mut bytes = vec![0xeb, 0x0d];
+        bytes.extend(std::iter::repeat_n(0x90, 12));
+        bytes.extend([0xff, 0xff]);
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 16,
+            size_inferred: false,
+            name: Some("jump_tail".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        // debug 档下这里曾经 panic。
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x7e; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::JumpTargetUnresolved),
+            "the dropped jump edge must leave a jump-target-unresolved hole, got {:?}",
+            cfg.incomplete
+        );
     }
     #[test]
     fn emission_is_deterministic() {

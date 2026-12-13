@@ -686,7 +686,7 @@ mod tests {
         assert_eq!(parse_address("0x1040"), Some(0x1040));
         assert_eq!(parse_address("0X1040"), Some(0x1040));
         assert_eq!(parse_address("4160"), Some(4160));
-        // 裸十六进制（文档承诺过、实现曾漏）：十进制读不出来时按 16 进制再读。
+        // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
         // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
         assert_eq!(parse_address("bc50"), None);
         assert_eq!(parse_address("0xbc50"), Some(0xbc50));

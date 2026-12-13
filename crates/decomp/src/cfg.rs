@@ -473,6 +473,19 @@ pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, &'static str, u64, u64, &'stat
     )
 }
 
+/// 边排序 + 去重。
+///
+/// 排序键见 [`edge_sort_key`]；排序后把整键相同的相邻边折叠掉。
+///
+/// **为什么需要去重**：归一化会把落在同一块中段的多个手臂折到该块首，理论上可产生
+/// 整键相同的边。实测在现有语料上归一化从不产出重复键（排序键含 `table_index`，
+/// 同目标的不同臂键本来就不同），所以这段是**防御性**的——它的存在由
+/// `dedup_folds_identical_edges` 用合成重复边直接验证，不靠夹具。
+pub(crate) fn sort_and_dedup_edges(edges: &mut Vec<Edge>) {
+    edges.sort_by_key(edge_sort_key);
+    edges.dedup_by(|a, b| edge_sort_key(a) == edge_sort_key(b));
+}
+
 #[cfg(test)]
 mod tests {
     /// **`requires_successor` 的单元测试**：这个谓词此前零调用者、零测试——

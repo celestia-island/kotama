@@ -85,8 +85,6 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   **相对表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
   不是手臂），所以相对表不会产出 `arms_dropped`，也不会报 `jump-table-partial`。
   表中段若真有解不出的槽位，本版**不检测**——那需要中段前探 + 手臂复活，属独立能力。
-  解码截断**不**产生 `invalid`：它只置 `function.truncated` 与 
-  `incomplete[]` 的 `decode-stop-invalid` 洞，末块终结符保持解码到的东西。
 
 ## incomplete
 

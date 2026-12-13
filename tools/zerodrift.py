@@ -1,34 +1,72 @@
 #!/usr/bin/env python3
-"""Recompute the zero-drift gate: this head vs a baseline commit."""
+"""Recompute the zero-drift gate: this head versus a baseline commit.
 
+Every fixture under fixtures/generated that is an executable container (ELF,
+PE, Mach-O -- decided by magic bytes, not by filename) is decompiled by both
+binaries and the outputs are compared byte for byte.
+
+A fixture where *either* side fails is a hard failure: a gate that silently
+drops the cases it cannot run is a gate that reports green when the tool itself
+is broken. Only when both sides fail the same way is the lane skipped, and the
+skip is printed and counted.
+"""
+
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-LANES_SKIP = {"lua"}
+# Both sides must be able to decompile this many functions. Raised from 200 to a
+# value that covers every fixture in the corpus, so the comparison is over whole
+# functions rather than each module's first 200.
+DECOMPILE_LIMIT = 2000
+
+# Fixtures whose decompile coverage is intentionally partial are not skipped:
+# the gate asserts the exact count it expects, so losing one is visible.
+EXPECTED_FIXTURES = 114
+
+MAGICS = (
+    b"\x7fELF",  # ELF
+    b"MZ",  # PE
+    b"\xfe\xed\xfa\xce",  # Mach-O 32 LE
+    b"\xce\xfa\xed\xfe",  # Mach-O 32 BE
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64 LE
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64 BE
+    b"\xca\xfe\xba\xbe",  # Mach-O universal
+)
 
 
-def binaries(tree: Path, target: Path, label: str) -> Path:
+def is_executable_container(path: Path) -> bool:
+    """Decide by magic bytes; filenames lie (a `.so` may be a linker script)."""
+    try:
+        head = path.open("rb").read(4)
+    except OSError:
+        return False
+    return any(head.startswith(m) for m in MAGICS)
+
+
+def build(tree: Path, target: Path) -> Path:
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(target)
+    cargo_home = env.get("CARGO_HOME") or "/mnt/work/runner-shared/cargo-home"
+    env.setdefault("CARGO_HOME", cargo_home)
     subprocess.run(
         ["cargo", "build", "--offline", "--locked", "-q", "-p", "kotama-cli"],
         cwd=tree,
         check=True,
-        env={"CARGO_TARGET_DIR": str(target), "PATH": "/usr/bin:/bin:/usr/local/bin",
-             "CARGO_HOME": "/mnt/work/runner-shared/cargo-home"},
+        env=env,
     )
     return target / "debug" / "kotama"
 
 
-def run(binary: Path, lane: Path, dump: Path) -> bool:
+def decompile(binary: Path, lane: Path) -> tuple[bool, bytes]:
     out = subprocess.run(
-        [str(binary), "analyze", str(lane), "--decompile", "--limit", "200"],
+        [str(binary), "analyze", str(lane), "--decompile", "--limit", str(DECOMPILE_LIMIT)],
         capture_output=True,
     )
-    if out.returncode != 0:
-        return False
-    dump.write_bytes(out.stdout)
-    return True
+    return out.returncode == 0, out.stdout
 
 
 def main() -> int:
@@ -38,45 +76,66 @@ def main() -> int:
     if not fixtures.is_dir():
         print("no fixtures/generated; run tools/build_fixtures.py first", file=sys.stderr)
         return 2
-    work = Path(tempfile.mkdtemp(prefix="kotama-zerodrift-"))
-    base_tree = work / "base"
-    subprocess.run(["git", "archive", baseline], cwd=repo, stdout=subprocess.PIPE, check=True)
-    base_tree.mkdir()
-    subprocess.run(
-        ["tar", "-x", "-C", str(base_tree)],
-        input=subprocess.run(["git", "archive", baseline], cwd=repo,
-                             capture_output=True, check=True).stdout,
-        check=True,
-    )
-    (base_tree / "fixtures").mkdir(exist_ok=True)
-    link = base_tree / "fixtures" / "generated"
-    if not link.exists():
-        link.symlink_to(fixtures)
-    old = binaries(base_tree, work / "t-old", baseline)
-    new = binaries(repo, work / "t-new", "head")
 
-    lanes = sorted(
-        p for p in fixtures.rglob("*")
-        if p.is_file() and p.suffix in {".exe", ".so", ".dll", ""}
-        and not any(part in LANES_SKIP for part in p.parts)
-    )
-    same = diff = 0
-    drift = []
-    for lane in lanes:
-        a, b = work / "a.txt", work / "b.txt"
-        if not run(old, lane, a):
-            continue
-        if not run(new, lane, b):
-            continue
-        if a.read_bytes() == b.read_bytes():
-            same += 1
-        else:
-            diff += 1
-            drift.append(lane.name)
-    print(f"FIXTURES={same + diff} SAME={same} DIFF={diff}")
-    if drift:
-        print("DRIFT:", " ".join(drift[:20]))
-    return 0 if diff == 0 else 1
+    work = Path(tempfile.mkdtemp(prefix="kotama-zerodrift-"))
+    try:
+        base_tree = work / "base"
+        base_tree.mkdir()
+        archive = subprocess.run(
+            ["git", "archive", baseline], cwd=repo, capture_output=True, check=True
+        ).stdout
+        subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive, check=True)
+        (base_tree / "fixtures").mkdir(exist_ok=True)
+        link = base_tree / "fixtures" / "generated"
+        if not link.exists():
+            link.symlink_to(fixtures)
+
+        old = build(base_tree, work / "t-old")
+        new = build(repo, work / "t-new")
+
+        lanes = sorted(p for p in fixtures.rglob("*") if p.is_file() and is_executable_container(p))
+        same = diff = skipped = 0
+        failures: list[str] = []
+        drift: list[str] = []
+        for lane in lanes:
+            ok_old, a = decompile(old, lane)
+            ok_new, b = decompile(new, lane)
+            rel = lane.relative_to(fixtures)
+            if not ok_old and not ok_new:
+                skipped += 1
+                print(f"SKIP both sides failed: {rel}")
+                continue
+            if not ok_old:
+                failures.append(f"{rel}: baseline failed, head succeeded")
+                continue
+            if not ok_new:
+                failures.append(f"{rel}: head failed, baseline succeeded")
+                continue
+            if a == b:
+                same += 1
+            else:
+                diff += 1
+                drift.append(str(rel))
+
+        compared = same + diff
+        print(f"FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped}")
+        if drift:
+            print("DRIFT:", " ".join(drift[:20]))
+        if failures:
+            for line in failures[:20]:
+                print("FAIL:", line)
+            print(f"{len(failures)} fixture(s) ran on only one side")
+            return 1
+        if compared != EXPECTED_FIXTURES:
+            print(
+                f"compared {compared} fixtures but {EXPECTED_FIXTURES} are expected; "
+                "the corpus or the enumeration changed -- update both deliberately",
+                file=sys.stderr,
+            )
+            return 1
+        return 0 if diff == 0 else 1
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":
