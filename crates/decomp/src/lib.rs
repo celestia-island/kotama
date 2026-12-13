@@ -24,8 +24,7 @@
 //! * [`build_cfg`] 解码 + 切块 + 造边，产出 [`FunctionCfg`] 这个结构化事实；
 //!   **[cfg] 模块**是它的类型家（块 / 七类边 / 洞清单），不依赖 serde。
 //! * [`emit_text`] 只吃 `&FunctionCfg`，不碰解码器。伪 C 因此与边永远同源，
-//!   而文本对同一份结构的输出与拆分前逐字节相同——**唯一例外是跳转表手臂
-//!   恢复率提升**（见 [`emit_text`] 的文档与 `tests/golden/arm_manifest.txt`）。
+//!   而文本对同一份结构的输出与拆分前**逐字节相同**（见测试区的金样断言）。
 //!
 //! 结构化之后才存在的三类事实，伪 C 表达不了：条件分支的**未跳支**（文本里只有
 //! taken 那条 `goto`）、**块级调用边**、以及 **SEH handler 的异常边**——后者仍然
@@ -544,21 +543,40 @@ pub fn build_cfg(
     // 于是渲染器拿到既没有 node、`external` 又是 false 的悬空边。
     //
     // 放在发边循环之后统一处理，而不是在每个分支里各写一遍：新增发边点时不会漏。
+    //
+    // **一个必须避开的坑**：截断时 `end_rva` 覆盖到未解码的尾巴，而末块的
+    // `[start, end)` 一直延伸到 `end_rva`。若把「落在未解码区间」的目标也折成
+    // 块首，就会折回**源块自己**，产出一条 `1000 -> 1000` 的自环假边，渲染成假回边。
+    // 所以先算「已解码上界」，落在它之后的目标**不发边**（截断这件事已经由
+    // `decode-stop-invalid` 洞声明）。
+    let decoded_end = instructions
+        .last()
+        .map_or(function.rva, |last| last.next_ip());
     let block_starts: BTreeSet<u64> = blocks.iter().map(|block| block.start).collect();
-    for edge in &mut edges {
+    edges.retain_mut(|edge| {
         if block_starts.contains(&edge.to) {
-            continue;
+            return true;
+        }
+        // 未解码区间（截断掉的尾巴）：目标地址不是任何一条已解码指令的地址。
+        if edge.to >= decoded_end && edge.to < end_rva {
+            return false;
         }
         match blocks
             .iter()
             .find(|block| block.start <= edge.to && edge.to < block.end)
         {
             // 落在本函数某个块的中段：归到该块首（语义上仍是函数内转移）。
-            Some(block) => edge.to = block.start,
+            Some(block) => {
+                edge.to = block.start;
+                true
+            }
             // 不在任何块里：函数外（尾调用 / 跨函数条件转移 / 表项指向别处）。
-            None => edge.external = true,
+            None => {
+                edge.external = true;
+                true
+            }
         }
-    }
+    });
     // 归一化可能把多条边折到同一个目标（同块内的两个手臂），去重保持确定性。
     edges.sort_by_key(cfg::edge_sort_key);
     edges.dedup_by(|a, b| cfg::edge_sort_key(a) == cfg::edge_sort_key(b));
@@ -591,19 +609,9 @@ pub fn build_cfg(
 
 /// 发射一个函数的伪 C 文本；只吃 FunctionCfg，不再碰解码器。
 ///
-/// **契约（已收窄，措辞即事实）**：对同一份 `FunctionCfg`，输出与拆分前的实现
-/// 逐字节相同——**唯一的已知例外是跳转表手臂恢复率提升**。
-///
-/// 那个例外来自 `jump_table::probe_relative` 的中段前探：它能在表中间有解不出的
-/// 槽位时继续收下后面的手臂（`-O2/vtable` 11 → 20 targets、PE 15 → 17），于是
-/// 伪 C 里会多出若干行 `goto L_…; /* switch arm */`。这是**有意的能力提升**，
-/// 不是回归——但它确实改变文本，所以不能声称「处处逐字节相同」。
-///
-/// **覆盖到什么程度（诚实口径）**：`tests/golden/arm_manifest.txt` 钉住 18 条漂移车道
-/// （`-O0` 全族 + `-O2/{vtable,msvc_rtti}` + 4 条 PE）抽样函数的**手臂数**。
-/// 它防的是「前探逻辑再变」；**全文金样仍无覆盖**——若前探改动让手臂数不变而落点变化，
-/// 这个 manifest 不会红。其余车道（`-O2` 的 loops/switch/indirect 等）恢复率未变，
-/// 仍与拆分前逐字节相同。
+/// 契约：对同一份 `FunctionCfg`，输出与拆分前实现**逐字节相同**——标签行、空行、
+/// 注释形态、`goto` 文本、尾注与截断头全部不变。金样断言钉住这一点：
+/// `tests/golden/` 里的四份 `-O2` 车道全文 + `truncated_body.txt` 的截断体。
 #[must_use]
 pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
     let name = cfg
@@ -2055,155 +2063,76 @@ mod tests {
             "a truncated body must match the pre-split golden byte for byte"
         );
     }
-    /// **S1-a 回归钉（自证式）**：清单里每一行都必须是**实测会漂移**的函数。
-    ///
-    /// 上一版只「抽 3 个函数记下手臂数」——复核者实测 42 行里只有 2 行在前探变异下会失败，
-    /// 其余是恒为 `x:5 / x:4` 的小函数，前探开不开都不变。清单看着像证据，实际没咬合。
-    ///
-    /// 现在每一行都是这样产生的：**在同一进程内**用 `recover_with_lookahead(.., 8)` 与
-    /// `(.., 0)` 各恢复一次，两者手臂数不同才算漂移函数。测试复算同一步——
-    /// 任何一行如果不再漂移，说明前探行为变了，本测试失败。
-    ///
-    /// 覆盖口径（诚实）：这是**已验证的漂移子集**，不是全部 188 个漂移函数。
-    /// 全文金样仍无覆盖。
-    ///
-    /// MUT:jump-table-lookahead-window-zero — 若前探关闭后某行不再漂移，本测试失败。
-    #[test]
-    fn every_manifest_row_is_a_measured_drift_function() {
-        let manifest = include_str!("../tests/golden/arm_manifest.txt");
-        let mut checked = 0usize;
-        let mut lanes: std::collections::BTreeSet<&str> = Default::default();
-        for line in manifest.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let mut fields = line.split(' ');
-            let lane = fields.next().expect("lane");
-            let rva = fields.next().expect("rva");
-            let expected = fields.next().expect("tables");
-            lanes.insert(lane);
-            let Some(path) = fixture(lane) else {
-                eprintln!("skip: fixtures not built");
-                return;
-            };
-            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
-            let functions = kotama_scan::discover(&module);
-            let address = u64::from_str_radix(rva.trim_start_matches("0x"), 16).unwrap();
-            let Some(function) = functions.iter().find(|entry| entry.rva == address) else {
-                panic!("{lane}: no function at {rva}");
-            };
-            let arms = |lookahead: usize| -> String {
-                let space = module.address_space();
-                let bytes = match space.read(
-                    function.rva,
-                    usize::try_from(function.size).unwrap_or(usize::MAX),
-                ) {
-                    Some(bytes) => bytes,
-                    None => return String::new(),
-                };
-                let mut decoder = Decoder::with_ip(
-                    module.arch.bitness(),
-                    bytes,
-                    function.rva,
-                    DecoderOptions::NONE,
-                );
-                let mut instructions = Vec::new();
-                while decoder.can_decode() {
-                    let instruction = decoder.decode();
-                    if instruction.is_invalid() {
-                        break;
-                    }
-                    instructions.push(instruction);
-                }
-                let tables = crate::jump_table::recover_with_lookahead(
-                    &space,
-                    &instructions,
-                    function.rva,
-                    function.rva.saturating_add(function.size),
-                    lookahead,
-                );
-                let mut counts: std::collections::BTreeMap<u64, usize> = Default::default();
-                for table in &tables {
-                    *counts.entry(table.base).or_insert(0) += table.targets.len();
-                }
-                counts
-                    .iter()
-                    .map(|(base, count)| format!("0x{base:x}:{count}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            };
-            let with = arms(8);
-            let without = arms(0);
-            assert_ne!(
-                with, without,
-                "{lane} @ {rva}: manifest claims a drift function but the arm counts are \
-                 identical with and without the lookahead"
-            );
-            assert_eq!(with, expected, "{lane} @ {rva}: arm counts drifted");
-            checked += 1;
-        }
-        assert!(
-            checked >= 8,
-            "manifest should pin several drift functions, got {checked}"
-        );
-        assert!(
-            lanes.len() >= 2,
-            "drift functions must span lanes, got {:?}",
-            lanes
-        );
-    }
 
-    /// **S1-b 回归钉**：截断体的**所有**边（不只 sequential）都必须落在块首或标 external。
+    /// **自环假边回归钉**：截断体的边不许折回源块自身。
     ///
-    /// 复核者的最小复现：7 字节 `48 85 c0 74 02 ff ff`。旧实现产出
-    /// `EDGE 0x1000 -> 0x1005 CondFalse external=false`，而 0x1005 既不是块首
-    /// （唯一块是 0x1000..0x1007）又是函数内地址——直接违反契约。
+    /// 统一归一化曾把「落在未解码尾巴里」的目标折成块首，而末块的 `[start,end)`
+    /// 一直延伸到 `end_rva` —— 于是折回源块，产出 `1000 -> 1000` 的自环，
+    /// 渲染器会画成假回边。现在落在未解码区间的目标**不发边**（洞已声明截断）。
     ///
-    /// MUT:decomp-edge-no-normalization — 删掉发边循环之后那段统一归一化，本测试失败。
+    /// 三个形态都来自复核者的最小复现。
+    ///
+    /// MUT:decomp-undecoded-tail-folds-to-block-start — 去掉 `decoded_end` 判断，
+    /// 本测试失败（自环边重新出现）。
     #[test]
-    fn every_edge_from_a_truncated_body_lands_on_a_block_start() {
-        // test eax,eax ; je +2 ; <invalid> <invalid>
-        let bytes = vec![0x48, 0x85, 0xc0, 0x74, 0x02, 0xff, 0xff];
-        let space = StaticSpace {
-            segment: kotama::Segment {
-                rva: 0x1000,
-                size: bytes.len() as u64,
-                perms: kotama::Perms {
-                    read: true,
-                    write: false,
-                    execute: true,
+    fn a_truncated_body_never_emits_a_self_loop() {
+        let cases: [(&str, Vec<u8>); 3] = [
+            // je +4，目标落进未解码的 0xff 尾巴
+            ("cond", vec![0x74, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // jmp +4
+            ("jump", vec![0xeb, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+            // call rel32，返回点落进尾巴
+            ("call", vec![0xe8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff]),
+        ];
+        for (label, bytes) in cases {
+            let space = StaticSpace {
+                segment: kotama::Segment {
+                    rva: 0x1000,
+                    size: bytes.len() as u64,
+                    perms: kotama::Perms {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
                 },
-            },
-            bytes,
-        };
-        let function = FunctionEntry {
-            rva: 0x1000,
-            size: 7,
-            size_inferred: false,
-            name: Some("trunc_branch".into()),
-            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
-        };
-        let cfg = build_cfg(
-            &space,
-            ModuleId::from_bytes([0x1b; 32]),
-            Arch::X86_64,
-            &function,
-            None,
-            &[],
-        )
-        .unwrap();
-        assert!(cfg.truncated);
-        let starts: std::collections::BTreeSet<u64> =
-            cfg.blocks.iter().map(|block| block.start).collect();
-        for edge in &cfg.edges {
-            assert!(
-                starts.contains(&edge.to) || edge.external,
-                "edge {:x} -> {:x} ({:?}) is neither a block start nor external",
-                edge.from,
-                edge.to,
-                edge.kind
-            );
+                bytes,
+            };
+            let function = FunctionEntry {
+                rva: 0x1000,
+                size: 8,
+                size_inferred: false,
+                name: Some("selfloop".into()),
+                evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+            };
+            let cfg = build_cfg(
+                &space,
+                ModuleId::from_bytes([0x5c; 32]),
+                Arch::X86_64,
+                &function,
+                None,
+                &[],
+            )
+            .unwrap();
+            for edge in &cfg.edges {
+                assert!(
+                    !(edge.from == edge.to && !edge.external),
+                    "{label}: self-loop edge {:x} -> {:x} ({:?})",
+                    edge.from,
+                    edge.to,
+                    edge.kind
+                );
+            }
+            // 落点不变量：顺序/未命中支的落点必须等于源块的 end，而不是块首。
+            for edge in &cfg.edges {
+                if matches!(edge.kind, EdgeKind::Fallthrough | EdgeKind::CondFalse) {
+                    let source = cfg.block(edge.from).expect("source block");
+                    assert_eq!(
+                        edge.to, source.end,
+                        "{label}: {:?} from {:x} must land on the source block end ({:x}), got {:x}",
+                        edge.kind, edge.from, source.end, edge.to
+                    );
+                }
+            }
         }
     }
 

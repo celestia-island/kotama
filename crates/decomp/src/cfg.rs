@@ -97,8 +97,9 @@ pub struct Edge {
     ///
     /// * `kind == Exception`：异常边是函数级事实，没有「产生它的指令」，取受保护
     ///   区间起点（即函数入口，= `from`）。它不是某条 call 的锚点。
-    /// * `kind` 无关的截断块：`terminator.insn` 在 `truncated` 时给的是块尾地址
-    ///   （开区间末尾），因为非法指令本身没有被解码成一个 `Insn`。
+    /// * `truncated` 时的末块：`terminator.insn` 是**最后一条已解码指令的地址**
+    ///   （例如 `node 0x1120 end 0x112d terminator.insn=0x1120`），**不是**块尾地址
+    ///   ——非法指令本身没有被解码成一个 `Insn`，它只体现在 `block.end` 上。
     pub insn: u64,
     /// 产生方式。
     pub via: EdgeVia,
@@ -314,9 +315,13 @@ pub struct Table {
     pub base: u64,
     /// 恢复出的目标（升序、去重、全部落在函数体内）。
     pub targets: Vec<u64>,
-    /// 置信度（0–100）；分母含被丢弃的槽位，见 `jump_table::JumpTable::confidence`。
+    /// 置信度（0–100）。相对表恒为 100（见 `jump_table` 的说明）。
     pub confidence: u8,
-    /// 表尾之后被丢弃、因而没有成为手臂的槽位数（0 = 完整恢复）。
+    /// 解析失败、因而没有成为手臂的槽位数；**只有绝对表**会非零。
+    ///
+    /// 相对表恒为 0：它在第一个越界项处收尾，那通常是紧跟表后面的别的东西
+    /// （`switch` 夹具里就是格式串的前 4 字节），不是丢掉的槽位。相对表的
+    /// 中段恢复本版不检测。
     pub arms_dropped: u32,
 }
 

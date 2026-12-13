@@ -81,6 +81,10 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
   来了」。部分恢复这个事实看 `arms_dropped` 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
+
+  **相对表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
+  不是手臂），所以相对表不会产出 `arms_dropped`，也不会报 `jump-table-partial`。
+  表中段若真有解不出的槽位，本版**不检测**——那需要中段前探 + 手臂复活，属独立能力。
   解码截断**不**产生 `invalid`：它只置 `function.truncated` 与 
   `incomplete[]` 的 `decode-stop-invalid` 洞，末块终结符保持解码到的东西。
 
@@ -93,7 +97,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表**中段**有解不出的槽位（`arms_dropped > 0`）；干净表尾不计入 |
+| `jump-table-partial` | 跳转表有解不出的槽位（`arms_dropped > 0`）。**只有绝对表**会触发；相对表的部分恢复本版不检测（见下） |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`） |
