@@ -156,10 +156,10 @@ struct TableSlotJson {
     /// 同一张表里多个槽位指向同一目标时只产生一个手臂，因此这个序号不等于
     /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
     index: u32,
-    /// 这张表尾之后被丢弃的槽位数（>0 即「部分恢复」，对应 `incomplete` 里的
-    /// 解析失败、因而没有成为手臂的槽位数；本版恒为 0。
+    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
+    ///
     /// `jump-table-partial` 的判据是 `arms_dropped > 0 || confidence < 100`，
-    /// 后者在绝对表上可以成立 —— 权威表述见 `docs/kotama.cfg.md`。
+    /// 后者在绝对表上可以成立。权威表述见 `docs/kotama.cfg.md`。
     arms_dropped: u32,
 }
 

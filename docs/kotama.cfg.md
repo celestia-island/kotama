@@ -79,7 +79,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   **不是源表槽位偏移**：同一目标去重后序号会重编号。要按源表定位请从 `base`
   自行遍历。
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
-  来了」。部分恢复这个事实看 `arms_dropped` 与 `incomplete[]`。
+  来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
 
   **相对表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
@@ -98,7 +98,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。相对表恒 `confidence: 100` 且 `arms_dropped: 0`，故**不会**触发；绝对表因收尾 miss 进分母，`confidence` 可 < 100 → **会**触发 |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
-| `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），或返回点落在未解码尾巴里 |
+| `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），**或被调地址落在未解码尾巴里、调用边被丢弃** |
 | `jump-target-unresolved` | 跳转没有静态目标（`jmp far` 的 EA 形态），**或目标落在未解码尾巴里、边被丢弃** |
 
 **不变量**：除 `return` / `trap` / `invalid` 外，每个终结符必须有出边或一个洞。

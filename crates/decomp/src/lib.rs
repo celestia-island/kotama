@@ -592,7 +592,7 @@ pub fn build_cfg(
         }
     });
     for (at, insn, is_call) in dropped {
-        // 目标落在未解码尾巴 ⇒ 那个地址根本不是可寻址的代码位置。
+        // 目标（call 的被调地址 / jump 的落点）落在未解码尾巴 ⇒ 那个地址不可寻址。
         // reason 按**边的来源**分流：call 边记 call-target-unresolved，其余（jump /
         // 条件分支 / 间接跳转手臂）记 jump-target-unresolved。
         let reason = if is_call {
@@ -2393,13 +2393,14 @@ mod tests {
         );
     }
 
-    /// **绝对表的对称钉**：`probe_absolute` 正常收尾时也不许报 partial。
+    /// **绝对表的 `arms_dropped` 钉**：正常收尾时 `arms_dropped` 必须是 0。
     ///
     /// 它曾在 `break` 之前 `decoded += 1`，于是终止扫描的那一项 miss 被算成「丢掉的手臂」，
-    /// 每张正常收尾的绝对表都带 `arms_dropped >= 1` + `confidence < 100`，并发出
-    /// `jump-table-partial`。全语料 3 条该洞全部来源如此。
+    /// 每张正常收尾的绝对表都带 `arms_dropped >= 1`。
     ///
-    /// 注意 `confidence` **故意保持不变**（它被印进伪 C 注释，改了就是改文本）。
+    /// `confidence` **故意保留历史语义**（含收尾 miss 的分母）：它被印进伪 C 注释，
+    /// 改了就是改文本。因此绝对表**仍会**发 `jump-table-partial`（`confidence < 100`），
+    /// 这是**已接受的已知假阳性**——本钉只保证 `arms_dropped` 不再重复计入。
     ///
     /// MUT:jump-table-absolute-counts-tail-miss — 把 `arms_dropped` 改回
     /// `decoded.saturating_sub(hit)`，本测试失败。
@@ -2549,46 +2550,75 @@ mod tests {
         );
     }
 
-    /// **`jump-table-partial` 的真实触发路径**：绝对表 `confidence < 100`。
+    /// **`jump-table-partial` 的 `confidence < 100` 分支必须走生产谓词**。
     ///
-    /// 上一版文档写「本版不会出现」，因为它只看了 `arms_dropped`（确实恒 0）。
-    /// 但谓词是 `arms_dropped > 0 || confidence < 100`，绝对表收尾 miss 进分母后
-    /// 可以 < 100 —— 产品 CLI 在 host-samples 上实测确有该洞。
+    /// 上一版的钉只调 `probe_absolute_for_test` 再断言结构体字段，末条
+    /// `arms_dropped > 0 || confidence < 100` 是前两条的恒真推论 —— 把
+    /// `build_cfg` 的 `if table.arms_dropped > 0 || table.confidence < 100`
+    /// 削成 `if table.arms_dropped > 0` 时它**照绿**。
     ///
-    /// 这个合成夹具让两张表分别是「干净收尾」（confidence < 100 但仍触发）与
-    /// 「相对表」（confidence 恒 100、不触发）。
+    /// 这里走完整 `build_cfg`：`ff 25`（`jmp qword [rip+disp32]`）指向 0x2000 的
+    /// 绝对表，表里两项命中体内、第三项越界收尾 → 该表 `confidence < 100`。
     ///
-    /// MUT:decomp-partial-predicate-drops-confidence — 把谓词改成只判
-    /// `arms_dropped > 0`，本测试失败。
+    /// MUT:decomp-partial-predicate-drops-confidence — 谓词只判 `arms_dropped > 0`
+    /// 时本测试失败（洞消失）。
     #[test]
-    fn an_absolute_table_with_a_tail_miss_reports_partial() {
-        // 两张 8 字节表项命中体内，第 3 项越界收尾 → confidence < 100。
-        let mut bytes = Vec::new();
+    fn a_confidence_below_one_hundred_emits_jump_table_partial() {
+        // 0x1000: ff 25 fa 0f 00 00   jmp qword [rip+0xffa] -> 0x2000
+        // 表在 rva 0x2000 = **偏移 0x1000**（`bytes` 从 0x1000 起算）。
+        let mut bytes = vec![0xff, 0x25, 0xfa, 0x0f, 0x00, 0x00];
+        bytes.resize(0x1000, 0x90);
+        // 两命中 + 一越界：0x1010 / 0x1020 在体内，第三项越界。
         bytes.extend(0x1010u64.to_le_bytes());
         bytes.extend(0x1020u64.to_le_bytes());
         bytes.extend(0xdead_beefu64.to_le_bytes());
         let space = StaticSpace {
             segment: kotama::Segment {
-                rva: 0x2000,
+                rva: 0x1000,
                 size: bytes.len() as u64,
                 perms: kotama::Perms {
                     read: true,
                     write: false,
-                    execute: false,
+                    execute: true,
                 },
             },
             bytes,
         };
-        let table =
-            crate::jump_table::probe_absolute_for_test(&space, 0x5000, 0x2000, 0x1000, 0x1100)
-                .expect("two in-body targets make a table");
-        // 前提：这张表 confidence < 100，但没丢手臂。
-        assert!(table.confidence < 100, "got {}", table.confidence);
-        assert_eq!(table.arms_dropped, 0);
-        // 谓词因此必须触发，否则该洞在绝对表上永远不会出现 —— 与产品实测矛盾。
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 0x1000,
+            size_inferred: false,
+            name: Some("abs_table".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0xa7; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        // 前提：确实恢复出这张表，且它的 confidence < 100。
+        let table = cfg
+            .tables
+            .iter()
+            .find(|table| table.base == 0x2000)
+            .expect("the absolute table at 0x2000 is recovered");
         assert!(
-            table.arms_dropped > 0 || table.confidence < 100,
-            "the partial predicate must catch a tail miss"
+            table.confidence < 100,
+            "a tail miss must lower confidence, got {}",
+            table.confidence
+        );
+        assert_eq!(table.arms_dropped, 0, "the tail miss is not a dropped arm");
+        // 生产谓词必须因此发洞。
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::JumpTablePartial),
+            "confidence < 100 must produce jump-table-partial, got {:?}",
+            cfg.incomplete
         );
     }
     #[test]
