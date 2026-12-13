@@ -79,15 +79,33 @@ def main() -> int:
     work = Path(tempfile.mkdtemp(prefix="kotama-zerodrift-"))
     try:
         base_tree = work / "base"
-        base_tree.mkdir()
-        archive = subprocess.run(
-            ["git", "archive", baseline], cwd=repo, capture_output=True, check=True
-        ).stdout
-        subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive, check=True)
-        (base_tree / "fixtures").mkdir(exist_ok=True)
-        link = base_tree / "fixtures" / "generated"
-        if not link.exists():
-            link.symlink_to(fixtures)
+        # `--baseline-tree` 逃生口：在 linked worktree 里 `git archive` 会失败，因为
+        # `.git` 是指向主仓 `.git/worktrees/...` 的文件，而 `--src` 容器车道只挂 src。
+        # 传一个已检出的基线树即可绕开。位置参数仍是 commit（用于错误信息与顺序）。
+        supplied = [a for a in sys.argv[1:] if a.startswith("--baseline-tree=")]
+        if supplied:
+            src = Path(supplied[0].split("=", 1)[1]).resolve()
+            if not (src / "Cargo.toml").is_file():
+                print(f"--baseline-tree={src} is not a kotama checkout", file=sys.stderr)
+                return 2
+            base_tree = src
+        else:
+            base_tree.mkdir()
+            archive = subprocess.run(
+                ["git", "archive", baseline], cwd=repo, capture_output=True
+            )
+            if archive.returncode != 0:
+                print(
+                    "git archive failed (linked worktree? pass --baseline-tree=<checkout>):\n"
+                    + archive.stderr.decode(errors="replace"),
+                    file=sys.stderr,
+                )
+                return 2
+            subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive.stdout, check=True)
+        if (base_tree / "fixtures").is_dir():
+            link = base_tree / "fixtures" / "generated"
+            if not link.exists():
+                link.symlink_to(fixtures)
 
         old = build(base_tree, work / "t-old")
         new = build(repo, work / "t-new")

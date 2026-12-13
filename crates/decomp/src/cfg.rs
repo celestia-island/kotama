@@ -264,7 +264,11 @@ pub enum HoleReason {
     DecodeStopInvalid,
     /// 分支 / 跳转目标落在函数体上界之外（常见于推断边界偏小）。
     BranchOutsideBody,
-    /// 跳转表只恢复出部分手臂（有目标落在体外而被丢弃）。
+    /// 跳转表的恢复不完整。
+    ///
+    /// 生产触发路径**只有一条**：绝对表收尾 miss 使 `confidence < 100`（本版为已接受的
+    /// 已知假阳性——`confidence` 的分母保留历史语义，因为它会被印进伪 C 注释）。
+    /// `arms_dropped > 0` 那个分支本版**不可达**：相对表硬编码 0，绝对表也不再计入收尾 miss。
     JumpTablePartial,
     /// 块尾没有终结指令就到了已发现函数体的末尾。
     FallsThroughEnd,

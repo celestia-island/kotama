@@ -2145,7 +2145,7 @@ mod tests {
             ("cond", vec![0x74, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
             // jmp +4
             ("jump", vec![0xeb, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
-            // call rel32：返回点 0x1005 在已解码区，被调地址 0x1006 落进尾巴
+            // call rel32：**被调地址** 0x1006 落进尾巴（返回点 0x1005 仍在已解码区）
             ("call", vec![0xe8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff]),
         ];
         for (label, bytes) in cases {
@@ -2612,13 +2612,19 @@ mod tests {
             table.confidence
         );
         assert_eq!(table.arms_dropped, 0, "the tail miss is not a dropped arm");
-        // 生产谓词必须因此发洞。
-        assert!(
+        // 生产谓词必须因此发洞。**精确向量**，不是 `.any`：同址出现两个同 reason 的洞时
+        // `.any` 仍会绿（本文件已因此改过三处）。
+        assert_eq!(
             cfg.incomplete
                 .iter()
-                .any(|hole| hole.reason == HoleReason::JumpTablePartial),
-            "confidence < 100 must produce jump-table-partial, got {:?}",
-            cfg.incomplete
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            // 0x1000 = `ff 25` 的地址（跳转表 partial）；0x1fff = 末块顺延到函数体末尾。
+            vec![
+                (0x1000, HoleReason::JumpTablePartial),
+                (0x1fff, HoleReason::FallsThroughEnd),
+            ],
+            "confidence < 100 produces exactly one jump-table-partial at the jump"
         );
     }
     #[test]
