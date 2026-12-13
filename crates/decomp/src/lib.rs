@@ -390,21 +390,16 @@ pub fn build_cfg(
             TerminatorKind::IndirectJump => match table_at(last.addr) {
                 Some(table) => {
                     for (index, target) in table.targets.iter().copied().enumerate() {
-                        // 手臂目标必须落在**块首**：渲染器的 node id 就是块首地址，
-                        // 直接发原始地址会造出指向块内部、又没标 external 的悬空边。
-                        // 归到包含它的块；确实不在任何块里才算函数外。
-                        let base = blocks
-                            .iter()
-                            .find(|b| b.start <= target && target < b.end)
-                            .map_or(target, |b| b.start);
-                        let (to, external) = (base, !bounds.contains(base));
+                        // 这里发**原始**目标地址；块首归一化与 external 判定统一放在
+                        // 发边循环之后那一段（见「统一归一化」）。两处都做会让归一化
+                        // 有合取关系：单点删掉任何一处都还有另一处兜着，变异逃逸。
                         edges.push(Edge {
                             from: block.start,
-                            to,
+                            to: target,
                             kind: EdgeKind::Indirect,
                             insn: last.addr,
                             via: EdgeVia::JumpTable,
-                            external,
+                            external: !bounds.contains(target),
                             table_index: Some(u32::try_from(index).unwrap_or(u32::MAX)),
                             confidence: Some(table.confidence),
                         });
@@ -468,7 +463,6 @@ pub fn build_cfg(
             // `last.addr + size` 可能根本不是已解码指令的地址（截断点就在那里），
             // 于是这条边会指向「既没有 node、又没标 external、还落在源块自己的
             // 区间里」的地址——直接违反 docs 里 `to 总是块首地址` 的不变量。
-            // 那种情况不发边：同址已经有一个 `decode-stop-invalid` 洞在声明它。
             let is_block_start = blocks.iter().any(|block| block.start == next);
             if next < end_rva && is_block_start {
                 edges.push(Edge {
@@ -481,21 +475,17 @@ pub fn build_cfg(
                     table_index: None,
                     confidence: None,
                 });
-            } else if next < end_rva && !is_block_start {
-                // 落点是已解码区间内的非块首地址：不变量要求要么不发，要么标
-                // external。这里选「不发 + 记洞」，因为洞里已经有同一件事。
-                incomplete.push(Hole {
-                    at: next,
-                    reason: HoleReason::DecodeStopInvalid,
-                    insn: Some(last.addr),
-                });
             } else if matches!(
                 terminator.kind,
                 TerminatorKind::Fallthrough
                     | TerminatorKind::IndirectCall
                     | TerminatorKind::IndirectJump
             ) {
-                // 条件分支与直接调用在上面的分支里已经各自记过这个洞。
+                // 落点不是块首（截断点就在那里）：**不发边**，记这个洞。
+                //
+                // 不为「落在未解码尾巴」单独补 `decode-stop-invalid`：截断本身已在
+                // `truncated` 分支于同址记过一条，再推一次就是 `(at, reason)` 完全
+                // 相同的重复条目——那是重复声明，不是更多信息。
                 incomplete.push(Hole {
                     at: last.addr,
                     reason: HoleReason::FallsThroughEnd,
@@ -581,7 +571,10 @@ pub fn build_cfg(
     edges.sort_by_key(cfg::edge_sort_key);
     edges.dedup_by(|a, b| cfg::edge_sort_key(a) == cfg::edge_sort_key(b));
 
-    incomplete.sort_by_key(|hole| (hole.at, hole.reason));
+    // 洞序与边序用同一条论证：契约的排序键是**契约短名**，不是枚举判别值。
+    // 消费者在 JSON 里看到的是 `"falls-through-end"` / `"indirect-jump-unrecovered"`，
+    // 按判别值排会让同址两条洞的次序与文档写的字典序相反（3277 份真 CFG 里 4 份可观测）。
+    incomplete.sort_by_key(|hole| (hole.at, hole.reason.short()));
     Some(FunctionCfg {
         uri,
         rva: function.rva,
@@ -1737,12 +1730,22 @@ mod tests {
 
         // --- decode-stop-invalid：非法字节截断 ---
         let cfg = build_synthetic(&[0x90, 0xff, 0xff, 0xff], 0x4300, [0x44; 32], false);
-        assert!(
+        // **精确向量**，不是 `.any`：`.any` 会掩盖同址重复的洞（曾经就有两个
+        // `(0x4301, decode-stop-invalid)`），也让「洞序」这条契约无从校验。
+        assert_eq!(
             cfg.incomplete
                 .iter()
-                .any(|hole| hole.reason == HoleReason::DecodeStopInvalid),
-            "an invalid instruction truncates honestly, got {:?}",
-            cfg.incomplete
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            // 两条洞，各说一件事、地址不同，都不重复：
+            //   0x4300 的块尾没有终结语义，它的顺延落点（0x4301）不是块首
+            //          → falls-through-end；
+            //   0x4301 解码停在非法字节上 → decode-stop-invalid。
+            vec![
+                (0x4300, HoleReason::FallsThroughEnd),
+                (0x4301, HoleReason::DecodeStopInvalid),
+            ],
+            "the truncated body's holes, verbatim"
         );
         assert!(cfg.truncated, "the truncated flag must be set");
         // 截断**不**接管终结符：末块保持解码到的东西，文本才与拆分前一致。
@@ -2023,7 +2026,7 @@ mod tests {
     /// 的输出（夹具 = 内存里的 6 个字节，不依赖 `fixtures/generated`，任何机器可复算）。
     ///
     /// MUT:decomp-truncated-overrides-terminator — 把无条件的 Invalid 覆盖放回去，
-    /// 本测试与本文件另一条 `a_truncated_body_keeps_its_terminator_statements` 同时失败。
+    /// 把无条件的 `Invalid` 覆盖放回去时，本测试与 `a_ud2_terminated_block_prints_no_trailer` 一起红。
     #[test]
     fn a_truncated_body_keeps_the_pre_split_text() {
         // push rbp; mov rbp,rsp; 然后非法字节 0xff 0xff。
@@ -2122,20 +2125,100 @@ mod tests {
                     edge.kind
                 );
             }
-            // 落点不变量：顺序/未命中支的落点必须等于源块的 end，而不是块首。
-            for edge in &cfg.edges {
-                if matches!(edge.kind, EdgeKind::Fallthrough | EdgeKind::CondFalse) {
-                    let source = cfg.block(edge.from).expect("source block");
-                    assert_eq!(
-                        edge.to, source.end,
-                        "{label}: {:?} from {:x} must land on the source block end ({:x}), got {:x}",
-                        edge.kind, edge.from, source.end, edge.to
-                    );
-                }
-            }
         }
     }
 
+    /// 落点不变量：`fallthrough` / `cond-false` 的 `to` 必须等于**源块的 end**。
+    ///
+    /// 这条必须用一个**能让该边存活**的形态：截断体的顺序边会被「未解码尾巴不发边」
+    /// 过滤器删掉，用它来验落点等于空转（循环一次都不执行）。这里把未解码字节放在
+    /// 函数体外（精确 `size` 只覆盖解码完的指令），于是顺序边存活。
+    ///
+    /// MUT:decomp-sequential-targets-block-start — 把顺序边的 `to` 改成源块首，本测试失败。
+    #[test]
+    fn sequential_edges_land_on_the_source_block_end() {
+        // test eax,eax ; je +2 ; nop ; nop  —— size 只到 0x1006，0xff 落在体外
+        let bytes = vec![0x85, 0xc0, 0x74, 0x02, 0x90, 0x90, 0xff, 0xff];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 6,
+            size_inferred: false,
+            name: Some("landing".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x5d; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        let mut checked = 0usize;
+        for edge in &cfg.edges {
+            if !matches!(edge.kind, EdgeKind::Fallthrough | EdgeKind::CondFalse) {
+                continue;
+            }
+            let source = cfg.block(edge.from).expect("source block");
+            assert_eq!(
+                edge.to, source.end,
+                "{:?} from {:x} must land on the source block end ({:x}), got {:x}",
+                edge.kind, edge.from, source.end, edge.to
+            );
+            checked += 1;
+        }
+        // 断言这条路径**真的被执行过**：否则整个循环是空转的假覆盖。
+        assert!(
+            checked > 0,
+            "PROBE no fallthrough/cond-false edge survived; the assertion is vacuous"
+        );
+    }
+
+    /// **S2-b 回归钉**：洞按 `(at, reason 短名)` 升序，与边的排序同一条论证。
+    ///
+    /// 删掉那一行 sort 或改回枚举判别值，本测试失败。
+    #[test]
+    fn holes_are_sorted_by_the_declared_key() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/vtable") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+        let functions = kotama_scan::discover(&module);
+        let mut seen = 0usize;
+        for function in functions.iter().take(80) {
+            let Some(cfg) = build_cfg(
+                &module.address_space(),
+                module.module_id(),
+                module.arch,
+                function,
+                None,
+                &[],
+            ) else {
+                continue;
+            };
+            for pair in cfg.incomplete.windows(2) {
+                let left = (pair[0].at, pair[0].reason.short());
+                let right = (pair[1].at, pair[1].reason.short());
+                assert!(left <= right, "holes out of order: {left:?} then {right:?}");
+            }
+            seen += 1;
+        }
+        assert!(seen > 10, "enough functions to be meaningful, got {seen}");
+    }
     #[test]
     fn emission_is_deterministic() {
         let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {

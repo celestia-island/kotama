@@ -579,10 +579,13 @@ fn layout_ranks_are_real_layers_not_address_order() {
 /// 旧缺陷：跳转表手臂直接发源表里的精确地址，8/8927 条边的 `to` 落在某个块
 /// 内部且 `external` 为假 —— 渲染器拿到的是悬空边。
 ///
-/// MUT:decomp-no-blockstart-normalization — dropping the block-start
-/// normalization in build_cfg reds this test on the switch fixture.
-/// 该变异实测：把 `let base = blocks.iter().find(...)` 换成 `let base = target`
-/// 后本用例失败。
+/// 归一化只有**一个**执行点（发边循环之后那一段）；`IndirectJump` 分支发原始地址。
+/// 曾经两处都做，导致单点变异被另一处兜住——这正是「空钉」的成因。
+///
+/// MUT:decomp-no-blockstart-normalization — 把 `Some(block) => { edge.to = block.start; true }`
+/// 改成 `Some(_block) => true`（去掉折叠）后运行
+/// `cargo test -p kotama-cli --test cfg_cli every_edge_lands`，本用例失败：
+/// `x86_64-linux-gnu/-O2/vtable: edge 0xc87c -> 0xd9ba (indirect) has no node and is not external`。
 #[test]
 fn every_edge_lands_on_a_node_unless_it_is_external() {
     // vtable 是唯一真正含「手臂目标落在块内部」的夹具（复核实测：10 个夹具里

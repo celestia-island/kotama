@@ -436,19 +436,6 @@ impl FunctionCfg {
         self.blocks.iter().find(|block| block.start == start)
     }
 
-    /// 找到**包含**该地址的块首（`[start, end)` 半开区间）。
-    ///
-    /// 边的 `to` 必须落在块首：消费方的 node id 就是块首地址，指向块内部
-    /// 会造出悬空边。跳转表手臂尤其需要这一步——表里存的是精确目标地址，
-    /// 而它常常落在某个块的中间指令上。
-    #[must_use]
-    pub fn block_at(&self, address: u64) -> Option<u64> {
-        self.blocks
-            .iter()
-            .find(|block| block.start <= address && address < block.end)
-            .map(|block| block.start)
-    }
-
     /// 给定边类别与源块，列出目标（测试与人工核对用）。
     #[must_use]
     pub fn successors(&self, from: u64, kind: EdgeKind) -> Vec<u64> {
@@ -460,10 +447,6 @@ impl FunctionCfg {
     }
 }
 
-/// 边排序键：确定性输出的唯一权威。
-///
-/// 先 (from, kind, to, insn, via)，再按目标 / 槽位，最后按 external ——同一条指令
-/// 产生的多条边因此有稳定次序，两次构造逐字节相同。
 /// 从结构里取跳转表（发射与 JSON 都走这一条，不重新恢复）。
 #[must_use]
 pub fn table_of(cfg: &FunctionCfg, at: u64) -> Option<&Table> {
@@ -492,6 +475,27 @@ pub(crate) fn edge_sort_key(edge: &Edge) -> (u64, &'static str, u64, u64, &'stat
 
 #[cfg(test)]
 mod tests {
+    /// **`requires_successor` 的单元测试**：这个谓词此前零调用者、零测试——
+    /// 测试刻意手写清单替代它，等于一条「写了不用的法律」。这里直接钉住四类取值。
+    #[test]
+    fn requires_successor_is_true_for_everything_but_the_three_terminal_kinds() {
+        use crate::cfg::TerminatorKind as T;
+        // 没有后继是合法的三类。
+        for kind in [T::Return, T::Trap, T::Invalid] {
+            assert!(!kind.requires_successor(), "{kind:?} may lack a successor");
+        }
+        // 其余全部必须后继（含 Jump —— `jmp far` 悬空只有它抓得到）。
+        for kind in [
+            T::Fallthrough,
+            T::CondBranch,
+            T::Jump,
+            T::IndirectJump,
+            T::Call,
+            T::IndirectCall,
+        ] {
+            assert!(kind.requires_successor(), "{kind:?} must have a successor");
+        }
+    }
 
     /// **S2-3 回归钉**：四个枚举的 JSON 短名逐个钉死。
     ///

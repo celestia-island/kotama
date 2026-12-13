@@ -38,6 +38,8 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `layout` = `{rank, order}`。`rank` 是**最长路径分层**的层号（回边不参与分层），
   同层的块并列；`order` 是层内按地址升序。`rank` 的键是十六进制**字符串**，
   **键序无语义**。删掉整段不影响语义。
+`page.cursor` 有三种情形：非空页 = 本页首块地址；空页 = 回显调用方给的 `--cursor`；
+没有给游标且函数没有块 = 函数入口 RVA。`next` 只在 `complete: false` 时非空，且一定是一个块首地址。
 
 ## node
 
@@ -59,7 +61,9 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `trap` | 显式陷阱（`int3` 一类） |
 | `invalid` | 架构定义的未定义指令（`ud0/ud1/ud2`）；**解码截断不产出本值** |
 
-`terminator.insn` 一般 = 终结指令地址。两个例外：
+`terminator.insn` 一般 = 终结指令地址。唯一的例外是 `truncated` 时的末块：它是**最后一条
+已解码指令的地址**（例如 `node 0x1120 end 0x112d terminator.insn=0x1120`），不是块尾地址 ——
+非法指令本身没有被解码成指令，它只体现在 `block.end` 上。
 
 1. `exception` 边的锚点取受保护区间起点（函数入口），不是某条 call。
 2. `truncated` 时末块的 `terminator.insn` 是**最后一条已解码指令的地址**
@@ -70,6 +74,8 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 
 `{from, to, kind, insn, via, external?, table?, confidence?}`
 
+`edge.insn` 是产生这条边的**指令**地址。例外：`exception` 边是函数级事实，没有
+「产生它的指令」，取受保护区间起点（即函数入口，也就是 `from`）作为锚点。
 `kind` ∈ `fallthrough` / `cond-true` / `cond-false` / `jump` / `indirect` / `call` /
 `exception`。`via` ∈ `direct` / `jump-table` / `exception-directory`。
 

@@ -333,13 +333,17 @@ fn parse(args: &[String]) -> Option<Options> {
 /// 接受 `0x…` 与裸十进制 / 裸十六进制两种写法（壳脚本里两种都常见）。
 fn parse_address(value: &str) -> Option<u64> {
     let trimmed = value.trim();
-    match trimmed
+    if let Some(digits) = trimmed
         .strip_prefix("0x")
         .or_else(|| trimmed.strip_prefix("0X"))
     {
-        Some(digits) => u64::from_str_radix(digits, 16).ok(),
-        None => trimmed.parse().ok(),
+        return u64::from_str_radix(digits, 16).ok();
     }
+    // 裸数字：先按十进制读，失败再按十六进制读（`bc50` 这类写法在壳脚本里常见）。
+    trimmed
+        .parse()
+        .ok()
+        .or_else(|| u64::from_str_radix(trimmed, 16).ok())
 }
 
 /// 选函数：给了地址就精确匹配（也接受函数内部任意地址），否则用入口 / 第一个。
@@ -542,7 +546,8 @@ fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
 /// 1. 只沿**非回边**的前向边推进（回边由 DFS 环检测识别，不参与分层）；
 /// 2. 块的层 = 到它为止的最长路径长度（不是最短——最短会把汇聚点压到上游层，
 ///    边就会往回折）；
-/// 3. 边到不了的块（孤立块 / handler）接在可达部分之后，各占一层。
+/// 3. 入度为 0 的块（含函数入口）落在**第 0 层**；只有被分层漏掉的残余块
+///    （环里没能拓扑排出的）才接在可达部分之后，各占一层。
 ///
 /// `order` 是**层内**的稳定次序（同层按地址升序），不是「DFS 发现序」，也不等于
 /// 地址序——只有当分层退化（全函数单层）时才恰好与地址序一致。
@@ -680,6 +685,9 @@ mod tests {
         assert_eq!(parse_address("0x1040"), Some(0x1040));
         assert_eq!(parse_address("0X1040"), Some(0x1040));
         assert_eq!(parse_address("4160"), Some(4160));
+        // 裸十六进制（文档承诺过、实现曾漏）：十进制读不出来时按 16 进制再读。
+        assert_eq!(parse_address("bc50"), Some(0xbc50));
+        assert_eq!(parse_address("1040"), Some(1040));
         assert_eq!(parse_address("nonsense"), None);
     }
 
