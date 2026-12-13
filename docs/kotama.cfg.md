@@ -99,7 +99,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），或返回点落在未解码尾巴里 |
-| `jump-target-unresolved` | 跳转没有静态目标（`jmp far` 的 EA 形态），或目标落在未解码尾巴里 |
+| `jump-target-unresolved` | 跳转没有静态目标（`jmp far` 的 EA 形态），**或目标落在未解码尾巴里、边被丢弃** |
 
 **不变量**：除 `return` / `trap` / `invalid` 外，每个终结符必须有出边或一个洞。
 

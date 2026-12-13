@@ -402,7 +402,10 @@ fn project(
         }
     };
     let take = options.page_size;
-    let last = (first + take).min(blocks_total);
+    // `saturating_add`：`--cursor 0xfffffffffffffff0` + 极大 `--page-size` 曾在这里
+    // 让 release 二进制 panic（attempt to add with overflow，EXIT=101）。参数是外部输入，
+    // 越界只能退化成「到末尾」，不能崩。
+    let last = first.saturating_add(take).min(blocks_total);
     let page = &cfg.blocks[first..last];
     let page_ids: std::collections::BTreeSet<u64> = page.iter().map(|b| b.start).collect();
     // 边的切片：源块落在本页（目标可以在页外，地址即 id）。

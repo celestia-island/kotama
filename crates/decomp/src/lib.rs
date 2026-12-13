@@ -562,14 +562,17 @@ pub fn build_cfg(
     // Jump，于是 build_cfg 在**合法输入**上触发 debug_assert panic。
     // 记下被丢边的 **(目标, 指令, kind)**：补洞时要按 kind 选 reason，
     // 否则被丢的 `Call` 边会被标成「跳转目标」——语义是错的。
-    let mut dropped: Vec<(u64, u64, EdgeKind)> = Vec::new();
+    // 用集合而不是 Vec：两条边（cond-true / cond-false）可以落到**同一个**未解码地址，
+    // 直接 push 会产出两个 `(at, reason, insn)` 完全相同的洞 —— 那正是本文件别处
+    // 明令禁止的「重复声明」。`jz +0` + 两个 0xff 就是这种形态。
+    let mut dropped: std::collections::BTreeSet<(u64, u64, bool)> = Default::default();
     edges.retain_mut(|edge| {
         if block_starts.contains(&edge.to) {
             return true;
         }
         // 未解码区间（截断掉的尾巴）：目标地址不是任何一条已解码指令的地址。
         if edge.to >= decoded_end && edge.to < end_rva {
-            dropped.push((edge.to, edge.insn, edge.kind));
+            dropped.insert((edge.to, edge.insn, edge.kind == EdgeKind::Call));
             return false;
         }
         match blocks
@@ -588,11 +591,11 @@ pub fn build_cfg(
             }
         }
     });
-    for (at, insn, kind) in dropped {
+    for (at, insn, is_call) in dropped {
         // 目标落在未解码尾巴 ⇒ 那个地址根本不是可寻址的代码位置。
         // reason 按**边的来源**分流：call 边记 call-target-unresolved，其余（jump /
         // 条件分支 / 间接跳转手臂）记 jump-target-unresolved。
-        let reason = if kind == EdgeKind::Call {
+        let reason = if is_call {
             HoleReason::CallTargetUnresolved
         } else {
             HoleReason::JumpTargetUnresolved
@@ -2365,12 +2368,23 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(
+        // **精确向量，不是 `.any`**：`.any` 会让「两个同址重复洞」也绿——
+        // 那正是这一轮要防的形态（`74 00 ff ff` 曾产出两个相同的 JumpTargetUnresolved）。
+        assert_eq!(
             cfg.incomplete
                 .iter()
-                .any(|hole| hole.reason == HoleReason::JumpTargetUnresolved),
-            "the dropped jump edge must leave a jump-target-unresolved hole, got {:?}",
-            cfg.incomplete
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            // 三条洞各说一件事，地址互不相同：
+            //   0x100d —— 末块（12 个 nop 的末尾）顺延落点不是块首；
+            //   0x100e —— 解码在两个 0xff 处停下；
+            //   0x100f —— jmp 的目标落在未解码尾巴里，边被丢弃。
+            vec![
+                (0x100d, HoleReason::FallsThroughEnd),
+                (0x100e, HoleReason::DecodeStopInvalid),
+                (0x100f, HoleReason::JumpTargetUnresolved),
+            ],
+            "the dropped jump edge leaves exactly one hole at its target"
         );
     }
 

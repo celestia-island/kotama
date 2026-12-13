@@ -633,3 +633,37 @@ fn every_edge_lands_on_a_node_unless_it_is_external() {
         }
     }
 }
+
+/// **S1 溢出回归钉**：`--cursor` 与 `--page-size` 同时巨大时不许 panic。
+///
+/// release 二进制曾在这里 `attempt to add with overflow`（EXIT=101）——
+/// 分页参数是外部输入，越界只能退化成「到末尾」。
+#[test]
+fn a_huge_cursor_and_page_size_do_not_overflow() {
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
+        eprintln!("skip: fixtures not built");
+        return;
+    };
+    let out = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args([
+            "--cursor",
+            "0xfffffffffffffff0",
+            "--page-size",
+            "18446744073709551615",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "huge cursor + page size must not panic: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        page["page"]["blocks_returned"], 0,
+        "an out-of-range cursor returns an empty page"
+    );
+    assert_eq!(page["page"]["complete"], true);
+}
