@@ -482,9 +482,10 @@ pub fn build_cfg(
                     | TerminatorKind::IndirectJump
             ) {
                 // 落点不是块首（截断点就在那里）：**不发边**，记这个洞。
-                // 这条路径由 a_truncated_body_never_emits_a_self_loop 与
-                // every_hole_reason_is_produced_with_its_exact_address 共同验证；
-                // MUT:decomp-undecoded-tail-folds-to-block-start 会让前者红。
+                //
+                // 自环只在这种情况下才会出现：把「落在未解码尾巴」也折成块首。
+                // MUT:decomp-undecoded-tail-folds-to-block-start 抓住它 —— 去掉
+                // `decoded_end` 判断后 a_truncated_body_never_emits_a_self_loop 红。
                 //
                 // 不为「落在未解码尾巴」单独补 `decode-stop-invalid`：截断本身已在
                 // `truncated` 分支于同址记过一条，再推一次就是 `(at, reason)` 完全
