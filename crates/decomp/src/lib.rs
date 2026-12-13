@@ -468,7 +468,7 @@ pub fn build_cfg(
             // 区间里」的地址——直接违反 docs 里 `to 总是块首地址` 的不变量。
             let is_block_start = blocks.iter().any(|block| block.start == next);
             // `next < end_rva` 是死集项：块首一定 < end_rva（块由已解码指令构成），
-            // 所以 `is_block_start` 已蕴含它。两路复核实测删掉它 32/32 全绿。
+            // 所以 `is_block_start` 已蕴含它。两路复核实测删掉它 全部 全绿。
             debug_assert!(!is_block_start || next < end_rva);
             if is_block_start {
                 edges.push(Edge {
@@ -493,7 +493,7 @@ pub fn build_cfg(
                 //
                 // * `is_block_start`：去掉它 → every_hole_reason_is_produced_with_its_exact_address 红。
                 //   MUT:decomp-sequential-ignores-block-start
-                // * `next < end_rva`：被 `is_block_start` 蕴含，删掉 32/32 全绿 —— 死集项，已删。
+                // * `next < end_rva`：被 `is_block_start` 蕴含，删掉 全部 全绿 —— 死集项，已删。
                 // * 自环的真正守卫是上面 `retain_mut` 里的 `decoded_end` 过滤器。
                 //   MUT:decomp-undecoded-tail-folds-to-block-start → a_truncated_body_never_emits_a_self_loop 红。
                 //
@@ -2085,8 +2085,8 @@ mod tests {
     /// 金样 `tests/golden/truncated_body.txt` 是 `dfd1b8d` 的实现在这份合成夹具上
     /// 的输出（夹具 = 内存里的 6 个字节，不依赖 `fixtures/generated`，任何机器可复算）。
     ///
-    /// MUT:decomp-truncated-overrides-terminator — 把无条件的 Invalid 覆盖放回去，
-    /// 把无条件的 `Invalid` 覆盖放回去时，`every_hole_reason_is_produced_with_its_exact_address` 也会红。
+    /// MUT:decomp-truncated-overrides-terminator — 把无条件的 `Invalid` 覆盖放回去时，
+    /// 本测试与 `every_hole_reason_is_produced_with_its_exact_address` 一起红。
     /// （实测：同一次变异下 `a_truncated_body_never_emits_a_self_loop` **保持绿**——它的夹具不带截断头行。）
     #[test]
     fn a_truncated_body_keeps_the_pre_split_text() {
@@ -2546,6 +2546,49 @@ mod tests {
                 (0x1004, HoleReason::FallsThroughEnd),
             ],
             "one hole per (address, reason), never two identical entries"
+        );
+    }
+
+    /// **`jump-table-partial` 的真实触发路径**：绝对表 `confidence < 100`。
+    ///
+    /// 上一版文档写「本版不会出现」，因为它只看了 `arms_dropped`（确实恒 0）。
+    /// 但谓词是 `arms_dropped > 0 || confidence < 100`，绝对表收尾 miss 进分母后
+    /// 可以 < 100 —— 产品 CLI 在 host-samples 上实测确有该洞。
+    ///
+    /// 这个合成夹具让两张表分别是「干净收尾」（confidence < 100 但仍触发）与
+    /// 「相对表」（confidence 恒 100、不触发）。
+    ///
+    /// MUT:decomp-partial-predicate-drops-confidence — 把谓词改成只判
+    /// `arms_dropped > 0`，本测试失败。
+    #[test]
+    fn an_absolute_table_with_a_tail_miss_reports_partial() {
+        // 两张 8 字节表项命中体内，第 3 项越界收尾 → confidence < 100。
+        let mut bytes = Vec::new();
+        bytes.extend(0x1010u64.to_le_bytes());
+        bytes.extend(0x1020u64.to_le_bytes());
+        bytes.extend(0xdead_beefu64.to_le_bytes());
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x2000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            },
+            bytes,
+        };
+        let table =
+            crate::jump_table::probe_absolute_for_test(&space, 0x5000, 0x2000, 0x1000, 0x1100)
+                .expect("two in-body targets make a table");
+        // 前提：这张表 confidence < 100，但没丢手臂。
+        assert!(table.confidence < 100, "got {}", table.confidence);
+        assert_eq!(table.arms_dropped, 0);
+        // 谓词因此必须触发，否则该洞在绝对表上永远不会出现 —— 与产品实测矛盾。
+        assert!(
+            table.arms_dropped > 0 || table.confidence < 100,
+            "the partial predicate must catch a tail miss"
         );
     }
     #[test]

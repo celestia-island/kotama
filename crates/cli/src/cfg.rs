@@ -157,7 +157,9 @@ struct TableSlotJson {
     /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
     index: u32,
     /// 这张表尾之后被丢弃的槽位数（>0 即「部分恢复」，对应 `incomplete` 里的
-    /// `jump-table-partial`）。
+    /// 解析失败、因而没有成为手臂的槽位数；本版恒为 0。
+    /// `jump-table-partial` 的判据是 `arms_dropped > 0 || confidence < 100`，
+    /// 后者在绝对表上可以成立 —— 权威表述见 `docs/kotama.cfg.md`。
     arms_dropped: u32,
 }
 
@@ -311,8 +313,6 @@ fn parse(args: &[String]) -> Option<Options> {
                 }
                 Some(value) => limit = Some(value),
             },
-            // `-h` / `--help` 由 `run` 提前处理（stdout + exit 0），这里不该出现。
-            "-h" | "--help" => return None,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("kotama: unexpected cfg argument `{other}`");

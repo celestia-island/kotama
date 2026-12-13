@@ -667,3 +667,24 @@ fn a_huge_cursor_and_page_size_do_not_overflow() {
     );
     assert_eq!(page["page"]["complete"], true);
 }
+
+/// **`-h` 行为回归钉**：stdout 非空、stderr 空、退出 0。
+///
+/// 此前这条修复没有任何测试点名——把两行 `println!` 改成 `eprintln!` 后
+/// `cfg_cli` 全绿，修复不可证伪。
+#[test]
+fn help_goes_to_stdout_and_exits_zero() {
+    let out = kotama().args(["cfg", "-h"]).output().unwrap();
+    assert!(out.status.success(), "help must exit 0");
+    assert!(!out.stdout.is_empty(), "help must go to stdout, not stderr");
+    assert!(
+        out.stderr.is_empty(),
+        "help wrote to stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("cfg <path>"),
+        "help should name the subcommand: {text}"
+    );
+}

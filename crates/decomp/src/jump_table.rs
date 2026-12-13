@@ -47,7 +47,10 @@ pub struct JumpTable {
     ///
     /// 两种表都只在第一个 miss 处收尾，没有「越过空洞继续」的路径，所以那个收尾项
     /// 是表尾而不是丢掉的手臂，不计入。中段空洞本版不检测（相对表与绝对表对称）。
-    /// 消费方据 `arms_dropped > 0` 发 `jump-table-partial`，因此该洞本版不会出现。
+    ///
+    /// **`jump-table-partial` 不只由它触发**：判据是 `arms_dropped > 0 || confidence < 100`。
+    /// 绝对表的 `confidence` 含收尾 miss，可 < 100，因此该洞在绝对表上**会**出现。
+    /// 权威表述见 `docs/kotama.cfg.md`。
     pub arms_dropped: u32,
 }
 
@@ -212,7 +215,7 @@ fn probe_relative(
         };
         // 第一项必须像样，否则这不是表（避免把任意 rodata 认成跳转表）。
         if target < func_start || target >= func_end {
-            // 表尾：从这一项起不再是本表。不计 arms_dropped（见上）。
+            // 表尾：从这一项起不再是本表。不计 arms_dropped（理由见 `probe_relative` 的文档）。
             break;
         }
         hit += 1;

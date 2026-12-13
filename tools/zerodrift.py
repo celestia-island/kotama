@@ -125,8 +125,15 @@ def main() -> int:
                 print("FAIL:", line)
             print(f"{len(failures)} fixture(s) ran on only one side")
             return 1
-        # 断言**枚举数**与**零跳过**：只断言 `compared` 时，语料变多而新增的夹具两侧同
-        # 时失败，`compared` 仍等于期望值，门就静默绿了。
+        # 两条守卫**必须一起**才等价于「没有静默缩水」：
+        #
+        #   * 只断言 `len(lanes)`：语料变多、新增夹具两侧同时失败 → `len(lanes)` 变大
+        #     就报警了，所以这条其实足够；
+        #   * 只断言 `skipped == 0`：枚举变少（比如魔数判断退化）时 skipped 仍是 0，
+        #     门会静默绿。
+        #
+        # 也就是**任一条单独**都可以被另一条兜住，只有两条同删才逃逸 —— 保留两条是
+        # 为了让「语料缩水」和「跳过」各自有独立的名字。
         if len(lanes) != EXPECTED_FIXTURES:
             print(
                 f"enumerated {len(lanes)} containers but {EXPECTED_FIXTURES} are expected; "

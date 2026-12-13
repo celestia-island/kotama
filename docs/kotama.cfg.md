@@ -95,7 +95,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表有解不出的槽位（`arms_dropped > 0`）。**本版不会出现**：两种表都只在首个 miss 处收尾，收尾项是表尾而非丢掉的臂；中段空洞不检测 |
+| `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。相对表恒 `confidence: 100` 且 `arms_dropped: 0`，故**不会**触发；绝对表因收尾 miss 进分母，`confidence` 可 < 100 → **会**触发 |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），或返回点落在未解码尾巴里 |
