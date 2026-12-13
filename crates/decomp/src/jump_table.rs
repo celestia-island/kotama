@@ -85,6 +85,25 @@ pub fn recover(
     func_start: u64,
     func_end: u64,
 ) -> Vec<JumpTable> {
+    recover_with_lookahead(
+        space,
+        instructions,
+        func_start,
+        func_end,
+        RELATIVE_GAP_LOOKAHEAD,
+    )
+}
+
+/// 带窗口参数的恢复：`lookahead_limit = 0` 等价于关掉中段前探。
+///
+/// 只给测试用：让「前探开 / 关」的对照能在**同一进程内**完成，不必起两个二进制。
+pub fn recover_with_lookahead(
+    space: &dyn AddressSpace,
+    instructions: &[Instruction],
+    func_start: u64,
+    func_end: u64,
+    lookahead_limit: usize,
+) -> Vec<JumpTable> {
     let mut tables: Vec<JumpTable> = Vec::new();
 
     for (index, instruction) in instructions.iter().enumerate() {
@@ -97,9 +116,14 @@ pub fn recover(
         // 情形一：jmp <reg> 且前面有 `add <同一 reg>, <base>` —— 相对偏移表。
         if let Some(jmp_reg) = jmp_reg {
             if let Some(base) = find_relative_base(instructions, index, jmp_reg) {
-                if let Some(table) =
-                    probe_relative(space, instruction.ip(), base, func_start, func_end)
-                {
+                if let Some(table) = probe_relative_with(
+                    space,
+                    instruction.ip(),
+                    base,
+                    func_start,
+                    func_end,
+                    lookahead_limit,
+                ) {
                     tables.push(table);
                     continue;
                 }
@@ -194,12 +218,13 @@ fn writes_register(instruction: &Instruction, register: Register) -> bool {
 /// **代价（已收窄契约，见 emit_text 文档）**：多恢复的手臂会改变伪 C 里
 /// `goto L_…; /* switch arm */` 的条数。所以「与拆分前逐字节相同」这个性质
 /// **只在跳转表手臂恢复率不变的夹具上成立**；漂移车道由金样单独钉住。
-fn probe_relative(
+fn probe_relative_with(
     space: &dyn AddressSpace,
     at: u64,
     base: u64,
     func_start: u64,
     func_end: u64,
+    lookahead_limit: usize,
 ) -> Option<JumpTable> {
     let bytes = read_table(space, base, 4, MAX_ENTRIES)?;
     let mut targets = BTreeSet::new();
@@ -221,7 +246,7 @@ fn probe_relative(
             let mut resumed = false;
             for lookahead in entries.by_ref() {
                 probe += 1;
-                if probe > RELATIVE_GAP_LOOKAHEAD {
+                if probe > lookahead_limit {
                     break;
                 }
                 let next_offset = i64::from(i32::from_le_bytes(*lookahead));
@@ -256,6 +281,7 @@ fn probe_relative(
         arms_dropped: u32::try_from(dropped).unwrap_or(u32::MAX),
     })
 }
+
 /// 绝对地址表：`jmp qword [base+idx*8]`。
 fn absolute_base(space: &dyn AddressSpace, instruction: &Instruction) -> Option<u64> {
     if instruction.is_ip_rel_memory_operand() {

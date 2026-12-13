@@ -70,6 +70,7 @@ Commands:
                              --page-size <N>    blocks per page (default 256)
                              --cursor <rva>     start the page at this block
                              --limit <N>        alias for --page-size (must agree if both given)
+                           Contract: docs/kotama.cfg.md (the only home of the JSON schema)
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]

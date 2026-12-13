@@ -92,6 +92,7 @@ cargo run -p kotama-cli -- --version       # version + payload ABI version
 cargo run -p kotama-cli -- analyze <file>  # function table as JSON (with evidence)
 cargo run -p kotama-cli -- analyze <file> --decompile --limit 8   # plus pseudo-C
 cargo run -p kotama-cli -- analyze <file> --rtti                # MSVC RTTI/vtable facts
+cargo run -p kotama-cli -- cfg <file> --function <rva>          # control-flow graph as kotama.cfg/1 JSON (docs/kotama.cfg.md)
 cargo run -p kotama-cli -- analyze <file> --extract-resource 12 --resource-output manifest.xml  # raw PE resource payload
 cargo run -p kotama-cli -- live inject --payload dist/x86_64-pc-windows-gnu/kotama_agent.dll -- <target>  # Windows: launch + inject + handshake
 cargo run -p kotama-cli -- live inject --payload dist/x86_64-pc-windows-gnu/kotama_agent.dll --pid <pid>       # Windows: attach to a running target

@@ -1543,9 +1543,15 @@ mod tests {
             .expect("x86 has a graph");
             assert!(!cfg.blocks.is_empty(), "{lane}");
             for block in &cfg.blocks {
-                // 用**宽**谓词：只有 return / trap / invalid 可以没有后继。
-                // jmp far 悬空这类缺陷只有宽谓词抓得到（is_open_ended 不含 Jump）。
-                if !block.terminator.kind.requires_successor() {
+                // **独立 oracle：字面枚举清单**，不复用被测的 `requires_successor()`。
+                //
+                // 复用谓词等于让测试与被测对象同源：把 CondBranch/Call/IndirectCall 从
+                // 谓词里删掉（=把不变量变宽）时，两边一起变宽，测试照样全绿。这里把
+                // 「允许没有后继」的三类写死，谓词怎么改都不会掩盖违规。
+                if matches!(
+                    block.terminator.kind,
+                    TerminatorKind::Return | TerminatorKind::Trap | TerminatorKind::Invalid
+                ) {
                     continue;
                 }
                 let out_edges = cfg
@@ -2049,22 +2055,24 @@ mod tests {
             "a truncated body must match the pre-split golden byte for byte"
         );
     }
-    /// **紧凑金样**：漂移车道上跳转表手臂数的清单。
+    /// **S1-a 回归钉（自证式）**：清单里每一行都必须是**实测会漂移**的函数。
     ///
-    /// 契约已收窄为「除跳转表手臂恢复率提升外，伪 C 与拆分前逐字节相同」。
-    /// 那个例外面就是这里钉的东西：`-O0` 全族 + `-O2/{vtable,msvc_rtti}` 的抽样函数，
-    /// 逐表记录 `base:arms`。清单是当前实现的实测值——**它防的是「前探逻辑再变」**，
-    /// 不是「与拆分前的差异」（那个差异本身就是被接受的改进）。
+    /// 上一版只「抽 3 个函数记下手臂数」——复核者实测 42 行里只有 2 行在前探变异下会失败，
+    /// 其余是恒为 `x:5 / x:4` 的小函数，前探开不开都不变。清单看着像证据，实际没咬合。
     ///
-    /// 之所以用「手臂数」而不是全文哈希：能漂移的就是这个维度，钉住它既可读又能定位；
-    /// 全文进仓对 `-O0` 是 400–600KB/函数，不现实。
+    /// 现在每一行都是这样产生的：**在同一进程内**用 `recover_with_lookahead(.., 8)` 与
+    /// `(.., 0)` 各恢复一次，两者手臂数不同才算漂移函数。测试复算同一步——
+    /// 任何一行如果不再漂移，说明前探行为变了，本测试失败。
     ///
-    /// MUT:jump-table-lookahead-window-zero — 把 `RELATIVE_GAP_LOOKAHEAD` 改成 0
-    /// （等于关掉前探）后，`-O0` 与 `-O2/vtable` 的手臂数变化，本测试失败。
+    /// 覆盖口径（诚实）：这是**已验证的漂移子集**，不是全部 188 个漂移函数。
+    /// 全文金样仍无覆盖。
+    ///
+    /// MUT:jump-table-lookahead-window-zero — 若前探关闭后某行不再漂移，本测试失败。
     #[test]
-    fn the_jump_table_arm_counts_on_drift_lanes_are_pinned() {
+    fn every_manifest_row_is_a_measured_drift_function() {
         let manifest = include_str!("../tests/golden/arm_manifest.txt");
         let mut checked = 0usize;
+        let mut lanes: std::collections::BTreeSet<&str> = Default::default();
         for line in manifest.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -2074,7 +2082,7 @@ mod tests {
             let lane = fields.next().expect("lane");
             let rva = fields.next().expect("rva");
             let expected = fields.next().expect("tables");
-            // lane 是相对 `fixtures/generated/` 的**全路径**（ELF 与 PE 混装）。
+            lanes.insert(lane);
             let Some(path) = fixture(lane) else {
                 eprintln!("skip: fixtures not built");
                 return;
@@ -2085,40 +2093,64 @@ mod tests {
             let Some(function) = functions.iter().find(|entry| entry.rva == address) else {
                 panic!("{lane}: no function at {rva}");
             };
-            let cfg = build_cfg(
-                &module.address_space(),
-                module.module_id(),
-                module.arch,
-                function,
-                None,
-                &[],
-            )
-            .expect("x86 has a graph");
-            // 复算本函数每张表的手臂数。
-            let mut arms: std::collections::BTreeMap<u64, usize> = Default::default();
-            for edge in &cfg.edges {
-                if edge.via != EdgeVia::JumpTable {
-                    continue;
-                }
-                let Some(table) = cfg.tables.iter().find(|table| table.at == edge.insn) else {
-                    continue;
+            let arms = |lookahead: usize| -> String {
+                let space = module.address_space();
+                let bytes = match space.read(
+                    function.rva,
+                    usize::try_from(function.size).unwrap_or(usize::MAX),
+                ) {
+                    Some(bytes) => bytes,
+                    None => return String::new(),
                 };
-                *arms.entry(table.base).or_insert(0) += 1;
-            }
-            let observed = arms
-                .iter()
-                .map(|(base, count)| format!("0x{base:x}:{count}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            assert_eq!(
-                observed, expected,
-                "{lane} @ {rva}: jump-table arm counts drifted"
+                let mut decoder = Decoder::with_ip(
+                    module.arch.bitness(),
+                    bytes,
+                    function.rva,
+                    DecoderOptions::NONE,
+                );
+                let mut instructions = Vec::new();
+                while decoder.can_decode() {
+                    let instruction = decoder.decode();
+                    if instruction.is_invalid() {
+                        break;
+                    }
+                    instructions.push(instruction);
+                }
+                let tables = crate::jump_table::recover_with_lookahead(
+                    &space,
+                    &instructions,
+                    function.rva,
+                    function.rva.saturating_add(function.size),
+                    lookahead,
+                );
+                let mut counts: std::collections::BTreeMap<u64, usize> = Default::default();
+                for table in &tables {
+                    *counts.entry(table.base).or_insert(0) += table.targets.len();
+                }
+                counts
+                    .iter()
+                    .map(|(base, count)| format!("0x{base:x}:{count}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let with = arms(8);
+            let without = arms(0);
+            assert_ne!(
+                with, without,
+                "{lane} @ {rva}: manifest claims a drift function but the arm counts are \
+                 identical with and without the lookahead"
             );
+            assert_eq!(with, expected, "{lane} @ {rva}: arm counts drifted");
             checked += 1;
         }
         assert!(
-            checked >= 40,
-            "manifest should cover all drift lanes, got {checked}"
+            checked >= 8,
+            "manifest should pin several drift functions, got {checked}"
+        );
+        assert!(
+            lanes.len() >= 2,
+            "drift functions must span lanes, got {:?}",
+            lanes
         );
     }
 
