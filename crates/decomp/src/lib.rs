@@ -1775,12 +1775,17 @@ mod tests {
             [0x33; 32],
             false,
         );
-        assert!(
+        // 精确向量而不是 `.any`：与同文件其他洞断言同一条理由。
+        assert_eq!(
             cfg.incomplete
                 .iter()
-                .any(|hole| hole.reason == HoleReason::BranchOutsideBody),
-            "a branch past the body must be declared, got {:?}",
-            cfg.incomplete
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (0x4203, HoleReason::BranchOutsideBody),
+                (0x4207, HoleReason::FallsThroughEnd),
+            ],
+            "a branch past the body is declared exactly once"
         );
 
         // --- decode-stop-invalid：非法字节截断 ---
@@ -2471,19 +2476,76 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert!(
+        // **精确向量**（`.any` 会让同址重复洞也绿 —— 同一份文件已因此改过一次）。
+        assert_eq!(
             cfg.incomplete
                 .iter()
-                .any(|hole| hole.reason == HoleReason::CallTargetUnresolved),
-            "a dropped call edge must be call-target-unresolved, got {:?}",
-            cfg.incomplete
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            // 三条洞各说一件事：解码在 0xff 处停下（0x1005）、call 的返回点落在
+            // 未解码尾巴里（0x1006）、末块顺延落点不是块首（0x1007）。
+            vec![
+                (0x1005, HoleReason::DecodeStopInvalid),
+                (0x1006, HoleReason::CallTargetUnresolved),
+                (0x1007, HoleReason::FallsThroughEnd),
+            ],
+            "a dropped call edge is call-target-unresolved, and nothing else"
         );
-        assert!(
-            !cfg.incomplete
-                .iter()
-                .any(|hole| hole.reason == HoleReason::JumpTargetUnresolved),
-            "no jump was involved, got {:?}",
+    }
+
+    /// **同址重复洞的回归钉**：两条边落到同一个未解码地址时，只留一个洞。
+    ///
+    /// `jz +0` 后面跟两个非法字节 —— `cond-true` 与 `cond-false` 都指向 `0x1002`，
+    /// 两条边都被丢弃。用 `Vec` 时会 push 两个完全相同的 `(at, reason, insn)`，
+    /// 这正是本文件别处明令禁止的「重复声明」。
+    ///
+    /// 上一条 `eb 0d` 的夹具只产生**一条**被丢边，去重路径从不执行，所以它无法证伪
+    /// 去重本身；这条可以。
+    ///
+    /// MUT:decomp-dropped-holes-not-deduped — 把 `BTreeSet` 改回 `Vec`，本测试失败。
+    #[test]
+    fn two_edges_into_the_same_undecoded_address_leave_one_hole() {
+        let bytes = vec![0x74, 0x00, 0xff, 0xff];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 4,
+            size_inferred: false,
+            name: Some("same_target".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x9c; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        // 精确向量：同址只出现一次。
+        assert_eq!(
             cfg.incomplete
+                .iter()
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (0x1002, HoleReason::DecodeStopInvalid),
+                (0x1002, HoleReason::JumpTargetUnresolved),
+                (0x1004, HoleReason::FallsThroughEnd),
+            ],
+            "one hole per (address, reason), never two identical entries"
         );
     }
     #[test]
