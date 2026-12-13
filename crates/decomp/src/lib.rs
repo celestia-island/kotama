@@ -399,7 +399,10 @@ pub fn build_cfg(
                             kind: EdgeKind::Indirect,
                             insn: last.addr,
                             via: EdgeVia::JumpTable,
-                            external: !bounds.contains(target),
+                            // `external` 由发边循环之后的**统一归一化**唯一负责：
+                            // 这里再算一次就是两处都做，单点变异会被另一处兜住
+                            // （同一个论证先用在块首折叠上，也适用于 external）。
+                            external: false,
                             table_index: Some(u32::try_from(index).unwrap_or(u32::MAX)),
                             confidence: Some(table.confidence),
                         });
@@ -483,9 +486,15 @@ pub fn build_cfg(
             ) {
                 // 落点不是块首（截断点就在那里）：**不发边**，记这个洞。
                 //
-                // 自环只在这种情况下才会出现：把「落在未解码尾巴」也折成块首。
-                // MUT:decomp-undecoded-tail-folds-to-block-start 抓住它 —— 去掉
-                // `decoded_end` 判断后 a_truncated_body_never_emits_a_self_loop 红。
+                // 这里有两个**独立**的守卫，各有各的变异与变红测试：
+                //
+                // 1. `next < end_rva` —— 去掉它，顺序边会越过函数体。
+                //    MUT:decomp-sequential-past-body → every_hole_reason_is_produced_with_its_exact_address
+                // 2. `is_block_start` —— 去掉它（把非块首目标也发出去），
+                //    落点不再是块首，归一化会把条件边折回源块，产生自环。
+                //    MUT:decomp-undecoded-tail-folds-to-block-start → a_truncated_body_never_emits_a_self_loop
+                //
+                // 两者都不在时才会同时红；单点各红一条，所以注释分开写。
                 //
                 // 不为「落在未解码尾巴」单独补 `decode-stop-invalid`：截断本身已在
                 // `truncated` 分支于同址记过一条，再推一次就是 `(at, reason)` 完全
@@ -572,6 +581,23 @@ pub fn build_cfg(
         }
     });
     // 归一化可能把多条边折到同一个目标（同块内的两个手臂），去重保持确定性。
+    // 生产调用点（此前这个谓词只有单元测试、零调用者，等于「写了不用的法律」）：
+    // 除 return / trap / invalid 外，每个终结符都必须有出边或一个洞。
+    // 这是构建期自检，不是测试断言——越早炸越好。
+    debug_assert!(
+        blocks.iter().all(|block| {
+            if !block.terminator.kind.requires_successor() {
+                return true;
+            }
+            edges.iter().any(|edge| edge.from == block.start)
+                || incomplete.iter().any(|hole| {
+                    hole.insn == Some(block.terminator.insn)
+                        || hole.at == block.start
+                        || hole.at == block.end
+                })
+        }),
+        "every non-terminal block must carry an out-edge or a hole"
+    );
     edges.sort_by_key(cfg::edge_sort_key);
     edges.dedup_by(|a, b| cfg::edge_sort_key(a) == cfg::edge_sort_key(b));
 
@@ -2030,7 +2056,8 @@ mod tests {
     /// 的输出（夹具 = 内存里的 6 个字节，不依赖 `fixtures/generated`，任何机器可复算）。
     ///
     /// MUT:decomp-truncated-overrides-terminator — 把无条件的 Invalid 覆盖放回去，
-    /// 把无条件的 `Invalid` 覆盖放回去时，本测试与 `a_ud2_terminated_block_prints_no_trailer` 一起红。
+    /// 把无条件的 `Invalid` 覆盖放回去时，本测试与 `a_truncated_body_keeps_the_pre_split_text` 一起红。
+    /// （实测：同一次变异下 `a_truncated_body_never_emits_a_self_loop` **保持绿**——它的夹具不带截断头行。）
     #[test]
     fn a_truncated_body_keeps_the_pre_split_text() {
         // push rbp; mov rbp,rsp; 然后非法字节 0xff 0xff。
@@ -2141,8 +2168,15 @@ mod tests {
     /// MUT:decomp-sequential-targets-block-start — 把顺序边的 `to` 改成源块首，本测试失败。
     #[test]
     fn sequential_edges_land_on_the_source_block_end() {
-        // test eax,eax ; je +2 ; nop ; nop  —— size 只到 0x1006，0xff 落在体外
-        let bytes = vec![0x85, 0xc0, 0x74, 0x02, 0x90, 0x90, 0xff, 0xff];
+        // test eax,eax ; je +2 ; nop ; nop ; ret —— 三个块：
+        //   0x1000 cond-branch  → cond-true 0x1004 / cond-false 0x1004
+        //   0x1004 fallthrough  → 0x1005（落点是块首，边存活）
+        //   0x1005 ret
+        //
+        // 关键是**末块之前那块**以普通指令收尾，于是 `last.addr+size = 0x1005 < end_rva`
+        // 且 0x1005 是块首 —— fallthrough 边真的会发出来。之前那版夹具里末块就在体尾，
+        // fallthrough 根本不产生，只剩 cond-false 撑着 `checked`，等于对半条分支空转。
+        let bytes = vec![0x85, 0xc0, 0x74, 0x02, 0x90, 0x90, 0xc3];
         let space = StaticSpace {
             segment: kotama::Segment {
                 rva: 0x1000,
@@ -2157,7 +2191,7 @@ mod tests {
         };
         let function = FunctionEntry {
             rva: 0x1000,
-            size: 6,
+            size: 7,
             size_inferred: false,
             name: Some("landing".into()),
             evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
@@ -2171,10 +2205,14 @@ mod tests {
             &[],
         )
         .unwrap();
-        let mut checked = 0usize;
+        // 两个计数分开：任何一类一条都没有，就说明那一类在本夹具上是空转的。
+        let mut fallthrough = 0usize;
+        let mut cond_false = 0usize;
         for edge in &cfg.edges {
-            if !matches!(edge.kind, EdgeKind::Fallthrough | EdgeKind::CondFalse) {
-                continue;
+            match edge.kind {
+                EdgeKind::Fallthrough => fallthrough += 1,
+                EdgeKind::CondFalse => cond_false += 1,
+                _ => continue,
             }
             let source = cfg.block(edge.from).expect("source block");
             assert_eq!(
@@ -2182,12 +2220,14 @@ mod tests {
                 "{:?} from {:x} must land on the source block end ({:x}), got {:x}",
                 edge.kind, edge.from, source.end, edge.to
             );
-            checked += 1;
         }
-        // 断言这条路径**真的被执行过**：否则整个循环是空转的假覆盖。
         assert!(
-            checked > 0,
-            "PROBE no fallthrough/cond-false edge survived; the assertion is vacuous"
+            fallthrough > 0,
+            "PROBE no fallthrough edge survived; that half of the assertion is vacuous"
+        );
+        assert!(
+            cond_false > 0,
+            "PROBE no cond-false edge survived; that half of the assertion is vacuous"
         );
     }
 
@@ -2222,6 +2262,41 @@ mod tests {
             seen += 1;
         }
         assert!(seen > 10, "enough functions to be meaningful, got {seen}");
+    }
+
+    /// **dedupe 的结构断言**：归一化会把多条边折到同一目标，去重后同一
+    /// `(from, kind, to, insn, via, slot)` 至多一条。此前 `dedup_by` 零测试。
+    ///
+    /// MUT:decomp-drop-edge-dedupe — 删掉 `edges.dedup_by(...)`，本测试在 switch 上失败。
+    #[test]
+    fn no_two_edges_share_the_whole_sort_key() {
+        for lane in ["x86_64-linux-gnu/-O2/switch", "x86_64-linux-gnu/-O2/vtable"] {
+            let Some(path) = fixture(lane) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let functions = kotama_scan::discover(&module);
+            let mut seen_any = 0usize;
+            for function in functions.iter().take(40) {
+                let Some(cfg) = build_cfg(
+                    &module.address_space(),
+                    module.module_id(),
+                    module.arch,
+                    function,
+                    None,
+                    &[],
+                ) else {
+                    continue;
+                };
+                let keys: Vec<_> = cfg.edges.iter().map(cfg::edge_sort_key).collect();
+                for pair in keys.windows(2) {
+                    assert_ne!(pair[0], pair[1], "{lane}: duplicate edge key {:?}", pair[0]);
+                }
+                seen_any += cfg.edges.len();
+            }
+            assert!(seen_any > 10, "{lane}: enough edges to be meaningful");
+        }
     }
     #[test]
     fn emission_is_deterministic() {

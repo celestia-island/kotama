@@ -7,7 +7,7 @@
 
 - 地址一律小写 `0x%x` **字符串**（64 位 RVA 装不进 JS 的 53 位安全整数）。
 - 节点按 `start` 升序；边按 `(from, kind 短名, to, insn, via 短名, 槽位)` 升序；
-  `incomplete[]` 按 `(at, reason)` 升序。同一输入两次输出**逐字节相同**。
+  `incomplete[]` 按 `(at, reason 短名)` 升序。同一输入两次输出**逐字节相同**。
 - **不存在坐标**：没有像素、宽高、颜色。`layout` 是建议，可整段丢弃。
 
 ## 前向兼容
@@ -32,14 +32,13 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   bounds{trust, limit}}`。`size` 是条目声称的长度（`size_inferred` 时为推断值）；
   `covered` 是 CFG **实际覆盖**的字节数（= `bounds.limit - rva`）。两者在推断边界
   下可以不一致，消费方按 `covered` 判断覆盖范围。
-- `page` = `{cursor, blocks_total, blocks_returned, complete, next}`。越界游标返回
-  空页 + `complete: true`；落在块内的游标回退到**包含它的块**；`next` 只在
-  `complete: false` 时非空。
+- `page` = `{cursor, blocks_total, blocks_returned, complete, next}`。
+  `cursor` 三种情形：非空页 = 本页首块地址；空页 = 回显调用方给的 `--cursor`；
+  两者都没有时 = 函数入口 RVA。越界游标返回空页 + `complete: true`；落在块内的
+  游标回退到**包含它的块**；`next` 只在 `complete: false` 时非空，且一定是块首地址。
 - `layout` = `{rank, order}`。`rank` 是**最长路径分层**的层号（回边不参与分层），
   同层的块并列；`order` 是层内按地址升序。`rank` 的键是十六进制**字符串**，
   **键序无语义**。删掉整段不影响语义。
-`page.cursor` 有三种情形：非空页 = 本页首块地址；空页 = 回显调用方给的 `--cursor`；
-没有给游标且函数没有块 = 函数入口 RVA。`next` 只在 `complete: false` 时非空，且一定是一个块首地址。
 
 ## node
 
@@ -64,11 +63,6 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 `terminator.insn` 一般 = 终结指令地址。唯一的例外是 `truncated` 时的末块：它是**最后一条
 已解码指令的地址**（例如 `node 0x1120 end 0x112d terminator.insn=0x1120`），不是块尾地址 ——
 非法指令本身没有被解码成指令，它只体现在 `block.end` 上。
-
-1. `exception` 边的锚点取受保护区间起点（函数入口），不是某条 call。
-2. `truncated` 时末块的 `terminator.insn` 是**最后一条已解码指令的地址**
-   （例如 `node 0x1120 end 0x112d terminator.insn=0x1120`）。它**不是**块尾地址，
-   因为非法字节本身没有被解码成指令。
 
 ## edge
 

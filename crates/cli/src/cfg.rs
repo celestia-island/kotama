@@ -330,7 +330,11 @@ fn parse(args: &[String]) -> Option<Options> {
     })
 }
 
-/// 接受 `0x…` 与裸十进制 / 裸十六进制两种写法（壳脚本里两种都常见）。
+/// 地址写法：`0x…` 前缀按十六进制；**纯数字按十进制**（`4160` = 4160）。
+///
+/// 纯数字**不会**回退成十六进制读：`1040` 是十进制 1040，不是 `0x1040`。地址数据面一律
+/// 输出 `0x` 前缀，所以这个歧义只会出现在人写的命令行参数里；选十进制是因为它读起来
+/// 就是人写的那个数。要十六进制请写 `0x`。
 fn parse_address(value: &str) -> Option<u64> {
     let trimmed = value.trim();
     if let Some(digits) = trimmed
@@ -339,11 +343,8 @@ fn parse_address(value: &str) -> Option<u64> {
     {
         return u64::from_str_radix(digits, 16).ok();
     }
-    // 裸数字：先按十进制读，失败再按十六进制读（`bc50` 这类写法在壳脚本里常见）。
-    trimmed
-        .parse()
-        .ok()
-        .or_else(|| u64::from_str_radix(trimmed, 16).ok())
+    // 纯数字按十进制，**不**回退十六进制——避免 `1040` 被静默读成 0x1040。
+    trimmed.parse().ok()
 }
 
 /// 选函数：给了地址就精确匹配（也接受函数内部任意地址），否则用入口 / 第一个。
@@ -686,7 +687,9 @@ mod tests {
         assert_eq!(parse_address("0X1040"), Some(0x1040));
         assert_eq!(parse_address("4160"), Some(4160));
         // 裸十六进制（文档承诺过、实现曾漏）：十进制读不出来时按 16 进制再读。
-        assert_eq!(parse_address("bc50"), Some(0xbc50));
+        // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
+        assert_eq!(parse_address("bc50"), None);
+        assert_eq!(parse_address("0xbc50"), Some(0xbc50));
         assert_eq!(parse_address("1040"), Some(1040));
         assert_eq!(parse_address("nonsense"), None);
     }
