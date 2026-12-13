@@ -579,8 +579,9 @@ fn layout_ranks_are_real_layers_not_address_order() {
 /// 旧缺陷：跳转表手臂直接发源表里的精确地址，8/8927 条边的 `to` 落在某个块
 /// 内部且 `external` 为假 —— 渲染器拿到的是悬空边。
 ///
-/// 归一化只有**一个**执行点（发边循环之后那一段）；`IndirectJump` 分支发原始地址。
-/// 曾经两处都做，导致单点变异被另一处兜住——这正是「空钉」的成因。
+/// 归一化只在**一个**执行点落地（发边循环之后那一段），`IndirectJump` 分支发原始地址。
+/// 曾经两处都做，导致单点变异被另一处兜住——这正是「空钉」的成因；只有两处同删时
+/// 才抓得住，那条 MUT 行点名的单点变异则永远抓不住。
 ///
 /// MUT:decomp-no-blockstart-normalization — 把 `Some(block) => { edge.to = block.start; true }`
 /// 改成 `Some(_block) => true`（去掉折叠）后运行
