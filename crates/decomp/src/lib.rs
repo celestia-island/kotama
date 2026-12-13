@@ -2145,7 +2145,7 @@ mod tests {
             ("cond", vec![0x74, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
             // jmp +4
             ("jump", vec![0xeb, 0x04, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
-            // call rel32，返回点落进尾巴
+            // call rel32：返回点 0x1005 在已解码区，被调地址 0x1006 落进尾巴
             ("call", vec![0xe8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff]),
         ];
         for (label, bytes) in cases {
@@ -2440,9 +2440,9 @@ mod tests {
 
     /// **call 边被丢时必须记 call-target-unresolved**，不是 jump-target-unresolved。
     ///
-    /// 复核的最小复现：`e8 01 00 00 00 ff ff` —— `call` 的返回点 `0x1006` 落在
-    /// 未解码尾巴（`decoded_end = 0x1005`）里，边被丢，reason 曾一律写成
-    /// 「跳转目标未解析」。
+    /// 复核的最小复现：`e8 01 00 00 00 ff ff` @0x1000 —— 返回点是 `0x1005`，
+    /// **被调地址**是 `0x1006`，后者落在未解码尾巴（`decoded_end = 0x1005`）里。
+    /// 被丢的边 `to` = 被调地址，洞记在 `0x1006`；reason 曾一律写成「跳转目标未解析」。
     ///
     /// MUT:decomp-dropped-call-labelled-as-jump — 把 reason 固定成
     /// `JumpTargetUnresolved`，本测试失败。
@@ -2483,8 +2483,8 @@ mod tests {
                 .iter()
                 .map(|hole| (hole.at, hole.reason))
                 .collect::<Vec<_>>(),
-            // 三条洞各说一件事：解码在 0xff 处停下（0x1005）、call 的返回点落在
-            // 未解码尾巴里（0x1006）、末块顺延落点不是块首（0x1007）。
+            // 三条洞各说一件事：解码在 0xff 处停下（0x1005）、call 的**被调地址**
+            // 落在未解码尾巴里（0x1006）、末块顺延落点不是块首（0x1007）。
             vec![
                 (0x1005, HoleReason::DecodeStopInvalid),
                 (0x1006, HoleReason::CallTargetUnresolved),

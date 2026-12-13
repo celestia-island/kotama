@@ -217,7 +217,7 @@ pub struct Block {
     pub terminator: Terminator,
     /// 条件分支的条件码原文（`jne` / `je`）；非条件分支块为 `None`。
     pub branch_cond: Option<String>,
-    /// 块内指令，按地址升序（发射文本与 JSON `insns` 段都读它）。
+    /// 块内指令，按地址升序。发射文本读它；JSON 的 `insns` 段待接线。
     pub insns: Vec<Insn>,
     /// 该块是否在伪 C 里打出 `L_…:` 标签。
     ///
