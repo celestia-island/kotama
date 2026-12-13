@@ -197,7 +197,19 @@ struct Options {
 
 /// 入口。
 pub fn run(args: &[String]) -> ExitCode {
+    // `-h` / `--help` 是**成功**路径：打到 stdout、退出 0（与顶层 `kotama -h` 一致）。
+    // 帮助不该走 stderr —— 那会让 `kotama cfg --help | less` 没东西可看。
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("Usage: kotama cfg <path> [options]");
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let Some(options) = parse(args) else {
+        // 参数错误时 `parse` 已经逐条说明原因；没有参数时补一行「怎么用」，
+        // 而不是静默退出 2。
+        if args.is_empty() {
+            eprintln!("kotama: cfg needs a path; try `kotama cfg -h`");
+        }
         return ExitCode::from(2);
     };
     let module = match crate::load_module(&options.path) {
@@ -299,10 +311,8 @@ fn parse(args: &[String]) -> Option<Options> {
                 }
                 Some(value) => limit = Some(value),
             },
-            "-h" | "--help" => {
-                eprintln!("{USAGE}");
-                return None;
-            }
+            // `-h` / `--help` 由 `run` 提前处理（stdout + exit 0），这里不该出现。
+            "-h" | "--help" => return None,
             other if path.is_none() => path = Some(other.to_string()),
             other => {
                 eprintln!("kotama: unexpected cfg argument `{other}`");
@@ -686,7 +696,6 @@ mod tests {
         assert_eq!(parse_address("0x1040"), Some(0x1040));
         assert_eq!(parse_address("0X1040"), Some(0x1040));
         assert_eq!(parse_address("4160"), Some(4160));
-        // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
         // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
         assert_eq!(parse_address("bc50"), None);
         assert_eq!(parse_address("0xbc50"), Some(0xbc50));

@@ -50,8 +50,7 @@ def is_executable_container(path: Path) -> bool:
 def build(tree: Path, target: Path) -> Path:
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target)
-    cargo_home = env.get("CARGO_HOME") or "/mnt/work/runner-shared/cargo-home"
-    env.setdefault("CARGO_HOME", cargo_home)
+    # 不猜 CARGO_HOME：没设就用调用者的默认。写死一个工作区路径会让脚本在别处不可复现。
     subprocess.run(
         ["cargo", "build", "--offline", "--locked", "-q", "-p", "kotama-cli"],
         cwd=tree,
@@ -122,16 +121,21 @@ def main() -> int:
         if drift:
             print("DRIFT:", " ".join(drift[:20]))
         if failures:
-            for line in failures[:20]:
+            for line in failures:
                 print("FAIL:", line)
             print(f"{len(failures)} fixture(s) ran on only one side")
             return 1
-        if compared != EXPECTED_FIXTURES:
+        # 断言**枚举数**与**零跳过**：只断言 `compared` 时，语料变多而新增的夹具两侧同
+        # 时失败，`compared` 仍等于期望值，门就静默绿了。
+        if len(lanes) != EXPECTED_FIXTURES:
             print(
-                f"compared {compared} fixtures but {EXPECTED_FIXTURES} are expected; "
+                f"enumerated {len(lanes)} containers but {EXPECTED_FIXTURES} are expected; "
                 "the corpus or the enumeration changed -- update both deliberately",
                 file=sys.stderr,
             )
+            return 1
+        if skipped:
+            print(f"{skipped} fixture(s) failed on both sides; a green gate cannot skip", file=sys.stderr)
             return 1
         return 0 if diff == 0 else 1
     finally:

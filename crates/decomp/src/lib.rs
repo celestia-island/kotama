@@ -468,7 +468,7 @@ pub fn build_cfg(
             // 区间里」的地址——直接违反 docs 里 `to 总是块首地址` 的不变量。
             let is_block_start = blocks.iter().any(|block| block.start == next);
             // `next < end_rva` 是死集项：块首一定 < end_rva（块由已解码指令构成），
-            // 所以 `is_block_start` 已蕴含它。两路复核实测删掉它 31/31 全绿。
+            // 所以 `is_block_start` 已蕴含它。两路复核实测删掉它 32/32 全绿。
             debug_assert!(!is_block_start || next < end_rva);
             if is_block_start {
                 edges.push(Edge {
@@ -493,7 +493,7 @@ pub fn build_cfg(
                 //
                 // * `is_block_start`：去掉它 → every_hole_reason_is_produced_with_its_exact_address 红。
                 //   MUT:decomp-sequential-ignores-block-start
-                // * `next < end_rva`：被 `is_block_start` 蕴含，删掉 31/31 全绿 —— 死集项，已删。
+                // * `next < end_rva`：被 `is_block_start` 蕴含，删掉 32/32 全绿 —— 死集项，已删。
                 // * 自环的真正守卫是上面 `retain_mut` 里的 `decoded_end` 过滤器。
                 //   MUT:decomp-undecoded-tail-folds-to-block-start → a_truncated_body_never_emits_a_self_loop 红。
                 //
@@ -560,14 +560,16 @@ pub fn build_cfg(
     // 被丢掉的边必须留下一个洞，否则那一块就成了「既无边、也无洞」的悬空块。
     // 这条曾经漏掉 `Jump`：`jmp +0x0d` 的目标落进未解码尾巴时边被删、补洞分支又不覆盖
     // Jump，于是 build_cfg 在**合法输入**上触发 debug_assert panic。
-    let mut dropped: Vec<(u64, u64)> = Vec::new();
+    // 记下被丢边的 **(目标, 指令, kind)**：补洞时要按 kind 选 reason，
+    // 否则被丢的 `Call` 边会被标成「跳转目标」——语义是错的。
+    let mut dropped: Vec<(u64, u64, EdgeKind)> = Vec::new();
     edges.retain_mut(|edge| {
         if block_starts.contains(&edge.to) {
             return true;
         }
         // 未解码区间（截断掉的尾巴）：目标地址不是任何一条已解码指令的地址。
         if edge.to >= decoded_end && edge.to < end_rva {
-            dropped.push((edge.to, edge.insn));
+            dropped.push((edge.to, edge.insn, edge.kind));
             return false;
         }
         match blocks
@@ -586,10 +588,18 @@ pub fn build_cfg(
             }
         }
     });
-    for (at, insn) in dropped {
+    for (at, insn, kind) in dropped {
+        // 目标落在未解码尾巴 ⇒ 那个地址根本不是可寻址的代码位置。
+        // reason 按**边的来源**分流：call 边记 call-target-unresolved，其余（jump /
+        // 条件分支 / 间接跳转手臂）记 jump-target-unresolved。
+        let reason = if kind == EdgeKind::Call {
+            HoleReason::CallTargetUnresolved
+        } else {
+            HoleReason::JumpTargetUnresolved
+        };
         incomplete.push(Hole {
             at,
-            reason: HoleReason::JumpTargetUnresolved,
+            reason,
             insn: Some(insn),
         });
     }
@@ -2068,7 +2078,7 @@ mod tests {
     /// 的输出（夹具 = 内存里的 6 个字节，不依赖 `fixtures/generated`，任何机器可复算）。
     ///
     /// MUT:decomp-truncated-overrides-terminator — 把无条件的 Invalid 覆盖放回去，
-    /// 把无条件的 `Invalid` 覆盖放回去时，本测试与 `a_truncated_body_keeps_the_pre_split_text` 一起红。
+    /// 把无条件的 `Invalid` 覆盖放回去时，`every_hole_reason_is_produced_with_its_exact_address` 也会红。
     /// （实测：同一次变异下 `a_truncated_body_never_emits_a_self_loop` **保持绿**——它的夹具不带截断头行。）
     #[test]
     fn a_truncated_body_keeps_the_pre_split_text() {
@@ -2360,6 +2370,105 @@ mod tests {
                 .iter()
                 .any(|hole| hole.reason == HoleReason::JumpTargetUnresolved),
             "the dropped jump edge must leave a jump-target-unresolved hole, got {:?}",
+            cfg.incomplete
+        );
+    }
+
+    /// **绝对表的对称钉**：`probe_absolute` 正常收尾时也不许报 partial。
+    ///
+    /// 它曾在 `break` 之前 `decoded += 1`，于是终止扫描的那一项 miss 被算成「丢掉的手臂」，
+    /// 每张正常收尾的绝对表都带 `arms_dropped >= 1` + `confidence < 100`，并发出
+    /// `jump-table-partial`。全语料 3 条该洞全部来源如此。
+    ///
+    /// 注意 `confidence` **故意保持不变**（它被印进伪 C 注释，改了就是改文本）。
+    ///
+    /// MUT:jump-table-absolute-counts-tail-miss — 把 `arms_dropped` 改回
+    /// `decoded.saturating_sub(hit)`，本测试失败。
+    #[test]
+    fn an_absolute_table_that_ends_cleanly_drops_nothing() {
+        // 8 字节表项 x2 命中，第 3 项越界（表尾）——扫描在它之前已经收尾。
+        let mut bytes = Vec::new();
+        bytes.extend(0x1010u64.to_le_bytes());
+        bytes.extend(0x1020u64.to_le_bytes());
+        bytes.extend(0xdead_beefu64.to_le_bytes());
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x2000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: false,
+                },
+            },
+            bytes,
+        };
+        let table =
+            crate::jump_table::probe_absolute_for_test(&space, 0x5000, 0x2000, 0x1000, 0x1100)
+                .expect("two in-body targets make a table");
+        assert_eq!(table.targets.len(), 2);
+        assert_eq!(
+            table.arms_dropped, 0,
+            "a clean table end is not a dropped arm"
+        );
+        assert!(
+            table.confidence < 100,
+            "confidence keeps its historical denominator (the tail miss counts), got {}",
+            table.confidence
+        );
+    }
+
+    /// **call 边被丢时必须记 call-target-unresolved**，不是 jump-target-unresolved。
+    ///
+    /// 复核的最小复现：`e8 01 00 00 00 ff ff` —— `call` 的返回点 `0x1006` 落在
+    /// 未解码尾巴（`decoded_end = 0x1005`）里，边被丢，reason 曾一律写成
+    /// 「跳转目标未解析」。
+    ///
+    /// MUT:decomp-dropped-call-labelled-as-jump — 把 reason 固定成
+    /// `JumpTargetUnresolved`，本测试失败。
+    #[test]
+    fn a_dropped_call_edge_is_named_as_a_call() {
+        let bytes = vec![0xe8, 0x01, 0x00, 0x00, 0x00, 0xff, 0xff];
+        let space = StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: bytes.len() as u64,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+        };
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 7,
+            size_inferred: false,
+            name: Some("call_tail".into()),
+            evidence: std::collections::BTreeSet::from([kotama::Evidence::Symtab]),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x8a; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(
+            cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::CallTargetUnresolved),
+            "a dropped call edge must be call-target-unresolved, got {:?}",
+            cfg.incomplete
+        );
+        assert!(
+            !cfg.incomplete
+                .iter()
+                .any(|hole| hole.reason == HoleReason::JumpTargetUnresolved),
+            "no jump was involved, got {:?}",
             cfg.incomplete
         );
     }

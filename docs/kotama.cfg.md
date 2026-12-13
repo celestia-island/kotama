@@ -95,11 +95,11 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表有解不出的槽位（`arms_dropped > 0`）。**只有绝对表**会触发；相对表的部分恢复本版不检测（见下） |
+| `jump-table-partial` | 跳转表有解不出的槽位（`arms_dropped > 0`）。**本版不会出现**：两种表都只在首个 miss 处收尾，收尾项是表尾而非丢掉的臂；中段空洞不检测 |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
-| `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`） |
-| `jump-target-unresolved` | 跳转没有静态目标（`jmp far` 的 EA 形态） |
+| `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），或返回点落在未解码尾巴里 |
+| `jump-target-unresolved` | 跳转没有静态目标（`jmp far` 的 EA 形态），或目标落在未解码尾巴里 |
 
 **不变量**：除 `return` / `trap` / `invalid` 外，每个终结符必须有出边或一个洞。
 

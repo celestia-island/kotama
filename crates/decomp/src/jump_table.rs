@@ -32,17 +32,22 @@ pub struct JumpTable {
     pub base: u64,
     /// 恢复出的块目标（升序、去重、全部落在函数体内）。
     pub targets: Vec<u64>,
-    /// 解出来的表项里落在函数体内的比例（0–100）。
+    /// 恢复出的目标数占扫描项数的比例（0–100）。
     ///
-    /// **注意分母**：相对表在第一个 miss 处收尾，miss 项本身要计入分母，否则
-    /// `hit` 与 `decoded` 同步自增会让置信度恒等于 100——那样「部分恢复」永远
-    /// 不可能被观察到。剩下的被丢弃项数另见 [`Self::arms_dropped`]。
+    /// **这个数只用于伪 C 注释，不承担判据**：它会被印进
+    /// `/* switch via jump table … (confidence N%) */`，改动它就改了文本，
+    /// 所以它按历史语义保持不变。
+    ///
+    /// - 相对表：`hit` 与扫描项同步自增，故**恒为 100**。
+    /// - 绝对表：分母含终止扫描的那一项 miss，故可能 < 100。
+    ///
+    /// 「有没有丢手臂」看 [`Self::arms_dropped`]，不要看这个百分比。
     pub confidence: u8,
-    /// 表尾之后没能算出落在体内目标、因而被丢弃的槽位数。
+    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
     ///
-    /// 相对表遇到第一个越界项就收尾（后面的可能已经是别的数据），所以它是
-    /// 「至少丢了这么多」，不是「恰好丢了这么多」。非零即意味着这条跳转的后继
-    /// 可能不全，调用方应记 `jump-table-partial`。
+    /// 两种表都只在第一个 miss 处收尾，没有「越过空洞继续」的路径，所以那个收尾项
+    /// 是表尾而不是丢掉的手臂，不计入。中段空洞本版不检测（相对表与绝对表对称）。
+    /// 消费方据 `arms_dropped > 0` 发 `jump-table-partial`，因此该洞本版不会出现。
     pub arms_dropped: u32,
 }
 
@@ -234,6 +239,17 @@ fn absolute_base(space: &dyn AddressSpace, instruction: &Instruction) -> Option<
 }
 
 /// 从绝对地址表读 8 字节目标。
+#[cfg(test)]
+pub(crate) fn probe_absolute_for_test(
+    space: &dyn AddressSpace,
+    at: u64,
+    base: u64,
+    func_start: u64,
+    func_end: u64,
+) -> Option<JumpTable> {
+    probe_absolute(space, at, base, func_start, func_end)
+}
+
 fn probe_absolute(
     space: &dyn AddressSpace,
     at: u64,
@@ -258,13 +274,20 @@ fn probe_absolute(
             break;
         }
     }
-    // 绝对表：`decoded` 已经计入未命中的项，分母就是它。
     (hit >= 2).then(|| JumpTable {
         at,
         base,
         targets: targets.into_iter().collect(),
+        // `confidence` 的分母含**终止本次扫描的那一项 miss**，这是历史语义，
+        // 且它会被印进伪 C 的「confidence N%」注释 —— 改它就改了文本，不能动。
         confidence: percentage(hit, decoded.max(1)),
-        arms_dropped: u32::try_from(decoded.saturating_sub(hit)).unwrap_or(u32::MAX),
+        // `arms_dropped` 与它**分家**：终止扫描的那一项 miss 不是「丢掉的手臂」，
+        // 它就是表尾（表后面紧跟的别的东西）。把它算进来会让每张正常收尾的绝对表
+        // 都报 `jump-table-partial` —— 全语料 3 条该洞全部来自这个假阳性。
+        //
+        // 绝对表的扫描在第一个 miss 处就 `break`，没有「越过空洞继续」的路径，
+        // 所以本版它恒为 0（中段空洞不检测，与相对表对称）。
+        arms_dropped: 0,
     })
 }
 
