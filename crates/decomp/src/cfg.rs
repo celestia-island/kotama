@@ -421,11 +421,11 @@ pub struct FunctionCfg {
     pub bounds: Bounds,
     /// 基本块，按 `start` 升序。
     pub blocks: Vec<Block>,
-    /// 边，按 (from, kind, to, insn) 升序。
+    /// 边，按 (from, kind 短名, to, insn, via 短名, 槽位) 升序。
     pub edges: Vec<Edge>,
     /// 恢复出的跳转表，按 `at` 升序。
     pub tables: Vec<Table>,
-    /// 洞清单，按 `(at, reason)` 升序。
+    /// 洞清单，按 `(at, reason 短名)` 升序。
     pub incomplete: Vec<Hole>,
     /// 异常目录事实（PE64 `.pdata`）；没有就是 `None`。
     pub exception: Option<ExceptionFacts>,

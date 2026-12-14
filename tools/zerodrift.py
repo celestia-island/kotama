@@ -26,7 +26,7 @@ DECOMPILE_LIMIT = 2000
 # 夹具数断言：语料缩水必须可见，所以计数是**硬编码**的。
 #
 # 114 是 **Linux 台架**的语料（`build_fixtures.py --host-samples` 那一套）。Windows 台架
-# 的夹具集不同，在那里跑要用 `--expect-fixtures N` 覆盖，或先按该台的语料重订这个数。
+# 的夹具集不同，在那里跑要用 `--expect-fixtures=N` 覆盖，或先按该台的语料重订这个数。
 EXPECTED_FIXTURES = 114
 
 MAGICS = (
@@ -73,7 +73,7 @@ def decompile(binary: Path, lane: Path) -> tuple[bool, bytes]:
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     baseline = sys.argv[1] if len(sys.argv) > 1 else "dfd1b8d"
-    # `--expect-fixtures N`：别的台架（Windows 等）语料不同，用它重订口径。
+    # `--expect-fixtures=N`：别的台架（Windows 等）语料不同，用它重订口径。
     expect = EXPECTED_FIXTURES
     for arg in sys.argv[1:]:
         if arg.startswith("--expect-fixtures="):
@@ -81,6 +81,10 @@ def main() -> int:
                 expect = int(arg.split("=", 1)[1])
             except ValueError:
                 print(f"{arg} is not a number", file=sys.stderr)
+                return 2
+            if expect < 1:
+                # `--expect-fixtures=0` + 空语料曾经能让「没有比较对象」也绿。
+                print(f"{arg}: expected fixture count must be at least 1", file=sys.stderr)
                 return 2
     fixtures = repo / "fixtures" / "generated"
     if not fixtures.is_dir():
@@ -106,19 +110,36 @@ def main() -> int:
             if not (src / "Cargo.toml").is_file():
                 print(f"--baseline-tree={src} is not a kotama checkout", file=sys.stderr)
                 return 2
-            head = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True
-            )
-            if head.returncode != 0:
+            # 判据是**树内容**，不是 HEAD 指针：`git checkout <other> -- .` 与
+            # `git reset --soft` 都能让 HEAD 仍是基线而工作树是别的东西，那时比的是
+            # 头对头。所以要求 ① 工作树干净（`-uno`：未跟踪文件不会进 build），
+            # ② 树的 `HEAD^{tree}` 与基线 commit 的 tree 相等——同时钉住指针与内容。
+            #
+            # 这是同一类缺陷的第三次：先是不校验，再是前缀比对，现在 40 位等值但
+            # 工作区可脏。判据按**最宽松合法输入**设计：脏树本身就不是任何 commit。
+            def git(*argv: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", *argv], cwd=src, capture_output=True, text=True
+                )
+
+            status = git("status", "--porcelain", "-uno")
+            if status.returncode != 0:
                 print(
                     f"--baseline-tree={src} is not a git checkout; cannot verify it is "
                     f"{baseline}",
                     file=sys.stderr,
                 )
                 return 2
-            actual = head.stdout.strip()
-            # 把位置参数解析成完整 commit SHA（`rev-parse <x>^{commit}` 拒绝空串与
-            # 歧义缩写），再与树侧 SHA 做**相等**比较。
+            if status.stdout.strip():
+                print(
+                    f"--baseline-tree={src} has {len(status.stdout.splitlines())} "
+                    f"modified tracked file(s); a dirty worktree is not {baseline}",
+                    file=sys.stderr,
+                )
+                return 2
+            tree_now = git("rev-parse", "HEAD^{tree}")
+            # 位置参数先解析成完整 commit，再取它的 tree —— `--verify` 拒绝空串与
+            # 歧义缩写，这是前缀比对放过 `a` 与 `''` 的原因。
             want = subprocess.run(
                 ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
                 cwd=repo,
@@ -133,15 +154,27 @@ def main() -> int:
                 )
                 return 2
             want_sha = want.stdout.strip()
-            if want_sha != actual:
+            want_tree = subprocess.run(
+                ["git", "rev-parse", f"{want_sha}^{{tree}}"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            if want_tree.returncode != 0 or tree_now.returncode != 0:
+                print(f"cannot resolve trees for {baseline} / {src}", file=sys.stderr)
+                return 2
+            if tree_now.stdout.strip() != want_tree.stdout.strip():
                 print(
-                    f"--baseline-tree={src} is at {actual}, not {want_sha} "
-                    f"({baseline}); the positional commit must name the tree you pass",
+                    f"--baseline-tree={src} is tree {tree_now.stdout.strip()}, not "
+                    f"{want_tree.stdout.strip()} ({baseline} = {want_sha}),"
+                    "the positional commit must name the tree you pass",
                     file=sys.stderr,
                 )
                 return 2
             base_tree = src
+            baseline_label = f"{baseline} ({want_sha[:12]}, tree {want_tree.stdout.strip()[:12]})"
         else:
+            baseline_label = baseline
             base_tree.mkdir()
             archive = subprocess.run(
                 ["git", "archive", baseline], cwd=repo, capture_output=True
@@ -190,7 +223,12 @@ def main() -> int:
                 drift.append(str(rel))
 
         compared = same + diff
-        print(f"FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped}")
+        # 成功行必须带**基线标识**：此前跑完看不出在跟谁比，逃生口因此可以静默地
+        # 把对象换掉。树哈希与 commit 都打出来，留痕。
+        print(
+            f"FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
+            f"BASELINE={baseline_label}"
+        )
         if drift:
             print("DRIFT:", " ".join(drift[:20]))
         if failures:

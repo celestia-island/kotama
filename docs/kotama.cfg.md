@@ -38,6 +38,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   游标回退到**包含它的块**；`next` 只在 `complete: false` 时非空，且一定是块首地址。
   **哪些数组分页**：`nodes` / `edges` 按页切；`symbols` / `layout` / `incomplete`
   **每页都是整函数的**（不随 `--page-size` 缩小）。消费方不要按「所有数组都切页」读。
+  `edges` 的切法 = **源块（`from`）落在本页**；目标可以在页外，它的 node 在别的页里。
 - `layout` = `{rank, order}`。`rank` 是**最长路径分层**的层号（回边不参与分层），
   同层的块并列；`order` 是层内按地址升序。`rank` 的键是十六进制**字符串**，
   **键序无语义**。删掉整段不影响语义。

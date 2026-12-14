@@ -140,6 +140,40 @@ fn paging_is_stable_and_semantically_neutral() {
     assert_eq!(page["page"]["blocks_returned"], 1);
     assert_eq!(page["page"]["complete"], false);
     assert_eq!(page["page"]["blocks_total"].as_u64().unwrap(), total);
+    // **哪些数组分页**是契约条文（docs 的 `page` 段）：nodes/edges 按页切，
+    // symbols/layout/incomplete 每页都是整函数的。这三条钉住后半句——
+    // 此前唯一的分页测试只断言 blocks_returned/complete/next，那半句零覆盖。
+    assert_eq!(
+        page["symbols"].as_array().map(Vec::len),
+        document["symbols"].as_array().map(Vec::len),
+        "symbols is whole-function on every page"
+    );
+    assert_eq!(
+        page["layout"]["order"].as_array().map(Vec::len),
+        document["layout"]["order"].as_array().map(Vec::len),
+        "layout is whole-function on every page"
+    );
+    assert_eq!(
+        page["incomplete"].as_array().map(Vec::len),
+        document["incomplete"].as_array().map(Vec::len),
+        "incomplete is whole-function on every page"
+    );
+    assert_eq!(
+        page["nodes"].as_array().map(Vec::len),
+        Some(1),
+        "nodes is paged"
+    );
+    // 相等断言要有牙，前提是这几段**非空**：全空时 `0 == 0` 恒真。
+    // `incomplete` 在 main 上确实是空的（该函数没有洞），所以它只比较、不断言非空——
+    // 真正有牙的是 `layout.order`（17 项）与 `symbols`（1 项）。
+    assert!(
+        !page["symbols"].as_array().unwrap().is_empty(),
+        "PROBE symbols is empty on this fixture; the equality above proves nothing"
+    );
+    assert!(
+        page["layout"]["order"].as_array().unwrap().len() > 1,
+        "PROBE layout.order has no more than one layer; paging it would be invisible"
+    );
     let next = page["page"]["next"].as_str().expect("a next cursor");
     // 用 next 取下一页：cursor 必须落在本页首块之后。
     let second = kotama()

@@ -1894,7 +1894,7 @@ mod tests {
 
     /// **C：边排序契约的行为钉**。
     ///
-    /// 契约三处声明「按 (from, kind, to, insn, via) 升序」，旧测试全是「跑两次
+    /// 契约声明「按 (from, kind 短名, to, insn, via 短名, 槽位) 升序」，旧测试全是「跑两次
     /// 比两次」——任何稳定但错序都通过。这里直接对排序键断言单调。
     #[test]
     fn edges_are_sorted_by_the_declared_key() {
