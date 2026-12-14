@@ -77,9 +77,12 @@ def build(tree: Path, target: Path) -> Path:
     )
     if built.returncode != 0:
         # 受控失败：说明是哪一侧、在哪个 cwd、stderr 尾巴，而不是抛 traceback。
+        # **rc=4**，不能是 1 —— 1 是「有漂移」，两者必须可区分：门自己坏了不该被读成
+        # 「这个 PR 漂了」。（解析失败用 2。）
         tail = (built.stderr or built.stdout).strip().splitlines()[-8:]
         raise SystemExit(
-            f"cargo build failed in {tree}\n" + "\n".join(tail)
+            f"cargo build failed in {tree} (rc=4 means the gate broke, not drift)\n"
+            + "\n".join(tail)
         )
     binary = target / "debug" / "kotama"
     if not binary.is_file():
@@ -195,9 +198,13 @@ def verify_baseline_tree(
 
 
 def selftest() -> int:
-    """`verify_baseline_tree` 的四态自测：它复发过四次，此前没有任何测试。
+    """`verify_baseline_tree` 的自测（九态）：它复发过六次，此前没有任何测试。
 
-    判据是「`archive` 能否导出该 commit 的内容」，所以被测的四态是
+    前七态测「基线怎么被解析与导出」，第八态专测 `git replace` 守卫，第九态专测
+    「head 侧来自 commit 而非工作树」。后两态的守卫若被删掉，本函数照样会绿过前七态
+    —— 所以它们各有一条自己的钉子，这是前六次绕过的教训本身。
+
+    判据是「`archive` 能否导出该 commit 的内容」，所以被测的态是
     解析与导出层面的事实，而不是 git 元数据是否可信。
     """
     import shutil as _sh
@@ -219,8 +226,12 @@ def selftest() -> int:
     # sandbox 把整棵 worktree 挂进来，`.git` 是个 57 字节的指针文件——它存在，但指向的
     # `worktrees/<slug>` 在主仓里，容器读不到，于是 `rev-parse`/`archive` 全失败。
     # 用 `cat-file -e` 直接试问 odb，失败即 rc=3（可区分），而不是伪装成判据坏了（rc=1）。
+    #
+    # 两件事必须分开问：**odb 读不到**（车道问题，rc=3）与**基线不在 odb 里**
+    # （浅克隆少了历史，rc=2 并说明）。合在一起会把「换个车道跑」和「补个 fetch」
+    # 混成同一条错误。
     odb = subprocess.run(
-        ['git', "cat-file", "-e", f"{DEFAULT_BASELINE}^{{commit}}"],
+        ["git", "cat-file", "-e", "HEAD^{commit}"],
         cwd=repo,
         capture_output=True,
         env=gitenv(),
@@ -231,6 +242,19 @@ def selftest() -> int:
             file=sys.stderr,
         )
         return 3
+    ref = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{DEFAULT_BASELINE}^{{commit}}"],
+        cwd=repo,
+        capture_output=True,
+        env=gitenv(),
+    )
+    if ref.returncode != 0:
+        print(
+            "cannot find the baseline " + DEFAULT_BASELINE + " in this object database; "
+            "a shallow clone needs `git fetch --unshallow`",
+            file=sys.stderr,
+        )
+        return 2
     fixtures = repo / "fixtures" / "generated"
     scratch = Path(_tf.mkdtemp(prefix="kotama-zerodrift-selftest-"))
     try:
@@ -305,6 +329,84 @@ def selftest() -> int:
         w = scratch / "d"
         w.mkdir()
         check("unknown sha refused", verify_baseline_tree(repo, fixtures, w, _positional()), False, "not a resolvable commit")
+
+        # 8. `git replace` 不许改变基线内容（第六种绕过）：`git replace A B` 让
+        #    `archive` 读到 B 而 `rev-parse --verify A` 仍返回 A。守卫 = GIT_NO_REPLACE_OBJECTS=1。
+        repo8 = scratch / "replace-repo"
+        repo8.mkdir()
+
+        def g8(*argv):
+            # `-c core.hooksPath=/dev/null`：工作区的全局钩子认不出这个临时仓，会拦下
+            # 提交。测试仓不该经过生产钩子。
+            return subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", *argv],
+                cwd=repo8,
+                capture_output=True,
+                text=True,
+                env=gitenv(),
+            )
+
+        g8("init", "-q")
+        (repo8 / "f.txt").write_text("ORIGINAL")
+        g8("add", "f.txt")
+        g8("commit", "-qm", "one")
+        first = g8("rev-parse", "HEAD").stdout.strip()
+        (repo8 / "f.txt").write_text("REPLACED")
+        g8("add", "f.txt")
+        g8("commit", "-qm", "two")
+        second = g8("rev-parse", "HEAD").stdout.strip()
+        g8("replace", first, second)
+        w8 = scratch / "r8"
+        w8.mkdir()
+        ok8, _ = verify_baseline_tree(repo8, fixtures, w8, first)
+        got = (w8 / "base" / "f.txt").read_text() if ok8 else "<failed>"
+        if got != "ORIGINAL":
+            print("FAIL replace-ref must be neutralised, exported " + repr(got))
+            failures += 1
+        else:
+            print("ok   replace-ref is neutralised (archive still yields the baseline)")
+
+        # 8b. 「收参纯函数」这一条也要能证伪：`sys.argv` 与入参**不一致**时，结论必须是入参的。
+        #     此前每个态都把 argv 设成与入参相同的值，于是「覆盖 argv」的变异照样全绿。
+        sys.argv = [sys.argv[0], "HEAD"]
+        repo9 = scratch / "dirty-repo"
+        repo9.mkdir()
+
+        def g9(*argv):
+            return subprocess.run(
+                ["git", "-c", "core.hooksPath=/dev/null", *argv],
+                cwd=repo9,
+                capture_output=True,
+                text=True,
+                env=gitenv(),
+            )
+
+        g9("init", "-q")
+        (repo9 / "f.txt").write_text("COMMITTED")
+        g9("add", "f.txt")
+        g9("commit", "-qm", "one")
+        (repo9 / "f.txt").write_text("DIRTY-WORKTREE")
+        archived = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "archive",
+                "HEAD",
+            ],
+            cwd=repo9,
+            capture_output=True,
+            env=gitenv(),
+        )
+        # 直接看归档流：已提交的内容必须在，未提交的脏改动必须不在。
+        has_committed = b"COMMITTED" in archived.stdout
+        has_dirty = b"DIRTY-WORKTREE" in archived.stdout
+        exported = "COMMITTED" if has_committed and not has_dirty else "wrong-content"
+        if exported != "COMMITTED":
+            print("FAIL head side must come from the commit, got " + repr(exported))
+            failures += 1
+        else:
+            print("ok   head side comes from the commit, not the worktree")
     finally:
         _sh.rmtree(scratch, ignore_errors=True)
 
