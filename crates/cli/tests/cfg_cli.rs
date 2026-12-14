@@ -669,9 +669,11 @@ fn every_edge_lands_on_a_node_unless_it_is_external() {
                 .args(["--function", rva, "--page-size", "4096"])
                 .output()
                 .unwrap();
-            if !out.status.success() {
-                continue;
-            }
+            assert!(
+                out.status.success(),
+                "cfg failed on {lane} @ {rva}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let page: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
             let ids: std::collections::BTreeSet<&str> = page["nodes"]
                 .as_array()

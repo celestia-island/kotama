@@ -88,7 +88,7 @@ skip-audit-selftest:
 
 # Zero-drift gate's own baseline-resolution logic (it regressed four times).
 zerodrift-selftest:
-    python3 tools/zerodrift.py --selftest
+    python tools/zerodrift.py --selftest
 
 # Refresh dist/ from current source: both C agents and the Rust payload. Nothing else
 # does; the bench refuses a dist/ the source has moved past and names this recipe, so

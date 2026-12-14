@@ -13,6 +13,7 @@ skip is printed and counted.
 
 import os
 import shutil
+import re
 import subprocess
 import sys
 import tempfile
@@ -84,13 +85,25 @@ def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
     """把基线解析成完整 commit SHA（在 `repo` 的对象库里），失败返回原因。
 
     解析放在 `repo` 而不是某个「供树」里：linked worktree 的 `.git` 是指向主仓的
-    指针文件，`.` 目录本身读不到 odb，所以在那里 `rev-parse` 必然失败 —— 上一版
-    的逃生口就是因此在自己的车道里跑不起来。
+    指针文件，`.` 目录本身读不到 odb，所以在那里 `rev-parse` 必然失败。
+
+    两道拒绝都是针对实测绕过，不是「以防万一」：
+
+    * `rev-parse --verify` 只回答「能否解析」——唯一短前缀 `37fc957` 与字面量 `HEAD`
+      都能解析成功，于是基线就是本头，比出来必然 DIFF=0；
+    * 所以这里**先按字面**要求 40 位 hex 或一个 ref 名，再校验解析结果**不等于 HEAD**。
     """
-    # 空串必须显式拒绝：`f"{''}^{{commit}}"` 拼出来是 `^{commit}`，git 会把它**解析成
-    # HEAD** —— 那正好是「自己比自己」。这条是自测抓出来的，不是推出来的。
     if not baseline.strip():
         return None, "the baseline commit is empty"
+    # 字面必须是 40-hex 或一个 ref 名：唯一短前缀解析得动，但它不是「指定了那个 commit」，
+    # 只是「恰好只匹配一个」。本门要的是前者。
+    looks_like_sha = len(baseline) == 40 and all(c in "0123456789abcdefABCDEF" for c in baseline)
+    looks_like_ref = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_./-]*", baseline))
+    if not (looks_like_sha or looks_like_ref):
+        return None, (
+            f"baseline {baseline!r} is neither a 40-hex commit nor a ref name; "
+            "a short prefix is ambiguous over time and is refused"
+        )
     out = subprocess.run(
         ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
         cwd=repo,
@@ -102,12 +115,19 @@ def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
             f"{baseline!r} is not a resolvable commit in {repo}; pass a ref or a full SHA"
         )
     sha = out.stdout.strip()
-    if len(sha) != 40:
-        return None, f"rev-parse returned {sha!r}, not a 40-hex commit"
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+    )
+    if head.returncode == 0 and sha == head.stdout.strip():
+        return None, (
+            f"baseline {baseline!r} resolves to HEAD ({sha[:12]}); a drift gate "
+            "cannot compare the branch against itself"
+        )
     return sha, ""
 
-
-def verify_baseline_tree(repo: Path, fixtures: Path, work: Path) -> tuple[bool, str]:
+def verify_baseline_tree(
+    repo: Path, fixtures: Path, work: Path, baseline: str
+) -> tuple[bool, str]:
     """导出一棵可复算的基线树；返回 (成功, 成功标签或失败原因)。
 
     判据只有一条：`git archive <sha>` 能把这个 commit 的内容完整吐出来。
@@ -162,6 +182,12 @@ def selftest() -> int:
             print(f"ok   {name}")
 
     repo = Path(__file__).resolve().parent.parent
+    # 本门只在宿主可跑：容器车道只挂 src，linked worktree 的 `.git` 是指向主仓的
+    # 指针文件，odb 读不到 -> `git archive` 与 `rev-parse` 都不可能成功。
+    # 用**可区分**的 rc=3 说明「环境不支持」，而不是伪装成「判据坏了」（rc=1）。
+    if not (repo / ".git").exists():
+        print("skip: this lane cannot read the object database (run on the host)", file=sys.stderr)
+        return 3
     fixtures = repo / "fixtures" / "generated"
     scratch = Path(_tf.mkdtemp(prefix="kotama-zerodrift-selftest-"))
     try:
@@ -169,30 +195,56 @@ def selftest() -> int:
         work = scratch / "a"
         work.mkdir()
         sys.argv = [sys.argv[0], DEFAULT_BASELINE]
-        got = verify_baseline_tree(repo, fixtures, work)
+        got = verify_baseline_tree(repo, fixtures, work, _positional())
         if not got[0] or DEFAULT_BASELINE not in got[1]:
             print(f"FAIL real commit: {got!r}")
             failures += 1
         else:
             print(f"ok   real commit -> {got[1]}")
 
-        # 2. 非 commit（短前缀）→ 拒绝。
+        # 2a. **唯一**短前缀 → 拒绝。它解析得动（恰好只匹配一个），但本门要的是
+        #     「指定了那个 commit」；短前缀的歧义性还会随语料增长而变化。
+        short = subprocess.run(
+            ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True
+        ).stdout.strip()
+        sys.argv = [sys.argv[0], short]
+        w = scratch / "b0"
+        w.mkdir()
+        check(
+            f"unique short prefix {short} refused",
+            verify_baseline_tree(repo, fixtures, w, _positional()),
+            False,
+            "neither a 40-hex commit",
+        )
+
+        # 2b. 字面量 `HEAD` → 拒绝：它解析成功，但那正是「自己比自己」。
+        sys.argv = [sys.argv[0], "HEAD"]
+        w = scratch / "b1"
+        w.mkdir()
+        check(
+            "HEAD refused as a baseline",
+            verify_baseline_tree(repo, fixtures, w, _positional()),
+            False,
+            "cannot compare the branch against itself",
+        )
+
+        # 2c. 歧义短前缀 → 拒绝（连解析都不成功）。
         sys.argv = [sys.argv[0], "a"]
         w = scratch / "b"
         w.mkdir()
-        check("short prefix refused", verify_baseline_tree(repo, fixtures, w), False, "not a resolvable commit")
+        check("ambiguous ref refused", verify_baseline_tree(repo, fixtures, w, _positional()), False, "not a resolvable commit")
 
         # 3. 空串 → 拒绝。
         sys.argv = [sys.argv[0], ""]
         w = scratch / "c"
         w.mkdir()
-        check("empty ref refused", verify_baseline_tree(repo, fixtures, w), False, "is empty")
+        check("empty ref refused", verify_baseline_tree(repo, fixtures, w, _positional()), False, "is empty")
 
         # 4. 不存在的 commit → 拒绝（不是「解出别的树」）。
         sys.argv = [sys.argv[0], "0000000000000000000000000000000000000000"]
         w = scratch / "d"
         w.mkdir()
-        check("unknown sha refused", verify_baseline_tree(repo, fixtures, w), False, "not a resolvable commit")
+        check("unknown sha refused", verify_baseline_tree(repo, fixtures, w, _positional()), False, "not a resolvable commit")
     finally:
         _sh.rmtree(scratch, ignore_errors=True)
 
@@ -237,7 +289,7 @@ def main() -> int:
         # `archive` 只吐该 commit 的内容：index 标记、未跟踪文件（含被 ignore 的
         # `.cargo/config.toml` —— 它是真构建输入）、工作树脏改动，全部退出证据面。
         base_tree = work / "base"
-        loaded, detail = verify_baseline_tree(repo, fixtures, work)
+        loaded, detail = verify_baseline_tree(repo, fixtures, work, baseline)
         if not loaded:
             print(detail, file=sys.stderr)
             return 2
@@ -271,7 +323,7 @@ def main() -> int:
                 drift.append(str(rel))
 
         compared = same + diff
-        # 成功行必须带**基线标识**：此前跑完看不出在跟谁比，逃生口因此可以静默地
+        # 成功行必须带**基线标识**：此前跑完看不出在跟谁比，于是错的对象也能静默通过。
         if drift:
             print("DRIFT:", " ".join(drift[:20]))
         if failures:
@@ -298,10 +350,12 @@ def main() -> int:
         if skipped:
             print(f"{skipped} fixture(s) failed on both sides; a green gate cannot skip", file=sys.stderr)
             return 1
-        # 守卫全过之后才打汇总行：`--expect-fixtures=999` 那次 rc=1，却先打出一行看着是绿的
-        # `FIXTURES=... DIFF=0`，而正文引用的正是它。加 `OK:` 前缀也是为此。
+        # 汇总行只在两道守卫之后打，**且前缀取决于结果**：`OK:` 只有零漂移时才有。
+        # 此前 `--expect-fixtures=999` 与「真漂移」两种 rc=1 的运行都会先打出一行绿样子，
+        # 而正文引用的正是那一行 —— 于是 grep `OK:` 的消费者会把漂移读成绿。
+        verdict = "OK" if diff == 0 else "FAIL"
         print(
-            f"OK: FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
+            f"{verdict}: FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
             f"BASELINE={baseline_label}"
         )
         return 0 if diff == 0 else 1
