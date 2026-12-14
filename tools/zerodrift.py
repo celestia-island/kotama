@@ -81,12 +81,34 @@ def main() -> int:
         base_tree = work / "base"
         # `--baseline-tree` 逃生口：在 linked worktree 里 `git archive` 会失败，因为
         # `.git` 是指向主仓 `.git/worktrees/...` 的文件，而 `--src` 容器车道只挂 src。
-        # 传一个已检出的基线树即可绕开。位置参数仍是 commit（用于错误信息与顺序）。
+        # 传一个已检出的基线树即可绕开。
+        #
+        # **位置参数仍被强制校验**：那棵树必须是该 commit 的检出。否则这个逃生口会把
+        # 整个门的证据换成「任意目录 vs 本头」——传 HEAD 自身就能 100% 自证 DIFF=0，
+        # 而输出仍宣称在比 `baseline`。宁可拒绝运行，也不给一条静默失效的通道。
         supplied = [a for a in sys.argv[1:] if a.startswith("--baseline-tree=")]
         if supplied:
             src = Path(supplied[0].split("=", 1)[1]).resolve()
             if not (src / "Cargo.toml").is_file():
                 print(f"--baseline-tree={src} is not a kotama checkout", file=sys.stderr)
+                return 2
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True
+            )
+            if head.returncode != 0:
+                print(
+                    f"--baseline-tree={src} is not a git checkout; cannot verify it is "
+                    f"{baseline}",
+                    file=sys.stderr,
+                )
+                return 2
+            actual = head.stdout.strip()
+            if not actual.startswith(baseline) and not baseline.startswith(actual):
+                print(
+                    f"--baseline-tree={src} is at {actual[:12]}, not {baseline}; "
+                    "the positional commit must name the tree you pass",
+                    file=sys.stderr,
+                )
                 return 2
             base_tree = src
         else:
@@ -102,9 +124,12 @@ def main() -> int:
                 )
                 return 2
             subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive.stdout, check=True)
-        if (base_tree / "fixtures").is_dir():
+        # 基线侧只需要 `cargo build`，不读夹具；只有从 `git archive` 解出来时才补链接。
+        # 逃生口（supplied）分支跳过这段：那棵树的 fixtures 可能已有指向别处（容器内路径）
+        # 的软链，`Path.exists()` 对悬空链返回 False，再 symlink 会 FileExistsError。
+        if not supplied and (base_tree / "fixtures").is_dir():
             link = base_tree / "fixtures" / "generated"
-            if not link.exists():
+            if not link.is_symlink() and not link.exists():
                 link.symlink_to(fixtures)
 
         old = build(base_tree, work / "t-old")

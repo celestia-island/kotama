@@ -82,8 +82,8 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
 
-  **相对表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
-  不是手臂），所以相对表不会产出 `arms_dropped`，也不会报 `jump-table-partial`。
+  **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
+  不是手臂），所以相对表与绝对表**都不会**产出 `arms_dropped`（本版两张表恒为 0）。
   表中段若真有解不出的槽位，本版**不检测**——那需要中段前探 + 手臂复活，属独立能力。
 
 ## incomplete
@@ -95,7 +95,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。相对表恒 `confidence: 100` 且 `arms_dropped: 0`，故**不会**触发；绝对表因收尾 miss 进分母，`confidence` 可 < 100 → **会**触发 |
+| `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。**本版相对表与绝对表的 `arms_dropped` 均为 0**（`arms_dropped > 0` 不可达），实际触发只看 `confidence < 100`：相对表恒 100 不触发，绝对表因收尾 miss 进分母可 < 100 → 触发（已接受的已知假阳性） |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），**或被调地址落在未解码尾巴里、调用边被丢弃** |

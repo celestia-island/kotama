@@ -407,9 +407,12 @@ pub fn build_cfg(
                             confidence: Some(table.confidence),
                         });
                     }
-                    // 「部分恢复」的判据是**丢过手臂**，不是置信度数字：
-                    // 相对表收尾时丢的那一项在旧实现里既不进 hit 也不进分母，
-                    // 置信度会恒等于 100。
+                    // 「部分恢复」的判据 = `arms_dropped > 0 || confidence < 100`。
+                    //
+                    // 本版 `arms_dropped` 恒为 0（两种表都只在首个 miss 处收尾，那个收尾项
+                    // 是表尾不是丢掉的臂），所以实际由**绝对表的 `confidence < 100`** 触发
+                    // ——那是已接受的已知假阳性：`confidence` 的分母保留历史语义，因为它
+                    // 会被印进伪 C 注释。相对表收尾丢的那一项既不进 hit 也不进分母，故恒 100。
                     if table.arms_dropped > 0 || table.confidence < 100 {
                         incomplete.push(Hole {
                             at: last.addr,
