@@ -407,12 +407,18 @@ pub fn build_cfg(
                             confidence: Some(table.confidence),
                         });
                     }
-                    // 「部分恢复」的判据 = `arms_dropped > 0 || confidence < 100`。
+                    // 「部分恢复」的判据 = `arms_dropped > 0 || confidence < 100`，两条都可达：
                     //
-                    // 本版 `arms_dropped` 恒为 0（两种表都只在首个 miss 处收尾，那个收尾项
-                    // 是表尾不是丢掉的臂），所以实际由**绝对表的 `confidence < 100`** 触发
-                    // ——那是已接受的已知假阳性：`confidence` 的分母保留历史语义，因为它
-                    // 会被印进伪 C 注释。相对表收尾丢的那一项既不进 hit 也不进分母，故恒 100。
+                    // * 相对表：中段前探越过空洞后把跳过的槽位记进 `arms_dropped`，于是这里
+                    //   发出洞 —— 这是本 PR 新增的**真**触发路径（相对表的 `confidence` 恒 100
+                    //   是历史文本语义，不变）。
+                    // * 绝对表：`arms_dropped` 恒 0（没有中段前探），由 `confidence < 100`
+                    //   触发 —— 那是已接受的已知假阳性：分母含收尾 miss，而它会被印进伪 C
+                    //   注释，不能改。
+                    //
+                    // 两条合取仍由 `MUT:decomp-partial-predicate-drops-confidence` 钉住：谓词只判
+                    // `arms_dropped > 0` 时，`a_confidence_below_one_hundred_emits_jump_table_partial`
+                    // 失败。
                     if table.arms_dropped > 0 || table.confidence < 100 {
                         incomplete.push(Hole {
                             at: last.addr,
@@ -663,6 +669,11 @@ pub fn build_cfg(
 /// 契约：对同一份 `FunctionCfg`，输出与拆分前实现**逐字节相同**——标签行、空行、
 /// 注释形态、`goto` 文本、尾注与截断头全部不变。金样断言钉住这一点：
 /// `tests/golden/` 里的四份 `-O2` 车道全文 + `truncated_body.txt` 的截断体。
+///
+/// **范围**：这是「给定 CFG」的性质。跳转表中段前探会让部分车道的 CFG 多出手臂，
+/// 那些车道端到端的伪 C 因此会变——有意为之，允许列表在
+/// `tests/golden/arm_manifest.txt`，契约条文见 `docs/kotama.cfg.md`「零漂移门」。
+/// 金样覆盖的四条 `-O2` 车道不在漂移面内。
 #[must_use]
 pub fn emit_text(cfg: &FunctionCfg) -> FunctionText {
     let name = cfg
@@ -1079,6 +1090,163 @@ mod tests {
             let offset = usize::try_from(rva.checked_sub(self.segment.rva)?).ok()?;
             self.bytes.get(offset..offset.checked_add(len)?)
         }
+    }
+
+    /// 合成一份「相对偏移表」函数体：`lea` → `movsxd` → `add` → `jmp <reg>`，表在 `0x2000`。
+    ///
+    /// ```text
+    /// 0x1000  48 8d 05 f9 0f 00 00   lea rax,[rip+0xff9]   ; 基址 = 0x2000
+    /// 0x1007  48 63 0c 90            movsxd rcx,[rax+rdx*4]
+    /// 0x100b  48 01 c1               add rcx,rax
+    /// 0x100e  ff e1                  jmp rcx
+    /// 0x1010  c3                     ret
+    /// 0x1011  c3                     ret
+    /// 0x1012  c3                     ret
+    /// ```
+    ///
+    /// 函数体 = `[0x1000, 0x1013)`；表项是「目标 − 0x2000」的 `i32` 小端。表与代码在
+    /// 同一个节里（`segment_at(0x2000)` 因此可用），节开到 `0x2010` 以容下 4 项。
+    fn relative_table_space(entries: &[i32]) -> StaticSpace {
+        let mut bytes = vec![0u8; 0x1010];
+        bytes[0..7].copy_from_slice(&[0x48, 0x8d, 0x05, 0xf9, 0x0f, 0x00, 0x00]);
+        bytes[7..11].copy_from_slice(&[0x48, 0x63, 0x0c, 0x90]);
+        bytes[11..14].copy_from_slice(&[0x48, 0x01, 0xc1]);
+        bytes[14..16].copy_from_slice(&[0xff, 0xe1]);
+        bytes[0x10..0x13].fill(0xc3);
+        for (index, entry) in entries.iter().enumerate() {
+            let at = 0x1000 + index * 4;
+            bytes[at..at + 4].copy_from_slice(&entry.to_le_bytes());
+        }
+        StaticSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: 0x1010,
+                perms: kotama::Perms {
+                    read: true,
+                    write: true,
+                    execute: true,
+                },
+            },
+            bytes,
+        }
+    }
+
+    /// 相对表的**中段空洞**：前探越过空洞继续收手（走生产路径 `recover`，窗口 = 8）。
+    ///
+    /// 表 = `[0x1010, 0x1011, 0x2000(越界), 0x1012]`：第三项解出来落在函数体外，第四项
+    /// 又回到体内 —— 这是空洞，不是表尾。开前探后三条手臂全在、`arms_dropped = 1`，
+    /// 并在 `jmp` 处发 `jump-table-partial`（判据 = `arms_dropped > 0 || confidence < 100`）。
+    ///
+    /// MUT:jump-table-relative-gap-lookahead — 把 `RELATIVE_GAP_LOOKAHEAD` 改成 0（关掉
+    /// 前探）：手臂只剩两条、`arms_dropped` 回到 0，本测试与漂移清单钉同时失败。
+    /// MUT:jump-table-relative-dropped-always-zero — 把 `arms_dropped` 写回常量 0：
+    /// 本测试的 `arms_dropped` 断言与洞向量断言失败。
+    #[test]
+    fn a_relative_table_recovers_past_a_mid_gap() {
+        let space = relative_table_space(&[-0xff0, -0xfef, 0x0, -0xfee]);
+        let function = FunctionEntry {
+            rva: 0x1000,
+            size: 0x13,
+            size_inferred: false,
+            name: Some("gap_switch".into()),
+            evidence: std::collections::BTreeSet::new(),
+        };
+        let cfg = build_cfg(
+            &space,
+            ModuleId::from_bytes([0x5a; 32]),
+            Arch::X86_64,
+            &function,
+            None,
+            &[],
+        )
+        .expect("x86 has a graph");
+        assert_eq!(cfg.tables.len(), 1, "exactly one relative table");
+        let table = &cfg.tables[0];
+        assert_eq!(table.at, 0x100e);
+        assert_eq!(table.base, 0x2000);
+        assert_eq!(
+            table.targets,
+            vec![0x1010, 0x1011, 0x1012],
+            "the gap must not swallow the arms behind it"
+        );
+        assert_eq!(
+            table.confidence, 100,
+            "relative tables keep the historical 100"
+        );
+        assert_eq!(
+            table.arms_dropped, 1,
+            "one slot between the arms is undecodable"
+        );
+        // 精确向量：这个函数上只有这一条洞。
+        assert_eq!(
+            cfg.incomplete
+                .iter()
+                .map(|hole| (hole.at, hole.reason))
+                .collect::<Vec<_>>(),
+            vec![(0x100e, HoleReason::JumpTablePartial)],
+            "a dropped arm must be declared, and it is the only hole here"
+        );
+        let text = emit_text(&cfg).text;
+        assert_eq!(
+            text.matches("switch arm").count(),
+            3,
+            "all three arms must reach the pseudo C:\n{text}"
+        );
+        assert!(
+            text.contains("L_1012:"),
+            "the recovered arm behind the gap must get a label:\n{text}"
+        );
+    }
+
+    /// 前探窗口的边界，以及「表尾不计入丢弃」。用测试缝直接探表，不起整个 CFG。
+    ///
+    /// 表 = `[hit, miss, miss, hit]`：窗口 1 看不到第二个 miss 后面的手臂（仍按表尾
+    /// 收尾），窗口 2 才把它算成中段空洞（丢 2 槽）。干净表尾（后面全是表外数据）
+    /// 即使前探开着也不记 `arms_dropped`。
+    ///
+    /// MUT:jump-table-relative-tail-counted-as-dropped — 在「没重新命中」的分支也
+    /// `dropped += probe`：干净表尾那条断言失败。
+    #[test]
+    fn the_lookahead_window_bounds_a_gap_and_never_counts_the_tail() {
+        // [0x1010, 0x3000, 0x3001, 0x1012]：两个槽位的空洞。
+        let space = relative_table_space(&[-0xff0, 0x1000, 0x1001, -0xfee]);
+        assert_eq!(
+            crate::jump_table::probe_relative_for_test(&space, 0x100e, 0x2000, 0x1000, 0x1013, 1),
+            None,
+            "a one-slot window cannot see past a two-slot gap"
+        );
+        let table =
+            crate::jump_table::probe_relative_for_test(&space, 0x100e, 0x2000, 0x1000, 0x1013, 2)
+                .expect("a two-slot gap closes at window 2");
+        assert_eq!(table.targets, vec![0x1010, 0x1012]);
+        assert_eq!(table.arms_dropped, 2, "both gap slots are dropped arms");
+        // 干净表尾：[0x1010, 0x1011, 0x3000, 0x3001] —— 后面两项都在表外。
+        let space = relative_table_space(&[-0xff0, -0xfef, 0x1000, 0x1001]);
+        let table =
+            crate::jump_table::probe_relative_for_test(&space, 0x100e, 0x2000, 0x1000, 0x1013, 8)
+                .expect("two hits make a table");
+        assert_eq!(table.targets, vec![0x1010, 0x1011]);
+        assert_eq!(
+            table.arms_dropped, 0,
+            "data after the table is a table end, not a dropped arm"
+        );
+    }
+
+    /// 前探**不越过第一项**：一个命中都没有时仍判「这不是表」。
+    ///
+    /// 表项 = `[表外, 0x1011, 0x1012]`。若前探在 `hit == 0` 时也启动，就会把任意
+    /// rodata 认成一张两条手臂的表 —— 那正是「保守，宁可漏也不乱认」要挡的形态。
+    ///
+    /// MUT:jump-table-relative-lookahead-before-first-hit — 删掉 `if hit == 0 { break }`
+    /// 这条守卫：本测试从 `None` 变成 `Some`，失败。
+    #[test]
+    fn a_relative_table_whose_first_entry_misses_is_still_not_a_table() {
+        let space = relative_table_space(&[0x1000, -0xfef, -0xfee]);
+        assert_eq!(
+            crate::jump_table::probe_relative_for_test(&space, 0x100e, 0x2000, 0x1000, 0x1013, 8),
+            None,
+            "no first hit, no table -- even with the lookahead armed"
+        );
     }
 
     #[test]
@@ -2129,6 +2297,312 @@ mod tests {
             include_str!("../tests/golden/truncated_body.txt"),
             "a truncated body must match the pre-split golden byte for byte"
         );
+    }
+
+    /// 一个函数的**臂数画像**：`(前探开, 前探关)`，格式为按 `base` 升序的
+    /// `0x<base>:<手臂数>`（逗号分隔，没有表就是空串）。
+    ///
+    /// 「前探开」走**生产** `jump_table::recover`（窗口 = 生产常量），「前探关」走
+    /// `recover_with_lookahead(.., 0)`。两个值不同才叫「漂移函数」——清单里的每一行
+    /// 都是这样测出来的，不是抽样记快照。
+    fn arm_profile(module: &LoadedModule, function: &FunctionEntry) -> (String, String) {
+        // 只有 x86 有伪 C（`build_cfg` 对 lifter 架构返回 None），所以只有 x86 车道的
+        // 文本会因跳转表恢复而变。非 x86 一律空画像，免得把别处的字节误读成表。
+        if !matches!(module.arch, Arch::X86_64 | Arch::X86) {
+            return (String::new(), String::new());
+        }
+        let space = module.address_space();
+        let bytes = match space.read(
+            function.rva,
+            usize::try_from(function.size).unwrap_or(usize::MAX),
+        ) {
+            Some(bytes) => bytes,
+            None => return (String::new(), String::new()),
+        };
+        let mut decoder = Decoder::with_ip(
+            module.arch.bitness(),
+            bytes,
+            function.rva,
+            DecoderOptions::NONE,
+        );
+        let mut instructions = Vec::new();
+        while decoder.can_decode() {
+            let instruction = decoder.decode();
+            if instruction.is_invalid() {
+                break;
+            }
+            instructions.push(instruction);
+        }
+        let end = function.rva.saturating_add(function.size);
+        let profile = |tables: Vec<crate::jump_table::JumpTable>| -> String {
+            let mut counts: std::collections::BTreeMap<u64, usize> = Default::default();
+            for table in &tables {
+                *counts.entry(table.base).or_insert(0) += table.targets.len();
+            }
+            counts
+                .iter()
+                .map(|(base, count)| format!("0x{base:x}:{count}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let with = profile(crate::jump_table::recover(
+            &space,
+            &instructions,
+            function.rva,
+            end,
+        ));
+        let without = profile(crate::jump_table::recover_with_lookahead(
+            &space,
+            &instructions,
+            function.rva,
+            end,
+            0,
+        ));
+        (with, without)
+    }
+
+    /// **漂移清单**：`tests/golden/arm_manifest.txt` 每一行都是**实测会漂移**的函数。
+    ///
+    /// 契约（`docs/kotama.cfg.md`「零漂移门」段）：相对跳转表的中段前探会让一部分车道的
+    /// 伪 C 变长，零漂移门因此从「全量逐字节相同」收窄为「**允许列表内可不同，其余仍
+    /// 逐字节相同**」。这份清单**就是**允许列表的唯一来源：`tools/zerodrift.py` 只读它的
+    /// 车道列，门对任何未列入的 DIFF 仍然失败。
+    ///
+    /// 每行的判据是**可证伪**的：`recover` 与 `recover_with_lookahead(.., 0)` 两次的臂数
+    /// 必须不同（否则这行不是漂移函数），且实测值必须等于清单里的 `rva` / `base:arms`。
+    /// 前探窗口或回看逻辑一变，这里就红 —— 正确反应是重新测量，不是放宽断言。
+    ///
+    /// 完备性在**另一条**测试里：`the_manifest_lists_every_drift_function_in_the_corpus` 把
+    /// 整个语料的漂移行集扫出来与本清单比**相等**。两条一起才算钉住，一条只管一个方向。
+    /// 全文金样覆盖的四条 `-O2` 车道不在漂移面内（前探对它们没有影响，见
+    /// `pseudo_c_text_is_byte_identical_to_the_pre_split_output`）。
+    ///
+    /// MUT:jump-table-relative-gap-lookahead — 把 `RELATIVE_GAP_LOOKAHEAD` 改成 0：两侧
+    /// 臂数相同，本测试在 `assert_ne!` 上失败（同一变异下完备性那条也红：它扫不到漂移行）。
+    #[test]
+    fn every_manifest_row_is_a_measured_drift_function() {
+        let manifest = include_str!("../tests/golden/arm_manifest.txt");
+        let mut checked = 0usize;
+        let mut lanes: std::collections::BTreeSet<&str> = Default::default();
+        for line in manifest.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let lane = fields.next().expect("lane");
+            let rva = fields.next().expect("rva");
+            let expected = fields.next().expect("tables");
+            lanes.insert(lane);
+            let Some(path) = fixture(lane) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let address =
+                u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("rva is hex");
+            let module = LoadedModule::parse(&std::fs::read(&path).unwrap()).unwrap();
+            let functions = kotama_scan::discover(&module);
+            let Some(function) = functions.iter().find(|entry| entry.rva == address) else {
+                panic!("{lane}: no function at {rva}");
+            };
+            let (with, without) = arm_profile(&module, function);
+            assert_ne!(
+                with, without,
+                "{lane} @ {rva}: the manifest claims a drift function, but the arm counts are identical with and without the lookahead"
+            );
+            assert_eq!(
+                with, expected,
+                "{lane} @ {rva}: measured arm counts drifted"
+            );
+            checked += 1;
+        }
+        assert!(
+            checked >= 8,
+            "the manifest should pin several drift functions, got {checked}"
+        );
+        assert!(
+            lanes.len() >= 2,
+            "drift functions must span lanes, got {:?}",
+            lanes
+        );
+    }
+
+    /// 清单规模的硬断言（对应门的 `EXPECTED_FIXTURES`，两者一起改）。
+    ///
+    /// 它钉的**不是**清单内容对不对（内容由同头复算得出，天然自洽），而是「规模不许静默变」：
+    /// 改前探窗口、换语料、放宽判据，都会先撞上这两个数，逼人显式重订并说明理由。
+    ///
+    /// MUT:manifest-scale-constants — 把任一常数改成相邻值（例如 `EXPECTED_MANIFEST_ROWS` 198 → 197）：
+    /// 完备性测试在对应断言上失败。`EXPECTED_CORPUS_CONTAINERS` 同时是两张魔数表是否同步的机械校验。
+    const EXPECTED_MANIFEST_LANES: usize = 20;
+    const EXPECTED_MANIFEST_ROWS: usize = 198;
+    /// 按魔数枚举到的语料容器数；与 `tools/zerodrift.py` 的 `EXPECTED_FIXTURES` 同值（114，
+    /// 即构建夹具时**不带** `KOTAMA_LD64` / `KOTAMA_LLVM_STRIP` 的语料）。
+    const EXPECTED_CORPUS_CONTAINERS: usize = 114;
+
+    /// 与零漂移门同口径的容器判定：只看**文件头魔数**（文件名会说谎，`.so` 也可能是
+    /// 链接脚本）。
+    ///
+    /// **两张表是手工同步的**（这里与 `tools/zerodrift.py` 的 `MAGICS`），没有共读也没有
+    /// 源码解析式校验（那类断言是 PR1 明确剥掉的 meta 钉）。唯一机械校验是
+    /// [`EXPECTED_CORPUS_CONTAINERS`]，而且它**只覆盖语料里真的出现过的魔数**：本语料 114 条
+    /// 的普查是 ELF 65 / `MZ` 48 / Mach-O 64 BE 1，删掉这三条里的任何一条都会让计数对不上；
+    /// 另外四个条目（Mach-O 32 位、32 位 BE、64 位 LE、universal）**一个都没出现**，删掉
+    /// 它们不会在这条路径上红，只能靠手工同步。
+    fn is_executable_container(path: &std::path::Path) -> bool {
+        use std::io::Read as _;
+        const MAGICS: [&[u8]; 7] = [
+            b"\x7fELF",
+            b"MZ",
+            b"\xfe\xed\xfa\xce",
+            b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe",
+        ];
+        let Ok(mut file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let mut head = [0u8; 4];
+        if file.read_exact(&mut head).is_err() {
+            return false;
+        }
+        MAGICS.iter().any(|magic| head.starts_with(magic))
+    }
+
+    fn walk_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk_files(&path, out);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+
+    /// 清单**完备性**：语料里每一个漂移函数都必须在清单里（且清单里没有别的东西）。
+    ///
+    /// 与 `every_manifest_row_is_a_measured_drift_function` 互补：那条钉「清单里每行都是
+    /// 真漂移」，这条钉「真漂移一行都没漏」。两条一起 = 清单行集 == 实测漂移行集。
+    ///
+    /// 扫描口径与门一致：按**魔数**枚举容器（与 `tools/zerodrift.py` 的 `MAGICS` 同表），
+    /// 只对 x86 / x86_64 模块算（伪 C 只对它们存在），逐函数比「生产窗口 vs 窗口 0」的臂数。
+    /// 这条会整个语料跑一遍（本机实测约二十秒量级），换来的是「完备」这句话可复算。
+    ///
+    /// MUT:manifest-completeness-missing-row — 删掉清单任意一行，本测试失败
+    /// （实测：删一行 → 只有这条红，正向那条仍绿 —— 两个方向确实各管一边）。
+    #[test]
+    fn the_manifest_lists_every_drift_function_in_the_corpus() {
+        let Some(root) = fixture(".") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let mut files = Vec::new();
+        walk_files(&root, &mut files);
+        files.sort();
+        let mut containers = 0usize;
+        let mut measured: Vec<(String, u64, String)> = Vec::new();
+        for path in files {
+            if !is_executable_container(&path) {
+                continue;
+            }
+            containers += 1;
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(module) = LoadedModule::parse(&bytes) else {
+                continue;
+            };
+            if !matches!(module.arch, Arch::X86_64 | Arch::X86) {
+                continue;
+            }
+            let lane = path
+                .strip_prefix(&root)
+                .expect("walked path is under the corpus root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            for function in kotama_scan::discover(&module) {
+                let (with, without) = arm_profile(&module, &function);
+                if with != without {
+                    measured.push((lane.clone(), function.rva, with));
+                }
+            }
+        }
+        measured.sort();
+        let mut listed: Vec<(String, u64, String)> = Vec::new();
+        for line in include_str!("../tests/golden/arm_manifest.txt").lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut fields = line.split_whitespace();
+            let lane = fields.next().expect("lane");
+            let rva = fields.next().expect("rva");
+            let tables = fields.next().expect("tables");
+            listed.push((
+                lane.to_owned(),
+                u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("rva is hex"),
+                tables.to_owned(),
+            ));
+        }
+        // 清单必须按 (lane, rva) 升序。排序**单独**断言，不只比集合：两行互换时集合仍然相等，
+        // 下面的 `contains` 会算出 missing/extra 都为空，报错文案指向错误的位置。
+        let mut sorted = listed.clone();
+        sorted.sort();
+        if listed != sorted {
+            let first = listed
+                .iter()
+                .zip(sorted.iter())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            panic!(
+                "the manifest must stay sorted by (lane, rva): row {first} is {:?}, expected {:?}",
+                listed[first], sorted[first]
+            );
+        }
+        // 规模硬断言（对应门的 `EXPECTED_FIXTURES`）。`containers` 是两张魔数表是否同步的
+        // 机械校验：Rust 侧少一个魔数，枚举数就少于门声明的语料数。
+        let lanes: std::collections::BTreeSet<&str> =
+            listed.iter().map(|row| row.0.as_str()).collect();
+        assert_eq!(
+            listed.len(),
+            EXPECTED_MANIFEST_ROWS,
+            "the manifest row count changed; re-measure and update EXPECTED_MANIFEST_ROWS deliberately"
+        );
+        assert_eq!(
+            lanes.len(),
+            EXPECTED_MANIFEST_LANES,
+            "the manifest lane count changed; re-measure and update EXPECTED_MANIFEST_LANES deliberately"
+        );
+        assert_eq!(
+            containers, EXPECTED_CORPUS_CONTAINERS,
+            "the magic-byte enumeration must see the same corpus the gate sees (EXPECTED_FIXTURES \
+             in tools/zerodrift.py); the two magic tables are manually synced"
+        );
+        assert!(
+            !measured.is_empty(),
+            "the corpus scan found no drift function at all; either the lookahead is off or \
+             the corpus is empty"
+        );
+        if measured != listed {
+            let missing: Vec<_> = measured
+                .iter()
+                .filter(|row| !listed.contains(row))
+                .collect();
+            let extra: Vec<_> = listed
+                .iter()
+                .filter(|row| !measured.contains(row))
+                .collect();
+            panic!(
+                "the manifest must equal the corpus drift set: {} measured, {} listed; \
+                 missing from the manifest: {:?}; listed but not drifting: {:?}",
+                measured.len(),
+                listed.len(),
+                &missing[..missing.len().min(5)],
+                &extra[..extra.len().min(5)],
+            );
+        }
     }
 
     /// **自环假边回归钉**：截断体的边不许折回源块自身。
