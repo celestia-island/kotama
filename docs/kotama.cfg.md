@@ -30,6 +30,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   「elf / pe」二值）。
 - `function` = `{uri, rva, name, size, covered, size_inferred, truncated, evidence[],
   bounds{trust, limit}}`。`size` 是条目声称的长度（`size_inferred` 时为推断值）；
+  `bounds.trust` ∈ `exact` / `inferred`；`name` 在未发现符号时**字段不出现**（不是 `null`）。
   `covered` 是 CFG **实际覆盖**的字节数（= `bounds.limit - rva`）。两者在推断边界
   下可以不一致，消费方按 `covered` 判断覆盖范围。
 - `page` = `{cursor, blocks_total, blocks_returned, complete, next}`。
@@ -67,6 +68,9 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 已解码指令的地址**（例如 `node 0x1120 end 0x112d terminator.insn=0x1120`），不是块尾地址 ——
 非法指令本身没有被解码成指令，它只体现在 `block.end` 上。
 
+> **覆盖口径**：本版语料里 `truncated=true` 的真实函数为 0，该例外只由合成夹具的单测覆盖
+> （`truncated_body.txt` 金样 + 两处合成断言），语料层面没有触发它的样本。
+
 ## edge
 
 `{from, to, kind, insn, via, external?, table?, confidence?}`
@@ -84,6 +88,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
   来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
+- **`cursor` 小于首块地址**（但仍在函数体内）→ 从第一页开始；只有**大于等于函数体末尾**才算越界。
 
   **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
   不是手臂），所以相对表与绝对表**都不会**产出 `arms_dropped`（本版两张表恒为 0）。
@@ -114,7 +119,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 ## 本波未实现（消费者不要按规格书假设存在）
 
 - `source_map`（行级映射需读 DWARF / PDB 行表）
-- `nodes[].insns`（逐指令；`--cfg-insns` 未接线）
+- `nodes[].insns`（逐指令）：**未实现，也没有对应旗标**（`--cfg-insns` 不存在）
 - `layout.loops`（回边清单）
 
 以上字段**不会出现**在 `kotama.cfg/1` 的输出里；按不变量 1 忽略即可。

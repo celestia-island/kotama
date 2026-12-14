@@ -30,7 +30,19 @@ DECOMPILE_LIMIT = 2000
 # 的夹具集不同，在那里跑要用 `--expect-fixtures=N` 覆盖，或先按该台的语料重订这个数。
 EXPECTED_FIXTURES = 114
 
-DEFAULT_BASELINE = "dfd1b8d"
+DEFAULT_BASELINE = "dfd1b8d06ca3ff07c4042b97a7e409e00e38d290"
+
+def gitenv() -> dict[str, str]:
+    """每个 git 调用都必须用的环境。
+
+    `git replace` 能让 `archive`/`cat-file` 读到**另一个**对象，而 `rev-parse --verify`
+    仍返回原名与 SHA——于是 `git replace <baseline> <head>` 会让门拿 head 当基线并打
+    `OK:`，而索引、工作树都没被碰过。`GIT_NO_REPLACE_OBJECTS=1` 一次性关掉这条替换面。
+    """
+    env = dict(os.environ)
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
 
 MAGICS = (
     b"\x7fELF",  # ELF
@@ -56,19 +68,30 @@ def build(tree: Path, target: Path) -> Path:
     env = dict(os.environ)
     env["CARGO_TARGET_DIR"] = str(target)
     # 不猜 CARGO_HOME：没设就用调用者的默认。写死一个工作区路径会让脚本在别处不可复现。
-    subprocess.run(
+    built = subprocess.run(
         ["cargo", "build", "--offline", "--locked", "-q", "-p", "kotama-cli"],
         cwd=tree,
-        check=True,
+        capture_output=True,
+        text=True,
         env=env,
     )
-    return target / "debug" / "kotama"
+    if built.returncode != 0:
+        # 受控失败：说明是哪一侧、在哪个 cwd、stderr 尾巴，而不是抛 traceback。
+        tail = (built.stderr or built.stdout).strip().splitlines()[-8:]
+        raise SystemExit(
+            f"cargo build failed in {tree}\n" + "\n".join(tail)
+        )
+    binary = target / "debug" / "kotama"
+    if not binary.is_file():
+        raise SystemExit(f"cargo build produced no binary at {binary}")
+    return binary
 
 
 def decompile(binary: Path, lane: Path) -> tuple[bool, bytes]:
     out = subprocess.run(
         [str(binary), "analyze", str(lane), "--decompile", "--limit", str(DECOMPILE_LIMIT)],
         capture_output=True,
+        env=gitenv(),
     )
     return out.returncode == 0, out.stdout
 
@@ -84,8 +107,9 @@ def _positional():
 def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
     """把基线解析成完整 commit SHA（在 `repo` 的对象库里），失败返回原因。
 
-    解析放在 `repo` 而不是某个「供树」里：linked worktree 的 `.git` 是指向主仓的
-    指针文件，`.` 目录本身读不到 odb，所以在那里 `rev-parse` 必然失败。
+    解析放在 `repo` 里：判据是**对象库是否可读**。linked worktree 通常没问题（`.git`
+    指针指向主仓，odb 照读），真正读不到 odb 的是「只挂了 src 的容器车道」——
+    那里的 `.git` 文件指向 `worktrees/<slug>`，而该目录不在挂载里。
 
     两道拒绝都是针对实测绕过，不是「以防万一」：
 
@@ -95,20 +119,29 @@ def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
     """
     if not baseline.strip():
         return None, "the baseline commit is empty"
-    # 字面必须是 40-hex 或一个 ref 名：唯一短前缀解析得动，但它不是「指定了那个 commit」，
-    # 只是「恰好只匹配一个」。本门要的是前者。
-    looks_like_sha = len(baseline) == 40 and all(c in "0123456789abcdefABCDEF" for c in baseline)
+    # 字面必须是 40-hex 或一个 ref 名。
+    #
+    # **纯 hex 一律按 SHA 看待**，短于 40 位直接拒：7 位短哈希 `b09200e` 以字母开头，
+    # 若让它走 ref 名那条，它会被接受（只是恰好唯一），而这正是「没有指定那个 commit」。
+    # 长度判断放在最前面，比正则更早，规则才不会被首字母决定。（默认基线因此是 40 位。）
+    hexlike = bool(re.fullmatch(r"[0-9a-fA-F]+", baseline))
+    looks_like_sha = hexlike and len(baseline) == 40
+    if hexlike and not looks_like_sha:
+        return None, (
+            f"baseline {baseline!r} looks like an abbreviated commit; "
+            "pass the full 40-hex SHA (a short prefix is ambiguous over time)"
+        )
     looks_like_ref = bool(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_./-]*", baseline))
     if not (looks_like_sha or looks_like_ref):
         return None, (
-            f"baseline {baseline!r} is neither a 40-hex commit nor a ref name; "
-            "a short prefix is ambiguous over time and is refused"
+            f"baseline {baseline!r} is neither a 40-hex commit nor a ref name"
         )
     out = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
+        ['git', "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
         cwd=repo,
         capture_output=True,
         text=True,
+        env=gitenv(),
     )
     if out.returncode != 0:
         return None, (
@@ -116,7 +149,7 @@ def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
         )
     sha = out.stdout.strip()
     head = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+        ['git', "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=gitenv()
     )
     if head.returncode == 0 and sha == head.stdout.strip():
         return None, (
@@ -135,13 +168,13 @@ def verify_baseline_tree(
 
     分离成纯函数是为了能被单测覆盖：这条判据复发过四次，全因为此前零测试。
     """
-    positional = _positional()
-    baseline = DEFAULT_BASELINE if positional is None else positional
+    # **不读 `sys.argv`**：`baseline` 是入参。上一版在这里用 `_positional()` 覆盖它，
+    # 于是「纯函数」只是名义上的——显式传 `dfd1b8d` 也会被命令行里的值顶掉。
     sha, why = resolve_baseline(repo, baseline)
     if sha is None:
         return False, why
     base_tree = work / "base"
-    archive = subprocess.run(["git", "archive", sha], cwd=repo, capture_output=True)
+    archive = subprocess.run(['git', "archive", sha], cwd=repo, capture_output=True, env=gitenv())
     if archive.returncode != 0:
         return False, (
             f"git archive {sha} failed in {repo}: "
@@ -154,7 +187,7 @@ def verify_baseline_tree(
         if not link.is_symlink() and not link.exists():
             link.symlink_to(fixtures)
     tree = subprocess.run(
-        ["git", "rev-parse", f"{sha}^{{tree}}"], cwd=repo, capture_output=True, text=True
+        ['git', "rev-parse", f"{sha}^{{tree}}"], cwd=repo, capture_output=True, text=True, env=gitenv()
     )
     tree_sha = tree.stdout.strip() if tree.returncode == 0 else "?"
     return True, f"{baseline} ({sha[:12]}, tree {tree_sha[:12]})"
@@ -182,11 +215,21 @@ def selftest() -> int:
             print(f"ok   {name}")
 
     repo = Path(__file__).resolve().parent.parent
-    # 本门只在宿主可跑：容器车道只挂 src，linked worktree 的 `.git` 是指向主仓的
-    # 指针文件，odb 读不到 -> `git archive` 与 `rev-parse` 都不可能成功。
-    # 用**可区分**的 rc=3 说明「环境不支持」，而不是伪装成「判据坏了」（rc=1）。
-    if not (repo / ".git").exists():
-        print("skip: this lane cannot read the object database (run on the host)", file=sys.stderr)
+    # 本门只在能读到对象库的车道可跑。**判据是 odb 是否可用**，不是 `.git` 存在与否：
+    # sandbox 把整棵 worktree 挂进来，`.git` 是个 57 字节的指针文件——它存在，但指向的
+    # `worktrees/<slug>` 在主仓里，容器读不到，于是 `rev-parse`/`archive` 全失败。
+    # 用 `cat-file -e` 直接试问 odb，失败即 rc=3（可区分），而不是伪装成判据坏了（rc=1）。
+    odb = subprocess.run(
+        ['git', "cat-file", "-e", f"{DEFAULT_BASELINE}^{{commit}}"],
+        cwd=repo,
+        capture_output=True,
+        env=gitenv(),
+    )
+    if odb.returncode != 0:
+        print(
+            "skip: this lane cannot read the object database; run the zero-drift gate on the host",
+            file=sys.stderr,
+        )
         return 3
     fixtures = repo / "fixtures" / "generated"
     scratch = Path(_tf.mkdtemp(prefix="kotama-zerodrift-selftest-"))
@@ -205,7 +248,7 @@ def selftest() -> int:
         # 2a. **唯一**短前缀 → 拒绝。它解析得动（恰好只匹配一个），但本门要的是
         #     「指定了那个 commit」；短前缀的歧义性还会随语料增长而变化。
         short = subprocess.run(
-            ["git", "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True
+            ['git', "rev-parse", "--short=7", "HEAD"], cwd=repo, capture_output=True, text=True, env=gitenv()
         ).stdout.strip()
         sys.argv = [sys.argv[0], short]
         w = scratch / "b0"
@@ -214,7 +257,19 @@ def selftest() -> int:
             f"unique short prefix {short} refused",
             verify_baseline_tree(repo, fixtures, w, _positional()),
             False,
-            "neither a 40-hex commit",
+            "abbreviated commit",
+        )
+
+        # 2a-bis. 与 HEAD 无关的短前缀也拒。上一态用的是 HEAD 自身的短哈希，
+        # 于是「== HEAD」那条规则会先命中，掩盖住这一条。
+        sys.argv = [sys.argv[0], "deadbee"]
+        w = scratch / "b0b"
+        w.mkdir()
+        check(
+            "short prefix unrelated to HEAD refused",
+            verify_baseline_tree(repo, fixtures, w, _positional()),
+            False,
+            "abbreviated commit",
         )
 
         # 2b. 字面量 `HEAD` → 拒绝：它解析成功，但那正是「自己比自己」。
@@ -228,11 +283,16 @@ def selftest() -> int:
             "cannot compare the branch against itself",
         )
 
-        # 2c. 歧义短前缀 → 拒绝（连解析都不成功）。
-        sys.argv = [sys.argv[0], "a"]
+        # 2c. 不存在的普通 ref 名 → 拒绝（字面像 ref，但解析失败）。
+        sys.argv = [sys.argv[0], "no-such-branch"]
         w = scratch / "b"
         w.mkdir()
-        check("ambiguous ref refused", verify_baseline_tree(repo, fixtures, w, _positional()), False, "not a resolvable commit")
+        check(
+            "unknown ref refused",
+            verify_baseline_tree(repo, fixtures, w, _positional()),
+            False,
+            "not a resolvable commit",
+        )
 
         # 3. 空串 → 拒绝。
         sys.argv = [sys.argv[0], ""]
@@ -295,8 +355,36 @@ def main() -> int:
             return 2
         baseline_label = detail
 
+        # **head 侧也走 archive**：基线走 odb 而 head 直接编工作树，两侧不同源——
+        # 工作树脏、或在树上 revert 掉已提交的漂移，都会照绿，而成功行归因不到任何 head。
+        # 现在两侧都由对象库导出，成功行带 HEAD SHA，跑的是什么树没有歧义。
+        head_sha = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=gitenv()
+        ).stdout.strip()
+        if not head_sha:
+            print("cannot resolve HEAD in " + str(repo), file=sys.stderr)
+            return 2
+        head_tree = work / "head"
+        head_archive = subprocess.run(
+            ["git", "archive", head_sha], cwd=repo, capture_output=True, env=gitenv()
+        )
+        if head_archive.returncode != 0:
+            print(
+                f"git archive {head_sha} failed in {repo}: "
+                + head_archive.stderr.decode(errors="replace").strip(),
+                file=sys.stderr,
+            )
+            return 2
+        head_tree.mkdir()
+        subprocess.run(
+            ["tar", "-x", "-C", str(head_tree)], input=head_archive.stdout, check=True
+        )
+        if (head_tree / "fixtures").is_dir():
+            link = head_tree / "fixtures" / "generated"
+            if not link.is_symlink() and not link.exists():
+                link.symlink_to(fixtures)
         old = build(base_tree, work / "t-old")
-        new = build(repo, work / "t-new")
+        new = build(head_tree, work / "t-new")
 
         lanes = sorted(p for p in fixtures.rglob("*") if p.is_file() and is_executable_container(p))
         same = diff = skipped = 0
@@ -356,7 +444,7 @@ def main() -> int:
         verdict = "OK" if diff == 0 else "FAIL"
         print(
             f"{verdict}: FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
-            f"BASELINE={baseline_label}"
+            f"BASELINE={baseline_label} HEAD={head_sha[:12]}"
         )
         return 0 if diff == 0 else 1
     finally:

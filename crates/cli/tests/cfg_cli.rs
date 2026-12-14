@@ -187,8 +187,11 @@ fn paging_is_stable_and_semantically_neutral() {
             page_ids.contains(from),
             "an edge on this page must have its source block on this page (got {from})"
         );
+        // 只数**页内目标**的跨页：`external: true` 的边永远没有 node，把它算进来
+        // 就不能证明「按源块切」（按目标切同样会留下它们）。
         let to = edge["to"].as_str().unwrap();
-        if !page_ids.contains(to) {
+        let external = edge["external"].as_bool().unwrap_or(false);
+        if !external && !page_ids.contains(to) {
             crossing += 1;
         }
     }
