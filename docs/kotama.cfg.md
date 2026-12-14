@@ -7,11 +7,13 @@
 
 - 地址一律小写 `0x%x` **字符串**（64 位 RVA 装不进 JS 的 53 位安全整数）。
   **两个例外**：`uri` 里的 RVA 是无前缀小写 hex（`kotama://<32 字节 id>/14b0`）；
-  `module.id` 是 64 位 hex 字符串，不是地址。
+  `module.id` 是 64 个 hex 字符（32 字节）的字符串，不是地址。
 - 节点按 `start` 升序；边按 `(from, kind 短名, to, insn, via 短名, 槽位)` 升序；
   `incomplete[]` 按 `(at, reason 短名)` 升序。同一输入两次输出**逐字节相同**。
-`Hole.at` 是截断点 = 末条已解码指令的 `next_ip`；**函数第一条指令就非法**时没有
-「末条已解码指令」，`at` 退化为 `bounds.limit`（= `end_rva`），该情形本版语料未触发。
+- `Hole.at` 是截断点 = 末条已解码指令的 `next_ip`；**函数第一条指令就非法**时没有
+  「末条已解码指令」，`at` 退化为 `bounds.limit`（= `end_rva`）。**本版语料有 1 例**：
+  `x86-windows-gnu/-O0/indirect.exe` 的 `0x7cdb4`（`nodes: []`，`covered: 4`，
+  `bounds.limit: 0x7cdb8`，洞 `at == bounds.limit`）。
 - **不存在坐标**：没有像素、宽高、颜色。`layout` 是建议，可整段丢弃。
 
 ## 前向兼容
@@ -76,7 +78,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 
 > **覆盖口径**：本版语料里 `truncated=true` 的条目共 **10 个**（5 条车道）：
 > `{x86_64,x86}-windows-gnu/{O0,O2}/libexports.dll` 各 2 个（`exported_rodata`、
-> `__mingw_module_is_dll`），以及 `x86-windows-gnu/-O0/indirect.exe` 的 `sub_7cdb` / `sub_7cdb8`。
+> `__mingw_module_is_dll`），以及 `x86-windows-gnu/-O0/indirect.exe` 的 `sub_7cdb4` / `sub_7cdb8`。
 > 零漂移门**正对这 10 个条目做逐字节比较**，所以这条例外被语料覆盖，不只是合成夹具。
 
 ## edge
@@ -96,9 +98,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
   来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
-
-
-  **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
+- **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
   不是手臂），所以相对表与绝对表**都不会**产出 `arms_dropped`（本版两张表恒为 0）。
   表中段若真有解不出的槽位，本版**不检测**——那需要中段前探 + 手臂复活，属独立能力。
 

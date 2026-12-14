@@ -2405,8 +2405,9 @@ mod tests {
     /// 改了就是改文本。因此绝对表**仍会**发 `jump-table-partial`（`confidence < 100`），
     /// 这是**已接受的已知假阳性**——本钉只保证 `arms_dropped` 不再重复计入。
     ///
-    /// MUT:jump-table-absolute-counts-tail-miss — 把 `arms_dropped` 改回
-    /// `decoded.saturating_sub(hit)`，本测试失败。
+    /// MUT:jump-table-absolute-counts-tail-miss — 在 `jump_table.rs` 的绝对表分支把
+    /// `arms_dropped: 0` 改成 `arms_dropped: (decoded - hit) as u32`（`decoded`/`hit` 是
+    /// `usize`，字段是 `u32`，须带 `as u32`），本测试失败。
     #[test]
     fn an_absolute_table_that_ends_cleanly_drops_nothing() {
         // 8 字节表项 x2 命中，第 3 项越界（表尾）——扫描在它之前已经收尾。
