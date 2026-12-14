@@ -197,10 +197,12 @@ fn an_out_of_range_cursor_returns_an_empty_page_not_the_first_one() {
     );
     assert_eq!(page["page"]["complete"], true, "nothing left to read");
     assert_eq!(page["nodes"].as_array().unwrap().len(), 0);
-    // 而且它**不能**是「第一页」——第一页一定有块。
-    assert_ne!(
-        page["page"]["cursor"], page["nodes"][0]["id"],
-        "an out-of-range cursor must not replay the first page"
+    // 空页必须**回显请求的游标**，而不是悄悄回放第一页的游标。
+    // （上一版写 `assert_ne!(cursor, nodes[0].id)`：`nodes` 为空时 `[0]` 是 Null，
+    //   `assert_ne!(String, Null)` 恒真——那条断言没有牙。）
+    assert_eq!(
+        page["page"]["cursor"], "0xffffff00",
+        "an empty page echoes the requested cursor, it does not replay the first page"
     );
 }
 

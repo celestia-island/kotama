@@ -23,8 +23,10 @@ from pathlib import Path
 # functions rather than each module's first 200.
 DECOMPILE_LIMIT = 2000
 
-# Fixtures whose decompile coverage is intentionally partial are not skipped:
-# the gate asserts the exact count it expects, so losing one is visible.
+# 夹具数断言：语料缩水必须可见，所以计数是**硬编码**的。
+#
+# 114 是 **Linux 台架**的语料（`build_fixtures.py --host-samples` 那一套）。Windows 台架
+# 的夹具集不同，在那里跑要用 `--expect-fixtures N` 覆盖，或先按该台的语料重订这个数。
 EXPECTED_FIXTURES = 114
 
 MAGICS = (
@@ -71,6 +73,15 @@ def decompile(binary: Path, lane: Path) -> tuple[bool, bytes]:
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
     baseline = sys.argv[1] if len(sys.argv) > 1 else "dfd1b8d"
+    # `--expect-fixtures N`：别的台架（Windows 等）语料不同，用它重订口径。
+    expect = EXPECTED_FIXTURES
+    for arg in sys.argv[1:]:
+        if arg.startswith("--expect-fixtures="):
+            try:
+                expect = int(arg.split("=", 1)[1])
+            except ValueError:
+                print(f"{arg} is not a number", file=sys.stderr)
+                return 2
     fixtures = repo / "fixtures" / "generated"
     if not fixtures.is_dir():
         print("no fixtures/generated; run tools/build_fixtures.py first", file=sys.stderr)
@@ -86,6 +97,9 @@ def main() -> int:
         # **位置参数仍被强制校验**：那棵树必须是该 commit 的检出。否则这个逃生口会把
         # 整个门的证据换成「任意目录 vs 本头」——传 HEAD 自身就能 100% 自证 DIFF=0，
         # 而输出仍宣称在比 `baseline`。宁可拒绝运行，也不给一条静默失效的通道。
+        #
+        # 比较必须是**两个完整 40 位 SHA 的相等**：前缀/子串比对放过了 `a`（HEAD 首字符）
+        # 与空串 `''`，两者都能把证据换成自证。
         supplied = [a for a in sys.argv[1:] if a.startswith("--baseline-tree=")]
         if supplied:
             src = Path(supplied[0].split("=", 1)[1]).resolve()
@@ -103,10 +117,26 @@ def main() -> int:
                 )
                 return 2
             actual = head.stdout.strip()
-            if not actual.startswith(baseline) and not baseline.startswith(actual):
+            # 把位置参数解析成完整 commit SHA（`rev-parse <x>^{commit}` 拒绝空串与
+            # 歧义缩写），再与树侧 SHA 做**相等**比较。
+            want = subprocess.run(
+                ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+            )
+            if want.returncode != 0:
                 print(
-                    f"--baseline-tree={src} is at {actual[:12]}, not {baseline}; "
-                    "the positional commit must name the tree you pass",
+                    f"the positional commit {baseline!r} is not a resolvable commit; "
+                    "pass a full SHA or a ref",
+                    file=sys.stderr,
+                )
+                return 2
+            want_sha = want.stdout.strip()
+            if want_sha != actual:
+                print(
+                    f"--baseline-tree={src} is at {actual}, not {want_sha} "
+                    f"({baseline}); the positional commit must name the tree you pass",
                     file=sys.stderr,
                 )
                 return 2
@@ -177,9 +207,9 @@ def main() -> int:
         #
         # 也就是**任一条单独**都可以被另一条兜住，只有两条同删才逃逸 —— 保留两条是
         # 为了让「语料缩水」和「跳过」各自有独立的名字。
-        if len(lanes) != EXPECTED_FIXTURES:
+        if len(lanes) != expect:
             print(
-                f"enumerated {len(lanes)} containers but {EXPECTED_FIXTURES} are expected; "
+                f"enumerated {len(lanes)} containers but {expect} are expected; "
                 "the corpus or the enumeration changed -- update both deliberately",
                 file=sys.stderr,
             )
