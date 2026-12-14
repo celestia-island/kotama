@@ -6,8 +6,12 @@
 ## 坐标与确定性
 
 - 地址一律小写 `0x%x` **字符串**（64 位 RVA 装不进 JS 的 53 位安全整数）。
+  **两个例外**：`uri` 里的 RVA 是无前缀小写 hex（`kotama://<32 字节 id>/14b0`）；
+  `module.id` 是 64 位 hex 字符串，不是地址。
 - 节点按 `start` 升序；边按 `(from, kind 短名, to, insn, via 短名, 槽位)` 升序；
   `incomplete[]` 按 `(at, reason 短名)` 升序。同一输入两次输出**逐字节相同**。
+`Hole.at` 是截断点 = 末条已解码指令的 `next_ip`；**函数第一条指令就非法**时没有
+「末条已解码指令」，`at` 退化为 `bounds.limit`（= `end_rva`），该情形本版语料未触发。
 - **不存在坐标**：没有像素、宽高、颜色。`layout` 是建议，可整段丢弃。
 
 ## 前向兼容
@@ -30,13 +34,15 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   「elf / pe」二值）。
 - `function` = `{uri, rva, name, size, covered, size_inferred, truncated, evidence[],
   bounds{trust, limit}}`。`size` 是条目声称的长度（`size_inferred` 时为推断值）；
-  `bounds.trust` ∈ `exact` / `inferred`；`name` 在未发现符号时**字段不出现**（不是 `null`）。
+  `bounds.trust` ∈ `exact` / `inferred`；`name` 在未发现符号时是 **`null`**（字段始终出现）。
   `covered` 是 CFG **实际覆盖**的字节数（= `bounds.limit - rva`）。两者在推断边界
   下可以不一致，消费方按 `covered` 判断覆盖范围。
 - `page` = `{cursor, blocks_total, blocks_returned, complete, next}`。
   `cursor` 三种情形：非空页 = 本页首块地址；空页 = 回显调用方给的 `--cursor`；
   两者都没有时 = 函数入口 RVA。越界游标返回空页 + `complete: true`；落在块内的
   游标回退到**包含它的块**；`next` 只在 `complete: false` 时非空，且一定是块首地址。
+  **越界判据**：越过**最后一个块**即越界（包含函数体内未解码的尾巴）；`cursor` 小于首块但
+  在体内时仍从第一页开始。
   **哪些数组分页**：`nodes` / `edges` 按页切；`symbols` / `layout` / `incomplete`
   **每页都是整函数的**（不随 `--page-size` 缩小）。消费方不要按「所有数组都切页」读。
   `edges` 的切法 = **源块（`from`）落在本页**；目标可以在页外，它的 node 在别的页里。
@@ -68,8 +74,10 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 已解码指令的地址**（例如 `node 0x1120 end 0x112d terminator.insn=0x1120`），不是块尾地址 ——
 非法指令本身没有被解码成指令，它只体现在 `block.end` 上。
 
-> **覆盖口径**：本版语料里 `truncated=true` 的真实函数为 0，该例外只由合成夹具的单测覆盖
-> （`truncated_body.txt` 金样 + 两处合成断言），语料层面没有触发它的样本。
+> **覆盖口径**：本版语料里 `truncated=true` 的条目共 **10 个**（5 条车道）：
+> `{x86_64,x86}-windows-gnu/{O0,O2}/libexports.dll` 各 2 个（`exported_rodata`、
+> `__mingw_module_is_dll`），以及 `x86-windows-gnu/-O0/indirect.exe` 的 `sub_7cdb` / `sub_7cdb8`。
+> 零漂移门**正对这 10 个条目做逐字节比较**，所以这条例外被语料覆盖，不只是合成夹具。
 
 ## edge
 
@@ -88,7 +96,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
   来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
-- **`cursor` 小于首块地址**（但仍在函数体内）→ 从第一页开始；只有**大于等于函数体末尾**才算越界。
+
 
   **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
   不是手臂），所以相对表与绝对表**都不会**产出 `arms_dropped`（本版两张表恒为 0）。
