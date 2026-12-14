@@ -267,10 +267,11 @@ def selftest() -> int:
     八态全部只钉**判据本身**：基线怎么被解析（40-hex / ref / 拒绝短前缀与空串 /
     拒绝自比 HEAD）与怎么被导出（`git archive`），外加 `git replace` 守卫。
 
-    **不**在这里钉 `main` 的接线、`GIT_*` 环境或 `build()` 退出码：那些要先把 `main`
-    重构成可注入的 `run()` 才能真跑，属工具重构，见 PR 正文的 known follow-up。
-    曾经加过这类钉，全都是读源码拼写的 grep —— 有一条甚至因为被测字符串同时写在
-    本函数里而恒真。判据只有一条：`archive` 能否导出该 commit 的内容。
+    **不**在这里钉 `main` 的接线、`GIT_*` 环境或 `build()` 退出码：它们按拆分裁决移到
+    follow-up（把 `main` 重构成可注入的 `run()` 之后才能端到端真跑），见 PR 正文的
+    known follow-up。曾经加过的三条：`main` 接线那条读的是源码拼写（甚至因为被测字符串
+    同时写在本函数里而恒真）；`GIT_*` 白名单与 `build()` 退出码那两条能咬住部分变异，
+    但对等价改写存活。判据只有一条：`archive` 能否导出该 commit 的内容。
     """
     import shutil as _sh
     import tempfile as _tf
@@ -402,9 +403,10 @@ def selftest() -> int:
 
         def g8(*argv):
             # `-c core.hooksPath=/dev/null`：工作区的全局钩子认不出这个临时仓，会拦下
-            # 提交。测试仓不该经过生产钩子。
+            # 提交。`-c user.name/user.email`：干净机器没有全局 git 身份，`commit` 会失败。
+            # 测试仓不该经过生产钩子，也不该依赖宿主身份。
             return subprocess.run(
-                ["git", "-c", "core.hooksPath=/dev/null", *argv],
+                ["git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@t", *argv],
                 cwd=repo8,
                 capture_output=True,
                 text=True,
