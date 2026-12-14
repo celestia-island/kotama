@@ -86,7 +86,7 @@ skip-audit:
 skip-audit-selftest:
     python tools/skip_audit.py --selftest
 
-# Zero-drift gate's own baseline-resolution logic (it regressed four times).
+# Zero-drift gate's own baseline-resolution logic (it has regressed repeatedly).
 zerodrift-selftest:
     python tools/zerodrift.py --selftest
 
