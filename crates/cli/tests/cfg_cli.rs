@@ -163,17 +163,40 @@ fn paging_is_stable_and_semantically_neutral() {
         Some(1),
         "nodes is paged"
     );
-    // 相等断言要有牙，前提是这几段**非空**：全空时 `0 == 0` 恒真。
-    // `incomplete` 在 main 上确实是空的（该函数没有洞），所以它只比较、不断言非空——
-    // 真正有牙的是 `layout.order`（17 项）与 `symbols`（1 项）。
-    assert!(
-        !page["symbols"].as_array().unwrap().is_empty(),
-        "PROBE symbols is empty on this fixture; the equality above proves nothing"
-    );
+    // 相等断言要有牙，前提是这几段**非空且长度大于一页**：
+    //   * `main` 的 `symbols` 只有 1 项，切成 1 项仍是 1 项 —— 那条在本夹具上不可证伪，
+    //     真正有牙的 symbols 钉在 `symbols_are_whole_function_on_every_page`；
+    //   * `incomplete` 在 main 上确实是空的（该函数没有洞），只比较、不断言非空；
+    //   * `layout.order` 有 17 层，切坏就变，这条有牙。
     assert!(
         page["layout"]["order"].as_array().unwrap().len() > 1,
         "PROBE layout.order has no more than one layer; paging it would be invisible"
     );
+    // `edges` 的切法是「**源块**落在本页」，目标可以跨页。这条钉住它：
+    // 改成按 `to` 切时 `from` 会跑出本页集合。
+    let page_ids: std::collections::BTreeSet<&str> = page["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["id"].as_str().unwrap())
+        .collect();
+    let mut crossing = 0usize;
+    for edge in page["edges"].as_array().unwrap() {
+        let from = edge["from"].as_str().unwrap();
+        assert!(
+            page_ids.contains(from),
+            "an edge on this page must have its source block on this page (got {from})"
+        );
+        let to = edge["to"].as_str().unwrap();
+        if !page_ids.contains(to) {
+            crossing += 1;
+        }
+    }
+    assert!(
+        crossing > 0,
+        "PROBE every page edge lands inside this page; paging-by-source is then untested"
+    );
+    assert!(!page_ids.is_empty(), "PROBE the page has no nodes");
     let next = page["page"]["next"].as_str().expect("a next cursor");
     // 用 next 取下一页：cursor 必须落在本页首块之后。
     let second = kotama()
@@ -722,5 +745,47 @@ fn help_goes_to_stdout_and_exits_zero() {
     assert!(
         text.contains("cfg <path>"),
         "help should name the subcommand: {text}"
+    );
+}
+
+/// **`symbols` 每页整函数**——上一版把它钉在 `main`（`symbols` 只有 1 项），
+/// 切成 1 项仍是 1 项，那条断言恒真。这里用 `vtable` 里含 29 个符号的函数：
+/// 按页切会只剩 1 项，不切则与整函数等长。
+///
+/// MUT:paging-truncates-symbols — 在 `symbols_for(..)` 之后加 `.take(take)`，本测试失败。
+#[test]
+fn symbols_are_whole_function_on_every_page() {
+    let Some(path) = fixture("x86_64-linux-gnu/-O2/vtable") else {
+        eprintln!("skip: fixtures not built");
+        return;
+    };
+    // 0x11e40 是 vtable 里符号最多的函数（实测 29 个，块数 298）。
+    let rva = "0x11e40";
+    let whole = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", rva, "--page-size", "4096"])
+        .output()
+        .expect("kotama cfg runs");
+    assert!(whole.status.success());
+    let full: serde_json::Value = serde_json::from_slice(&whole.stdout).unwrap();
+    let total = full["symbols"].as_array().unwrap().len();
+    assert!(
+        total > 1,
+        "PROBE this fixture has {total} symbol(s); the equality would prove nothing"
+    );
+    let first = kotama()
+        .args(["cfg"])
+        .arg(&path)
+        .args(["--function", rva, "--page-size", "1"])
+        .output()
+        .expect("kotama cfg runs");
+    assert!(first.status.success());
+    let page: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(page["page"]["blocks_returned"], 1);
+    assert_eq!(
+        page["symbols"].as_array().unwrap().len(),
+        total,
+        "symbols is whole-function: a one-block page still carries all of them"
     );
 }

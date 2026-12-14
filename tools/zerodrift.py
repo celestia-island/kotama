@@ -29,6 +29,8 @@ DECOMPILE_LIMIT = 2000
 # 的夹具集不同，在那里跑要用 `--expect-fixtures=N` 覆盖，或先按该台的语料重订这个数。
 EXPECTED_FIXTURES = 114
 
+DEFAULT_BASELINE = "dfd1b8d"
+
 MAGICS = (
     b"\x7fELF",  # ELF
     b"MZ",  # PE
@@ -70,9 +72,140 @@ def decompile(binary: Path, lane: Path) -> tuple[bool, bytes]:
     return out.returncode == 0, out.stdout
 
 
+def _positional():
+    """第一个非旗标位置参数；没给返回 None（空串是「给了空串」）。"""
+    for arg in sys.argv[1:]:
+        if not arg.startswith("--"):
+            return arg
+    return None
+
+
+def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
+    """把基线解析成完整 commit SHA（在 `repo` 的对象库里），失败返回原因。
+
+    解析放在 `repo` 而不是某个「供树」里：linked worktree 的 `.git` 是指向主仓的
+    指针文件，`.` 目录本身读不到 odb，所以在那里 `rev-parse` 必然失败 —— 上一版
+    的逃生口就是因此在自己的车道里跑不起来。
+    """
+    # 空串必须显式拒绝：`f"{''}^{{commit}}"` 拼出来是 `^{commit}`，git 会把它**解析成
+    # HEAD** —— 那正好是「自己比自己」。这条是自测抓出来的，不是推出来的。
+    if not baseline.strip():
+        return None, "the baseline commit is empty"
+    out = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode != 0:
+        return None, (
+            f"{baseline!r} is not a resolvable commit in {repo}; pass a ref or a full SHA"
+        )
+    sha = out.stdout.strip()
+    if len(sha) != 40:
+        return None, f"rev-parse returned {sha!r}, not a 40-hex commit"
+    return sha, ""
+
+
+def verify_baseline_tree(repo: Path, fixtures: Path, work: Path) -> tuple[bool, str]:
+    """导出一棵可复算的基线树；返回 (成功, 成功标签或失败原因)。
+
+    判据只有一条：`git archive <sha>` 能把这个 commit 的内容完整吐出来。
+    它不看 index、不看工作树、不看未跟踪文件 —— 那些都能骗，而且都被骗过。
+
+    分离成纯函数是为了能被单测覆盖：这条判据复发过四次，全因为此前零测试。
+    """
+    positional = _positional()
+    baseline = DEFAULT_BASELINE if positional is None else positional
+    sha, why = resolve_baseline(repo, baseline)
+    if sha is None:
+        return False, why
+    base_tree = work / "base"
+    archive = subprocess.run(["git", "archive", sha], cwd=repo, capture_output=True)
+    if archive.returncode != 0:
+        return False, (
+            f"git archive {sha} failed in {repo}: "
+            + archive.stderr.decode(errors="replace").strip()
+        )
+    base_tree.mkdir()
+    subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive.stdout, check=True)
+    if (base_tree / "fixtures").is_dir():
+        link = base_tree / "fixtures" / "generated"
+        if not link.is_symlink() and not link.exists():
+            link.symlink_to(fixtures)
+    tree = subprocess.run(
+        ["git", "rev-parse", f"{sha}^{{tree}}"], cwd=repo, capture_output=True, text=True
+    )
+    tree_sha = tree.stdout.strip() if tree.returncode == 0 else "?"
+    return True, f"{baseline} ({sha[:12]}, tree {tree_sha[:12]})"
+
+
+
+def selftest() -> int:
+    """`verify_baseline_tree` 的四态自测：它复发过四次，此前没有任何测试。
+
+    判据是「`archive` 能否导出该 commit 的内容」，所以被测的四态是
+    解析与导出层面的事实，而不是 git 元数据是否可信。
+    """
+    import shutil as _sh
+    import tempfile as _tf
+
+    failures = 0
+
+    def check(name: str, got: tuple[bool, str], want_ok: bool, want_in: str) -> None:
+        nonlocal failures
+        ok, msg = got
+        if ok != want_ok or want_in not in msg:
+            print(f"FAIL {name}: ({ok}, {msg!r})")
+            failures += 1
+        else:
+            print(f"ok   {name}")
+
+    repo = Path(__file__).resolve().parent.parent
+    fixtures = repo / "fixtures" / "generated"
+    scratch = Path(_tf.mkdtemp(prefix="kotama-zerodrift-selftest-"))
+    try:
+        # 1. 真 commit → 通过，并报出基线标识。
+        work = scratch / "a"
+        work.mkdir()
+        sys.argv = [sys.argv[0], DEFAULT_BASELINE]
+        got = verify_baseline_tree(repo, fixtures, work)
+        if not got[0] or DEFAULT_BASELINE not in got[1]:
+            print(f"FAIL real commit: {got!r}")
+            failures += 1
+        else:
+            print(f"ok   real commit -> {got[1]}")
+
+        # 2. 非 commit（短前缀）→ 拒绝。
+        sys.argv = [sys.argv[0], "a"]
+        w = scratch / "b"
+        w.mkdir()
+        check("short prefix refused", verify_baseline_tree(repo, fixtures, w), False, "not a resolvable commit")
+
+        # 3. 空串 → 拒绝。
+        sys.argv = [sys.argv[0], ""]
+        w = scratch / "c"
+        w.mkdir()
+        check("empty ref refused", verify_baseline_tree(repo, fixtures, w), False, "is empty")
+
+        # 4. 不存在的 commit → 拒绝（不是「解出别的树」）。
+        sys.argv = [sys.argv[0], "0000000000000000000000000000000000000000"]
+        w = scratch / "d"
+        w.mkdir()
+        check("unknown sha refused", verify_baseline_tree(repo, fixtures, w), False, "not a resolvable commit")
+    finally:
+        _sh.rmtree(scratch, ignore_errors=True)
+
+    if failures:
+        print(f"selftest: {failures} failure(s)")
+        return 1
+    print("selftest: clean")
+    return 0
+
 def main() -> int:
     repo = Path(__file__).resolve().parent.parent
-    baseline = sys.argv[1] if len(sys.argv) > 1 else "dfd1b8d"
+    positional = _positional()
+    baseline = DEFAULT_BASELINE if positional is None else positional
     # `--expect-fixtures=N`：别的台架（Windows 等）语料不同，用它重订口径。
     expect = EXPECTED_FIXTURES
     for arg in sys.argv[1:]:
@@ -93,107 +226,22 @@ def main() -> int:
 
     work = Path(tempfile.mkdtemp(prefix="kotama-zerodrift-"))
     try:
+        # 基线侧**不用工作树**：直接从对象库 `git archive` 导出该 commit 的内容。
+        #
+        # 这个决定是被绕出来的。此前有一版 `--baseline-tree=<checkout>` 逃生口，
+        # 判据从「不校验」一路加严到「`status -uno` 为空 + `HEAD^{tree}` 相等」，
+        # 仍然四次被绕过——最后一版只要 `git update-index --skip-worktree` 就能
+        # 同时骗过两道。根因不是判据不够严：**判据读的是 git 元数据，而基线是从
+        # 文件系统构建的**，两者能不同步，任何元数据判据都有绕过面。
+        #
+        # `archive` 只吐该 commit 的内容：index 标记、未跟踪文件（含被 ignore 的
+        # `.cargo/config.toml` —— 它是真构建输入）、工作树脏改动，全部退出证据面。
         base_tree = work / "base"
-        # `--baseline-tree` 逃生口：在 linked worktree 里 `git archive` 会失败，因为
-        # `.git` 是指向主仓 `.git/worktrees/...` 的文件，而 `--src` 容器车道只挂 src。
-        # 传一个已检出的基线树即可绕开。
-        #
-        # **位置参数仍被强制校验**：那棵树必须是该 commit 的检出。否则这个逃生口会把
-        # 整个门的证据换成「任意目录 vs 本头」——传 HEAD 自身就能 100% 自证 DIFF=0，
-        # 而输出仍宣称在比 `baseline`。宁可拒绝运行，也不给一条静默失效的通道。
-        #
-        # 比较必须是**两个完整 40 位 SHA 的相等**：前缀/子串比对放过了 `a`（HEAD 首字符）
-        # 与空串 `''`，两者都能把证据换成自证。
-        supplied = [a for a in sys.argv[1:] if a.startswith("--baseline-tree=")]
-        if supplied:
-            src = Path(supplied[0].split("=", 1)[1]).resolve()
-            if not (src / "Cargo.toml").is_file():
-                print(f"--baseline-tree={src} is not a kotama checkout", file=sys.stderr)
-                return 2
-            # 判据是**树内容**，不是 HEAD 指针：`git checkout <other> -- .` 与
-            # `git reset --soft` 都能让 HEAD 仍是基线而工作树是别的东西，那时比的是
-            # 头对头。所以要求 ① 工作树干净（`-uno`：未跟踪文件不会进 build），
-            # ② 树的 `HEAD^{tree}` 与基线 commit 的 tree 相等——同时钉住指针与内容。
-            #
-            # 这是同一类缺陷的第三次：先是不校验，再是前缀比对，现在 40 位等值但
-            # 工作区可脏。判据按**最宽松合法输入**设计：脏树本身就不是任何 commit。
-            def git(*argv: str) -> subprocess.CompletedProcess[str]:
-                return subprocess.run(
-                    ["git", *argv], cwd=src, capture_output=True, text=True
-                )
-
-            status = git("status", "--porcelain", "-uno")
-            if status.returncode != 0:
-                print(
-                    f"--baseline-tree={src} is not a git checkout; cannot verify it is "
-                    f"{baseline}",
-                    file=sys.stderr,
-                )
-                return 2
-            if status.stdout.strip():
-                print(
-                    f"--baseline-tree={src} has {len(status.stdout.splitlines())} "
-                    f"modified tracked file(s); a dirty worktree is not {baseline}",
-                    file=sys.stderr,
-                )
-                return 2
-            tree_now = git("rev-parse", "HEAD^{tree}")
-            # 位置参数先解析成完整 commit，再取它的 tree —— `--verify` 拒绝空串与
-            # 歧义缩写，这是前缀比对放过 `a` 与 `''` 的原因。
-            want = subprocess.run(
-                ["git", "rev-parse", "--verify", "--quiet", f"{baseline}^{{commit}}"],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-            )
-            if want.returncode != 0:
-                print(
-                    f"the positional commit {baseline!r} is not a resolvable commit; "
-                    "pass a full SHA or a ref",
-                    file=sys.stderr,
-                )
-                return 2
-            want_sha = want.stdout.strip()
-            want_tree = subprocess.run(
-                ["git", "rev-parse", f"{want_sha}^{{tree}}"],
-                cwd=repo,
-                capture_output=True,
-                text=True,
-            )
-            if want_tree.returncode != 0 or tree_now.returncode != 0:
-                print(f"cannot resolve trees for {baseline} / {src}", file=sys.stderr)
-                return 2
-            if tree_now.stdout.strip() != want_tree.stdout.strip():
-                print(
-                    f"--baseline-tree={src} is tree {tree_now.stdout.strip()}, not "
-                    f"{want_tree.stdout.strip()} ({baseline} = {want_sha}),"
-                    "the positional commit must name the tree you pass",
-                    file=sys.stderr,
-                )
-                return 2
-            base_tree = src
-            baseline_label = f"{baseline} ({want_sha[:12]}, tree {want_tree.stdout.strip()[:12]})"
-        else:
-            baseline_label = baseline
-            base_tree.mkdir()
-            archive = subprocess.run(
-                ["git", "archive", baseline], cwd=repo, capture_output=True
-            )
-            if archive.returncode != 0:
-                print(
-                    "git archive failed (linked worktree? pass --baseline-tree=<checkout>):\n"
-                    + archive.stderr.decode(errors="replace"),
-                    file=sys.stderr,
-                )
-                return 2
-            subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive.stdout, check=True)
-        # 基线侧只需要 `cargo build`，不读夹具；只有从 `git archive` 解出来时才补链接。
-        # 逃生口（supplied）分支跳过这段：那棵树的 fixtures 可能已有指向别处（容器内路径）
-        # 的软链，`Path.exists()` 对悬空链返回 False，再 symlink 会 FileExistsError。
-        if not supplied and (base_tree / "fixtures").is_dir():
-            link = base_tree / "fixtures" / "generated"
-            if not link.is_symlink() and not link.exists():
-                link.symlink_to(fixtures)
+        loaded, detail = verify_baseline_tree(repo, fixtures, work)
+        if not loaded:
+            print(detail, file=sys.stderr)
+            return 2
+        baseline_label = detail
 
         old = build(base_tree, work / "t-old")
         new = build(repo, work / "t-new")
@@ -224,11 +272,6 @@ def main() -> int:
 
         compared = same + diff
         # 成功行必须带**基线标识**：此前跑完看不出在跟谁比，逃生口因此可以静默地
-        # 把对象换掉。树哈希与 commit 都打出来，留痕。
-        print(
-            f"FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
-            f"BASELINE={baseline_label}"
-        )
         if drift:
             print("DRIFT:", " ".join(drift[:20]))
         if failures:
@@ -255,10 +298,19 @@ def main() -> int:
         if skipped:
             print(f"{skipped} fixture(s) failed on both sides; a green gate cannot skip", file=sys.stderr)
             return 1
+        # 守卫全过之后才打汇总行：`--expect-fixtures=999` 那次 rc=1，却先打出一行看着是绿的
+        # `FIXTURES=... DIFF=0`，而正文引用的正是它。加 `OK:` 前缀也是为此。
+        print(
+            f"OK: FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
+            f"BASELINE={baseline_label}"
+        )
         return 0 if diff == 0 else 1
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
+
+if "--selftest" in sys.argv:
+    raise SystemExit(selftest())
 
 if __name__ == "__main__":
     raise SystemExit(main())

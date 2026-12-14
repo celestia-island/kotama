@@ -86,6 +86,10 @@ skip-audit:
 skip-audit-selftest:
     python tools/skip_audit.py --selftest
 
+# Zero-drift gate's own baseline-resolution logic (it regressed four times).
+zerodrift-selftest:
+    python3 tools/zerodrift.py --selftest
+
 # Refresh dist/ from current source: both C agents and the Rust payload. Nothing else
 # does; the bench refuses a dist/ the source has moved past and names this recipe, so
 # run it before the live e2e or the bench will not start.
@@ -102,7 +106,7 @@ engine-survey:
     python tools/engine_survey.py
     python tools/engine_survey_selftest.py
 # One-shot gate.
-gate: fmt lint genericity hook-body-lint fixture-selftest skip-audit-selftest bench-selftest test licenses
+gate: fmt lint genericity hook-body-lint fixture-selftest skip-audit-selftest bench-selftest zerodrift-selftest test licenses
 
 # Build the optional desktop shells (Tauri frontend must be built first).
 ui-build:
