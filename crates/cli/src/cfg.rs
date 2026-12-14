@@ -1,0 +1,714 @@
+//! `kotama cfg <path>`：把函数的基本块与边发成 `kotama.cfg/1` 的 JSON 文档。
+//!
+//! **契约的唯一家 = 本仓代码与 `docs/` 里的规格（不是 PR 描述）**：PR 描述不可
+//! 版本化、不可 diff、会在合并后失去上下文，所以它只复述，不定义。字段与枚举的
+//! 权威声明在 `kotama-decomp` 的 `cfg` 模块文档与本节。
+//!
+//! 不变量：
+//!
+//! * **无损**：函数体每个字节属于恰好一个节点；洞写在 `incomplete[]` 里，
+//!   不靠「没有边」暗示。除 `return` / `trap` / `invalid` 外，每个终结符都必须有
+//!   出边或一个洞。
+//! * **渲染器无关**：不出现坐标、像素、宽高、颜色。`layout` 段是**可丢弃的建议**
+//!   （最长路径分层 + 层内地址序），删掉不影响语义。
+//! * **确定性**：节点按地址、边按 (from, kind 短名, to, insn, via 短名, 槽位)、洞按
+//!   (at, reason 短名) 升序；同一输入两次输出逐字节相同。
+//! * **诚实截断**：条件分支必须成对给出 cond-true / cond-false；调用与异常各有
+//!   自己的边，不伪装成普通跳转。
+//!
+//! **前向兼容**（`kotama.cfg/1` 的演进规则）：
+//!
+//! 1. 消费者**必须忽略不认识的成员**；
+//! 2. 不认识的枚举值一律按 `unknown` 渲染，不得拒绝整个文档；
+//! 3. 只有「删字段 / 改语义 / 改类型」才升 `/N`。加字段、加枚举值**不升版**。
+//!
+//! 因此 `terminator.kind` / `edge.kind` / `edge.via` / `incomplete.reason` /
+//! `symbols.kind` 这五个字段都是 **open enum**：值域会增长，消费者按上面的规则
+//! 兜底。
+//!
+//! 地址一律是小写 `0x%x` 字符串（与 analyze 报告同构）：JS 的 53 位安全整数装不下
+//! 64 位 RVA。
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+
+use kotama_decomp::build_cfg;
+use kotama_decomp::Block;
+use kotama_decomp::Edge;
+use kotama_decomp::EdgeKind;
+use kotama_decomp::FunctionCfg;
+use kotama_decomp::Hole;
+use kotama_decomp::Table;
+use kotama_image::LoadedModule;
+use serde::Serialize;
+
+/// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
+const SCHEMA: &str = "kotama.cfg/1";
+/// 一页默认返回多少个块。
+const DEFAULT_PAGE_SIZE: usize = 256;
+
+/// 一个地址 → 小写十六进制字符串。
+fn hex(address: u64) -> String {
+    format!("0x{address:x}")
+}
+
+/// `kotama.cfg/1` 顶层文档。
+#[derive(Serialize)]
+struct CfgJson {
+    schema: &'static str,
+    module: ModuleJson,
+    function: FunctionMetaJson,
+    page: PageJson,
+    nodes: Vec<NodeJson>,
+    edges: Vec<EdgeJson>,
+    symbols: Vec<SymbolJson>,
+    layout: LayoutJson,
+    incomplete: Vec<HoleJson>,
+}
+
+#[derive(Serialize)]
+struct ModuleJson {
+    id: String,
+    container: &'static str,
+    arch: &'static str,
+    bitness: u32,
+    base: String,
+}
+
+#[derive(Serialize)]
+struct FunctionMetaJson {
+    uri: String,
+    rva: String,
+    name: Option<String>,
+    /// `FunctionEntry` 声称的长度（`size_inferred` 时是推断值，常常偏小）。
+    size: u64,
+    /// CFG **实际覆盖**的字节数 = `bounds.limit - rva`。
+    ///
+    /// `size_inferred` 为真时 `size` 可能与 `covered` 不一致（推断值偏小时
+    /// 调用方会传入更宽的 `bounds.limit`）。两个数都发出来，消费方不用猜
+    /// 到底哪一个是函数体。
+    covered: u64,
+    size_inferred: bool,
+    /// 函数体是否因首条非法指令而被截断（真截断，不是 UD0 一类的显式陷阱）。
+    truncated: bool,
+    evidence: Vec<&'static str>,
+    bounds: BoundsJson,
+}
+
+/// 函数体边界与它的可信度（`inferred` 时 CFG 完整性随之打折）。
+#[derive(Serialize)]
+struct BoundsJson {
+    trust: &'static str,
+    limit: String,
+}
+
+#[derive(Serialize)]
+struct PageJson {
+    cursor: String,
+    blocks_total: usize,
+    blocks_returned: usize,
+    complete: bool,
+    next: Option<String>,
+}
+
+#[derive(Serialize)]
+struct NodeJson {
+    id: String,
+    start: String,
+    end: String,
+    insn_count: u32,
+    terminator: TerminatorJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch_cond: Option<String>,
+}
+
+#[derive(Serialize)]
+struct TerminatorJson {
+    kind: &'static str,
+    insn: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mnemonic: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
+#[derive(Serialize)]
+struct EdgeJson {
+    from: String,
+    to: String,
+    kind: &'static str,
+    insn: String,
+    via: &'static str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    external: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    table: Option<TableSlotJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    confidence: Option<u8>,
+}
+
+/// 跳转表手臂的槽位来源。
+#[derive(Serialize)]
+struct TableSlotJson {
+    /// 表在映像里的基址。
+    base: String,
+    /// 手臂序号（**去重排序后**的序号，不是源表槽位偏移）。
+    ///
+    /// 同一张表里多个槽位指向同一目标时只产生一个手臂，因此这个序号不等于
+    /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
+    index: u32,
+    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
+    ///
+    /// `jump-table-partial` 的判据是 `arms_dropped > 0 || confidence < 100`，
+    /// 后者在绝对表上可以成立。权威表述见 `docs/kotama.cfg.md`。
+    arms_dropped: u32,
+}
+
+#[derive(Serialize)]
+struct SymbolJson {
+    addr: String,
+    name: String,
+    kind: &'static str,
+    source: &'static str,
+}
+
+/// 布局**建议**：消费方可整段丢弃。只有层号与次序，没有任何坐标。
+#[derive(Serialize)]
+struct LayoutJson {
+    rank: BTreeMap<String, u32>,
+    order: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct HoleJson {
+    at: String,
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insn: Option<String>,
+}
+
+/// `kotama cfg` 的参数面。
+struct Options {
+    path: String,
+    function: Option<u64>,
+    /// 一页返回多少块。`--page-size` 与 `--limit` 是**同一个**旋钮的两个拼写：
+    /// 两个都给且不一致时直接报错，绝不静默取较小值（那会让 `--page-size 1000`
+    /// 在 656 块的函数上只回 256 块且没有任何提示）。
+    page_size: usize,
+    cursor: Option<u64>,
+}
+
+/// 入口。
+pub fn run(args: &[String]) -> ExitCode {
+    // `-h` / `--help` 是**成功**路径：打到 stdout、退出 0（与顶层 `kotama -h` 一致）。
+    // 帮助不该走 stderr —— 那会让 `kotama cfg --help | less` 没东西可看。
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("Usage: kotama cfg <path> [options]");
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let Some(options) = parse(args) else {
+        // 参数错误时 `parse` 已经逐条说明原因；没有参数时补一行「怎么用」，
+        // 而不是静默退出 2。
+        if args.is_empty() {
+            eprintln!("kotama: cfg needs a path; try `kotama cfg -h`");
+        }
+        return ExitCode::from(2);
+    };
+    let module = match crate::load_module(&options.path) {
+        Ok(module) => module,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let functions = kotama_scan::discover(&module);
+    let Some(function) = pick_function(&functions, options.function) else {
+        eprintln!(
+            "kotama: no function at {} ({} discovered)",
+            options.function.map_or_else(|| "entry".to_string(), hex),
+            functions.len()
+        );
+        return ExitCode::from(2);
+    };
+    // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
+    let body_limit = functions
+        .iter()
+        .find(|entry| entry.rva == function.rva)
+        .and_then(|entry| {
+            functions
+                .iter()
+                .find(|next| next.rva > entry.rva)
+                .map(|next| next.rva)
+                .or_else(|| {
+                    module
+                        .section_at(entry.rva)
+                        .map(|section| section.rva + section.size)
+                })
+        });
+    let exceptions = kotama_scan::exception_functions(&module);
+    let space = module.address_space();
+    let Some(cfg) = build_cfg(
+        &space,
+        module.module_id(),
+        module.arch,
+        function,
+        body_limit,
+        &exceptions,
+    ) else {
+        eprintln!(
+            "kotama: no control-flow graph for {} (only x86 / x86_64 are covered)",
+            module.arch.short()
+        );
+        return ExitCode::from(2);
+    };
+    let document = project(&module, &cfg, function, &options);
+    match serde_json::to_string_pretty(&document) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("kotama: cfg serialization failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse(args: &[String]) -> Option<Options> {
+    let mut path: Option<String> = None;
+    let mut function: Option<u64> = None;
+    // 两个旗标写同一格；`None` 表示「这条没出现」，用于检测冲突。
+    let mut page_size: Option<usize> = None;
+    let mut limit: Option<usize> = None;
+    let mut cursor: Option<u64> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--function" => match iter.next().and_then(|value| parse_address(value)) {
+                Some(value) => function = Some(value),
+                None => {
+                    eprintln!("kotama: --function wants an address (0x1040)");
+                    return None;
+                }
+            },
+            "--page-size" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                // 0 页不是一个请求，是一个笔误：显式拒绝，不要静默钳成 1。
+                Some(0) | None => {
+                    eprintln!("kotama: --page-size wants a positive number");
+                    return None;
+                }
+                Some(value) => page_size = Some(value),
+            },
+            "--cursor" => match iter.next().and_then(|value| parse_address(value)) {
+                Some(value) => cursor = Some(value),
+                None => {
+                    eprintln!("kotama: --cursor wants an address (0x1040)");
+                    return None;
+                }
+            },
+            "--limit" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                Some(0) | None => {
+                    eprintln!("kotama: --limit wants a positive number");
+                    return None;
+                }
+                Some(value) => limit = Some(value),
+            },
+            other if path.is_none() => path = Some(other.to_string()),
+            other => {
+                eprintln!("kotama: unexpected cfg argument `{other}`");
+                return None;
+            }
+        }
+    }
+    // `--page-size` 与 `--limit` 是同一个旋钮；不一致就明说，不替用户选。
+    let page_size = match (page_size, limit) {
+        (Some(left), Some(right)) if left != right => {
+            eprintln!(
+                "kotama: --page-size {left} and --limit {right} disagree; \
+                 they are the same knob, pass one"
+            );
+            return None;
+        }
+        (Some(value), _) | (_, Some(value)) => value,
+        (None, None) => DEFAULT_PAGE_SIZE,
+    };
+    Some(Options {
+        path: path?,
+        function,
+        page_size,
+        cursor,
+    })
+}
+
+/// 地址写法：`0x…` 前缀按十六进制；**纯数字按十进制**（`4160` = 4160）。
+///
+/// 纯数字**不会**回退成十六进制读：`1040` 是十进制 1040，不是 `0x1040`。地址数据面一律
+/// 输出 `0x` 前缀，所以这个歧义只会出现在人写的命令行参数里；选十进制是因为它读起来
+/// 就是人写的那个数。要十六进制请写 `0x`。
+fn parse_address(value: &str) -> Option<u64> {
+    let trimmed = value.trim();
+    if let Some(digits) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(digits, 16).ok();
+    }
+    // 纯数字按十进制，**不**回退十六进制——避免 `1040` 被静默读成 0x1040。
+    trimmed.parse().ok()
+}
+
+/// 选函数：给了地址就精确匹配（也接受函数内部任意地址），否则用入口 / 第一个。
+fn pick_function(
+    functions: &[kotama::FunctionEntry],
+    wanted: Option<u64>,
+) -> Option<&kotama::FunctionEntry> {
+    match wanted {
+        Some(address) => functions.iter().find(|entry| {
+            entry.rva == address
+                || (address > entry.rva && address < entry.rva.saturating_add(entry.size.max(1)))
+        }),
+        None => functions.first(),
+    }
+}
+
+/// 把结构投影成 JSON 文档（分页只切输出切片，不改语义）。
+fn project(
+    module: &LoadedModule,
+    cfg: &FunctionCfg,
+    function: &kotama::FunctionEntry,
+    options: &Options,
+) -> CfgJson {
+    let blocks_total = cfg.blocks.len();
+    // 游标 = 本页首块地址。三种情形必须分开，不能都退化成第 0 页：
+    //   1. 没有游标          → 第一页
+    //   2. 游标落在某块内      → 回退到**包含**它的那块（丢掉它等于丢代码）
+    //   3. 游标 >= 最后一个块尾 → 空页 + complete:true（越界不是「再来一遍第一页」）
+    let first = match options.cursor {
+        None => 0,
+        Some(cursor) => {
+            match cfg
+                .blocks
+                .iter()
+                .position(|block| block.start <= cursor && cursor < block.end)
+            {
+                Some(index) => index,
+                // 地址落在块之间的空洞，或等于某个块首：取第一个 start >= cursor。
+                None => cfg
+                    .blocks
+                    .iter()
+                    .position(|block| block.start >= cursor)
+                    .unwrap_or(blocks_total),
+            }
+        }
+    };
+    let take = options.page_size;
+    // `saturating_add`：`--cursor 0xfffffffffffffff0` + 极大 `--page-size` 曾在这里
+    // 让 release 二进制 panic（attempt to add with overflow，EXIT=101）。参数是外部输入，
+    // 越界只能退化成「到末尾」，不能崩。
+    let last = first.saturating_add(take).min(blocks_total);
+    let page = &cfg.blocks[first..last];
+    let page_ids: std::collections::BTreeSet<u64> = page.iter().map(|b| b.start).collect();
+    // 边的切片：源块落在本页（目标可以在页外，地址即 id）。
+    let edges: Vec<EdgeJson> = cfg
+        .edges
+        .iter()
+        .filter(|edge| page_ids.contains(&edge.from))
+        .map(|edge| edge_json(cfg, edge))
+        .collect();
+    let complete = last >= blocks_total;
+    CfgJson {
+        schema: SCHEMA,
+        module: ModuleJson {
+            id: module.module_id().to_hex(),
+            container: module.container.short(),
+            arch: module.arch.short(),
+            bitness: module.arch.bitness(),
+            base: hex(module.image_base),
+        },
+        function: FunctionMetaJson {
+            uri: cfg.uri.clone(),
+            rva: hex(cfg.rva),
+            name: cfg.name.clone(),
+            size: function.size,
+            covered: cfg.bounds.limit.saturating_sub(cfg.bounds.start),
+            size_inferred: function.size_inferred,
+            truncated: cfg.truncated,
+            evidence: cfg.evidence.clone(),
+            bounds: BoundsJson {
+                trust: if cfg.bounds.inferred {
+                    "inferred"
+                } else {
+                    "exact"
+                },
+                limit: hex(cfg.bounds.limit),
+            },
+        },
+        page: PageJson {
+            // 空页也给出「这次请求的游标」：没有块可回显时退回调用方给的值，
+            // 再没有就是函数入口——绝不假装成第一页的地址。
+            cursor: hex(page
+                .first()
+                .map(|block| block.start)
+                .or(options.cursor)
+                .unwrap_or(cfg.rva)),
+            blocks_total,
+            blocks_returned: page.len(),
+            complete,
+            next: (!complete).then(|| hex(cfg.blocks[last].start)),
+        },
+        nodes: page.iter().map(node_json).collect(),
+        edges,
+        symbols: symbols_for(module, cfg),
+        layout: layout_for(cfg),
+        incomplete: cfg.incomplete.iter().map(hole_json).collect(),
+    }
+}
+
+fn node_json(block: &Block) -> NodeJson {
+    let terminator = &block.terminator;
+    NodeJson {
+        id: hex(block.start),
+        start: hex(block.start),
+        end: hex(block.end),
+        insn_count: block.insn_count,
+        terminator: TerminatorJson {
+            kind: terminator.kind.short(),
+            insn: hex(terminator.insn),
+            mnemonic: terminator.mnemonic.clone(),
+            target: terminator.target.map(hex),
+        },
+        // 条件分支的助记符另放一份在块上：着色与学名要它，但画法不由本契约规定。
+        branch_cond: block.branch_cond.clone(),
+    }
+}
+
+fn edge_json(cfg: &FunctionCfg, edge: &Edge) -> EdgeJson {
+    let table = match (edge.via, edge.table_index) {
+        (kotama_decomp::EdgeVia::JumpTable, Some(index)) => {
+            kotama_decomp::cfg::table_of(cfg, edge.insn).map(|table: &Table| TableSlotJson {
+                base: hex(table.base),
+                index,
+                arms_dropped: table.arms_dropped,
+            })
+        }
+        _ => None,
+    };
+    EdgeJson {
+        from: hex(edge.from),
+        to: hex(edge.to),
+        kind: edge.kind.short(),
+        insn: hex(edge.insn),
+        via: edge.via.short(),
+        external: edge.external,
+        table,
+        confidence: edge.confidence,
+    }
+}
+
+fn hole_json(hole: &Hole) -> HoleJson {
+    HoleJson {
+        at: hex(hole.at),
+        reason: hole.reason.short(),
+        insn: hole.insn.map(hex),
+    }
+}
+
+/// 地址 → 符号（函数名 + 来源证据）；未命名的块不出现。
+fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
+    let mut symbols: Vec<SymbolJson> = Vec::new();
+    if let Some(name) = &cfg.name {
+        symbols.push(SymbolJson {
+            addr: hex(cfg.rva),
+            name: name.clone(),
+            kind: "function",
+            source: cfg.evidence.first().copied().unwrap_or("sym"),
+        });
+    }
+    // 本函数体内的调用目标若也是已知函数，给个名字（消费方不必自己再查一遍）。
+    for edge in &cfg.edges {
+        if edge.kind != EdgeKind::Call {
+            continue;
+        }
+        let Some(symbol) = module.symbols.iter().find(|symbol| symbol.rva == edge.to) else {
+            continue;
+        };
+        if symbol.name.is_empty() || symbols.iter().any(|entry| entry.addr == hex(edge.to)) {
+            continue;
+        }
+        symbols.push(SymbolJson {
+            addr: hex(edge.to),
+            name: symbol.name.clone(),
+            kind: "function",
+            source: "sym",
+        });
+    }
+    // 按**解析后的地址**升序：地址是十六进制字符串，按字符串排会把 0x900 排到
+    // 0x1000 后面。同地址再按名字，保证确定性。
+    symbols.sort_by(|a, b| {
+        let left = (parse_address(&a.addr).unwrap_or(u64::MAX), &a.name);
+        let right = (parse_address(&b.addr).unwrap_or(u64::MAX), &b.name);
+        left.cmp(&right)
+    });
+    symbols
+}
+
+/// 布局**建议**：最长路径分层（layered / sugiyama 的 rank 阶段）。
+///
+/// 契约里 `rank` 是**层号**，不是发现序：同一层的块并列（渲染器把它们摆在同一行），
+/// 层的推进沿数据流方向。做法是教科书的有向图分层：
+///
+/// 1. 只沿**非回边**的前向边推进（回边由 DFS 环检测识别，不参与分层）；
+/// 2. 块的层 = 到它为止的最长路径长度（不是最短——最短会把汇聚点压到上游层，
+///    边就会往回折）；
+/// 3. 入度为 0 的块（含函数入口）落在**第 0 层**；只有被分层漏掉的残余块
+///    （环里没能拓扑排出的）才接在可达部分之后，各占一层。
+///
+/// `order` 是**层内**的稳定次序（同层按地址升序），不是「DFS 发现序」，也不等于
+/// 地址序——只有当分层退化（全函数单层）时才恰好与地址序一致。
+///
+/// **纯建议**：消费方可整段丢弃并自行布局，语义不受影响。这里不出现任何坐标；
+/// `rank` 的键是十六进制地址字符串，**键序无语义**（不是数值序）。
+fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
+    use std::collections::BTreeSet;
+    let nodes: BTreeSet<u64> = cfg.blocks.iter().map(|block| block.start).collect();
+    // 后继：出边（页内）+ 地址相邻。地址相邻这一半保证线性扫过去时不会有块
+    // 永远排不到层号（历史领头算法会造出没有入边的块）。
+    // 分层**只沿真实出边**。地址相邻刻意不参与：它会把本该并列的兄弟块
+    // （switch 的 10 个 arm 都跳回同一个汇合点）串成一条阶梯，层号退化成地址序。
+    // 地址相邻只在最后兜底，给「没有任何入边」的块找一个落点。
+    let successors = |block: u64| -> Vec<u64> {
+        let mut next: Vec<u64> = cfg
+            .edges
+            .iter()
+            .filter(|edge| edge.from == block && !edge.external && nodes.contains(&edge.to))
+            .map(|edge| edge.to)
+            .collect();
+        next.sort_unstable();
+        next.dedup();
+        next
+    };
+
+    // --- 回边检测：DFS 里指向「当前栈上」节点的边就是回边 ---
+    let mut back: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut colour: BTreeMap<u64, u8> = BTreeMap::new(); // 0 白 / 1 灰 / 2 黑
+    let roots = std::iter::once(cfg.rva).chain(cfg.blocks.iter().map(|b| b.start));
+    for root in roots {
+        if colour.get(&root).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        // 显式栈，避免深函数递归爆栈。
+        let mut stack: Vec<(u64, usize)> = vec![(root, 0)];
+        colour.insert(root, 1);
+        while let Some((node, index)) = stack.pop() {
+            let next = successors(node);
+            if index < next.len() {
+                let target = next[index];
+                stack.push((node, index + 1));
+                match colour.get(&target).copied().unwrap_or(0) {
+                    1 => {
+                        back.insert((node, target));
+                    }
+                    0 => {
+                        colour.insert(target, 1);
+                        stack.push((target, 0));
+                    }
+                    _ => {}
+                }
+            } else {
+                colour.insert(node, 2);
+            }
+        }
+    }
+
+    // --- 分层：沿非回边做最长路径（Kahn 拓扑序 + 松弛） ---
+    let forward = |block: u64| -> Vec<u64> {
+        successors(block)
+            .into_iter()
+            .filter(|target| !back.contains(&(block, *target)))
+            .collect()
+    };
+    let mut indegree: BTreeMap<u64, usize> = cfg
+        .blocks
+        .iter()
+        .map(|block| (block.start, 0usize))
+        .collect();
+    for block in nodes.iter().copied() {
+        for target in forward(block) {
+            if let Some(slot) = indegree.get_mut(&target) {
+                *slot += 1;
+            }
+        }
+    }
+    let mut rank: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut ready: Vec<u64> = indegree
+        .iter()
+        .filter(|(_, degree)| **degree == 0)
+        .map(|(block, _)| *block)
+        .collect();
+    ready.sort_unstable();
+    for block in &ready {
+        rank.insert(*block, 0);
+    }
+    let mut cursor = 0usize;
+    while cursor < ready.len() {
+        let node = ready[cursor];
+        cursor += 1;
+        let base = rank.get(&node).copied().unwrap_or(0);
+        for target in forward(node) {
+            let candidate = base + 1;
+            let slot = rank.entry(target).or_insert(0);
+            if candidate > *slot {
+                *slot = candidate;
+            }
+            if let Some(degree) = indegree.get_mut(&target) {
+                *degree = degree.saturating_sub(1);
+                if *degree == 0 {
+                    ready.push(target);
+                }
+            }
+        }
+    }
+    // 环里的块（如果回边检测漏了）按地址接在最后，保证每个块都有层号。
+    let mut tail = rank.values().copied().max().map_or(0, |max| max + 1);
+    for block in &cfg.blocks {
+        if let std::collections::btree_map::Entry::Vacant(entry) = rank.entry(block.start) {
+            entry.insert(tail);
+            tail += 1;
+        }
+    }
+    // order = 层内按地址升序（稳定、可复现），不是发现序。
+    let mut order: Vec<(u32, u64)> = rank.iter().map(|(block, depth)| (*depth, *block)).collect();
+    order.sort_unstable();
+    LayoutJson {
+        rank: rank
+            .into_iter()
+            .map(|(block, depth)| (hex(block), depth))
+            .collect(),
+        order: order.into_iter().map(|(_, block)| hex(block)).collect(),
+    }
+}
+/// 供 `main.rs` 复用的用法串片段。
+pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph of one function as kotama.cfg/1 JSON\n                           --function <rva>   which function (default: the first discovered)\n                           --page-size <N>    blocks per page (default 256)\n                           --cursor <rva>     start page at this block\n                           --limit <N>        alias for --page-size (same knob; must agree if both given)";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_parse_in_both_spellings() {
+        assert_eq!(parse_address("0x1040"), Some(0x1040));
+        assert_eq!(parse_address("0X1040"), Some(0x1040));
+        assert_eq!(parse_address("4160"), Some(4160));
+        // 纯数字是十进制；`0x` 前缀才是十六进制。`bc50` 不是数字，故 None。
+        assert_eq!(parse_address("bc50"), None);
+        assert_eq!(parse_address("0xbc50"), Some(0xbc50));
+        assert_eq!(parse_address("1040"), Some(1040));
+        assert_eq!(parse_address("nonsense"), None);
+    }
+
+    #[test]
+    fn hex_is_lowercase_with_prefix() {
+        assert_eq!(hex(0x1040), "0x1040");
+        assert_eq!(hex(0), "0x0");
+    }
+}

@@ -1,0 +1,11 @@
+/* kotama://99f20e037c6c0956ce79fa7f8d060bcc0f1d6095e862436d3ce917546b1d7657/13c0 name=exported_add evidence=[sym,dynsym,dwarf,eh_frame] */
+void exported_add(void)
+{
+L_13c0:
+    /* 13c0: push rbp */ ;
+    /* 13c1: mov rbp,rsp */ ;
+    /* 13c4: lea eax,[rdi+rsi] */ ;
+    /* 13c7: pop rbp */ ;
+    /* 13c8: ret */ ;
+    return;
+}

@@ -32,8 +32,26 @@ pub struct JumpTable {
     pub base: u64,
     /// 恢复出的块目标（升序、去重、全部落在函数体内）。
     pub targets: Vec<u64>,
-    /// 解出来的表项里落在函数体内的比例（0–100）。
+    /// 恢复出的目标数占扫描项数的比例（0–100）。
+    ///
+    /// **这个数只用于伪 C 注释，不承担判据**：它会被印进
+    /// `/* switch via jump table … (confidence N%) */`，改动它就改了文本，
+    /// 所以它按历史语义保持不变。
+    ///
+    /// - 相对表：`hit` 与扫描项同步自增，故**恒为 100**。
+    /// - 绝对表：分母含终止扫描的那一项 miss，故可能 < 100。
+    ///
+    /// 「有没有丢手臂」看 [`Self::arms_dropped`]，不要看这个百分比。
     pub confidence: u8,
+    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
+    ///
+    /// 两种表都只在第一个 miss 处收尾，没有「越过空洞继续」的路径，所以那个收尾项
+    /// 是表尾而不是丢掉的手臂，不计入。中段空洞本版不检测（相对表与绝对表对称）。
+    ///
+    /// **`jump-table-partial` 不只由它触发**：判据是 `arms_dropped > 0 || confidence < 100`。
+    /// 绝对表的 `confidence` 含收尾 miss，可 < 100，因此该洞在绝对表上**会**出现。
+    /// 权威表述见 `docs/kotama.cfg.md`。
+    pub arms_dropped: u32,
 }
 
 /// 最多读多少项（跳转表的扇出上限；超出部分不看，避免把后面别的表数据认进来）。
@@ -172,6 +190,14 @@ fn writes_register(instruction: &Instruction, register: Register) -> bool {
 }
 
 /// 从 `base` 处读 4 字节相对表项，解出目标并统计命中。
+///
+/// **扫描行为与拆分前完全一致**：第一个越界项即表尾。这张表决定伪 C 里打印
+/// 多少条 `goto L_…; /* switch arm */`，多恢复一条就改了文本，而「伪 C 逐字节
+/// 不变」是本 PR 的立身之本。
+///
+/// 因此相对表**不会**产出 `arms_dropped`：表尾那个越界项不是「丢掉的手臂」，它是
+/// 紧跟表后面的别的东西（`switch` 夹具里就是格式串 `"switch: %d %d"` 的前 4 字节）。
+/// 「表中段真的解错了」这种情形本版不检测，需要中段前探 + 手臂复活，属独立能力（另一 PR）。
 fn probe_relative(
     space: &dyn AddressSpace,
     at: u64,
@@ -181,7 +207,6 @@ fn probe_relative(
 ) -> Option<JumpTable> {
     let bytes = read_table(space, base, 4, MAX_ENTRIES)?;
     let mut targets = BTreeSet::new();
-    let mut decoded = 0usize;
     let mut hit = 0usize;
     for chunk in bytes.as_chunks::<4>().0 {
         let offset = i64::from(i32::from_le_bytes(*chunk));
@@ -190,13 +215,9 @@ fn probe_relative(
         };
         // 第一项必须像样，否则这不是表（避免把任意 rodata 认成跳转表）。
         if target < func_start || target >= func_end {
-            if decoded == 0 && hit == 0 {
-                break;
-            }
-            // 表尾：连续 miss 不再扩张，直接收工。
+            // 表尾：从这一项起不再是本表。不计 arms_dropped（理由见 `probe_relative` 的文档）。
             break;
         }
-        decoded += 1;
         hit += 1;
         targets.insert(target);
     }
@@ -204,10 +225,12 @@ fn probe_relative(
         at,
         base,
         targets: targets.into_iter().collect(),
-        confidence: percentage(hit, hit.max(decoded)),
+        // 原实现的分母是 `hit.max(decoded)`，两者在这里同步自增。恒为 100 是
+        // 历史语义，且会被印进伪 C 的「confidence N%」注释，不能改。
+        confidence: 100,
+        arms_dropped: 0,
     })
 }
-
 /// 绝对地址表：`jmp qword [base+idx*8]`。
 fn absolute_base(space: &dyn AddressSpace, instruction: &Instruction) -> Option<u64> {
     if instruction.is_ip_rel_memory_operand() {
@@ -219,6 +242,17 @@ fn absolute_base(space: &dyn AddressSpace, instruction: &Instruction) -> Option<
 }
 
 /// 从绝对地址表读 8 字节目标。
+#[cfg(test)]
+pub(crate) fn probe_absolute_for_test(
+    space: &dyn AddressSpace,
+    at: u64,
+    base: u64,
+    func_start: u64,
+    func_end: u64,
+) -> Option<JumpTable> {
+    probe_absolute(space, at, base, func_start, func_end)
+}
+
 fn probe_absolute(
     space: &dyn AddressSpace,
     at: u64,
@@ -247,7 +281,16 @@ fn probe_absolute(
         at,
         base,
         targets: targets.into_iter().collect(),
+        // `confidence` 的分母含**终止本次扫描的那一项 miss**，这是历史语义，
+        // 且它会被印进伪 C 的「confidence N%」注释 —— 改它就改了文本，不能动。
         confidence: percentage(hit, decoded.max(1)),
+        // `arms_dropped` 与它**分家**：终止扫描的那一项 miss 不是「丢掉的手臂」，
+        // 它就是表尾（表后面紧跟的别的东西）。把它算进来会让每张正常收尾的绝对表
+        // 都报 `jump-table-partial` —— 全语料 3 条该洞全部来自这个假阳性。
+        //
+        // 绝对表的扫描在第一个 miss 处就 `break`，没有「越过空洞继续」的路径，
+        // 所以本版它恒为 0（中段空洞不检测，与相对表对称）。
+        arms_dropped: 0,
     })
 }
 
