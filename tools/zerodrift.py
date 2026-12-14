@@ -96,7 +96,10 @@ def build(tree: Path, target: Path) -> Path:
         raise SystemExit(BUILD_FAIL_RC)
     binary = target / "debug" / "kotama"
     if not binary.is_file():
-        raise SystemExit(f"cargo build produced no binary at {binary}")
+        # 同函数另一条失败路径也必须退 BUILD_FAIL_RC；`SystemExit(<str>)` 恒为 1，
+        # 那正是「有漂移」的码——门坏了不能被读成「这个 PR 漂了」。
+        print(f"cargo build produced no binary at {binary} (rc=4: gate broke)", file=sys.stderr)
+        raise SystemExit(BUILD_FAIL_RC)
     return binary
 
 
@@ -171,8 +174,22 @@ def resolve_baseline(repo: Path, baseline: str) -> tuple[str | None, str]:
         )
     return sha, ""
 
-def export_head(repo: Path, fixtures: Path, dest: Path) -> tuple[str, str]:
-    """把 HEAD 的内容导出到 `dest`；返回 (HEAD SHA, 空串) 或 ("", 错误)。
+def tar_extract(dest: Path, blob: bytes) -> None:
+    """解归档；失败走 BUILD_FAIL_RC（tar 抛 CalledProcessError 也是 rc=1，与漂移同码）。"""
+    out = subprocess.run(["tar", "-x", "-C", str(dest)], input=blob, capture_output=True)
+    if out.returncode != 0:
+        print(
+            f"tar extraction into {dest} failed (rc=4: gate broke): "
+            + out.stderr.decode(errors="replace").strip()[:400],
+            file=sys.stderr,
+        )
+        raise SystemExit(BUILD_FAIL_RC)
+
+
+def export_head(
+    repo: Path, fixtures: Path, work: Path
+) -> tuple[str, Path, str]:
+    """把 HEAD 的内容导出到 `work/head`；返回 (HEAD SHA, 实际目录, 空串) 或 ("", _, 错误)。
 
     抽成函数是为了让 `main` 与 `--selftest` **走同一段代码**：上一版的「head 侧来自
     commit」那一态自己内联调 `git archive`，于是把 `main` 改回编工作树它照绿——
@@ -182,22 +199,25 @@ def export_head(repo: Path, fixtures: Path, dest: Path) -> tuple[str, str]:
         ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=gitenv()
     ).stdout.strip()
     if not head_sha:
-        return "", "cannot resolve HEAD in " + str(repo)
+        return "", work, "cannot resolve HEAD in " + str(repo)
     archive = subprocess.run(
         ["git", "archive", head_sha], cwd=repo, capture_output=True, env=gitenv()
     )
     if archive.returncode != 0:
-        return "", (
+        return "", work, (
             f"git archive {head_sha} failed in {repo}: "
             + archive.stderr.decode(errors="replace").strip()
         )
+    # **目录由本函数决定并随返回值交出**：调用方不许自己拼路径，否则「导出了，但编译的是
+    # 工作树」这种等长改法（`head_tree = repo`）就没有任何东西能咬住。
+    dest = work / "head"
     dest.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["tar", "-x", "-C", str(dest)], input=archive.stdout, check=True)
+    tar_extract(dest, archive.stdout)
     if (dest / "fixtures").is_dir():
         link = dest / "fixtures" / "generated"
         if not link.is_symlink() and not link.exists():
             link.symlink_to(fixtures)
-    return head_sha, ""
+    return head_sha, dest, ""
 
 def verify_baseline_tree(
     repo: Path, fixtures: Path, work: Path, baseline: str
@@ -222,7 +242,7 @@ def verify_baseline_tree(
             + archive.stderr.decode(errors="replace").strip()
         )
     base_tree.mkdir()
-    subprocess.run(["tar", "-x", "-C", str(base_tree)], input=archive.stdout, check=True)
+    tar_extract(base_tree, archive.stdout)
     if (base_tree / "fixtures").is_dir():
         link = base_tree / "fixtures" / "generated"
         if not link.is_symlink() and not link.exists():
@@ -427,12 +447,12 @@ def selftest() -> int:
         # **走生产函数**：`main` 的 head 侧就是 `export_head`。上一版这里内联调
         # `git archive`，于是把 `main` 改回编工作树时它照绿——钉的是 git，不是本工具。
         w9 = scratch / "r9"
-        sha9, why9 = export_head(repo9, fixtures, w9)
+        sha9, dest9, why9 = export_head(repo9, fixtures, w9)
         if why9:
             print("FAIL export_head failed: " + why9)
             failures += 1
         else:
-            exported = (w9 / "f.txt").read_text() if (w9 / "f.txt").is_file() else "<missing>"
+            exported = (dest9 / "f.txt").read_text() if (dest9 / "f.txt").is_file() else "<missing>"
             if exported != "COMMITTED":
                 print("FAIL head side must come from the commit, got " + repr(exported))
                 failures += 1
@@ -446,7 +466,10 @@ def selftest() -> int:
         #     绕过它去编工作树，函数测试照样绿——这正是「钉住 git 而不是本工具」的形态。
         #     源码里断言调用关系是这里唯一能咬住的判据。
         own = Path(__file__).read_text()
-        main_src = own[own.index("def main() -> int:") :]
+        # `own.index("def main() -> int:")` 会命中**本自测体里的那个字面量**（它出现在前面），
+        # 于是切片从自测体内开始，下面两条断言恒真。必须锚到行首的真定义。
+        m_main = re.search(r"^def main\(\) -> int:", own, re.M)
+        main_src = own[m_main.start() :] if m_main else ""
         if "export_head(repo" not in main_src:
             print("FAIL main must export the head through export_head, not build the worktree")
             failures += 1
@@ -456,50 +479,85 @@ def selftest() -> int:
         else:
             print("ok   main exports the head through export_head")
 
-        # 10. `GIT_DIR` 这类继承来的环境不得改变判据。第七种绕过：把 `GIT_DIR` 指向一个
-        #     「HEAD 与基线同 tree」的伪仓，真漂移仓也能跑出 `OK: … DIFF=0`。
-        #     白名单的钉就是这条：污染 os.environ 后，导出内容必须仍是真仓的基线。
-        repo10 = scratch / "gitdir-real"
-        repo10.mkdir()
+        # 10. 继承来的 `GIT_*` 不得改变判据。第七种绕过：`GIT_DIR` 指向一个「HEAD 与基线
+        #     同 tree」的伪仓，真漂移仓也能跑出 `OK: … DIFF=0`。**逐个注入整类变量**，
+        #     并断言**行为**：`export_head` 导出的内容必须仍是真仓 commit 里的那份。
+        real = scratch / "gitdir-real"
+        real.mkdir()
 
-        def g10(*argv, extra_env=None):
-            env = gitenv()
-            if extra_env:
-                env.update(extra_env)
+        def g10(*argv):
             return subprocess.run(
-                ["git", *argv], cwd=repo10, capture_output=True, text=True, env=env
+                ["git", *argv], cwd=real, capture_output=True, text=True, env=gitenv()
             )
 
         g10("init", "-q")
-        (repo10 / "f.txt").write_text("REAL")
+        (real / "f.txt").write_text("REAL")
         g10("add", "f.txt")
-        g10("commit", "-qm", "one")
-        real_sha = g10("rev-parse", "HEAD").stdout.strip()
+        g10("-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "one")
         fake = scratch / "gitdir-fake"
         fake.mkdir()
-        subprocess.run(
-            ["git", "init", "-q"], cwd=fake, capture_output=True, text=True, env=gitenv()
-        )
+
+        def g10f(*argv):
+            return subprocess.run(
+                ["git", *argv], cwd=fake, capture_output=True, text=True, env=gitenv()
+            )
+
+        g10f("init", "-q")
         (fake / "f.txt").write_text("FAKE")
-        subprocess.run(["git", "add", "f.txt"], cwd=fake, capture_output=True, env=gitenv())
-        subprocess.run(
-            ["git", "commit", "-qm", "fake"], cwd=fake, capture_output=True, env=gitenv()
-        )
-        # 直接问 gitenv：污染过的 os.environ 不许把 GIT_* 带进来。
-        saved = os.environ.get("GIT_DIR")
-        os.environ["GIT_DIR"] = str(fake / ".git")
+        g10f("add", "f.txt")
+        g10f("-c", "core.hooksPath=/dev/null", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fake")
+        # 整类：每一条都是独立的绕过入口，只堵 GIT_DIR 不够。
+        poisons = {
+            "GIT_DIR": str(fake / ".git"),
+            "GIT_OBJECT_DIRECTORY": str(fake / ".git" / "objects"),
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(fake / ".git" / "objects"),
+            "GIT_COMMON_DIR": str(fake / ".git"),
+            "GIT_INDEX_FILE": str(fake / ".git" / "index"),
+            "GIT_REPLACE_REF_BASE": "refs/replace2/",
+            "GIT_CONFIG_COUNT": "1",
+        }
+        saved = {k: os.environ.get(k) for k in poisons}
+        os.environ.update(poisons)
         try:
-            leaked = [k for k in gitenv() if k.startswith("GIT_") and k != "GIT_NO_REPLACE_OBJECTS"]
+            w10 = scratch / "r10"
+            sha10, dest10, why10 = export_head(real, fixtures, w10)
         finally:
-            if saved is None:
-                os.environ.pop("GIT_DIR", None)
-            else:
-                os.environ["GIT_DIR"] = saved
-        if leaked:
-            print("FAIL git environment must be a whitelist, leaked " + repr(leaked))
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        got10 = (dest10 / "f.txt").read_text() if why10 == "" and (dest10 / "f.txt").is_file() else "<failed>"
+        if why10 or got10 != "REAL":
+            print("FAIL inherited GIT_* must not redirect the odb, exported " + repr(got10))
+            failures += 1
+        elif dest10 == real:
+            print("FAIL export_head must hand back its own directory, not the repo")
             failures += 1
         else:
-            print("ok   git environment is a whitelist (GIT_DIR cannot redirect the odb)")
+            print("ok   inherited GIT_* cannot redirect the odb (7 variables)")
+
+        # 11. `build()` 失败必须退 4，不能是 1（= 漂移码）。用一棵必然编不过的树。
+        broken = scratch / "broken-tree"
+        broken.mkdir()
+        (broken / "Cargo.toml").write_text(
+            '[package]\nname = "nothing"\nversion = "0.0.0"\nedition = "2021"\n'
+            '[lib]\npath = "lib.rs"\n'
+        )
+        (broken / "lib.rs").write_text("this is not rust\n")
+        rc11 = 0
+        try:
+            build(broken, scratch / "t-broken")
+        except SystemExit as exc:
+            rc11 = exc.code if isinstance(exc.code, int) else 0
+        if rc11 != BUILD_FAIL_RC:
+            print(f"FAIL a broken build must exit {BUILD_FAIL_RC}, got {rc11}")
+            failures += 1
+        elif rc11 == 1:
+            print("FAIL a broken build shares the drift exit code")
+            failures += 1
+        else:
+            print(f"ok   a broken build exits {BUILD_FAIL_RC}, not the drift code")
     finally:
         _sh.rmtree(scratch, ignore_errors=True)
 
@@ -553,11 +611,10 @@ def main() -> int:
         # **head 侧也走 archive**：基线走 odb 而 head 直接编工作树，两侧不同源——
         # 工作树脏、或在树上 revert 掉已提交的漂移，都会照绿，而成功行归因不到任何 head。
         # 导出走 `export_head`，与 `--selftest` 同一个函数（否则那一钉只钉住 git）。
-        head_sha, why_head = export_head(repo, fixtures, work / "head")
+        head_sha, head_tree, why_head = export_head(repo, fixtures, work)
         if why_head:
             print(why_head, file=sys.stderr)
             return 2
-        head_tree = work / "head"
         old = build(base_tree, work / "t-old")
         new = build(head_tree, work / "t-new")
 
