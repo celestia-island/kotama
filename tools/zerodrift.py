@@ -96,7 +96,7 @@ DECOMPILE_LIMIT = 2000
 #
 # **两张表是手工同步的**：本文件的 `MAGICS` 与 `kotama-decomp` 完备性测试里的同名表。
 # 机械校验只有「枚举出的容器数 == 本常量」这一条，且它只覆盖语料里真的出现过的魔数
-# （目前是 ELF / `MZ` / Mach-O 64 BE）。
+# （目前是 ELF / `MZ` / Mach-O 64 位小端 `cf fa ed fe`）。
 #
 # 漂移清单也是按这份 114 车道语料测的：换语料（例如带上那两个工具后的 118 条）要连
 # `crates/decomp/tests/golden/arm_manifest.txt` 与它的规模常数一起重订。
@@ -203,7 +203,7 @@ def judge_diffs(diffs: list[str], allowlist: set[str]) -> tuple[list[str], list[
     「我以为的判据」，不是门的行为）。
 
     MUT:zerodrift-allowlist-judge-ignores-list — 改成「所有差异都算允许」
-    （`return list(diffs), []`）：自测 22 与 25 态立刻红（一个纯函数态、一个整门态）。
+    （`return list(diffs), []`）：自测 9 / 22 / 25 态立刻红（两态整门、一态纯函数）。
     """
     allowed = [lane for lane in diffs if lane in allowlist]
     unlisted = [lane for lane in diffs if lane not in allowlist]
@@ -214,8 +214,8 @@ def verdict_line(unlisted: list[str]) -> str:
     """汇总行的前缀：`OK` 只在没有列表外差异时，否则 `FAIL`。
 
     MUT:zerodrift-verdict-rc-always-zero — 把本函数改成恒 `"OK"`（或把 `rc_for` 改成
-    恒 `return 0`）：自测里 **`an unlisted diff` 这一态**立刻红（前缀与 rc 是同一条
-    断言的两半，所以两个变体都只红这一态，不是两态）。
+    恒 `return 0`）：自测 9 / 23 / 25 态立刻红（前缀与 rc 是同一条断言的两半，
+    所以两个变体红的是同三态）。
     """
     return "OK" if not unlisted else "FAIL"
 
