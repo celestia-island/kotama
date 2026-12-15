@@ -2446,9 +2446,9 @@ mod tests {
     /// **两张表是手工同步的**（这里与 `tools/zerodrift.py` 的 `MAGICS`），没有共读也没有
     /// 源码解析式校验（那类断言是 PR1 明确剥掉的 meta 钉）。唯一机械校验是
     /// [`EXPECTED_CORPUS_CONTAINERS`]，而且它**只覆盖语料里真的出现过的魔数**：本语料 114 条
-    /// 的普查是 ELF 65 / `MZ` 48 / Mach-O 64 BE 1，删掉这三条里的任何一条都会让计数对不上；
-    /// 另外四个条目（Mach-O 32 位、32 位 BE、64 位 LE、universal）**一个都没出现**，删掉
-    /// 它们不会在这条路径上红，只能靠手工同步。
+    /// 的普查是 ELF 65 / `MZ` 48 / **Mach-O 64 位小端** 1（`cf fa ed fe`，arm64），删掉这三条
+    /// 里的任何一条都会让计数对不上；另外四个条目（Mach-O 32 位大端 / 32 位小端 / 64 位大端 /
+    /// universal）**一个都没出现**，删掉它们不会在这条路径上红，只能靠手工同步。
     fn is_executable_container(path: &std::path::Path) -> bool {
         use std::io::Read as _;
         const MAGICS: [&[u8]; 7] = [
@@ -2489,6 +2489,13 @@ mod tests {
     /// 扫描口径与门一致：按**魔数**枚举容器（与 `tools/zerodrift.py` 的 `MAGICS` 同表），
     /// 只对 x86 / x86_64 模块算（伪 C 只对它们存在），逐函数比「生产窗口 vs 窗口 0」的臂数。
     /// 这条会整个语料跑一遍（本机实测约二十秒量级），换来的是「完备」这句话可复算。
+    ///
+    /// **台架绑定（已知边界）**：三个规模常数（`EXPECTED_CORPUS_CONTAINERS` /
+    /// `EXPECTED_MANIFEST_LANES` / `EXPECTED_MANIFEST_ROWS`）与本清单绑的都是 **Linux 台架
+    /// （zig）语料**。Windows 台架的语料含 msvc 车道、条数与字节数都不同，那里跑
+    /// `cargo test -p kotama-decomp` 会先在这三个数上红（**推断，未在 Windows 实测**）；
+    /// 该台架要按自己的语料重订这三个数与清单 —— 与门的 `--expect-fixtures=` /
+    /// `--expect-corpus=` 是同一条口径。
     ///
     /// MUT:manifest-completeness-missing-row — 删掉清单任意一行，本测试失败
     /// （实测：删一行 → 只有这条红，正向那条仍绿 —— 两个方向确实各管一边）。

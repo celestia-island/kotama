@@ -16,15 +16,20 @@
 # `EXPECTED_FIXTURES` 一致（114；**不带** `KOTAMA_LD64` / `KOTAMA_LLVM_STRIP` —— 带上那两个
 # 工具会多出 `cross/macho-fstarts` 的四件 x86_64 Mach-O 产物、共 118，那是另一份语料，要连
 # `EXPECTED_FIXTURES` / `EXPECTED_CORPUS` 与本清单一起重订）。
-# 注意：x86_64 Mach-O **也产伪 C**（`analyze --decompile` 对它输出 `void _add3(void)` 那种），
-# 所以 Mach-O 车道在比较面内（本次不漂移，属 `SAME`）；真正不产伪 C 的是 aarch64 / arm /
-# riscv / loongarch 的 lifter 车道。
+# 注意：本 PR 的 114 语料里唯一那条 Mach-O 是 **64 位小端（arm64，`cf fa ed fe`）**，属 lifter
+# 车道、只出清单（`LISTING`）；**x86_64 Mach-O 才产伪 C**（`analyze --decompile` 对它输出
+# `void _add3(void)` 那种），而那种车道只在带上 `cross/macho-fstarts` 的 118 语料里出现。
+# 真正不产伪 C 的是 aarch64 / arm / riscv / loongarch 的 lifter 车道。
 #
 # **本语料实测完备**：x86 车道逐函数扫「`recover` vs `recover_with_lookahead(.., 0)`」，
 # 得到的漂移行集与本清单**逐项相同**（`the_manifest_lists_every_drift_function_in_the_corpus`）。
 # MUT:manifest-completeness-missing-row —— 删掉清单任意一行，那条扫描立刻红；
 # 反过来「多一行非漂移」由 `every_manifest_row_is_a_measured_drift_function` 钉死
 # （`MUT:jump-table-relative-gap-lookahead` 关掉前探时两向一起红）。
+# 台架绑定（已知边界）：本清单与它的三个规模常数（`EXPECTED_CORPUS_CONTAINERS` /
+# `EXPECTED_MANIFEST_LANES` / `EXPECTED_MANIFEST_ROWS`，定义在 `crates/decomp/src/lib.rs` 的
+# 测试模块里）都绑 **Linux 台架（zig）语料**；Windows 台架（含 msvc 车道）语料不同，
+# 要在那里按该台语料重订（`cargo test -p kotama-decomp` 会先在这三个数上红）。
 # 全文金样覆盖的四条 `-O2` 车道（`switch` / `loops` / `indirect` / `libexports`）不在其中。
 lua/liblua-5.3.6.so 0x1b920 0x853c:19
 lua/liblua-5.3.6.so 0x25e70 0x8e30:13

@@ -107,6 +107,16 @@ EXPECTED_FIXTURES = 114
 # 成功行打出前 16 位。**同尺寸、同魔数、中间字节全换掉，它不会变**——这是刻意留在「已知
 # 边界」里的：它证明「这份语料被重新声明过」，不证明每个夹具的每个字节。别的台架用
 # `--expect-corpus=<sha256>` 重订，或用 `--expect-corpus=none` 明确关掉。
+#
+# 本值（46005cd6…）与 #219 正文里的 fb17291b… **不同**，成因已复算：`corpus_digest` 与
+# `af0c244` 逐字节相同、车道集与分类也相同，而本机 lua 三件 `.so` 与
+# `cross/aarch64-macho/macho` 的 mtime 是 2026-12-15 08:48:25–08:48:32、整批 114 条都落在
+# 08:47–08:48（`stat` 实测；保留 mtime 的 3 个 `host-samples` 拷贝除外），晚于 #219 的
+# 08:11:46 合并 —— 两次测量之间语料被**重建重落盘**，字节数变了，不是算法或车道集变化。
+#
+# **台架依赖**：漂移清单里 lua / Mach-O 的那几行绑的就是这套 gitignored 二进制；换台架或
+# 用不同工具链从干净状态重建后，`EXPECTED_CORPUS` 与清单的行为值都可能一起变（要在新语料上
+# 重测清单，而不是把旧值当跨台不变量）。
 EXPECTED_CORPUS = "46005cd639780d06db6f947a9af1f355f6a656582dd4940248a2eceac47e004a"
 
 DEFAULT_BASELINE = "dfd1b8d06ca3ff07c4042b97a7e409e00e38d290"
@@ -142,14 +152,17 @@ def gitenv() -> dict[str, str]:
     return env
 
 
+# 容器判定只看头 4 字节。Mach-O 的字面必须按**磁盘字节序**读：`fe ed fa ce` 是
+# `MH_MAGIC`（0xfeedface）**大端**写下的 32 位文件，`ce fa ed fe` 是它的小端版；64 位同理
+# （`fe ed fa cf` 大端 / `cf fa ed fe` 小端）。旧注释把两对标反了（复核指出）。
 MAGICS = (
     b"\x7fELF",  # ELF
     b"MZ",  # PE
-    b"\xfe\xed\xfa\xce",  # Mach-O 32 LE
-    b"\xce\xfa\xed\xfe",  # Mach-O 32 BE
-    b"\xfe\xed\xfa\xcf",  # Mach-O 64 LE
-    b"\xcf\xfa\xed\xfe",  # Mach-O 64 BE
-    b"\xca\xfe\xba\xbe",  # Mach-O universal
+    b"\xfe\xed\xfa\xce",  # Mach-O 32 位，大端（0xfeedface）
+    b"\xce\xfa\xed\xfe",  # Mach-O 32 位，小端
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64 位，大端（0xfeedfacf）
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64 位，小端（本语料唯一那条 arm64 Mach-O 就是它）
+    b"\xca\xfe\xba\xbe",  # Mach-O universal（fat）
 )
 
 
@@ -805,6 +818,10 @@ def run_gate(
     # 允许列表（PR2）：默认从 **head 导出**读，不读工作树 —— 它是被审对象自己交上来的
     # 声明，与两侧源码同源（`git archive` 的字节）。缺文件是门坏了（rc=2），不是「没有
     # 允许」；拒绝发生在任何构建之前。
+    #
+    # MUT:zerodrift-allowlist-reads-the-worktree — 把 `head_tree` 换成 `repo`（改读工作树）：
+    # 态 24 会被打红（工作树里那份「另一条车道」的清单会让 lane.so 变成列外），态 26 也会
+    # （未提交的清单足以驱动允许列表，本该 rc=2 的拒绝变成 rc=0）。
     if allowlist is None:
         manifest_path = head_tree / MANIFEST_REL
         if not manifest_path.is_file():
@@ -880,6 +897,8 @@ def run_gate(
             diff += 1
             # POSIX 分隔符：清单里的车道列写的是 `/`，用 OS 默认分隔符在 Windows 上会让
             # 每条车道都匹配不上清单（潜伏项，非 delta 回归）。
+            # **只在 Windows 台架可证伪**：Linux 台架上 `Path` 本来就用 `/`，把这里回退成
+            # `str(rel)` 二十六态仍然全绿（复核实测）—— 这一条是已知边界，不是被自测覆盖的行为。
             drift.append(rel.as_posix())
 
     compared = same + diff
@@ -2074,8 +2093,14 @@ def selftest() -> int:
                 "an unlisted diff is FAIL / rc 1",
             )
 
-        def drift_repo_committing_manifest(name: str, manifest: str | None) -> tuple[Path, str]:
-            """A drift repo whose HEAD tree also commits the drift manifest (when given)."""
+        def drift_repo_committing_manifest(
+            name: str, manifest: str | None, worktree_manifest: str | None = None
+        ) -> tuple[Path, str]:
+            """A drift repo whose HEAD tree commits the drift manifest (when given).
+
+            `worktree_manifest` writes an **uncommitted** manifest into the working tree --
+            the shape that proves the gate reads the *head export* and not the checkout.
+            """
             repo_dir = scratch / name
             repo_dir.mkdir()
             g = git_in(repo_dir)
@@ -2094,11 +2119,19 @@ def selftest() -> int:
             g("commit", "-qm", "the drift, committed")
             # 工作树回退：HEAD 仍带漂移，checkout 看起来却是基线。
             (repo_dir / "marker.txt").write_text("BASE")
+            if worktree_manifest is not None:
+                stray = repo_dir / MANIFEST_REL
+                stray.parent.mkdir(parents=True, exist_ok=True)
+                stray.write_text(worktree_manifest)
             return repo_dir, base_sha
 
         def s24_a_listed_lane_may_drift_through_the_whole_gate() -> None:
+            # 工作树里另放一份「另一条车道」的清单：若门改读工作树，`lane.so` 就成了列外，
+            # 这里会红。这是「只从 head 导出读」这条 provenance 性质的正面钉法。
             gate_repo, base_sha = drift_repo_committing_manifest(
-                "s24-repo", "lane.so 0x1000 0x2000:3\n"
+                "s24-repo",
+                "lane.so 0x1000 0x2000:3\n",
+                worktree_manifest="some/other/lane.so 0x1000 0x2000:3\n",
             )
             gate_fixtures = single_lane("s24-fixtures")
             lane = gate_fixtures / "lane.so"
@@ -2124,13 +2157,16 @@ def selftest() -> int:
                 f"a listed-only drift must still print OK: {out.strip()!r}",
             )
             want(
-                "ALLOWED=1" in out and "UNLISTED=0" in out,
-                f"the summary must count allowed and unlisted: {out.strip()!r}",
+                "ALLOWED=1" in out and "UNLISTED=0" in out and "ALLOWLIST=1" in out,
+                f"the summary must count allowed, unlisted and the lanes the head declares: {out.strip()!r}",
             )
 
         def s25_an_unlisted_drift_is_hard_through_the_whole_gate() -> None:
+            # 两条已声明的车道（都不是被测的 `lane.so`），这样 `ALLOWLIST=2` 与
+            # `ALLOWED=0` 不同，汇总行里的那个数才有东西可钉。
             gate_repo, base_sha = drift_repo_committing_manifest(
-                "s25-repo", "some/other/lane.so 0x1000 0x2000:3\n"
+                "s25-repo",
+                "some/other/lane.so 0x1000 0x2000:3\nanother/lane.so 0x1000 0x2000:3\n",
             )
             gate_fixtures = single_lane("s25-fixtures")
             lane = gate_fixtures / "lane.so"
@@ -2151,10 +2187,17 @@ def selftest() -> int:
                 any(line.startswith("FAIL: FIXTURES=") for line in out.splitlines()),
                 f"an unlisted drift must not print OK: {out.strip()!r}",
             )
-            want("UNLISTED=1" in out, f"the summary must count it: {out.strip()!r}")
+            want(
+                "UNLISTED=1" in out and "ALLOWED=0" in out and "ALLOWLIST=2" in out,
+                f"the summary must count the unlisted lane and the two the head declares: {out.strip()!r}",
+            )
 
         def s26_a_head_without_the_manifest_is_refused_before_building() -> None:
-            gate_repo, base_sha = drift_repo_committing_manifest("s26-repo", None)
+            # 工作树里塞一份清单：HEAD 里没有它，门就必须照样 rc=2 —— 未提交的清单不能
+            # 驱动允许列表（这是 S2 的正面回归钉）。
+            gate_repo, base_sha = drift_repo_committing_manifest(
+                "s26-repo", None, worktree_manifest="lane.so 0x1000 0x2000:3\n"
+            )
             gate_fixtures = single_lane("s26-fixtures")
             lane = gate_fixtures / "lane.so"
             work = scratch / "s26-work"
