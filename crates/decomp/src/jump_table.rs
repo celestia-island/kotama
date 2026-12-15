@@ -43,14 +43,18 @@ pub struct JumpTable {
     ///
     /// 「有没有丢手臂」看 [`Self::arms_dropped`]，不要看这个百分比。
     pub confidence: u8,
-    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
+    /// 解析失败、因而没有成为手臂的槽位数。
     ///
-    /// 两种表都只在第一个 miss 处收尾，没有「越过空洞继续」的路径，所以那个收尾项
-    /// 是表尾而不是丢掉的手臂，不计入。中段空洞本版不检测（相对表与绝对表对称）。
+    /// **两张表不对称**（这是可观测契约，不是实现细节）：
+    ///
+    /// - 相对表：`> 0` **可达**。中段前探（[`RELATIVE_GAP_LOOKAHEAD`]）越过空洞后
+    ///   重新命中的那些槽位计在这里；没有中段空洞时表尾项仍是表尾，不计入。
+    /// - 绝对表：**恒为 0**。它的扫描仍在第一个 miss 处收尾（前探会改
+    ///   `confidence` 的分母，而那个数被印进伪 C 注释），所以它没有「越过空洞」的路径。
     ///
     /// **`jump-table-partial` 不只由它触发**：判据是 `arms_dropped > 0 || confidence < 100`。
-    /// 绝对表的 `confidence` 含收尾 miss，可 < 100，因此该洞在绝对表上**会**出现。
-    /// 权威表述见 `docs/kotama.cfg.md`。
+    /// 绝对表的 `confidence` 含收尾 miss，可 < 100，因此该洞在绝对表上**也会**出现
+    /// （已接受的已知假阳性）。权威表述见 `docs/kotama.cfg.md`。
     pub arms_dropped: u32,
 }
 
@@ -59,6 +63,16 @@ const MAX_ENTRIES: usize = 256;
 /// 回看窗口：找 `add base` / `movsxd` 时最多往回扫多少条指令。
 /// 循环内的 switch 与表基址的 `lea` 之间可能隔着整段循环体，窗口要放宽。
 const LOOKBACK: usize = 96;
+
+/// 相对表「中段空洞」前探窗口：越过第一个越界项后再看几项。
+///
+/// 语义见 [`probe_relative_with`]：能在窗口内重新命中体内目标，就说明那次越界是
+/// **表中段的空洞**而不是表尾，于是收下后续手臂并把跳过的槽位记进
+/// [`JumpTable::arms_dropped`]。
+///
+/// 窗口是取舍：太小漏掉宽空洞，太大可能把紧跟表后面的别的东西（格式串 / 指针表）
+/// 认成手臂。8 项在本语料上足以覆盖稠密 `switch` 的 `-O0` 形态。
+const RELATIVE_GAP_LOOKAHEAD: usize = 8;
 
 /// 从 `base` 读到所在段尾，最多 `max_entries * entry_size` 字节。
 ///
@@ -83,12 +97,35 @@ fn read_table(
 /// 在一个已解码的函数里恢复全部跳转表。
 ///
 /// `body` = `[func_start, func_end)`，用于判定目标是否落在函数体内。
+///
+/// 相对表的中段前探用生产窗口 [`RELATIVE_GAP_LOOKAHEAD`]；要关掉它（或换窗口）
+/// 走 [`recover_with_lookahead`]。
 #[must_use]
 pub fn recover(
     space: &dyn AddressSpace,
     instructions: &[Instruction],
     func_start: u64,
     func_end: u64,
+) -> Vec<JumpTable> {
+    recover_with_lookahead(
+        space,
+        instructions,
+        func_start,
+        func_end,
+        RELATIVE_GAP_LOOKAHEAD,
+    )
+}
+
+/// 带窗口参数的恢复：`lookahead_limit = 0` 等价于关掉相对表的中段前探。
+///
+/// **测试缝**（`pub(crate)`，不是对外 API）：漂移清单测试要在同一进程里用「前探 8」
+/// 与「前探 0」各恢复一次、逐表比对臂数，否则「这一行是实测会漂移的函数」只是声称。
+pub(crate) fn recover_with_lookahead(
+    space: &dyn AddressSpace,
+    instructions: &[Instruction],
+    func_start: u64,
+    func_end: u64,
+    lookahead_limit: usize,
 ) -> Vec<JumpTable> {
     let mut tables: Vec<JumpTable> = Vec::new();
 
@@ -102,9 +139,14 @@ pub fn recover(
         // 情形一：jmp <reg> 且前面有 `add <同一 reg>, <base>` —— 相对偏移表。
         if let Some(jmp_reg) = jmp_reg {
             if let Some(base) = find_relative_base(instructions, index, jmp_reg) {
-                if let Some(table) =
-                    probe_relative(space, instruction.ip(), base, func_start, func_end)
-                {
+                if let Some(table) = probe_relative_with(
+                    space,
+                    instruction.ip(),
+                    base,
+                    func_start,
+                    func_end,
+                    lookahead_limit,
+                ) {
                     tables.push(table);
                     continue;
                 }
@@ -191,31 +233,72 @@ fn writes_register(instruction: &Instruction, register: Register) -> bool {
 
 /// 从 `base` 处读 4 字节相对表项，解出目标并统计命中。
 ///
-/// **扫描行为与拆分前完全一致**：第一个越界项即表尾。这张表决定伪 C 里打印
-/// 多少条 `goto L_…; /* switch arm */`，多恢复一条就改了文本，而「伪 C 逐字节
-/// 不变」是本 PR 的立身之本。
+/// **中段前探**（相对表专有；`lookahead_limit = 0` 关掉）：越过第一个越界项后再看
+/// 有限几项。若能在窗口内重新命中体内目标，说明那次越界是**表中段的空洞**而不是
+/// 表尾，于是收下后续手臂，并把「空洞 + 空洞到重新命中之间」的槽位数记进
+/// [`JumpTable::arms_dropped`]。重新命中那一项本身是手臂，不计入丢弃数。
 ///
-/// 因此相对表**不会**产出 `arms_dropped`：表尾那个越界项不是「丢掉的手臂」，它是
-/// 紧跟表后面的别的东西（`switch` 夹具里就是格式串 `"switch: %d %d"` 的前 4 字节）。
-/// 「表中段真的解错了」这种情形本版不检测，需要中段前探 + 手臂复活，属独立能力（另一 PR）。
-fn probe_relative(
+/// 为什么只给相对表：相对表的 `confidence` 恒 100（历史文本语义），「有没有丢手臂」
+/// 只能由 `arms_dropped` 表达；绝对表的前探会改 `confidence` 的分母，而那个数被印进
+/// 伪 C 注释，故本轮不动（已知边界见 `docs/kotama.cfg.md`）。
+///
+/// 表尾仍然是表尾：紧跟表后面的别的东西（`switch` 夹具里就是格式串
+/// `"switch: %d %d"` 的前 4 字节）在窗口内重新命中不了，不计入 `arms_dropped`。
+/// 前探也**不越过第一项**——一个命中都没有时没有「中段」可言，仍按「这不是表」放弃。
+///
+/// 代价（有意）：多恢复的手臂会改变伪 C 里 `goto L_…; /* switch arm */` 的条数。
+/// 这正是本 PR 放宽的那条契约：允许列表内的车道可以漂移，其余仍逐字节相同。
+fn probe_relative_with(
     space: &dyn AddressSpace,
     at: u64,
     base: u64,
     func_start: u64,
     func_end: u64,
+    lookahead_limit: usize,
 ) -> Option<JumpTable> {
     let bytes = read_table(space, base, 4, MAX_ENTRIES)?;
     let mut targets = BTreeSet::new();
     let mut hit = 0usize;
-    for chunk in bytes.as_chunks::<4>().0 {
+    let mut dropped = 0usize;
+    let mut entries = bytes.as_chunks::<4>().0.iter();
+    while let Some(chunk) = entries.next() {
         let offset = i64::from(i32::from_le_bytes(*chunk));
         let Some(target) = base.checked_add_signed(offset) else {
             break;
         };
-        // 第一项必须像样，否则这不是表（避免把任意 rodata 认成跳转表）。
         if target < func_start || target >= func_end {
-            // 表尾：从这一项起不再是本表。不计 arms_dropped（理由见 `probe_relative` 的文档）。
+            // 第一项必须像样，否则这不是表（避免把任意 rodata 认成跳转表）。
+            // 前探**不能**越过这条：没有已经命中的手臂，就没有「中段空洞」可谈。
+            if hit == 0 {
+                break;
+            }
+            // 越界项：可能是表尾，也可能是中段空洞。有限前探区分两者。
+            let mut probe = 0usize;
+            let mut resumed = false;
+            for ahead in entries.by_ref() {
+                probe += 1;
+                if probe > lookahead_limit {
+                    break;
+                }
+                let Some(next_target) =
+                    base.checked_add_signed(i64::from(i32::from_le_bytes(*ahead)))
+                else {
+                    continue;
+                };
+                if next_target >= func_start && next_target < func_end {
+                    resumed = true;
+                    targets.insert(next_target);
+                    hit += 1;
+                    break;
+                }
+            }
+            if resumed {
+                // 真·中段空洞：从越界项到重新命中之间的 `probe` 个槽位都是解不出的
+                // 手臂（`probe` 不含越界项、含重新命中项，两者数量恰好相等）。
+                dropped += probe;
+                continue;
+            }
+            // 干净的表尾：后面是别的东西，不计 dropped。
             break;
         }
         hit += 1;
@@ -228,8 +311,24 @@ fn probe_relative(
         // 原实现的分母是 `hit.max(decoded)`，两者在这里同步自增。恒为 100 是
         // 历史语义，且会被印进伪 C 的「confidence N%」注释，不能改。
         confidence: 100,
-        arms_dropped: 0,
+        arms_dropped: u32::try_from(dropped).unwrap_or(u32::MAX),
     })
+}
+
+/// 直接探一张相对表（`lookahead_limit` 由调用方给）。
+///
+/// 生产路径走 [`recover_with_lookahead`]；这个包装只给测试用，好让「前探开 / 关」
+/// 的对照落在同一组字节上，不必先编一个函数体。
+#[cfg(test)]
+pub(crate) fn probe_relative_for_test(
+    space: &dyn AddressSpace,
+    at: u64,
+    base: u64,
+    func_start: u64,
+    func_end: u64,
+    lookahead_limit: usize,
+) -> Option<JumpTable> {
+    probe_relative_with(space, at, base, func_start, func_end, lookahead_limit)
 }
 /// 绝对地址表：`jmp qword [base+idx*8]`。
 fn absolute_base(space: &dyn AddressSpace, instruction: &Instruction) -> Option<u64> {
@@ -288,8 +387,9 @@ fn probe_absolute(
         // 它就是表尾（表后面紧跟的别的东西）。把它算进来会让每张正常收尾的绝对表
         // 都报 `jump-table-partial` —— 全语料 3 条该洞全部来自这个假阳性。
         //
-        // 绝对表的扫描在第一个 miss 处就 `break`，没有「越过空洞继续」的路径，
-        // 所以本版它恒为 0（中段空洞不检测，与相对表对称）。
+        // 绝对表**没有**中段前探（相对表有，见 `probe_relative_with`）：前探会改
+        // `confidence` 的分母，而那个数被印进伪 C 注释。所以它恒为 0。这张表与相对表
+        // 的这个不对称是可观测契约，写在 `docs/kotama.cfg.md`，不是实现细节。
         arms_dropped: 0,
     })
 }

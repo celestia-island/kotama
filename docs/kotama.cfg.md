@@ -96,11 +96,18 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
   **不是源表槽位偏移**：同一目标去重后序号会重编号。要按源表定位请从 `base`
   自行遍历。
 - `confidence` 对**绝对表**有意义（命中比例）；相对表恒为 100，只表示「表被认出
-  来了」。部分恢复这个事实看**绝对表的 `confidence`** 与 `incomplete[]`。
+  来了」（它是历史文本语义，会被印进伪 C 注释，不改）。部分恢复这个事实看
+  `arms_dropped` 与 `incomplete[]` 两条。
 - `return` / `trap` / `invalid` **不发边**（没有可寻址目标）。
-- **两种表的边界**：跳转表扫描在第一个越界项处收尾（那通常是紧跟表后面的数据，
-  不是手臂），所以相对表与绝对表**都不会**产出 `arms_dropped`（本版两张表恒为 0）。
-  表中段若真有解不出的槽位，本版**不检测**——那需要中段前探 + 手臂复活，属独立能力。
+- **两种表的扫描不对称（本版契约）**：两者都在第一个越界项处收尾 —— 那通常是紧跟表
+  后面的数据（格式串 / 指针表），不是手臂。区别在于收尾**之后**：
+  - **相对表**带**中段前探**：越过越界项再看 8 项（`RELATIVE_GAP_LOOKAHEAD`）。若在
+    窗口内重新命中体内目标，说明那次越界是**表中段的空洞**而不是表尾：跳过的槽位记进
+    `arms_dropped`（**可达** `> 0`），并继续收下后续手臂。代价是多恢复的手臂会改变
+    伪 C 里 `goto L_…; /* switch arm */` 的条数 —— 这是本版**有意**放宽的契约，见
+    「零漂移门与允许列表」。
+  - **绝对表没有前探**：它的 `confidence` 分母含收尾 miss，而那个数被印进伪 C 注释，
+    前探会改文本。所以绝对表的 `arms_dropped` **恒为 0**。
 
 ## incomplete
 
@@ -111,7 +118,7 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 | `indirect-jump-unrecovered` | 间接跳转且跳转表没恢复出来 |
 | `decode-stop-invalid` | 解码在非法指令处停下 |
 | `branch-outside-body` | 分支目标落在函数体外 |
-| `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。**本版相对表与绝对表的 `arms_dropped` 均为 0**（`arms_dropped > 0` 不可达），实际触发只看 `confidence < 100`：相对表恒 100 不触发，绝对表因收尾 miss 进分母可 < 100 → 触发（已接受的已知假阳性） |
+| `jump-table-partial` | 跳转表的恢复不完整。判据 = `arms_dropped > 0` **或** `confidence < 100`。**两条都可达**：相对表因中段空洞记出 `arms_dropped > 0`（真丢了手臂）；绝对表因收尾 miss 使 `confidence < 100`（已接受的已知假阳性——分母保留历史语义） |
 | `falls-through-end` | 块尾顺延到了函数体末尾 |
 | `body-unreadable` | 函数体读不出来 |
 | `call-target-unresolved` | 调用没有静态目标（`syscall` / `call far`），**或被调地址落在未解码尾巴里、调用边被丢弃** |
@@ -123,6 +130,48 @@ schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[
 
 `[{addr, name, kind, source}]`，`kind` 目前只发 `function`（函数入口 + 符号表里的
 直接调用目标）。`source` 是证据短名（`sym` / `pdb` / `pdata` / …）。
+
+## 零漂移门与允许列表（评审契约）
+
+`tools/zerodrift.py` 拿当前 head 与基线逐车道比伪 C 的**字节**。相对表中段前探首次让
+伪 C **有意**变化，所以门的判据随之收窄：
+
+- **允许列表内可不同，其余仍逐字节相同。** 允许列表 = `crates/decomp/tests/golden/arm_manifest.txt`
+  的**车道列**（第 1 列）。被允许的差异逐条打印 `ALLOW: <lane>` 并计入 `ALLOWED=`。
+- **列表外的任何差异仍然硬失败**：`FAIL: <lane> drifted outside the allowlist`，rc=1。
+  rc=1 另有几种**与允许列表无关**的来源（都在 `run_gate` 里）：单侧失败、枚举容器数与
+  `EXPECTED_FIXTURES` 不符、语料形态摘要与 `EXPECTED_CORPUS` 不符、有车道两侧都失败被跳过。
+  rc=2 是用法 / provenance / 基线导出 / head 导出 / 清单缺失，rc=4 是门自己坏了（构建失败、
+  模块宽于 `DECOMPILE_LIMIT`、导出与 commit 不符、kind 与 arch 不一致）。
+- 汇总行里的 `OK:` 语义 = 「没有列表外差异」（`UNLISTED=0`），**不是**「`DIFF=0`」。
+  形如 `OK: FIXTURES=<n> SAME=<n> DIFF=<n> ALLOWED=<n> UNLISTED=0 SKIPPED=0 ALLOWLIST=<n> …`，
+  其中 `ALLOWLIST` = 清单的**车道数**（不是行数：一行 = 一个函数，一条车道可有十几行）。
+- **允许的单位是车道，门不判差异成因。** 列内车道上任何伪 C 漂移都进 `ALLOWED` ——
+  包括与跳转表无关的改动。所以 `ALLOWED=20` 只说明漂移落在声明的车道上，不说明漂移
+  是前探造成的。
+- **清单随 head 交付，所以实现与清单同改时，门加上同头的 Rust 测试只证明自洽。** 它能证明「这个 head
+  与基线的差异**全部落**在它自己声明的车道上」，不能分辨「有意放宽」与「自洽地一起改大」。同一 PR 里的
+  三条 Rust 测试（逐行复算 `every_manifest_row_is_a_measured_drift_function`、整语料完备性
+  `the_manifest_lists_every_drift_function_in_the_corpus`、规模硬断言 `EXPECTED_MANIFEST_LANES` /
+  `EXPECTED_MANIFEST_ROWS` / `EXPECTED_CORPUS_CONTAINERS`）是**同头第二道复算**，不是独立证据：期望值
+  由同一个 head 的生产函数现算，所以把前探窗口 8 → 12 并同步重算清单，门与这三条会**同时全绿**（复核
+  实测）。真正的独立证据只有三条：与**固定基线**的比较（Δ 面看得见）、人工读实现与清单增量、以及四条
+  `-O2` 金样（只在那几条车道被波及时才响）。
+- 允许列表随 head 一起进 `git archive`：门读的是**被审对象自己交上来的**声明；
+  清单缺失 = rc=2（门坏了），不是「没有允许」。
+- 清单每一行由 `kotama-decomp` 的 `every_manifest_row_is_a_measured_drift_function` 复算：
+  同一进程内用生产前探窗口（`jump_table::recover`）与 `recover_with_lookahead(.., 0)` 各恢复
+  一次，**臂数不同**才算漂移函数，且实测值必须等于清单里的 `rva` / `base:arms`。
+  所以清单不是「抽样快照」：关掉前探，任何一行都立刻不再漂移。
+- `--selftest` 由 master（#219）的二十态扩到**二十六态**，新增六条都钉允许列表：只取车道列
+  （21）、`judge_diffs` 分流（22）、汇总行前缀与退出码（23），以及**三条整门态**（24 列内漂移
+  → rc=0 且打 `ALLOW:` / 25 列外漂移 → rc=1 且打 `FAIL:` / 26 head 里没有清单 → rc=2
+  且在**任何构建之前**退出）。24-26 走的是生产路径（`allowlist=None`，从 head 导出读清单），
+  因此上一轮那条「纯函数被钉住、调用点不在自测面内」的边界在本 PR 里**已经被钉掉**。
+
+**边界**：`emit_text` 对**同一份 CFG** 的输出仍与拆分前逐字节相同；变的是 CFG 本身在某些
+车道上多出手臂。四条 `-O2` 金样车道（`switch` / `loops` / `indirect` / `libexports`）不在
+漂移面内，它们的金样仍逐字节钉住拆分前的文本。
 
 ## 本波未实现（消费者不要按规格书假设存在）
 

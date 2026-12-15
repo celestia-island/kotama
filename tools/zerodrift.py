@@ -10,6 +10,34 @@ drops the cases it cannot run is a gate that reports green when the tool itself
 is broken. Only when both sides fail the same way is the lane skipped, and the
 skip is printed and counted.
 
+Drift policy (the jump-table lookahead): a lane may differ **only** if it is
+listed in `crates/decomp/tests/golden/arm_manifest.txt` -- the drift manifest
+measured by `kotama-decomp` (one row per function whose jump-table arm count
+changes when the relative-table gap lookahead is on). The allowlist is the
+manifest's **lane column**: `ALLOWLIST=` in the summary is the number of lanes,
+not the number of rows. An allowed diff is printed as `ALLOW:` and counted; a
+diff on any other lane is a hard failure. `OK:` therefore means "no diff outside
+the allowlist", not "no diff at all".
+
+Two boundaries are inherent to that shape and are stated here so a reader does
+not read more into a green run than it proves:
+
+* **The unit is the lane, and the gate does not judge the cause.** A diff inside
+  a listed lane passes whatever produced it -- an unrelated change to those
+  functions' pseudo-C lands in `ALLOWED` just as the jump-table arms do.
+* **The allowlist ships with the head.** The gate proves that *this* head differs
+  from the baseline only on the lanes *this* head declares; it cannot tell an
+  intended widening from a self-consistent one when the implementation and the
+  manifest move in the same commit. The Rust tests in the same PR (row-by-row
+  recompute, corpus-completeness, manifest-scale constants) are a **same-head
+  second recomputation**, not independent evidence: their expected values are
+  computed by that same head's production functions, so moving the lookahead
+  window from 8 to 12 *and* recomputing the manifest leaves the gate and those
+  tests green together (measured under adversarial review). Real independent
+  evidence is only: the comparison against the **fixed baseline** (the delta is
+  visible), a human reading of the implementation-and-manifest delta, and the
+  four `-O2` goldens -- which fire only when those lanes are touched.
+
 Exit codes: 0 zero drift; 1 drift, or a guard refused to call the run green;
 2 usage, or the baseline cannot be loaded; 3 this lane cannot read the object
 database; 4 the gate itself broke (a build failed, a module is wider than
@@ -20,15 +48,19 @@ runs: it executes the checked-out tools/ and build scripts, and local git state
 (.git pointers, .gitattributes, index flags) can steer it. Its OK line says "on
 this checkout, with this baseline, the pseudo-C matched" -- nothing more.
 
-What the tool does pin about itself, in `--selftest` (twenty states numbered
-1..20): both sides are built from `git archive` exports, never the working tree;
+What the tool does pin about itself, in `--selftest` (twenty-six states numbered
+1..26): both sides are built from `git archive` exports, never the working tree;
 every export is verified against `git ls-tree -r` with each blob hashed back to
 its object id (git never checks it); the seven inherited GIT_* entry points are
 discarded; the pin `--expect-head` resolves is handed to the export (HEAD is read
 once); the argv of `main` is forwarded as pinned; the emitted kind is
 cross-checked against the arch; and the corpus size and shape, the decompile
-limit, a broken build's code and a one-sided failure are all pinned. Each state
-is red for one named mutation of this file; the PR body carries the table.
+limit, a broken build's code and a one-sided failure are all pinned. States 21-26
+pin the drift allowlist: the lane column is the unit, `judge_diffs` splits it,
+the verdict prefix and exit code follow it, and two whole-gate runs (plus one
+refusal) drive `listed -> rc 0` / `unlisted -> rc 1` / `no manifest -> rc 2`
+through `run_gate` itself rather than through the pure functions alone. Each
+state is red for one named mutation of this file; the PR body carries the table.
 """
 
 import contextlib
@@ -61,6 +93,13 @@ DECOMPILE_LIMIT = 2000
 # `KOTAMA_LD64` / `KOTAMA_LLVM_STRIP`：Mach-O 函数起始表那四条车道要那两个工具，带上
 # 就是 118 条）。Windows 台架的夹具集不同，在那里跑要用 `--expect-fixtures=N` 与
 # `--expect-corpus=<sha256>` 覆盖，或先按该台的语料重订这两个数。
+#
+# **两张表是手工同步的**：本文件的 `MAGICS` 与 `kotama-decomp` 完备性测试里的同名表。
+# 机械校验只有「枚举出的容器数 == 本常量」这一条，且它只覆盖语料里真的出现过的魔数
+# （目前是 ELF / `MZ` / Mach-O 64 位小端 `cf fa ed fe`）。
+#
+# 漂移清单也是按这份 114 车道语料测的：换语料（例如带上那两个工具后的 118 条）要连
+# `crates/decomp/tests/golden/arm_manifest.txt` 与它的规模常数一起重订。
 EXPECTED_FIXTURES = 114
 
 # 语料的**形态**摘要（**不是内容哈希**）：同样的条数、不同的路径/字节数/魔数，仍是不同的
@@ -68,7 +107,17 @@ EXPECTED_FIXTURES = 114
 # 成功行打出前 16 位。**同尺寸、同魔数、中间字节全换掉，它不会变**——这是刻意留在「已知
 # 边界」里的：它证明「这份语料被重新声明过」，不证明每个夹具的每个字节。别的台架用
 # `--expect-corpus=<sha256>` 重订，或用 `--expect-corpus=none` 明确关掉。
-EXPECTED_CORPUS = "fb17291b07c1fcbca555a8a161f4c487a59bc3117c9254417e09519ce4f54788"
+#
+# 本值（46005cd6…）与 #219 正文里的 fb17291b… **不同**，成因已复算：`corpus_digest` 与
+# `af0c244` 逐字节相同、车道集与分类也相同，而本机 lua 三件 `.so` 与
+# `cross/aarch64-macho/macho` 的 mtime 是 2026-12-15 08:48:25–08:48:32、整批 114 条都落在
+# 08:47–08:48（`stat` 实测；保留 mtime 的 3 个 `host-samples` 拷贝除外），晚于 #219 的
+# 08:11:46 合并 —— 两次测量之间语料被**重建重落盘**，字节数变了，不是算法或车道集变化。
+#
+# **台架依赖**：漂移清单里 lua / Mach-O 的那几行绑的就是这套 gitignored 二进制；换台架或
+# 用不同工具链从干净状态重建后，`EXPECTED_CORPUS` 与清单的行为值都可能一起变（要在新语料上
+# 重测清单，而不是把旧值当跨台不变量）。
+EXPECTED_CORPUS = "46005cd639780d06db6f947a9af1f355f6a656582dd4940248a2eceac47e004a"
 
 DEFAULT_BASELINE = "dfd1b8d06ca3ff07c4042b97a7e409e00e38d290"
 
@@ -103,14 +152,17 @@ def gitenv() -> dict[str, str]:
     return env
 
 
+# 容器判定只看头 4 字节。Mach-O 的字面必须按**磁盘字节序**读：`fe ed fa ce` 是
+# `MH_MAGIC`（0xfeedface）**大端**写下的 32 位文件，`ce fa ed fe` 是它的小端版；64 位同理
+# （`fe ed fa cf` 大端 / `cf fa ed fe` 小端）。旧注释把两对标反了（复核指出）。
 MAGICS = (
     b"\x7fELF",  # ELF
     b"MZ",  # PE
-    b"\xfe\xed\xfa\xce",  # Mach-O 32 LE
-    b"\xce\xfa\xed\xfe",  # Mach-O 32 BE
-    b"\xfe\xed\xfa\xcf",  # Mach-O 64 LE
-    b"\xcf\xfa\xed\xfe",  # Mach-O 64 BE
-    b"\xca\xfe\xba\xbe",  # Mach-O universal
+    b"\xfe\xed\xfa\xce",  # Mach-O 32 位，大端（0xfeedface）
+    b"\xce\xfa\xed\xfe",  # Mach-O 32 位，小端
+    b"\xfe\xed\xfa\xcf",  # Mach-O 64 位，大端（0xfeedfacf）
+    b"\xcf\xfa\xed\xfe",  # Mach-O 64 位，小端（本语料唯一那条 arm64 Mach-O 就是它）
+    b"\xca\xfe\xba\xbe",  # Mach-O universal（fat）
 )
 
 
@@ -121,6 +173,62 @@ def is_executable_container(path: Path) -> bool:
     except OSError:
         return False
     return any(head.startswith(m) for m in MAGICS)
+
+
+# 允许列表的**唯一来源**：`kotama-decomp` 的漂移清单（相对 head 导出的仓根）。
+# 门只读它的**车道列**（第 1 列），行内的「哪个函数、几张表、多少条手臂」由 Rust 测试
+# 复算 —— 一个判据只有一个家。
+MANIFEST_REL = "crates/decomp/tests/golden/arm_manifest.txt"
+
+
+def parse_allowlist(text: str) -> set[str]:
+    """清单正文 → 允许漂移的车道集合（第 1 列，注释与空行跳过）。
+
+    只认第 1 列是有意的：车道是零漂移门的比较单位（`analyze --decompile` 的输出是
+    整文件的），函数级的 `rva` / `base:arms` 由 Rust 侧的清单测试复算。
+    """
+    lanes: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        lanes.add(line.split()[0])
+    return lanes
+
+
+def judge_diffs(diffs: list[str], allowlist: set[str]) -> tuple[list[str], list[str]]:
+    """把差异车道分成 (允许列表内, 列表外)。列表外非空 = 门必须红。
+
+    纯函数：`run_gate` 与 `--selftest` 走同一段判据（自己内联一份判断的测试只钉住
+    「我以为的判据」，不是门的行为）。
+
+    MUT:zerodrift-allowlist-judge-ignores-list — 改成「所有差异都算允许」
+    （`return list(diffs), []`）：自测 9 / 22 / 25 态立刻红（两态整门、一态纯函数）。
+    """
+    allowed = [lane for lane in diffs if lane in allowlist]
+    unlisted = [lane for lane in diffs if lane not in allowlist]
+    return allowed, unlisted
+
+
+def verdict_line(unlisted: list[str]) -> str:
+    """汇总行的前缀：`OK` 只在没有列表外差异时，否则 `FAIL`。
+
+    MUT:zerodrift-verdict-rc-always-zero — 把本函数改成恒 `"OK"`（或把 `rc_for` 改成
+    恒 `return 0`）：自测 9 / 23 / 25 态立刻红（前缀与 rc 是同一条断言的两半，
+    所以两个变体红的是同三态）。
+    """
+    return "OK" if not unlisted else "FAIL"
+
+
+def rc_for(unlisted: list[str]) -> int:
+    """**允许列表判据**的退出码：有列表外差异 = 1（有漂移）；没有 = 0。
+
+    它是**判据那一条**的计算点，不是 `run_gate` 的唯一 rc 出口 —— 另有 provenance /
+    基线导出 / 归属三类 `return 2`，语料计数与形态摘要两道守卫、单侧失败、有跳过各
+    `return 1`，以及 `build()` / `tar_extract()` 的 `SystemExit(4)`（门坏了）。
+    rc=1 因此有多种与本判据无关的来源，读 rc 的人要连 `FAIL:` / `SKIPPED` / 计数行一起看。
+    """
+    return 0 if not unlisted else 1
 
 
 def build(tree: Path, target: Path) -> Path:
@@ -658,6 +766,7 @@ def run_gate(
     expect_head: str | None = None,
     expect_main_repo: Path | None = None,
     corpus: str | None = EXPECTED_CORPUS,
+    allowlist: set[str] | None = None,
 ) -> int:
     """Run the gate once; `main` is argv parsing on top of this.
 
@@ -668,6 +777,11 @@ def run_gate(
     (`head_tree = repo`, `build(repo, ...)`) stayed green. `build_fn(tree, target)`
     returns the binary it built and raises `SystemExit(BUILD_FAIL_RC)` when it
     cannot; `decompile_fn(binary, lane)` returns `(ok, stdout)`. State 9.
+
+    `allowlist` is the same kind of seam: `None` (the real run) reads the drift
+    manifest out of the **head export**, so the allowlist is part of the head
+    under review; an explicit set is what `--selftest` passes to drive
+    `listed -> rc 0` / `unlisted -> rc 1` end to end (states 21-23).
     """
     provenance_ok, provenance, pinned_head = head_provenance(
         repo, expect_head, expect_main_repo
@@ -700,6 +814,23 @@ def run_gate(
     if why_head:
         print(why_head, file=sys.stderr)
         return 2
+
+    # 允许列表（PR2）：默认从 **head 导出**读，不读工作树 —— 它是被审对象自己交上来的
+    # 声明，与两侧源码同源（`git archive` 的字节）。缺文件是门坏了（rc=2），不是「没有
+    # 允许」；拒绝发生在任何构建之前。
+    #
+    # MUT:zerodrift-allowlist-reads-the-worktree — 把 `head_tree` 换成 `repo`（改读工作树）：
+    # 态 24 会被打红（工作树里那份「另一条车道」的清单会让 lane.so 变成列外），态 26 也会
+    # （未提交的清单足以驱动允许列表，本该 rc=2 的拒绝变成 rc=0）。
+    if allowlist is None:
+        manifest_path = head_tree / MANIFEST_REL
+        if not manifest_path.is_file():
+            print(
+                f"no {MANIFEST_REL} in the head export; the drift allowlist must ship with the head",
+                file=sys.stderr,
+            )
+            return 2
+        allowlist = parse_allowlist(manifest_path.read_text())
 
     lanes = sorted(p for p in fixtures.rglob("*") if p.is_file() and is_executable_container(p))
     digest = corpus_digest(fixtures, lanes)
@@ -764,12 +895,20 @@ def run_gate(
             same += 1
         else:
             diff += 1
-            drift.append(str(rel))
+            # POSIX 分隔符：清单里的车道列写的是 `/`，用 OS 默认分隔符在 Windows 上会让
+            # 每条车道都匹配不上清单（潜伏项，非 delta 回归）。
+            # **只在 Windows 台架可证伪**：Linux 台架上 `Path` 本来就用 `/`，把这里回退成
+            # `str(rel)` 二十六态仍然全绿（复核实测）—— 这一条是已知边界，不是被自测覆盖的行为。
+            drift.append(rel.as_posix())
 
     compared = same + diff
-    # 成功行必须带**基线标识**：此前跑完看不出在跟谁比，于是错的对象也能静默通过。
-    if drift:
-        print("DRIFT:", " ".join(drift[:20]))
+    # 差异按**允许列表**分流：列内逐条打印 ALLOW（证据要看得见），列外逐条 FAIL 并让门红。
+    # 判据走 `judge_diffs`，与 `--selftest` 同一段代码。
+    allowed, unlisted = judge_diffs(drift, allowlist)
+    for lane in allowed:
+        print(f"ALLOW: {lane} (listed in {MANIFEST_REL})")
+    for lane in unlisted:
+        print(f"FAIL: {lane} drifted outside the allowlist ({MANIFEST_REL})")
     if failures:
         for line in failures:
             print("FAIL:", line)
@@ -778,20 +917,23 @@ def run_gate(
     if skipped:
         print(f"{skipped} fixture(s) failed on both sides; a green gate cannot skip", file=sys.stderr)
         return 1
-    # 汇总行只在两道守卫之后打，**且前缀取决于结果**：`OK:` 只有零漂移时才有。
+    # 汇总行只在两道守卫之后打，**且前缀取决于结果**：`OK:` 只在「没有列外差异」时才有。
     # 此前 `--expect-fixtures=999` 与「真漂移」两种 rc=1 的运行都会先打出一行绿样子，
     # 而正文引用的正是那一行 —— 于是 grep `OK:` 的消费者会把漂移读成绿。
-    verdict = "OK" if diff == 0 else "FAIL"
+    #
+    # 带允许列表之后 `DIFF=` 可以与 `ALLOWED=` 相等而仍打 `OK:`：列内漂移是**预期**，
+    # 判据是 `UNLISTED == 0`，所以两个数都印出来，读的人不用猜。
     print(
-        f"{verdict}: FIXTURES={compared} SAME={same} DIFF={diff} SKIPPED={skipped} "
-        f"PSEUDO_C={pseudo_c} LISTING={listing} CORPUS={digest[:16]} "
-        f"BASELINE={baseline_label} HEAD={head_sha[:12]} COMMON={common}"
+        f"{verdict_line(unlisted)}: FIXTURES={compared} SAME={same} DIFF={diff} "
+        f"ALLOWED={len(allowed)} UNLISTED={len(unlisted)} SKIPPED={skipped} "
+        f"PSEUDO_C={pseudo_c} LISTING={listing} ALLOWLIST={len(allowlist)} "
+        f"CORPUS={digest[:16]} BASELINE={baseline_label} HEAD={head_sha[:12]} COMMON={common}"
     )
-    return 0 if diff == 0 else 1
+    return rc_for(unlisted)
 
 
 def selftest() -> int:
-    """Self-test: twenty states, numbered 1..20, each one a behaviour of this file.
+    """Self-test: twenty-six states, numbered 1..26, each one a behaviour of this file.
 
     1..8 pin baseline resolution and the `git archive` export (unchanged in scope:
     the rules this gate has regressed on four times, and the replace-ref guard).
@@ -807,6 +949,15 @@ def selftest() -> int:
     the count guard and the skip refusal in their real order (17), the kind/arch
     cross-check (18), a broken build keeping its own code (19), and a one-sided
     failure being hard (20).
+
+    21..26 pin the drift allowlist: the lane column is the only thing read (21),
+    `judge_diffs` splits listed from unlisted (22), the summary prefix and the
+    exit code follow the unlisted list (23), and three whole-gate runs drive the
+    production path (`allowlist=None`, read from the head export): a listed lane
+    drifting is rc=0 with an `ALLOW:` line (24), an unlisted one is rc=1 with a
+    `FAIL:` line (25), and a head without the manifest is rc=2 before any build
+    (26). 24-26 are the end-to-end pins the pure states cannot give: they observe
+    what `run_gate` returns and prints, not what a helper returns.
 
     The gate itself needs fixtures/generated and the pinned baseline; this
     self-test only needs this checkout's object database (rc=3 when the lane
@@ -863,6 +1014,10 @@ def selftest() -> int:
         return run
 
     def capture_gate(*args, **kwargs) -> tuple[int, str, str]:
+        # 态 21 之前的态测的是别的守卫（计数、跳过、kind、构建码），它们的 scratch 仓没有
+        # 漂移清单；注入一个空允许列表，把「从 head 读清单」那条路让开。走生产路径的态
+        # （24-26）显式传 `allowlist=None`。
+        kwargs.setdefault("allowlist", set())
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = run_gate(*args, **kwargs)
@@ -1910,6 +2065,159 @@ def selftest() -> int:
             )
             want("OK:" not in out, f"a head-side failure must not print OK: {out.strip()!r}")
 
+        def s21_allowlist_keeps_the_lane_column() -> None:
+            text = (
+                "# a comment naming a lane x86_64-linux-gnu/-O0/switch would be wrong\n"
+                "\n"
+                "x86_64-linux-gnu/-O0/switch 0x22360 0x1f54:15,0x217c:2\n"
+                "x86-windows-gnu/-O0/vtable.exe 0x80810 0xdbc44:17\n"
+            )
+            parsed = parse_allowlist(text)
+            want(
+                parsed == {"x86_64-linux-gnu/-O0/switch", "x86-windows-gnu/-O0/vtable.exe"},
+                f"the lane column and only the lane column is the allowlist: {parsed!r}",
+            )
+
+        def s22_judge_diffs_splits_listed_from_unlisted() -> None:
+            allowed, unlisted = judge_diffs(["a", "b"], {"a"})
+            want(allowed == ["a"] and unlisted == ["b"], f"one lane in, one out: {(allowed, unlisted)!r}")
+            allowed, unlisted = judge_diffs(["b"], {"a"})
+            want(allowed == [] and unlisted == ["b"], f"an unlisted lane is never allowed: {(allowed, unlisted)!r}")
+            allowed, unlisted = judge_diffs([], {"a"})
+            want(allowed == [] and unlisted == [], f"no diff is no finding: {(allowed, unlisted)!r}")
+
+        def s23_verdict_and_rc_follow_the_unlisted_list() -> None:
+            want(verdict_line([]) == "OK" and rc_for([]) == 0, "no unlisted diff is OK / rc 0")
+            want(
+                verdict_line(["x"]) == "FAIL" and rc_for(["x"]) == 1,
+                "an unlisted diff is FAIL / rc 1",
+            )
+
+        def drift_repo_committing_manifest(
+            name: str, manifest: str | None, worktree_manifest: str | None = None
+        ) -> tuple[Path, str]:
+            """A drift repo whose HEAD tree commits the drift manifest (when given).
+
+            `worktree_manifest` writes an **uncommitted** manifest into the working tree --
+            the shape that proves the gate reads the *head export* and not the checkout.
+            """
+            repo_dir = scratch / name
+            repo_dir.mkdir()
+            g = git_in(repo_dir)
+            g("init", "-q")
+            (repo_dir / "marker.txt").write_text("BASE")
+            g("add", "marker.txt")
+            g("commit", "-qm", "the baseline")
+            base_sha = g("rev-parse", "HEAD").stdout.strip()
+            (repo_dir / "marker.txt").write_text("DRIFT")
+            g("add", "marker.txt")
+            if manifest is not None:
+                manifest_path = repo_dir / MANIFEST_REL
+                manifest_path.parent.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_text(manifest)
+                g("add", MANIFEST_REL)
+            g("commit", "-qm", "the drift, committed")
+            # 工作树回退：HEAD 仍带漂移，checkout 看起来却是基线。
+            (repo_dir / "marker.txt").write_text("BASE")
+            if worktree_manifest is not None:
+                stray = repo_dir / MANIFEST_REL
+                stray.parent.mkdir(parents=True, exist_ok=True)
+                stray.write_text(worktree_manifest)
+            return repo_dir, base_sha
+
+        def s24_a_listed_lane_may_drift_through_the_whole_gate() -> None:
+            # 工作树里另放一份「另一条车道」的清单：若门改读工作树，`lane.so` 就成了列外，
+            # 这里会红。这是「只从 head 导出读」这条 provenance 性质的正面钉法。
+            gate_repo, base_sha = drift_repo_committing_manifest(
+                "s24-repo",
+                "lane.so 0x1000 0x2000:3\n",
+                worktree_manifest="some/other/lane.so 0x1000 0x2000:3\n",
+            )
+            gate_fixtures = single_lane("s24-fixtures")
+            lane = gate_fixtures / "lane.so"
+            work = scratch / "s24-work"
+            work.mkdir()
+            corpus = corpus_digest(gate_fixtures, [lane])
+            # `allowlist=None` = 从 head 导出的清单读 —— 走的是生产那条路。
+            code, out, err = capture_gate(
+                gate_repo, gate_fixtures, work, base_sha, 1,
+                build_fn=fake_build, decompile_fn=fake_decompile, corpus=corpus,
+                allowlist=None,
+            )
+            want(
+                code == 0,
+                f"a listed lane may drift: rc={code} out={out.strip()!r} err={err.strip()!r}",
+            )
+            want(
+                f"ALLOW: {lane.name} (listed in {MANIFEST_REL})" in out,
+                f"the allowed diff must be printed: {out.strip()!r}",
+            )
+            want(
+                any(line.startswith("OK: FIXTURES=") for line in out.splitlines()),
+                f"a listed-only drift must still print OK: {out.strip()!r}",
+            )
+            want(
+                "ALLOWED=1" in out and "UNLISTED=0" in out and "ALLOWLIST=1" in out,
+                f"the summary must count allowed, unlisted and the lanes the head declares: {out.strip()!r}",
+            )
+
+        def s25_an_unlisted_drift_is_hard_through_the_whole_gate() -> None:
+            # 两条已声明的车道（都不是被测的 `lane.so`），这样 `ALLOWLIST=2` 与
+            # `ALLOWED=0` 不同，汇总行里的那个数才有东西可钉。
+            gate_repo, base_sha = drift_repo_committing_manifest(
+                "s25-repo",
+                "some/other/lane.so 0x1000 0x2000:3\nanother/lane.so 0x1000 0x2000:3\n",
+            )
+            gate_fixtures = single_lane("s25-fixtures")
+            lane = gate_fixtures / "lane.so"
+            work = scratch / "s25-work"
+            work.mkdir()
+            corpus = corpus_digest(gate_fixtures, [lane])
+            code, out, err = capture_gate(
+                gate_repo, gate_fixtures, work, base_sha, 1,
+                build_fn=fake_build, decompile_fn=fake_decompile, corpus=corpus,
+                allowlist=None,
+            )
+            want(code == 1, f"an unlisted drift is rc=1: rc={code} err={err.strip()!r}")
+            want(
+                f"FAIL: {lane.name} drifted outside the allowlist ({MANIFEST_REL})" in out,
+                f"the unlisted lane must be named: {out.strip()!r}",
+            )
+            want(
+                any(line.startswith("FAIL: FIXTURES=") for line in out.splitlines()),
+                f"an unlisted drift must not print OK: {out.strip()!r}",
+            )
+            want(
+                "UNLISTED=1" in out and "ALLOWED=0" in out and "ALLOWLIST=2" in out,
+                f"the summary must count the unlisted lane and the two the head declares: {out.strip()!r}",
+            )
+
+        def s26_a_head_without_the_manifest_is_refused_before_building() -> None:
+            # 工作树里塞一份清单：HEAD 里没有它，门就必须照样 rc=2 —— 未提交的清单不能
+            # 驱动允许列表（这是 S2 的正面回归钉）。
+            gate_repo, base_sha = drift_repo_committing_manifest(
+                "s26-repo", None, worktree_manifest="lane.so 0x1000 0x2000:3\n"
+            )
+            gate_fixtures = single_lane("s26-fixtures")
+            lane = gate_fixtures / "lane.so"
+            work = scratch / "s26-work"
+            work.mkdir()
+            corpus = corpus_digest(gate_fixtures, [lane])
+            builds: list[str] = []
+
+            def recording_build(tree: Path, target: Path) -> Path:
+                builds.append(str(tree))
+                return fake_build(tree, target)
+
+            code, _out, err = capture_gate(
+                gate_repo, gate_fixtures, work, base_sha, 1,
+                build_fn=recording_build, decompile_fn=fake_decompile, corpus=corpus,
+                allowlist=None,
+            )
+            want(code == 2, f"a head without the manifest is rc=2, got rc={code}")
+            want(MANIFEST_REL in err, f"the refusal must name the manifest: {err.strip()!r}")
+            want(builds == [], f"the refusal must happen before any build: {builds!r}")
+
         state("1 a real commit resolves and exports through git archive", s1_real_commit)
         state("2 a unique short prefix is refused by name", s2_short_prefix)
         state("3 a short prefix unrelated to HEAD is refused by name", s3_short_prefix_unrelated)
@@ -1930,6 +2238,12 @@ def selftest() -> int:
         state("18 the emitted kind must agree with the arch the report names", s18_kind_must_match_arch)
         state("19 a broken build keeps its own code and prints no verdict", s19_build_failure_keeps_its_code)
         state("20 a one-sided failure is a hard failure that names the side", s20_one_side_failure_is_hard)
+        state("21 the allowlist is the manifest's lane column", s21_allowlist_keeps_the_lane_column)
+        state("22 judge_diffs splits listed from unlisted", s22_judge_diffs_splits_listed_from_unlisted)
+        state("23 the verdict prefix and the exit code follow the unlisted list", s23_verdict_and_rc_follow_the_unlisted_list)
+        state("24 a listed lane may drift through the whole gate", s24_a_listed_lane_may_drift_through_the_whole_gate)
+        state("25 an unlisted drift is a hard failure end to end", s25_an_unlisted_drift_is_hard_through_the_whole_gate)
+        state("26 a head without the manifest is refused before any build", s26_a_head_without_the_manifest_is_refused_before_building)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 

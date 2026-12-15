@@ -156,8 +156,9 @@ struct TableSlotJson {
     /// 同一张表里多个槽位指向同一目标时只产生一个手臂，因此这个序号不等于
     /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
     index: u32,
-    /// 解析失败、因而没有成为手臂的槽位数；**本版恒为 0**。
+    /// 解析失败、因而没有成为手臂的槽位数。
     ///
+    /// 相对表可以是**非零**（中段前探越过空洞后记下的槽位数）；绝对表恒为 0。
     /// `jump-table-partial` 的判据是 `arms_dropped > 0 || confidence < 100`，
     /// 后者在绝对表上可以成立。权威表述见 `docs/kotama.cfg.md`。
     arms_dropped: u32,
@@ -688,7 +689,7 @@ fn layout_for(cfg: &FunctionCfg) -> LayoutJson {
     }
 }
 /// 供 `main.rs` 复用的用法串片段。
-pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph of one function as kotama.cfg/1 JSON\n                           --function <rva>   which function (default: the first discovered)\n                           --page-size <N>    blocks per page (default 256)\n                           --cursor <rva>     start page at this block\n                           --limit <N>        alias for --page-size (same knob; must agree if both given)";
+pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph of one function as kotama.cfg/1 JSON\n                           --function <rva>   which function (default: the first discovered)\n                           --page-size <N>    blocks per page (default 256)\n                           --cursor <rva>     start page at this block\n                           --limit <N>        alias for --page-size (same knob; must agree if both given)\n                           Contract: docs/kotama.cfg.md (the only home of the JSON schema)";
 
 #[cfg(test)]
 mod tests {
