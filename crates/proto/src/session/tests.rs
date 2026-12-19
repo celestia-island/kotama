@@ -196,8 +196,7 @@ fn an_empty_boot_token_is_refused() {
 /// empty token as encoded).
 #[test]
 fn an_empty_boot_token_is_refused_on_the_wire() {
-    let bytes = rmp_serde::to_vec(&TargetRef::new(4242, "x".to_string()).unwrap()).expect("encode");
-    let _ = bytes; // the shape is right; now hand-build one with an empty token
+    // Hand-built: a two-field map whose boot_token is the empty fixstr.
     let mut wire: Vec<u8> = vec![130, 163]; // fixmap(2), fixstr(3)
     wire.extend_from_slice(b"pid");
     wire.extend_from_slice(&rmp_serde::to_vec(&4242i32).unwrap());
