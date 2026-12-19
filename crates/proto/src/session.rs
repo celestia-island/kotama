@@ -46,9 +46,32 @@ impl TargetRef {
 ///
 /// 恒含只读集（[`crate::READ_ONLY_CAPABILITIES`]）；写类能力只有显式加进来才在。
 /// 顺序固定为 [`Capability`] 的声明序，所以序列化字节稳定、两份授予可直接比较。
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+///
+/// 反序列化**也**走这条规矩：存下来的授予经 [`Grant::with`] 重建，所以一条手写的
+/// 载荷解出来恒含只读集、恒有序、恒去重——它带进来的写能力只能是显式写在那的，
+/// 但「只读是底座」不因来源是线/盘而失效。
+#[derive(Clone, PartialEq, Eq, Serialize, Debug)]
 pub struct Grant {
     capabilities: Vec<Capability>,
+}
+
+/// A grant is rebuilt through [`Grant::with`] on the way in, never taken as
+/// stored: a hand-written payload must not be able to hand a session a write
+/// capability, or a set with no read-only base, just by encoding it.
+// mutate: M6 (grant taken as stored)
+impl<'de> Deserialize<'de> for Grant {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            capabilities: Vec<Capability>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let mut grant = Self::read_only();
+        for capability in raw.capabilities {
+            grant = grant.with(capability);
+        }
+        Ok(grant)
+    }
 }
 
 impl Grant {

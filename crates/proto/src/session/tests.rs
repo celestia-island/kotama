@@ -140,3 +140,31 @@ fn a_recycled_pid_is_a_different_target() {
     assert_eq!(first.pid, second.pid);
     assert_ne!(first, second);
 }
+
+/// A grant read back from the wire is rebuilt through `with`, so it carries
+/// the read-only base and declaration order whatever the payload looked like.
+///
+/// The payload below names a write capability and nothing else. Decoding it
+/// must still yield a grant with the read-only set underneath — read-only is
+/// the default state, not an option a payload can leave out.
+///
+/// MUT: grant-taken-as-stored (a derived `Deserialize` would hand back exactly
+/// `[WriteMemory]`, with no read-only base).
+#[test]
+fn a_grant_from_the_wire_keeps_the_read_only_base() {
+    let raw = rmp_serde::to_vec(&vec![Capability::WriteMemory]).expect("encode");
+    let mut bytes: Vec<u8> = vec![129, 172]; // fixmap(1), fixstr(len 12)
+    bytes.extend_from_slice(b"capabilities");
+    bytes.extend_from_slice(&raw);
+
+    let grant: Grant = rmp_serde::from_slice(&bytes).expect("decode");
+    assert_eq!(
+        grant.capabilities(),
+        &[
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::WriteMemory,
+        ],
+        "the read-only base is restored and the order is the declared one"
+    );
+}

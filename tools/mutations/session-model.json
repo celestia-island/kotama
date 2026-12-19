@@ -40,6 +40,12 @@
       "file": "s",
       "find": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct TargetRef {",
       "repl": "#[derive(Clone, Serialize, Deserialize, Debug)]\npub struct TargetRef {"
+    },
+    {
+      "name": "M6 grant taken as stored (a derived Deserialize hands back what was encoded)",
+      "file": "s",
+      "find": "#[derive(Clone, PartialEq, Eq, Serialize, Debug)]\npub struct Grant {",
+      "repl": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct Grant {"
     }
   ]
 }
