@@ -1,0 +1,63 @@
+{
+  "test": [
+    "-p",
+    "kotama-proto",
+    "--lib",
+    "--",
+    "session::tests"
+  ],
+  "files": {
+    "s": "crates/proto/src/session.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 write granted by default",
+      "file": "s",
+      "find": "            capabilities: crate::READ_ONLY_CAPABILITIES.to_vec(),",
+      "repl": "            capabilities: vec![crate::Capability::ListModules, crate::Capability::ReadMemory, crate::Capability::WriteMemory],"
+    },
+    {
+      "name": "M2 grant ignored (with drops its argument)",
+      "file": "s",
+      "find": "        if !self.capabilities.contains(&capability) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 grant duplicated (with pushes without the check)",
+      "file": "s",
+      "find": "        if !self.capabilities.contains(&capability) {",
+      "repl": "        if true {"
+    },
+    {
+      "name": "M4 grant order unsorted",
+      "file": "s",
+      "find": "            self.capabilities\n                .sort_by_key(|capability| CapabilityIndex(*capability));\n",
+      "repl": ""
+    },
+    {
+      "name": "M5 target compared on PID alone (a recycled PID looks like the same target)",
+      "file": "s",
+      "find": "#[derive(Clone, PartialEq, Eq, Serialize, Debug)]\npub struct TargetRef {\n    pid: i32,\n    boot_token: String,\n}",
+      "repl": "#[derive(Clone, Serialize, Debug)]\npub struct TargetRef {\n    pid: i32,\n    boot_token: String,\n}\nimpl PartialEq for TargetRef {\n    fn eq(&self, other: &Self) -> bool {\n        self.pid == other.pid\n    }\n}\nimpl Eq for TargetRef {}"
+    },
+    {
+      "name": "M7 empty boot token accepted",
+      "file": "s",
+      "find": "        if boot_token.is_empty() {\n            return Err(TargetError::EmptyBootToken);\n        }\n",
+      "repl": ""
+    },
+    {
+      "name": "M6 read-only base dropped (a wire grant decodes without its read-only base)",
+      "file": "s",
+      "find": "            capabilities: crate::READ_ONLY_CAPABILITIES.to_vec(),",
+      "repl": "            capabilities: Vec::new(),"
+    },
+    {
+      "name": "M8 target taken as stored (an empty boot token decodes on the wire)",
+      "file": "s",
+      "find": "        let raw = Raw::deserialize(deserializer)?;\n        TargetRef::new(raw.pid, raw.boot_token).map_err(serde::de::Error::custom)",
+      "repl": "        Ok(Self { pid: 0, boot_token: String::new() })"
+    }
+  ]
+}

@@ -15,6 +15,9 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+mod session;
+pub use session::{Grant, SessionRef, TargetError, TargetRef};
+
 /// 协议版本（只在**结构不兼容**变更时递增；加法变体靠能力表兼容，见 crate 文档。握手不匹配 = 拒绝，无回退）。
 pub const PROTO_VERSION: u16 = 3;
 
