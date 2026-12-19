@@ -262,6 +262,7 @@ pub struct LacrymiraStore<E> {
 }
 
 /// The KV namespace annotations are kept in.
+// mutate: M12 (namespace literal drifts)
 pub const NAMESPACE: &str = "kotama.annotations";
 
 impl<E: KvExecutor> LacrymiraStore<E> {

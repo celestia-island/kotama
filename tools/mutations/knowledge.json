@@ -74,6 +74,12 @@
       "file": "l",
       "find": "impl std::error::Error for StoreError {\n    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {\n        match self {\n            Self::Driver(error) => Some(error),\n            Self::Decode(_) => None,\n        }\n    }\n}",
       "repl": "impl std::error::Error for StoreError {}"
+    },
+    {
+      "name": "M12 namespace literal drifts (annotations move to another namespace silently)",
+      "file": "l",
+      "find": "pub const NAMESPACE: &str = \"kotama.annotations\";",
+      "repl": "pub const NAMESPACE: &str = \"other.namespace\";"
     }
   ]
 }

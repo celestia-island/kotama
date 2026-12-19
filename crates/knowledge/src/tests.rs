@@ -4,6 +4,7 @@
 
 use super::*;
 use kotama::ModuleId;
+use std::collections::BTreeMap;
 
 fn module(byte: u8) -> ModuleId {
     ModuleId::from_bytes([byte; 32])
@@ -32,12 +33,14 @@ fn named(name: &str) -> Annotation {
 /// An in-memory `Command::Kv` executor with redb's shape: `&self`, interior
 /// mutability, the same namespace handling a driver applies.
 ///
-/// The map is a `HashMap` on purpose: a driver gives no ordering guarantee, so
-/// a test that only ever saw sorted rows could not tell whether the store's
-/// sort was doing anything.
+/// `Scan` returns rows in **reverse key order, deterministically**. A driver
+/// gives no ordering guarantee, so a test that only ever saw sorted rows could
+/// not tell whether the store's sort was doing anything. The order must also not
+/// be *random*: a `HashMap` here let a mutant with the sort deleted pass a
+/// quarter of the time, which is a coin flip wearing a test's clothes.
 #[derive(Default)]
 struct MemoryExecutor {
-    entries: std::sync::Mutex<std::collections::HashMap<String, Value>>,
+    entries: std::sync::Mutex<BTreeMap<String, Value>>,
 }
 
 impl KvExecutor for MemoryExecutor {
@@ -45,7 +48,11 @@ impl KvExecutor for MemoryExecutor {
         let Command::Kv { namespace, op } = command else {
             return Err(LacrymiraError::Config("only Command::Kv".to_string()));
         };
-        assert_eq!(namespace, NAMESPACE, "annotations stay in their namespace");
+        assert_eq!(
+            namespace, "kotama.annotations",
+            "annotations stay in their namespace (a literal, so the store cannot
+             drift and drag the assertion along)"
+        );
         let mut entries = self.entries.lock().expect("not poisoned");
         match op {
             KvOp::Get { key } => Ok(Reply::Value(entries.get(&text(key)?).cloned())),
@@ -60,6 +67,7 @@ impl KvExecutor for MemoryExecutor {
             KvOp::Scan { .. } => Ok(Reply::Entries(
                 entries
                     .iter()
+                    .rev()
                     .map(|(k, v)| (Value::Text(k.clone()), v.clone()))
                     .collect(),
             )),
