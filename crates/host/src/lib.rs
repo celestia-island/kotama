@@ -147,7 +147,6 @@ impl TargetProcess {
         let boot_token = linux_start_time(pid)?;
         Ok(Self {
             pid,
-            // mutate: M2 (token per open)
             boot_token,
             mem,
         })
