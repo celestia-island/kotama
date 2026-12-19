@@ -13,6 +13,15 @@ fn key(module_byte: u8, rva: u64) -> FuncKey {
     FuncKey::new(module(module_byte), rva)
 }
 
+/// A key whose module part is exactly 64 bytes but contains a multi-byte
+/// character. This is the input the pre-fix length check let through before
+/// slicing into the character, so it is the one case that pins the panic.
+///
+/// Shared by the refusal test and the length guard: two copies would drift,
+/// and a 65-byte variant is refused by length alone and pins nothing.
+const MULTI_BYTE_KEY: &str =
+    "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000";
+
 fn named(name: &str) -> Annotation {
     Annotation {
         name: Some(name.to_string()),
@@ -164,7 +173,7 @@ fn a_non_canonical_key_is_refused() {
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/+1000",
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/01000",
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
-        "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000",
+        MULTI_BYTE_KEY,
     ] {
         assert!(
             parse_key(text).is_err(),
@@ -401,7 +410,11 @@ fn a_driver_error_is_reachable_through_source() {
 /// pin nothing.
 #[test]
 fn the_multi_byte_key_case_is_sixty_four_bytes() {
-    let text = "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000";
-    let module = text.split_at(9).1.split('/').next().expect("a module part");
+    let module = MULTI_BYTE_KEY
+        .split_at(9)
+        .1
+        .split('/')
+        .next()
+        .expect("a module part");
     assert_eq!(module.len(), 64, "the module part is 64 bytes");
 }

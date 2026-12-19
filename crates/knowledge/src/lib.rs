@@ -54,10 +54,12 @@ pub struct Annotation {
 }
 
 impl Annotation {
-    /// True when nothing was recorded; such an entry is the same as absent.
+    /// True when nothing was recorded.
     ///
-    /// The store drops empty annotations so a key never maps to a value that
-    /// says nothing.
+    /// `put` drops an empty annotation, so a key this store wrote never maps to
+    /// a value that says nothing. A row that nevertheless decodes to an empty
+    /// one did not come from here, and reading it is reported as corrupt rather
+    /// than as an absent annotation.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.name.is_none() && self.comment.is_none() && self.prototype.is_none()
