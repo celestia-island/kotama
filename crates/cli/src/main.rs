@@ -65,6 +65,8 @@ Commands:
                              --exclude <name> / --exclude-ordinal <n>     deny wins over include
                              --log-all / --log <name> / --log-ordinal <n> / --log-regex <re>
                              --log-exclude*                               entry logging; deny wins
+                           Refuses an input with an alias group; a quoted keyword export name is
+                           written quoted so lld reads it as a name.
   cfg <path>               CFG as kotama.cfg/1 JSON; see `--help` or docs/kotama.cfg.md
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON

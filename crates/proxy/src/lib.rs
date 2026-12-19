@@ -270,9 +270,11 @@ pub fn plan_logs(table: &PeExportTable, selection: &LogSelection) -> Result<LogP
 
 /// Resolve exact-name/ordinal overrides against a strict export table.
 ///
-/// Unknown exact selectors are errors. Alias names on one ordinal are overridden
-/// together; each group gets one generated symbol so a user C file can implement
-/// it without guessing decorated-name rules.
+/// Unknown exact selectors are errors. Every name on a selected ordinal names the
+/// same group and yields one generated symbol, so a user C file can implement it
+/// without guessing decorated-name rules. Rendering such a plan for an alias
+/// group is refused by [`mirror_def_with`], because a `.def` cannot express one
+/// ordinal with two names.
 ///
 /// # Errors
 /// Returns an error for unknown selectors or non-UTF-8 export names.
@@ -405,7 +407,27 @@ fn hex_digest(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn atom(bytes: &[u8]) -> Result<String, ProxyError> {
+/// Module-definition directive names as lld matches them: an export whose name
+/// is one of these is read as a directive unless it is quoted. The set is lld's
+/// and case-sensitive, so `Data` needs no quoting while `DATA` does. Measured on
+/// both `x86_64-windows-gnu` and `x86-windows-gnu` with zig 0.17.1: all twelve
+/// are refused unquoted (`unknown directive: DATA`) and accepted quoted.
+const DEF_DIRECTIVES: [&str; 12] = [
+    "BASE",
+    "CONSTANT",
+    "DATA",
+    "EXPORTAS",
+    "EXPORTS",
+    "HEAPSIZE",
+    "LIBRARY",
+    "NAME",
+    "NONAME",
+    "PRIVATE",
+    "STACKSIZE",
+    "VERSION",
+];
+
+fn representable(bytes: &[u8]) -> Result<&str, ProxyError> {
     if bytes.is_empty()
         || bytes
             .iter()
@@ -419,14 +441,45 @@ fn atom(bytes: &[u8]) -> Result<String, ProxyError> {
                 .collect::<String>()
         )));
     }
-    let text = std::str::from_utf8(bytes).map_err(|error| ProxyError(error.to_string()))?;
-    if text
+    std::str::from_utf8(bytes).map_err(|error| ProxyError(error.to_string()))
+}
+
+/// An export name, in the one position where a quoted name is read back as
+/// itself: lld keeps it verbatim in the export directory.
+///
+/// A name that is also an lld directive is quoted, because unquoted `DATA=...`
+/// is read as the `DATA` directive and the link stops with `unknown directive`.
+fn atom(bytes: &[u8]) -> Result<String, ProxyError> {
+    let text = representable(bytes)?;
+    let safe = text
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || "_@?$#.-".contains(ch))
-    {
+        .all(|ch| ch.is_ascii_alphanumeric() || "_@?$#.-".contains(ch));
+    if safe && !DEF_DIRECTIVES.contains(&text) {
         Ok(text.to_string())
     } else {
         Ok(format!("\"{text}\""))
+    }
+}
+
+/// A forwarder target name or library, where a quoted name is **not** read back
+/// as itself: `other."DATA"` links, and the forwarder string lld stores is the
+/// literal `other."DATA"`, naming a module and export nobody has.
+///
+/// So this position refuses what [`atom`] could have quoted. A refusal here is
+/// the honest outcome: the alternative is a `.def` whose forwarder is silently
+/// not the input's, which `--build` catches only after a wasted link and which
+/// a plain run would exit 0 on.
+fn forward_atom(bytes: &[u8]) -> Result<String, ProxyError> {
+    let text = representable(bytes)?;
+    let safe = text
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || "_@?$#.-".contains(ch));
+    if safe {
+        Ok(text.to_string())
+    } else {
+        Err(ProxyError(format!(
+            "forwarder target cannot be represented in a .def file: {text:?}"
+        )))
     }
 }
 
@@ -442,22 +495,61 @@ fn target_text(target: &PeExportTarget, ordinal: u16, backing: &str) -> Result<S
     match target {
         PeExportTarget::Address(_) => Ok(format!("{backing}.#{ordinal}")),
         PeExportTarget::Forward { library, target } => {
-            let library = atom(library)?;
+            let library = forward_atom(library)?;
             match target {
-                PeForwardTarget::Name(name) => Ok(format!("{library}.{}", atom(name)?)),
+                PeForwardTarget::Name(name) => Ok(format!("{library}.{}", forward_atom(name)?)),
                 PeForwardTarget::Ordinal(target) => Ok(format!("{library}.#{target}")),
             }
         }
     }
 }
 
+/// The export groups a `.def` cannot express: one ordinal with more than one
+/// name, an alias group.
+///
+/// lld refuses a second name on one ordinal (`duplicate export ordinal`), and if
+/// the second line drops the ordinal, lld gives the alias its own instead —
+/// measured on both Windows GNU targets with zig 0.17.1, where `Alias=Alpha`
+/// moved from ordinal 5 to 6 while the command still exited 0. `.def` has no
+/// way to say "two names, one ordinal" for a forwarder, so the mirror would not
+/// be the plan's; the error names the ordinal and its names, because the
+/// linker's own `duplicate export ordinal: Alias` never says which export group
+/// of the input it came from.
+fn refuse_alias_groups(table: &PeExportTable) -> Result<(), ProxyError> {
+    let Some(entry) = table.entries.iter().find(|entry| entry.names.len() > 1) else {
+        return Ok(());
+    };
+    let names = entry
+        .names
+        .iter()
+        .map(|name| match std::str::from_utf8(name) {
+            Ok(text) => format!("`{text}`"),
+            Err(_) => format!(
+                "`hex:{}`",
+                name.iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(ProxyError(format!(
+        "ordinal {} has {} export names ({names}); one ordinal with two names cannot be \
+         written in a .def file, so the mirror could not be the plan's",
+        entry.ordinal,
+        entry.names.len()
+    )))
+}
+
 /// Render a buildable module-definition file that forwards every export.
 ///
-/// Address exports use ordinal forwarding, preserving public aliases and NONAME
-/// entries without relying on RVAs. Original forwarders are reproduced verbatim.
+/// Address exports use ordinal forwarding, which keeps NONAME entries without
+/// relying on RVAs; original forwarders are reproduced verbatim. An input with
+/// an alias group is refused (see [`refuse_alias_groups`]).
 ///
 /// # Errors
-/// Returns an error for unsafe module names or unrepresentable export names.
+/// Returns an error for unsafe module names, unrepresentable export names, and
+/// alias groups.
 pub fn mirror_def(table: &PeExportTable, options: &MirrorOptions) -> Result<String, ProxyError> {
     mirror_def_with(table, options, None, None)
 }
@@ -478,6 +570,7 @@ pub fn mirror_def_with(
 ) -> Result<String, ProxyError> {
     let library = module(&options.library)?;
     let backing = module(&options.backing)?;
+    refuse_alias_groups(table)?;
     let mut out = format!("LIBRARY \"{library}\"\nEXPORTS\n");
     for entry in &table.entries {
         let override_symbol = overrides.and_then(|plan| plan.symbols().get(&entry.ordinal));
@@ -807,13 +900,15 @@ pub fn manifest_with(
 mod tests {
     use super::*;
 
+    /// An export table a `.def` can express: one name per ordinal, plus one
+    /// NONAME ordinal and one forwarder.
     fn table() -> PeExportTable {
         PeExportTable {
             ordinal_base: 5,
             entries: vec![
                 PeExport {
                     ordinal: 5,
-                    names: vec![b"Alpha".to_vec(), b"Alias".to_vec()],
+                    names: vec![b"Alpha".to_vec()],
                     target: PeExportTarget::Address(0x5000),
                 },
                 PeExport {
@@ -833,6 +928,14 @@ mod tests {
         }
     }
 
+    /// The same table with an alias group on ordinal 5: `Alpha` and `Alias` share
+    /// one ordinal, which a `.def` cannot state for a forwarder.
+    fn alias_table() -> PeExportTable {
+        let mut table = table();
+        table.entries[0].names = vec![b"Alpha".to_vec(), b"Alias".to_vec()];
+        table
+    }
+
     #[test]
     fn definition_is_complete_and_deterministic() {
         let options = MirrorOptions {
@@ -843,13 +946,39 @@ mod tests {
         let second = mirror_def(&table(), &options).unwrap();
         assert_eq!(first, second);
         assert!(first.contains("Alpha=original_real.dll.#5 @5"));
-        assert!(first.contains("Alias=original_real.dll.#5 @5"));
         assert!(first.contains("KOTAMA_ORDINAL_6=original_real.dll.#6 @6 NONAME"));
         assert!(first.contains("Forwarded=OTHER.Run @7"));
     }
 
+    /// An alias group is refused with the ordinal and its names, never rendered
+    /// into a `.def` whose second name would silently move to its own ordinal.
+    ///
+    /// mutate: alias-groups-allowed (dropping the refusal lets `mirror_def` return
+    /// a definition with two names on ordinal 5, which is the shape lld rejects).
     #[test]
-    fn override_plan_maps_alias_groups_and_keeps_other_exports_forwarding() {
+    fn an_alias_group_is_refused_naming_the_ordinal_and_its_names() {
+        let options = MirrorOptions {
+            library: "mirror.dll".to_string(),
+            backing: "original_real.dll".to_string(),
+        };
+        let error = mirror_def(&alias_table(), &options)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("ordinal 5 has 2 export names (`Alpha`, `Alias`)"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("cannot be written in a .def file"),
+            "the error must say why: {error}"
+        );
+    }
+
+    /// An override selects its ordinal, and every other export keeps forwarding.
+    /// The alias-group half of this plan is checked separately: a plan can name
+    /// an alias group, but rendering it is refused (a `.def` cannot state it).
+    #[test]
+    fn override_plan_maps_ordinals_and_keeps_other_exports_forwarding() {
         let options = MirrorOptions {
             library: "mirror.dll".to_string(),
             backing: "original_real.dll".to_string(),
@@ -869,9 +998,23 @@ mod tests {
         );
         let definition = mirror_def_with(&table(), &options, Some(&plan), None).unwrap();
         assert!(definition.contains("Alpha=KOTAMA_OVERRIDE_5 @5"));
-        assert!(definition.contains("Alias=KOTAMA_OVERRIDE_5 @5"));
         assert!(definition.contains("KOTAMA_OVERRIDE_6 @6 NONAME"));
         assert!(definition.contains("Forwarded=OTHER.Run @7"));
+        // An alias group is still refused when the plan overrides it: the group
+        // itself cannot be written, however its one ordinal is rendered.
+        let alias = plan_overrides(
+            &alias_table(),
+            &OverrideSelection {
+                names: vec!["Alpha".to_string()],
+                ..OverrideSelection::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            alias.records()[0].names,
+            vec!["Alpha".to_string(), "Alias".to_string()]
+        );
+        assert!(mirror_def_with(&alias_table(), &options, Some(&alias), None).is_err());
         let facts = manifest_with(
             "original.dll",
             b"input",
@@ -902,7 +1045,7 @@ mod tests {
         let plan = plan_logs(
             &table(),
             &LogSelection {
-                patterns: vec!["^(Alpha|Alias)$".to_string()],
+                patterns: vec!["^Alpha$".to_string()],
                 ..LogSelection::default()
             },
         )
@@ -911,9 +1054,20 @@ mod tests {
         assert_eq!(plan.records()[0].ordinal, 5);
         let definition = mirror_def_with(&table(), &options, None, Some(&plan)).unwrap();
         assert!(definition.contains("Alpha=KOTAMA_LOG_STUB_5 @5"));
-        assert!(definition.contains("Alias=KOTAMA_LOG_STUB_5 @5"));
         assert!(definition.contains("KOTAMA_ORDINAL_6=original_real.dll.#6 @6 NONAME"));
         assert!(definition.contains("Forwarded=OTHER.Run @7"));
+        // A log plan whose ordinal carries an alias group is refused when rendered,
+        // even though the selector matched the group by name.
+        let alias_plan = plan_logs(
+            &alias_table(),
+            &LogSelection {
+                names: vec!["Alias".to_string()],
+                ..LogSelection::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(alias_plan.records()[0].ordinal, 5);
+        assert!(mirror_def_with(&alias_table(), &options, None, Some(&alias_plan)).is_err());
 
         let all_but_forwarded = plan_logs(
             &table(),
@@ -980,6 +1134,119 @@ mod tests {
             ..OverrideSelection::default()
         };
         assert!(plan_overrides(&table(), &selection).is_err());
+    }
+
+    /// A name that is also an lld directive is quoted so the `.def` reads it as a
+    /// name, and a name that only differs in case is left bare: lld's directive
+    /// set is case-sensitive. The keyword set is the one measured against zig
+    /// 0.17.1 on both Windows GNU targets.
+    ///
+    /// mutate: directive-quoted-as-bare (dropping the keyword check leaves `DATA`
+    /// bare and lld stops at `unknown directive: DATA`); every-word-quoted (quoting
+    /// every name would also quote `Alpha`, which the round trip below pins).
+    #[test]
+    fn a_directive_keyword_export_name_is_quoted_and_case_differing_ones_are_not() {
+        for keyword in [
+            "BASE",
+            "CONSTANT",
+            "DATA",
+            "EXPORTAS",
+            "EXPORTS",
+            "HEAPSIZE",
+            "LIBRARY",
+            "NAME",
+            "NONAME",
+            "PRIVATE",
+            "STACKSIZE",
+            "VERSION",
+        ] {
+            assert_eq!(
+                atom(keyword.as_bytes()).unwrap(),
+                format!("\"{keyword}\""),
+                "{keyword} is a directive and must be quoted"
+            );
+        }
+        // Case-differing and ordinary names stay bare, so the .def is unchanged
+        // for every export that already worked.
+        for bare in [
+            "Alpha",
+            "data",
+            "Data",
+            "Version",
+            "plain_name",
+            "a.b",
+            "a-b",
+        ] {
+            assert_eq!(
+                atom(bare.as_bytes()).unwrap(),
+                bare,
+                "{bare} needs no quoting"
+            );
+        }
+        // A name with a space is quoted in the export position; the same name in a
+        // forwarder target position is refused, because there a quote is literal.
+        assert_eq!(atom(b"has space").unwrap(), "\"has space\"");
+        let name_error = forward_atom(b"has space").unwrap_err().to_string();
+        assert!(
+            name_error.contains("forwarder target cannot be represented"),
+            "unexpected error: {name_error}"
+        );
+        // A directive keyword is fine in a forwarder position unquoted: lld reads
+        // the name after the dot as a symbol name, not as a directive.
+        assert_eq!(forward_atom(b"DATA").unwrap(), "DATA");
+    }
+
+    /// A forwarder whose library or target cannot be written bare is refused, not
+    /// quoted: in the target position lld stores the quotes literally, so a
+    /// quoted name would link and forward to a module nobody has. Measured with
+    /// zig 0.17.1: `other."has space"` links and the export table holds
+    /// `other."has space"` as the forwarder string.
+    ///
+    /// mutate: forwarder-quoted (routing the target position through `atom` lets
+    /// the render succeed, and the built mirror forwards somewhere else).
+    #[test]
+    fn a_forwarder_that_cannot_be_written_bare_is_refused() {
+        let spaced_library = tables(&[entry(
+            5,
+            &[b"Forwarded"],
+            forwarder(b"my lib", PeForwardTarget::Ordinal(5)),
+        )]);
+        let spaced_target = tables(&[entry(
+            5,
+            &[b"Forwarded"],
+            forwarder(b"OTHER", PeForwardTarget::Name(b"has space".to_vec())),
+        )]);
+        for table in [spaced_library, spaced_target] {
+            let error = mirror_def(&table, &options()).unwrap_err().to_string();
+            assert!(
+                error.contains("forwarder target cannot be represented in a .def file"),
+                "unexpected error: {error}"
+            );
+        }
+        // A directive keyword is fine in the target position, and stays bare.
+        let keyword_target = tables(&[entry(
+            5,
+            &[b"Forwarded"],
+            forwarder(b"OTHER", PeForwardTarget::Name(b"DATA".to_vec())),
+        )]);
+        assert!(mirror_def(&keyword_target, &options())
+            .unwrap()
+            .contains("Forwarded=OTHER.DATA @5"));
+    }
+
+    /// The rendered `.def` quotes a directive keyword in the export-name column
+    /// and keeps every other line identical, so the shape of the file is one rule.
+    #[test]
+    fn a_directive_keyword_is_quoted_in_the_rendered_definition() {
+        let table = tables(&[
+            entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000)),
+            entry(6, &[b"DATA"], PeExportTarget::Address(0x1010)),
+            entry(7, &[b"data"], PeExportTarget::Address(0x1020)),
+        ]);
+        let definition = mirror_def(&table, &options()).unwrap();
+        assert!(definition.contains("    Alpha=original_real.dll.#5 @5\n"));
+        assert!(definition.contains("    \"DATA\"=original_real.dll.#6 @6\n"));
+        assert!(definition.contains("    data=original_real.dll.#7 @7\n"));
     }
 
     #[test]
