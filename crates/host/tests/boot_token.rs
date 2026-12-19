@@ -134,3 +134,14 @@ mod linux {
         assert_ne!(naive, "12345", "the front split lands on a different field");
     }
 }
+/// A stat line with no closing paren, or too few fields after it, yields no
+/// token — and `open` turns that into an error rather than a token of
+/// nothing.
+///
+/// MUT: parse-failure-as-token (the `None` branch returning `Some(String::new())`
+/// would hand back an empty token that `TargetRef` only catches downstream).
+#[test]
+fn a_malformed_stat_line_yields_no_token() {
+    assert_eq!(kotama_host::parse_start_time(b"no parens here"), None);
+    assert_eq!(kotama_host::parse_start_time(b"4242 (comm) S 1 2"), None);
+}

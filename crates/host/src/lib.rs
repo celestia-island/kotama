@@ -132,7 +132,7 @@ fn linux_start_time(pid: i32) -> Result<String, HostError> {
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub fn parse_start_time(stat: &[u8]) -> Option<String> {
-    // mutate: M3 (comm closed at the first paren)
+    // mutate: M3 (comm closed at the first paren) / M7 (parse failure as empty token)
     let close = stat.iter().rposition(|byte| *byte == b')')?;
     let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
     // mutate: M4 (starttime off by one)

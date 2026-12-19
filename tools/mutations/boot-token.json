@@ -45,6 +45,12 @@
       "file": "h",
       "find": "    let stat = std::fs::read(format!(\"/proc/{pid}/stat\"))",
       "repl": "    let stat = std::fs::read(format!(\"/proc/{}/stat\", std::process::id()))"
+    },
+    {
+      "name": "M7 parse failure as empty token (the None branch hands back Some(\"\"))",
+      "file": "h",
+      "find": "    let close = stat.iter().rposition(|byte| *byte == b')')?;",
+      "repl": "    let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {\n        return Some(String::new());\n    };"
     }
   ]
 }
