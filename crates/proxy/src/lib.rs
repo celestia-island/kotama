@@ -534,8 +534,8 @@ fn refuse_alias_groups(table: &PeExportTable) -> Result<(), ProxyError> {
         .collect::<Vec<_>>()
         .join(", ");
     Err(ProxyError(format!(
-        "ordinal {} has {} export names ({names}); one ordinal with two names cannot be \
-         written in a .def file, so the mirror could not be the plan's",
+        "ordinal {} has {} export names ({names}); one ordinal carrying more than one name \
+         cannot be written in a .def file, so the mirror could not be the plan's",
         entry.ordinal,
         entry.names.len()
     )))
@@ -976,6 +976,16 @@ mod tests {
         assert!(
             error.contains("cannot be written in a .def file"),
             "the error must say why: {error}"
+        );
+
+        // Three names on one ordinal name all three and say how many, so the
+        // message stays true when a group is larger than the one it was written for.
+        let mut three = table();
+        three.entries[0].names = vec![b"Alpha".to_vec(), b"Alias".to_vec(), b"A3".to_vec()];
+        let error = mirror_def(&three, &options).unwrap_err().to_string();
+        assert!(
+            error.contains("ordinal 5 has 3 export names (`Alpha`, `Alias`, `A3`)"),
+            "unexpected error: {error}"
         );
     }
 

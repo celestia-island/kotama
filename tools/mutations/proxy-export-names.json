@@ -22,7 +22,7 @@
     {
       "name": "M2 alias-group error loses the ordinal and the names",
       "file": "l",
-      "find": "        \"ordinal {} has {} export names ({names}); one ordinal with two names cannot be \\\n         written in a .def file, so the mirror could not be the plan's\",\n        entry.ordinal,\n        entry.names.len()",
+      "find": "        \"ordinal {} has {} export names ({names}); one ordinal carrying more than one name \\\n         cannot be written in a .def file, so the mirror could not be the plan's\",\n        entry.ordinal,\n        entry.names.len()",
       "repl": "        \"an export group cannot be written in a .def file\","
     },
     {
