@@ -34,8 +34,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
-
 use kotama::FuncKey;
 use lacrymira::{Command, Error as LacrymiraError, KvOp, Reply, Value};
 use serde::{Deserialize, Serialize};
@@ -67,10 +65,12 @@ impl Annotation {
 }
 
 /// A failure from an [AnnotationStore].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StoreError {
-    /// The driver refused the command.
-    Driver(String),
+    /// The driver refused the command. The original error is kept whole, not
+    /// flattened to a string: its `kind` and `sqlstate` are what a caller needs
+    /// to tell a transient failure (retry) from a real one (report).
+    Driver(LacrymiraError),
     /// A stored value is not a valid annotation.
     Decode(String),
 }
@@ -78,7 +78,7 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Driver(message) => write!(f, "annotation store driver: {message}"),
+            Self::Driver(error) => write!(f, "annotation store driver: {error}"),
             Self::Decode(message) => write!(f, "annotation store decode: {message}"),
         }
     }
@@ -124,10 +124,23 @@ fn parse_key(text: &str) -> Result<FuncKey, StoreError> {
     let (module, rva) = rest
         .split_once('/')
         .ok_or_else(|| StoreError::Decode(format!("key has no RVA: {text}")))?;
-    if module.len() != 64 {
+    // Only the canonical form is accepted: lowercase hex, no sign, no leading
+    // zero. Anything else would decode into a key whose own `to_string()`
+    // differs from the row it came from, so `entries()` would list a key that
+    // `get()` can never find. The checks are on bytes, so a multi-byte
+    // character can never be sliced into.
+    if !is_canonical_hex(module, 64) {
         return Err(StoreError::Decode(format!(
-            "module fingerprint must be 64 hex characters, got {} in {text}",
-            module.len()
+            "module fingerprint must be 64 lowercase hex digits, got {module:?} in {text}"
+        )));
+    }
+    if rva.is_empty()
+        || rva.len() > 16
+        || !is_canonical_hex(rva, rva.len())
+        || (rva.len() > 1 && rva.starts_with('0'))
+    {
+        return Err(StoreError::Decode(format!(
+            "RVA must be lowercase hex with no leading zero, got {rva:?} in {text}"
         )));
     }
     let mut bytes = [0u8; 32];
@@ -141,6 +154,14 @@ fn parse_key(text: &str) -> Result<FuncKey, StoreError> {
     Ok(FuncKey::new(kotama::ModuleId::from_bytes(bytes), rva))
 }
 
+/// True when `text` is exactly `len` lowercase hex digits. Byte-wise, so the
+/// caller can slice `text` at even offsets without hitting a char boundary.
+fn is_canonical_hex(text: &str, len: usize) -> bool {
+    text.len() == len
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 /// Encode an annotation as the JSON string the KV row holds.
 fn encode(annotation: &Annotation) -> Result<Value, StoreError> {
     let json = serde_json::to_string(annotation)
@@ -160,7 +181,7 @@ fn decode(value: &Value) -> Result<Annotation, StoreError> {
 }
 
 fn driver(error: LacrymiraError) -> StoreError {
-    StoreError::Driver(error.to_string())
+    StoreError::Driver(error)
 }
 
 /// Anything that can run a [`lacrymira`] command and hand back its reply.
@@ -201,8 +222,16 @@ impl KvExecutor for lacrymira_redb::RedbStore {
 ///
 /// The executor is what decides durability: [`lacrymira_redb::RedbStore`] is a
 /// single file for a project; an in-memory executor is one map in a test. Keys
-/// live under [NAMESPACE] so annotations never collide with whatever else a
-/// caller keeps in the same database.
+/// live under [NAMESPACE].
+///
+/// # Known upstream limit
+///
+/// `lacrymira-redb`'s scan has no upper bound and strips a fixed prefix from
+/// every row it walks, so **a database that also holds rows under another
+/// namespace cannot be scanned**: the foreign row is sliced past its end. Keep
+/// an annotation database to annotations until that is fixed upstream; the
+/// in-memory executor in the tests does not share the defect and so cannot
+/// stand in for it.
 pub struct LacrymiraStore<E> {
     executor: E,
 }
@@ -294,69 +323,6 @@ impl<E: KvExecutor> LacrymiraStore<E> {
     /// Run one command and hand back its reply.
     fn run(&self, command: Command) -> Result<Reply, StoreError> {
         self.executor.execute(&command).map_err(driver)
-    }
-}
-
-/// An annotation store held in memory, over the same command surface.
-///
-/// Useful for a live session and for tests: it exercises the same key and
-/// value encoding as the durable driver, so a bug in either shows up here too.
-#[derive(Debug, Default, Clone)]
-pub struct MemoryStore {
-    entries: BTreeMap<String, Value>,
-}
-
-impl MemoryStore {
-    /// An empty store.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The store paired with a `Command::Kv` executor over itself, so the
-    /// generic [AnnotationStore] impl applies to it.
-    pub fn executor(&mut self) -> impl FnMut(&Command) -> Result<Reply, LacrymiraError> + '_ {
-        move |command| self.execute(command)
-    }
-
-    fn execute(&mut self, command: &Command) -> Result<Reply, LacrymiraError> {
-        let Command::Kv { namespace, op } = command else {
-            return Err(LacrymiraError::Config(
-                "only Command::Kv is supported".to_string(),
-            ));
-        };
-        if namespace != NAMESPACE {
-            return Err(LacrymiraError::Config(format!(
-                "unknown namespace {namespace}"
-            )));
-        }
-        match op {
-            KvOp::Get { key } => Ok(Reply::Value(self.entries.get(&key_text(key)?).cloned())),
-            KvOp::Set { key, value } => {
-                self.entries.insert(key_text(key)?, value.clone());
-                Ok(Reply::Unit)
-            }
-            KvOp::Delete { key } => {
-                let removed = self.entries.remove(&key_text(key)?).is_some();
-                Ok(Reply::Affected(u64::from(removed)))
-            }
-            KvOp::Scan { .. } => Ok(Reply::Entries(
-                self.entries
-                    .iter()
-                    .map(|(k, v)| (Value::Text(k.clone()), v.clone()))
-                    .collect(),
-            )),
-            KvOp::Count { .. } => Ok(Reply::Affected(self.entries.len() as u64)),
-        }
-    }
-}
-
-fn key_text(value: &Value) -> Result<String, LacrymiraError> {
-    match value {
-        Value::Text(text) => Ok(text.clone()),
-        other => Err(LacrymiraError::Config(format!(
-            "key is not text: {other:?}"
-        ))),
     }
 }
 

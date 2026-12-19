@@ -122,23 +122,56 @@ fn an_empty_annotation_removes_the_entry() {
     assert!(store.is_empty().unwrap());
 }
 
-/// Entries come back in key order whatever the driver's scan order.
+/// Entries come back in `FuncKey` order whatever the driver's scan order.
 ///
+/// `FuncKey` orders by module first, then RVA. The keys are chosen so the two
+/// orders disagree: module 1 has the *largest* RVA and module 9 the smallest.
+/// A sort on RVA alone — or no sort at all against an ordered fixture — fails.
+///
+/// MUT: sort-by-rva (ordering on RVA instead of the key puts module 9 first);
 /// MUT: unordered-read (the driver's order leaks to callers who render a list).
 #[test]
 fn entries_come_back_in_key_order() {
     let mut store = memory();
-    store.put(key(9, 0x9000), named("nine")).unwrap();
-    store.put(key(1, 0x1000), named("one")).unwrap();
+    store.put(key(9, 0x1000), named("nine")).unwrap();
+    store.put(key(1, 0x9000), named("one")).unwrap();
     store.put(key(5, 0x5000), named("five")).unwrap();
 
-    let order: Vec<u64> = store
+    let order: Vec<u8> = store
         .entries()
         .unwrap()
         .into_iter()
-        .map(|(k, _)| k.rva)
+        .map(|(k, _)| k.module.as_bytes()[0])
         .collect();
-    assert_eq!(order, vec![0x1000, 0x5000, 0x9000]);
+    assert_eq!(
+        order,
+        vec![1, 5, 9],
+        "ordered by the whole FuncKey, module first"
+    );
+}
+
+/// A key that is not in the canonical form is refused rather than parsed into a
+/// key that cannot be found again. Uppercase hex and a signed RVA would both
+/// decode; the key they produce would not print back as the row it came from,
+/// so `entries()` would list a key `get()` cannot fetch.
+///
+/// MUT: non-canonical-accepted (accepting uppercase or `+` makes a row that is
+/// listed but never found).
+#[test]
+fn a_non_canonical_key_is_refused() {
+    for text in [
+        "kotama://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/1000",
+        "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/+1000",
+        "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/01000",
+        "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+        "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000",
+    ] {
+        assert!(
+            parse_key(text).is_err(),
+            "{text} must be refused, got {:?}",
+            parse_key(text)
+        );
+    }
 }
 
 /// The key stored is the `kotama://` URI `FuncKey` already prints, so anything
@@ -248,4 +281,80 @@ fn the_redb_driver_round_trips_through_a_file() {
 fn the_redb_store_is_an_executor() {
     fn assert_executor<T: KvExecutor>() {}
     assert_executor::<lacrymira_redb::RedbStore>();
+}
+
+/// A foreign namespace in the same annotation database breaks lacrymira-redb's
+/// scan: it has no upper bound and strips a fixed prefix from every row, so the
+/// foreign row is sliced past its end. This is an upstream defect, not something
+/// this crate can bound its way out of — a start bound does not help, because
+/// the slicing happens per row regardless of the range.
+///
+/// The test is `#[ignore]`d and kept as the reproduction: it must start passing
+/// the day the upstream scan is fixed. Until then the rule is one database per
+/// namespace, which `LacrymiraStore`'s doc says out loud.
+#[test]
+#[ignore = "upstream lacrymira-redb scan cannot share a database across namespaces"]
+fn a_foreign_namespace_in_the_same_database_does_not_break_the_store() {
+    let dir = std::env::temp_dir().join(format!("kotama-knowledge-ns-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path = dir.join("shared.redb");
+    let _ = std::fs::remove_file(&path);
+
+    {
+        let driver = lacrymira_redb::RedbStore::open(&path).expect("open redb");
+        driver
+            .execute(&Command::Kv {
+                namespace: "other".to_string(),
+                op: KvOp::Set {
+                    key: Value::Text("their-key".to_string()),
+                    value: Value::Text("their-value".to_string()),
+                },
+            })
+            .expect("write a foreign row");
+
+        let mut store = LacrymiraStore::new(driver);
+        store.put(key(1, 0x1000), named("alpha")).expect("put");
+
+        let entries = store
+            .entries()
+            .expect("a foreign row must not break the scan");
+        assert_eq!(entries.len(), 1, "only our row is seen");
+        assert_eq!(entries[0].1.name.as_deref(), Some("alpha"));
+        assert_eq!(store.len().expect("count"), 1);
+    }
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// A driver failure keeps its classification. Flattening it to a string would
+/// leave a caller unable to tell a transient error (retry) from a real one.
+///
+/// The error is produced by an executor that fails, so it goes through the
+/// store's own conversion — a test that built `StoreError::Driver` by hand would
+/// never notice the conversion being changed.
+///
+/// MUT: driver-error-flattened (turning the error into a string in the store's
+/// conversion loses the `kind`, and this test can no longer find it).
+#[test]
+fn a_driver_failure_keeps_its_kind() {
+    let failing = |_command: &Command| -> Result<Reply, LacrymiraError> {
+        Err(LacrymiraError::Db {
+            kind: "connection".to_string(),
+            message: "gone".to_string(),
+            sqlstate: None,
+        })
+    };
+    let mut store = LacrymiraStore::new(failing);
+
+    let error = store
+        .put(key(1, 0x1000), named("alpha"))
+        .expect_err("the executor fails");
+    let StoreError::Driver(inner) = &error else {
+        panic!("expected a driver error, got {error:?}");
+    };
+    let LacrymiraError::Db { kind, .. } = inner else {
+        panic!("expected a database error, got {inner:?}");
+    };
+    assert_eq!(kind, "connection");
 }
