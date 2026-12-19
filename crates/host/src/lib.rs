@@ -162,7 +162,6 @@ impl TargetProcess {
         }
         Ok(Self {
             pid,
-            // mutate: M2 (token per read)
             boot_token,
             mem,
         })
