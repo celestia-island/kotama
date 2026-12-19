@@ -164,7 +164,7 @@ fn a_non_canonical_key_is_refused() {
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/+1000",
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/01000",
         "kotama://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
-        "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000",
+        "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000",
     ] {
         assert!(
             parse_key(text).is_err(),
@@ -357,4 +357,51 @@ fn a_driver_failure_keeps_its_kind() {
         panic!("expected a database error, got {inner:?}");
     };
     assert_eq!(kind, "connection");
+}
+/// A row whose every field is null decodes to an empty annotation, which `put`
+/// never writes. Reading it as a present-but-empty fact would contradict the
+/// store's one invariant, so it is reported as corrupt instead.
+///
+/// MUT: empty-annotation-read (returning `Some(Annotation::default())` for an
+/// all-null row makes a key that holds no fact look like one that does).
+#[test]
+fn an_all_null_row_is_corrupt_not_an_empty_annotation() {
+    let mut store = memory();
+    store.executor.plant(
+        &key(1, 0x1000).to_string(),
+        Value::Json(r#"{"name":null,"comment":null,"prototype":null}"#.to_string()),
+    );
+
+    let error = store
+        .get(&key(1, 0x1000))
+        .expect_err("an all-null row is corrupt");
+    assert!(matches!(error, StoreError::Decode(_)), "{error}");
+}
+
+/// `StoreError` chains its cause, so a caller walking `source()` reaches the
+/// driver's own error.
+#[test]
+fn a_driver_error_is_reachable_through_source() {
+    let failing = |_command: &Command| -> Result<Reply, LacrymiraError> {
+        Err(LacrymiraError::Config("boom".to_string()))
+    };
+    let mut store = LacrymiraStore::new(failing);
+    let error = store
+        .put(key(1, 0x1000), named("alpha"))
+        .expect_err("the executor fails");
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the cause is chained"
+    );
+}
+
+/// The `€` case in `a_non_canonical_key_is_refused` is exactly 64 bytes, the
+/// length the pre-fix byte-count check let through before slicing into the
+/// character. A 65-byte variant would be refused by the length check alone and
+/// pin nothing.
+#[test]
+fn the_multi_byte_key_case_is_sixty_four_bytes() {
+    let text = "kotama://€aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1000";
+    let module = text.split_at(9).1.split('/').next().expect("a module part");
+    assert_eq!(module.len(), 64, "the module part is 64 bytes");
 }

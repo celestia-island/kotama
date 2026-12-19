@@ -84,7 +84,14 @@ impl std::fmt::Display for StoreError {
     }
 }
 
-impl std::error::Error for StoreError {}
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Driver(error) => Some(error),
+            Self::Decode(_) => None,
+        }
+    }
+}
 
 /// Where annotations live.
 ///
@@ -176,8 +183,17 @@ fn decode(value: &Value) -> Result<Annotation, StoreError> {
             "expected a JSON annotation, got {value:?}"
         )));
     };
-    serde_json::from_str(json)
-        .map_err(|error| StoreError::Decode(format!("annotation is not valid: {error}")))
+    let annotation: Annotation = serde_json::from_str(json)
+        .map_err(|error| StoreError::Decode(format!("annotation is not valid: {error}")))?;
+    // `put` never writes an empty annotation, so a row that decodes to one did
+    // not come from this store. Reading it as a present-but-empty fact would
+    // contradict the one invariant the store keeps.
+    if annotation.is_empty() {
+        return Err(StoreError::Decode(format!(
+            "a stored annotation must record at least one fact, got {json}"
+        )));
+    }
+    Ok(annotation)
 }
 
 fn driver(error: LacrymiraError) -> StoreError {
@@ -228,7 +244,8 @@ impl KvExecutor for lacrymira_redb::RedbStore {
 ///
 /// `lacrymira-redb`'s scan has no upper bound and strips a fixed prefix from
 /// every row it walks, so **a database that also holds rows under another
-/// namespace cannot be scanned**: the foreign row is sliced past its end. Keep
+/// namespace cannot be scanned**: a shorter foreign key is sliced past its end
+/// and a longer one is decoded from the wrong offset. Keep
 /// an annotation database to annotations until that is fixed upstream; the
 /// in-memory executor in the tests does not share the defect and so cannot
 /// stand in for it.
