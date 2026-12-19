@@ -77,7 +77,7 @@ struct GenerateJson {
 fn usage() -> ExitCode {
     eprintln!("usage:\n  kotama proxy inspect <dll>\n  kotama proxy generate <dll> --output <dir> [--backing <name>] [--build]\n      [--override <name>]... [--override-ordinal <n>]... [--exclude <name>]... [--exclude-ordinal <n>]... [--hooks <file.c>]\n      [--log-all] [--log <name>]... [--log-ordinal <n>]... [--log-regex <re>]...\n      [--log-exclude <name>]... [--log-exclude-ordinal <n>]... [--log-exclude-regex <re>]...");
     eprintln!(
-        "  A .def file cannot give one ordinal two names: an input with an alias group is refused."
+        "  A .def file cannot give one ordinal more than one name: such an input is refused."
     );
     ExitCode::from(2)
 }

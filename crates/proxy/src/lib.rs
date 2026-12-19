@@ -493,7 +493,14 @@ fn module(name: &str) -> Result<String, ProxyError> {
 
 fn target_text(target: &PeExportTarget, ordinal: u16, backing: &str) -> Result<String, ProxyError> {
     match target {
-        PeExportTarget::Address(_) => Ok(format!("{backing}.#{ordinal}")),
+        PeExportTarget::Address(_) => {
+            // The same check the mirror's own `EXPORTS` lines apply: a backing that
+            // cannot be written bare is invalid here too, so a manifest describing an
+            // unmatchable input says `invalid: …` instead of printing a forwarder lld
+            // would refuse.
+            let backing = forward_atom(backing.as_bytes())?;
+            Ok(format!("{backing}.#{ordinal}"))
+        }
         PeExportTarget::Forward { library, target } => {
             let library = forward_atom(library)?;
             match target {
@@ -955,6 +962,35 @@ mod tests {
         assert!(first.contains("Forwarded=OTHER.Run @7"));
     }
 
+    /// The alias group does not have to sit on the first ordinal: the scan looks at
+    /// every entry, so a group on a later ordinal is refused with its own ordinal.
+    ///
+    /// mutate: first-entry-only (a scan that inspects only the first entry still
+    /// passes every alias test when the only fixture puts the group at index 0).
+    #[test]
+    fn an_alias_group_on_a_later_ordinal_is_refused_too() {
+        let late = tables(&[
+            entry(5, &[b"Plain"], PeExportTarget::Address(0x1000)),
+            entry(6, &[b"Alpha", b"Alias"], PeExportTarget::Address(0x1010)),
+            entry(7, &[b"Tail"], PeExportTarget::Address(0x1020)),
+        ]);
+        let error = mirror_def(&late, &options()).unwrap_err().to_string();
+        assert!(
+            error.contains("ordinal 6 has 2 export names (`Alpha`, `Alias`)"),
+            "unexpected error: {error}"
+        );
+        // And a table whose only multi-name group is on the last ordinal.
+        let last = tables(&[
+            entry(5, &[b"Plain"], PeExportTarget::Address(0x1000)),
+            entry(6, &[b"Tail", b"Other"], PeExportTarget::Address(0x1010)),
+        ]);
+        let error = mirror_def(&last, &options()).unwrap_err().to_string();
+        assert!(
+            error.contains("ordinal 6 has 2 export names (`Tail`, `Other`)"),
+            "unexpected error: {error}"
+        );
+    }
+
     /// An alias group is refused with the ordinal and its names, never rendered
     /// into a `.def` whose second name would silently move to its own ordinal.
     ///
@@ -986,6 +1022,11 @@ mod tests {
         assert!(
             error.contains("ordinal 5 has 3 export names (`Alpha`, `Alias`, `A3`)"),
             "unexpected error: {error}"
+        );
+        // The sentence stays true for a group larger than two.
+        assert!(
+            error.contains("more than one name"),
+            "a three-name group must not be described as two: {error}"
         );
     }
 
@@ -1211,6 +1252,39 @@ mod tests {
         assert_eq!(forward_atom(b"DATA").unwrap(), "DATA");
     }
 
+    /// The shared input gate refuses what no `.def` can hold: an empty name, a
+    /// control character, a non-ASCII byte, a quote, a backslash. Each is refused
+    /// in both positions, and the error names the offending bytes.
+    ///
+    /// mutate: gate-loosened (letting any one of these through writes a `.def` lld
+    /// misreads, or a forwarder string that is not the input's).
+    #[test]
+    fn names_a_def_cannot_hold_are_refused_in_both_positions() {
+        for bad in [
+            b"".as_slice(),
+            b"a\x01b".as_slice(),
+            b"caf\xc3\xa9".as_slice(),
+            b"a\"b".as_slice(),
+            b"a\\b".as_slice(),
+        ] {
+            let error = atom(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("cannot be represented safely in a .def file"),
+                "atom({bad:?}): {error}"
+            );
+            let error = forward_atom(bad).unwrap_err().to_string();
+            assert!(
+                error.contains("cannot be represented safely in a .def file"),
+                "forward_atom({bad:?}): {error}"
+            );
+        }
+        // An empty name's error prints no bytes rather than panicking.
+        assert_eq!(
+            atom(b"").unwrap_err().to_string(),
+            "name cannot be represented safely in a .def file: "
+        );
+    }
+
     /// A forwarder whose library or target cannot be written bare is refused, not
     /// quoted: in the target position lld stores the quotes literally, so a
     /// quoted name would link and forward to a module nobody has. Measured with
@@ -1278,6 +1352,64 @@ mod tests {
             "the field must say why: {}",
             facts.exports[0].forwarded_to
         );
+    }
+
+    /// The backing is checked first, before the table is scanned for anything else:
+    /// a mirror with both an unrepresentable backing and an alias group names the
+    /// backing, which is the caller's own argument and the thing to fix first.
+    /// `target_text` would still refuse the backing later, entry by entry — but by
+    /// then the alias group would already have been reported instead.
+    ///
+    /// mutate: backing-check-removed (the alias group is reported and the backing
+    /// is never named).
+    #[test]
+    fn the_backing_is_reported_before_the_table_is_scanned() {
+        let table = tables(&[entry(
+            5,
+            &[b"Alpha", b"Alias"],
+            PeExportTarget::Address(0x1000),
+        )]);
+        let options = MirrorOptions {
+            library: "mirror.dll".to_string(),
+            backing: "my lib.dll".to_string(),
+        };
+        let error = mirror_def(&table, &options).unwrap_err().to_string();
+        assert!(
+            error.contains("\"my lib.dll\""),
+            "the backing must be the name reported: {error}"
+        );
+    }
+    /// The manifest's `forwarded_to` refuses an unrepresentable backing by itself,
+    /// without leaning on `mirror_def_with`'s own check: `manifest` can be called
+    /// on its own (`proxy inspect`), so this path has to stand on its own.
+    ///
+    /// mutate: manifest-backing-unchecked (dropping the check in `target_text`
+    /// prints `my lib.dll.#5`, a forwarder lld would refuse).
+    #[test]
+    fn the_manifest_refuses_a_backing_it_cannot_write_on_its_own() {
+        let table = tables(&[entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000))]);
+        let options = MirrorOptions {
+            library: "mirror.dll".to_string(),
+            backing: "my lib.dll".to_string(),
+        };
+        let facts = manifest("input.dll", b"input", &table, &options, None);
+        assert!(
+            facts.exports[0].forwarded_to.starts_with("invalid: "),
+            "unexpected field: {}",
+            facts.exports[0].forwarded_to
+        );
+        // A forwarder export in the same table is described by its own target,
+        // which is writable, and so is not affected by the backing.
+        let mixed = tables(&[
+            entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000)),
+            entry(
+                6,
+                &[b"Fwd"],
+                forwarder(b"OTHER", PeForwardTarget::Ordinal(9)),
+            ),
+        ]);
+        let facts = manifest("input.dll", b"input", &mixed, &options, None);
+        assert_eq!(facts.exports[1].forwarded_to, "OTHER.#9");
     }
 
     /// A backing name that cannot be written bare is refused for the same reason a

@@ -88,8 +88,8 @@ An export name that is also a module-definition directive (`DATA`, `VERSION`, `N
 in the generated `.def`, because lld otherwise reads it as a directive and stops at
 `unknown directive: DATA`; a name that differs only in case needs no quoting. An input that gives
 one ordinal more than one name is refused, naming the ordinal and its names: a `.def` cannot state
-two names on one ordinal, and dropping the ordinal only moves the alias to its own (lld exits 0 and
-the mirror is no longer the plan's).
+more than one name on one ordinal, and dropping the ordinal only moves the alias to its own (lld
+exits 0 and the mirror is no longer the plan's).
 
 Selected entry logging (`--log-all`, `--log`, `--log-ordinal`, `--log-regex`, narrowed by
 `--log-exclude*`) generates `KOTAMA_LOG_STUB_<ordinal>` assembly: general registers, flags and
