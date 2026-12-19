@@ -27,13 +27,40 @@ use crate::Capability;
 /// `boot_token` 把「哪一个」钉住——由打开目标的一方从 OS 取（Linux
 /// `/proc/<pid>/stat` 第 22 字段、Windows `GetProcessTimes` 的 creation time），
 /// 本 crate 不解释它，只保证它跟着引用走。
-// mutate: M5 (boot token ignored)
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+// mutate: M5 (target compared on PID alone)
+#[derive(Clone, PartialEq, Eq, Serialize, Debug)]
 pub struct TargetRef {
+    pid: i32,
+    boot_token: String,
+}
+
+impl TargetRef {
     /// 目标进程 ID。
-    pub pid: i32,
+    #[must_use]
+    pub const fn pid(&self) -> i32 {
+        self.pid
+    }
+
     /// 区分 PID 复用的不透明令牌；由打开目标的一方填。
-    pub boot_token: String,
+    #[must_use]
+    pub fn boot_token(&self) -> &str {
+        &self.boot_token
+    }
+}
+
+/// `TargetRef` 也经 [`TargetRef::new`] 重建：一条带空令牌的载荷必须被拒，
+/// 而不是解出一个与同 PID 的别的引用相等的对象。
+// mutate: M8 (target taken as stored)
+impl<'de> Deserialize<'de> for TargetRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Raw {
+            pid: i32,
+            boot_token: String,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        TargetRef::new(raw.pid, raw.boot_token).map_err(serde::de::Error::custom)
+    }
 }
 
 impl TargetRef {
@@ -86,7 +113,6 @@ pub struct Grant {
 /// A grant is rebuilt through [`Grant::with`] on the way in, never taken as
 /// stored: a hand-written payload must not be able to hand a session a write
 /// capability, or a set with no read-only base, just by encoding it.
-// mutate: M6 (grant taken as stored)
 impl<'de> Deserialize<'de> for Grant {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
@@ -107,7 +133,7 @@ impl Grant {
     #[must_use]
     pub fn read_only() -> Self {
         Self {
-            // mutate: M1 (write granted by default)
+            // mutate: M1 (write granted by default) / M6 (read-only base dropped)
             capabilities: crate::READ_ONLY_CAPABILITIES.to_vec(),
         }
     }

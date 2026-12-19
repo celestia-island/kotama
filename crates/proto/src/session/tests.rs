@@ -106,8 +106,8 @@ fn a_session_ref_survives_msgpack() {
     let bytes = rmp_serde::to_vec(&session).expect("encode");
     let back: SessionRef = rmp_serde::from_slice(&bytes).expect("decode");
     assert_eq!(back, session);
-    assert_eq!(back.target.pid, 4242);
-    assert_eq!(back.target.boot_token, "starttime-1234");
+    assert_eq!(back.target.pid(), 4242);
+    assert_eq!(back.target.boot_token(), "starttime-1234");
     assert!(back.grant.has(Capability::Freeze));
 }
 
@@ -143,7 +143,7 @@ fn the_same_session_encodes_to_the_same_bytes() {
 fn a_recycled_pid_is_a_different_target() {
     let first = TargetRef::new(4242, "starttime-1234".to_string()).unwrap();
     let second = TargetRef::new(4242, "starttime-9999".to_string()).unwrap();
-    assert_eq!(first.pid, second.pid);
+    assert_eq!(first.pid(), second.pid());
     assert_ne!(first, second);
 }
 
@@ -186,5 +186,28 @@ fn an_empty_boot_token_is_refused() {
     assert_eq!(
         TargetRef::new(4242, String::new()),
         Err(TargetError::EmptyBootToken)
+    );
+}
+/// An empty boot token is refused on the wire too, not only by the
+/// constructor: a `TargetRef` read back goes through `new`, so a payload
+/// cannot produce a target that compares equal to another with the same PID.
+///
+/// MUT: target-taken-as-stored (a derived `Deserialize` would hand back the
+/// empty token as encoded).
+#[test]
+fn an_empty_boot_token_is_refused_on_the_wire() {
+    let bytes = rmp_serde::to_vec(&TargetRef::new(4242, "x".to_string()).unwrap()).expect("encode");
+    let _ = bytes; // the shape is right; now hand-build one with an empty token
+    let mut wire: Vec<u8> = vec![130, 163]; // fixmap(2), fixstr(3)
+    wire.extend_from_slice(b"pid");
+    wire.extend_from_slice(&rmp_serde::to_vec(&4242i32).unwrap());
+    wire.extend_from_slice(&[170]); // fixstr(10)
+    wire.extend_from_slice(b"boot_token");
+    wire.extend_from_slice(&[160]); // fixstr(0) = ""
+
+    let outcome: Result<TargetRef, _> = rmp_serde::from_slice(&wire);
+    assert!(
+        outcome.is_err(),
+        "an empty boot token must not decode: {outcome:?}"
     );
 }
