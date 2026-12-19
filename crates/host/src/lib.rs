@@ -104,11 +104,8 @@ pub struct TargetProcess {
     handle: std::os::windows::io::OwnedHandle,
 }
 
-/// Linux：`/proc/<pid>/stat` 的第 22 个字段 = starttime（自 boot 起的 clock ticks）。
-///
-/// 第二个字段（comm）可能含空格与括号，所以从**最后一个** `)` 之后再切，
-/// 而不是从行首数空格。PID 复用后 starttime 必变，正是要的性质。
-#[cfg(target_os = "linux")]
+/// Linux：读 `/proc/<pid>/stat`，取 starttime（第 22 字段，自 boot 起的 clock ticks）。
+/// 解析细节（按字节、最后一个 `)`、字段下标）见 [`parse_start_time`]。
 #[cfg(target_os = "linux")]
 fn linux_start_time(pid: i32) -> Result<String, HostError> {
     let stat = std::fs::read(format!("/proc/{pid}/stat"))
