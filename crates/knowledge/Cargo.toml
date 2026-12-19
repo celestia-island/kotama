@@ -1,0 +1,20 @@
+[package]
+name = "kotama-knowledge"
+description = "Durable annotations keyed by FuncKey: names, comments and types that outlive a session."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+kotama.workspace = true
+lacrymira = "^0.2"
+lacrymira-redb = "^0.2"
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
