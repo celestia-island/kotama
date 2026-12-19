@@ -93,10 +93,46 @@ impl std::error::Error for HostError {}
 /// 一个已打开的目标进程（只读句柄）。
 pub struct TargetProcess {
     pid: i32,
+    /// 区分 PID 复用的启动令牌：Linux 取 `/proc/<pid>/stat` 第 22 字段（starttime，
+    /// 自 boot 起的 clock ticks），Windows 取 `GetProcessTimes` 的 creation time。
+    /// 两者都是 OS 给的、PID 复用后必变的值；这里是 `kotama-proto` 里
+    /// `TargetRef.boot_token` 的**唯一生产者**。
+    boot_token: String,
     #[cfg(target_os = "linux")]
     mem: File,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
+}
+
+/// Linux：`/proc/<pid>/stat` 的第 22 个字段 = starttime（自 boot 起的 clock ticks）。
+///
+/// 第二个字段（comm）可能含空格与括号，所以从**最后一个** `)` 之后再切，
+/// 而不是从行首数空格。PID 复用后 starttime 必变，正是要的性质。
+#[cfg(target_os = "linux")]
+fn linux_start_time(pid: i32) -> Result<String, HostError> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|e| HostError::Process(format!("pid {pid} stat: {e}")))?;
+    // mutate: M1 (token empty)
+    parse_start_time(&stat)
+        .map(str::to_string)
+        .ok_or_else(|| HostError::Process(format!("pid {pid} stat: no starttime")))
+}
+
+/// 从一行 `/proc/<pid>/stat` 里取出 starttime（第 22 字段）。
+///
+/// 第二个字段（comm）可能含空格与括号，所以从**最后一个** `)` 之后再切。
+/// `)` 之后依次是 state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt
+/// cmajflt utime stime cutime cstime priority nice num_threads itrealvalue
+/// starttime —— 即第 20 个 token（下标 19）。
+///
+/// 单独成函数是为了能被直接测到：拿真进程测只能证明「能解析」，
+/// 不能证明「comm 带空格时也解析对」。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn parse_start_time(stat: &str) -> Option<&str> {
+    // mutate: M3 (stat split from front) / M4 (starttime off by one)
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(19)
 }
 
 impl TargetProcess {
@@ -108,13 +144,26 @@ impl TargetProcess {
     pub fn open(pid: i32) -> Result<Self, HostError> {
         let mem = File::open(format!("/proc/{pid}/mem"))
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
-        Ok(Self { pid, mem })
+        let boot_token = linux_start_time(pid)?;
+        Ok(Self {
+            pid,
+            // mutate: M2 (token per open)
+            boot_token,
+            mem,
+        })
     }
 
     /// 目标 PID。
     #[must_use]
     pub const fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// 区分 PID 复用的启动令牌（见字段文档）。`kotama-proto` 的 `TargetRef::new`
+    /// 要的非空令牌就从这里来。
+    #[must_use]
+    pub fn boot_token(&self) -> &str {
+        &self.boot_token
     }
 
     /// 读一段进程内存（绝对地址）。

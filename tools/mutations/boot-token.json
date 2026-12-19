@@ -1,0 +1,38 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--test",
+    "boot_token"
+  ],
+  "files": {
+    "h": "crates/host/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 token empty (every target looks like a recycled PID)",
+      "file": "h",
+      "find": "    parse_start_time(&stat)\n        .map(str::to_string)\n        .ok_or_else(|| HostError::Process(format!(\"pid {pid} stat: no starttime\")))",
+      "repl": "    Ok(String::new())"
+    },
+    {
+      "name": "M2 token per open (two references to one target compare unequal)",
+      "file": "h",
+      "find": "            boot_token,\n            mem,",
+      "repl": "            boot_token: format!(\"{boot_token}-{}\", std::process::id()),\n            mem,"
+    },
+    {
+      "name": "M3 stat split from front (a comm with spaces mis-reads starttime)",
+      "file": "h",
+      "find": "    let after_comm = stat.rsplit_once(')')?.1;\n    after_comm.split_whitespace().nth(19)",
+      "repl": "    stat.split_whitespace().nth(21)"
+    },
+    {
+      "name": "M4 starttime off by one",
+      "file": "h",
+      "find": "    after_comm.split_whitespace().nth(19)",
+      "repl": "    after_comm.split_whitespace().nth(18)"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ use kotama_proto::ModuleKind;
 use windows_sys::Win32::Foundation::ERROR_BAD_LENGTH;
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_FILES;
 use windows_sys::Win32::Foundation::FALSE;
+use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
@@ -66,7 +67,12 @@ impl TargetProcess {
     /// PID 无效、进程不存在或当前用户无权访问。
     pub fn open(pid: i32) -> Result<Self, HostError> {
         let handle = open_handle(pid, READ_ACCESS)?;
-        Ok(Self { pid, handle })
+        let boot_token = creation_time(&handle)?;
+        Ok(Self {
+            pid,
+            boot_token,
+            handle,
+        })
     }
 
     /// 读一段进程内存（绝对地址）。
@@ -235,6 +241,46 @@ pub(crate) fn open_writer(pid: i32) -> Result<OwnedHandle, HostError> {
 /// 只有显式授权过的会话（control::Session::with_injection）才会走到这里。
 pub(crate) fn open_injector(pid: i32) -> Result<OwnedHandle, HostError> {
     open_handle(pid, INJECT_ACCESS)
+}
+
+/// 进程创建时间，FILETIME（自 1601-01-01 的 100ns 计数）的十进制形式。
+///
+/// PID 复用后创建时间必变，是 `boot_token` 在 Windows 上的来源。
+fn creation_time(handle: &OwnedHandle) -> Result<String, HostError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut created = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exited = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: 句柄由调用方持有且非空；四个出参都是有效的可写引用。
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.as_raw_handle(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == FALSE {
+        return Err(last_error("GetProcessTimes"));
+    }
+    let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+    Ok(ticks.to_string())
 }
 
 fn open_handle(pid: i32, access: u32) -> Result<OwnedHandle, HostError> {
