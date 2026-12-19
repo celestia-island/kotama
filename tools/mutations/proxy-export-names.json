@@ -6,7 +6,8 @@
     "--",
     "alias_group",
     "directive_keyword",
-    "forwarder_that_cannot"
+    "forwarder_that_cannot",
+    "backing_name"
   ],
   "files": {
     "l": "crates/proxy/src/lib.rs"
@@ -25,7 +26,7 @@
       "repl": "        \"an export group cannot be written in a .def file\","
     },
     {
-      "name": "M3 only the first alias group is refused, later ones pass",
+      "name": "M3 only the first ordinal is inspected (a later alias group passes)",
       "file": "l",
       "find": "    let Some(entry) = table.entries.iter().find(|entry| entry.names.len() > 1)",
       "repl": "    let Some(entry) = table.entries.first()"
@@ -49,10 +50,16 @@
       "repl": "    if safe && !DEF_DIRECTIVES.iter().any(|word| word.eq_ignore_ascii_case(text)) {"
     },
     {
-      "name": "M7 a forwarder target that needs quoting is quoted (links, and forwards elsewhere)",
+      "name": "M7 a forwarder library/target that needs quoting is quoted (links, and forwards elsewhere)",
       "file": "l",
       "find": "            let library = forward_atom(library)?;\n            match target {\n                PeForwardTarget::Name(name) => Ok(format!(\"{library}.{}\", forward_atom(name)?)),",
       "repl": "            let library = atom(library)?;\n            match target {\n                PeForwardTarget::Name(name) => Ok(format!(\"{library}.{}\", atom(name)?)),"
+    },
+    {
+      "name": "M8 the backing name is never checked (a space goes into every forwarder bare)",
+      "file": "l",
+      "find": "    forward_atom(backing.as_bytes())?;\n",
+      "repl": ""
     }
   ]
 }

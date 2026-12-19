@@ -478,7 +478,7 @@ fn forward_atom(bytes: &[u8]) -> Result<String, ProxyError> {
         Ok(text.to_string())
     } else {
         Err(ProxyError(format!(
-            "forwarder target cannot be represented in a .def file: {text:?}"
+            "module or export name in a forwarder cannot be written in a .def file: {text:?}"
         )))
     }
 }
@@ -570,6 +570,11 @@ pub fn mirror_def_with(
 ) -> Result<String, ProxyError> {
     let library = module(&options.library)?;
     let backing = module(&options.backing)?;
+    // The library name is quoted in the LIBRARY line and may contain spaces; the
+    // backing is written bare in every forwarder, so it goes through the same
+    // check as a forwarder's library. Without this a backing like `my lib.dll`
+    // is written unquoted and lld reads the rest of the line as extra symbols.
+    forward_atom(backing.as_bytes())?;
     refuse_alias_groups(table)?;
     let mut out = format!("LIBRARY \"{library}\"\nEXPORTS\n");
     for entry in &table.entries {
@@ -1188,7 +1193,7 @@ mod tests {
         assert_eq!(atom(b"has space").unwrap(), "\"has space\"");
         let name_error = forward_atom(b"has space").unwrap_err().to_string();
         assert!(
-            name_error.contains("forwarder target cannot be represented"),
+            name_error.contains("cannot be written in a .def file"),
             "unexpected error: {name_error}"
         );
         // A directive keyword is fine in a forwarder position unquoted: lld reads
@@ -1219,7 +1224,7 @@ mod tests {
         for table in [spaced_library, spaced_target] {
             let error = mirror_def(&table, &options()).unwrap_err().to_string();
             assert!(
-                error.contains("forwarder target cannot be represented in a .def file"),
+                error.contains("cannot be written in a .def file"),
                 "unexpected error: {error}"
             );
         }
@@ -1232,6 +1237,35 @@ mod tests {
         assert!(mirror_def(&keyword_target, &options())
             .unwrap()
             .contains("Forwarded=OTHER.DATA @5"));
+    }
+
+    /// A backing name that cannot be written bare is refused for the same reason a
+    /// forwarder's library is: it goes into every forwarder unquoted. The mirror's
+    /// own library name is exempt — it is written inside quotes.
+    ///
+    /// mutate: backing-unchecked (dropping the check emits `Alpha=my lib.dll.#5 @5`,
+    /// which lld reads as `undefined symbol: my` plus `lib.dll.#5`).
+    #[test]
+    fn a_backing_name_that_cannot_be_written_bare_is_refused() {
+        let table = tables(&[entry(5, &[b"Alpha"], PeExportTarget::Address(0x1000))]);
+        let options = MirrorOptions {
+            library: "my mirror.dll".to_string(),
+            backing: "my lib.dll".to_string(),
+        };
+        let error = mirror_def(&table, &options).unwrap_err().to_string();
+        assert!(
+            error.contains("cannot be written in a .def file"),
+            "unexpected error: {error}"
+        );
+        // The same table with a bare-writable backing renders, and the library name
+        // keeps its space because the LIBRARY line quotes it.
+        let ok = MirrorOptions {
+            library: "my mirror.dll".to_string(),
+            backing: "original_real.dll".to_string(),
+        };
+        let definition = mirror_def(&table, &ok).unwrap();
+        assert!(definition.contains("LIBRARY \"my mirror.dll\""));
+        assert!(definition.contains("    Alpha=original_real.dll.#5 @5\n"));
     }
 
     /// The rendered `.def` quotes a directive keyword in the export-name column
