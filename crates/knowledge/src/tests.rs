@@ -366,7 +366,7 @@ fn a_driver_failure_keeps_its_kind() {
 /// all-null row makes a key that holds no fact look like one that does).
 #[test]
 fn an_all_null_row_is_corrupt_not_an_empty_annotation() {
-    let mut store = memory();
+    let store = memory();
     store.executor.plant(
         &key(1, 0x1000).to_string(),
         Value::Json(r#"{"name":null,"comment":null,"prototype":null}"#.to_string()),
