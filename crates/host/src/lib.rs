@@ -109,32 +109,35 @@ pub struct TargetProcess {
 /// 第二个字段（comm）可能含空格与括号，所以从**最后一个** `)` 之后再切，
 /// 而不是从行首数空格。PID 复用后 starttime 必变，正是要的性质。
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 fn linux_start_time(pid: i32) -> Result<String, HostError> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))
         .map_err(|e| HostError::Process(format!("pid {pid} stat: {e}")))?;
-    // mutate: M1 (token empty)
+    // mutate: M1 (token empty) / M5 (token constant) / M6 (stat read from self)
     parse_start_time(&stat)
-        .map(str::to_string)
         .ok_or_else(|| HostError::Process(format!("pid {pid} stat: no starttime")))
 }
 
-/// 从一行 `/proc/<pid>/stat` 里取出 starttime（第 22 字段）。
+/// 从一行 `/proc/<pid>/stat` 的**字节**里取出 starttime（第 22 字段）。
 ///
-/// 第二个字段（comm）可能含空格与括号，所以从**最后一个** `)` 之后再切。
-/// `)` 之后依次是 state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt
-/// cmajflt utime stime cutime cstime priority nice num_threads itrealvalue
-/// starttime —— 即第 20 个 token（下标 19）。
+/// 按字节而不是按 `&str`：comm 是任意字节串（文件名、`prctl(PR_SET_NAME)` 都可能
+/// 含非 UTF-8），`read_to_string` 会让整个 `open()` 对这类进程失败——那是回退，
+/// 此前它们是能打开的。第二个字段（comm）还可能含空格与括号，所以从**最后一个**
+/// `)` 之后再切。`)` 之后依次是 state ppid pgrp session tty_nr tpgid flags
+/// minflt cminflt majflt cmajflt utime stime cutime cstime priority nice
+/// num_threads itrealvalue starttime —— 即第 20 个 token（下标 19），全是 ASCII。
 ///
 /// 单独成函数是为了能被直接测到：拿真进程测只能证明「能解析」，
-/// 不能证明「comm 带空格时也解析对」。
+/// 不能证明「comm 带空格 / 带非 UTF-8 字节时也解析对」。
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
-pub fn parse_start_time(stat: &str) -> Option<&str> {
-    // mutate: M3 (stat split from front) / M4 (starttime off by one)
-    let after_comm = stat.rsplit_once(')')?.1;
-    after_comm.split_whitespace().nth(19)
+pub fn parse_start_time(stat: &[u8]) -> Option<String> {
+    // mutate: M3 (comm closed at the first paren)
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    // mutate: M4 (starttime off by one)
+    Some(after_comm.split_whitespace().nth(19)?.to_string())
 }
-
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -163,6 +166,7 @@ impl TargetProcess {
     /// 要的非空令牌就从这里来。
     #[must_use]
     pub fn boot_token(&self) -> &str {
+        // mutate: M2 (token per read)
         &self.boot_token
     }
 
