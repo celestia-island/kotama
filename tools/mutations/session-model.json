@@ -1,0 +1,45 @@
+{
+  "test": [
+    "-p",
+    "kotama-proto",
+    "--lib",
+    "--",
+    "session::tests"
+  ],
+  "files": {
+    "s": "crates/proto/src/session.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 write granted by default",
+      "file": "s",
+      "find": "            capabilities: crate::READ_ONLY_CAPABILITIES.to_vec(),",
+      "repl": "            capabilities: vec![crate::Capability::ListModules, crate::Capability::ReadMemory, crate::Capability::WriteMemory],"
+    },
+    {
+      "name": "M2 grant ignored (with drops its argument)",
+      "file": "s",
+      "find": "        if !self.capabilities.contains(&capability) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 grant duplicated (with pushes without the check)",
+      "file": "s",
+      "find": "        if !self.capabilities.contains(&capability) {",
+      "repl": "        if true {"
+    },
+    {
+      "name": "M4 grant order unsorted",
+      "file": "s",
+      "find": "            self.capabilities\n                .sort_by_key(|capability| CapabilityIndex(*capability));\n",
+      "repl": ""
+    },
+    {
+      "name": "M5 boot token ignored (target compared on PID alone)",
+      "file": "s",
+      "find": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct TargetRef {",
+      "repl": "#[derive(Clone, Serialize, Deserialize, Debug)]\npub struct TargetRef {"
+    }
+  ]
+}
