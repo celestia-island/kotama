@@ -965,7 +965,7 @@ mod tests {
     /// The alias group does not have to sit on the first ordinal: the scan looks at
     /// every entry, so a group on a later ordinal is refused with its own ordinal.
     ///
-    /// mutate: first-entry-only (a scan that inspects only the first entry still
+    /// mutate: M3 first-entry-only (a scan that inspects only the first entry still
     /// passes every alias test when the only fixture puts the group at index 0).
     #[test]
     fn an_alias_group_on_a_later_ordinal_is_refused_too() {
@@ -994,8 +994,10 @@ mod tests {
     /// An alias group is refused with the ordinal and its names, never rendered
     /// into a `.def` whose second name would silently move to its own ordinal.
     ///
-    /// mutate: alias-groups-allowed (dropping the refusal lets `mirror_def` return
-    /// a definition with two names on ordinal 5, which is the shape lld rejects).
+    /// mutate: M1 alias-groups-allowed (dropping the refusal lets `mirror_def` return
+    /// a definition with two names on ordinal 5, which is the shape lld rejects);
+    /// M2 (message loses ordinal and names); M15 (says `two` for three);
+    /// M16 (lists only the first name).
     #[test]
     fn an_alias_group_is_refused_naming_the_ordinal_and_its_names() {
         let options = MirrorOptions {
@@ -1197,9 +1199,10 @@ mod tests {
     /// set is case-sensitive. The keyword set is the one measured against zig
     /// 0.17.1 on both Windows GNU targets.
     ///
-    /// mutate: directive-quoted-as-bare (dropping the keyword check leaves `DATA`
-    /// bare and lld stops at `unknown directive: DATA`); every-word-quoted (quoting
-    /// every name would also quote `Alpha`, which the round trip below pins).
+    /// mutate: M4 directive-quoted-as-bare (dropping the keyword check leaves `DATA`
+    /// bare and lld stops at `unknown directive: DATA`); M5 every-name-quoted
+    /// (quoting every name would also quote `Alpha`); M6 case-insensitive (quotes
+    /// `data`, which needs no quoting).
     #[test]
     fn a_directive_keyword_export_name_is_quoted_and_case_differing_ones_are_not() {
         for keyword in [
@@ -1256,7 +1259,7 @@ mod tests {
     /// control character, a non-ASCII byte, a quote, a backslash. Each is refused
     /// in both positions, and the error names the offending bytes.
     ///
-    /// mutate: gate-loosened (letting any one of these through writes a `.def` lld
+    /// mutate: M10-M14 gate-loosened (letting any one of these through writes a `.def` lld
     /// misreads, or a forwarder string that is not the input's).
     #[test]
     fn names_a_def_cannot_hold_are_refused_in_both_positions() {
@@ -1291,7 +1294,7 @@ mod tests {
     /// zig 0.17.1: `other."has space"` links and the export table holds
     /// `other."has space"` as the forwarder string.
     ///
-    /// mutate: forwarder-quoted (routing the target position through `atom` lets
+    /// mutate: M7 forwarder-quoted (routing the target position through `atom` lets
     /// the render succeed, and the built mirror forwards somewhere else).
     #[test]
     fn a_forwarder_that_cannot_be_written_bare_is_refused() {
@@ -1330,7 +1333,7 @@ mod tests {
     /// this change a name with a space reached it too and showed `\"my lib\".Foo`,
     /// which is not what lld would store.)
     ///
-    /// mutate: inspect-lies (returning the quoted rendering for an unrepresentable
+    /// mutate: M9 inspect-lies (returning the quoted rendering for an unrepresentable
     /// forwarder puts `\"my lib\".Foo` back in the field).
     #[test]
     fn the_manifest_says_an_unrepresentable_forwarder_is_invalid() {
@@ -1360,7 +1363,7 @@ mod tests {
     /// `target_text` would still refuse the backing later, entry by entry — but by
     /// then the alias group would already have been reported instead.
     ///
-    /// mutate: backing-check-removed (the alias group is reported and the backing
+    /// mutate: M8 backing-check-removed (the alias group is reported and the backing
     /// is never named).
     #[test]
     fn the_backing_is_reported_before_the_table_is_scanned() {
@@ -1383,7 +1386,7 @@ mod tests {
     /// without leaning on `mirror_def_with`'s own check: `manifest` can be called
     /// on its own (`proxy inspect`), so this path has to stand on its own.
     ///
-    /// mutate: manifest-backing-unchecked (dropping the check in `target_text`
+    /// mutate: M9 manifest-backing-unchecked (dropping the check in `target_text`
     /// prints `my lib.dll.#5`, a forwarder lld would refuse).
     #[test]
     fn the_manifest_refuses_a_backing_it_cannot_write_on_its_own() {
@@ -1416,7 +1419,7 @@ mod tests {
     /// forwarder's library is: it goes into every forwarder unquoted. The mirror's
     /// own library name is exempt — it is written inside quotes.
     ///
-    /// mutate: backing-unchecked (dropping the check emits `Alpha=my lib.dll.#5 @5`,
+    /// mutate: M8 backing-unchecked (dropping the check emits `Alpha=my lib.dll.#5 @5`,
     /// which lld reads as `undefined symbol: my` plus `lib.dll.#5`).
     #[test]
     fn a_backing_name_that_cannot_be_written_bare_is_refused() {

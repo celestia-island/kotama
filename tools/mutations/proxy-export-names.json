@@ -17,6 +17,7 @@
   "files": {
     "l": "crates/proxy/src/lib.rs"
   },
+  "anchor_comments": true,
   "mutations": [
     {
       "name": "M1 alias groups allowed (the shape lld rejects comes back)",

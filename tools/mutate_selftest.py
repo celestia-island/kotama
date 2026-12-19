@@ -108,6 +108,50 @@ def main() -> int:
         code, out = run(zero)
         check("a zero-test baseline is refused with exit 4", code == 4, f"{code} {out}")
         check("a refused baseline leaves the file untouched", lib.read_bytes() == original)
+
+        # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
+        # must find a `mutate: M<n>` comment for every mutant it names; without the
+        # opt-in the same spec is not checked at all, so the existing specs — which
+        # predate comment ids — are not refused by a gate they never asked for.
+        named = [{"name": "M1 double becomes identity", "find": "    x * 2", "repl": "    x"}]
+
+        def anchored(spec_path: pathlib.Path, on: bool) -> tuple[int, str]:
+            spec = json.loads(spec_path.read_text(encoding="utf-8"))
+            spec["anchor_comments"] = on
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
+            return run(spec_path)
+
+        # With no comment in the source, the opt-in refuses with exit 6 and names M1.
+        spec_path = write_spec(tmp, [], named)
+        code, out = anchored(spec_path, True)
+        check(
+            "an opted-in mutant with no comment is refused with exit 6",
+            code == 6 and "ORPHAN" in out and "M1" in out,
+            f"{code} {out}",
+        )
+        check("the refusal runs before any mutant, so the file is untouched", lib.read_bytes() == original)
+
+        # Without the opt-in the same spec runs as before: caught, exit 0.
+        code, out = anchored(spec_path, False)
+        check("without the opt-in the same spec is not checked", code == 0 and "CAUGHT" in out, f"{code} {out}")
+
+        # With the comment present the opt-in passes and the mutant is still caught.
+        lib.write_text(LIB_RS.replace("pub fn double", "/// mutate: M1\npub fn double"), encoding="utf-8")
+        commented = lib.read_bytes()
+        code, out = anchored(spec_path, True)
+        check(
+            "an opted-in mutant with its comment is caught, exit 0",
+            code == 0 and "CAUGHT" in out and "ORPHAN" not in out,
+            f"{code} {out}",
+        )
+        check("the commented file is restored byte for byte", lib.read_bytes() == commented)
+
+        # A range `M1-M2` on one comment line covers both ends.
+        lib.write_text(LIB_RS.replace("pub fn double", "/// mutate: M1-M2\npub fn double"), encoding="utf-8")
+        two = write_spec(tmp, [], named + [{"name": "M2 unobserved", "find": "pub fn double", "repl": "pub fn doubled"}])
+        code, out = anchored(two, True)
+        check("a range comment covers both ids", "ORPHAN" not in out, f"{code} {out}")
+        lib.write_bytes(original)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
