@@ -86,6 +86,7 @@ impl std::fmt::Display for StoreError {
     }
 }
 
+// mutate: M11 (store error stops chaining its cause)
 impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -138,6 +139,7 @@ fn parse_key(text: &str) -> Result<FuncKey, StoreError> {
     // differs from the row it came from, so `entries()` would list a key that
     // `get()` can never find. The checks are on bytes, so a multi-byte
     // character can never be sliced into.
+    // mutate: M8 (non-canonical key accepted)
     if !is_canonical_hex(module, 64) {
         return Err(StoreError::Decode(format!(
             "module fingerprint must be 64 lowercase hex digits, got {module:?} in {text}"
@@ -171,8 +173,10 @@ fn is_canonical_hex(text: &str, len: usize) -> bool {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
+
 /// Encode an annotation as the JSON string the KV row holds.
 fn encode(annotation: &Annotation) -> Result<Value, StoreError> {
+    // mutate: M7 (field order drift in the encoded value)
     let json = serde_json::to_string(annotation)
         .map_err(|error| StoreError::Decode(format!("encode annotation: {error}")))?;
     Ok(Value::Json(json))
@@ -190,6 +194,7 @@ fn decode(value: &Value) -> Result<Annotation, StoreError> {
     // `put` never writes an empty annotation, so a row that decodes to one did
     // not come from this store. Reading it as a present-but-empty fact would
     // contradict the one invariant the store keeps.
+    // mutate: M10 (all-null row read as an empty annotation)
     if annotation.is_empty() {
         return Err(StoreError::Decode(format!(
             "a stored annotation must record at least one fact, got {json}"
@@ -199,6 +204,7 @@ fn decode(value: &Value) -> Result<Annotation, StoreError> {
 }
 
 fn driver(error: LacrymiraError) -> StoreError {
+    // mutate: M9 (driver error flattened)
     StoreError::Driver(error)
 }
 
@@ -275,6 +281,7 @@ impl<E: KvExecutor> AnnotationStore for LacrymiraStore<E> {
             },
         })?;
         match reply {
+            // mutate: M1 (key ignored) / M3 (decode error read as absent)
             Reply::Value(Some(value)) => decode(&value).map(Some),
             Reply::Value(None) => Ok(None),
             other => Err(StoreError::Decode(format!("get returned {other:?}"))),
@@ -282,6 +289,7 @@ impl<E: KvExecutor> AnnotationStore for LacrymiraStore<E> {
     }
 
     fn put(&mut self, key: FuncKey, annotation: Annotation) -> Result<(), StoreError> {
+        // mutate: M2 (empty annotation kept)
         let op = if annotation.is_empty() {
             KvOp::Delete {
                 key: key_value(&key),
@@ -319,7 +327,9 @@ impl<E: KvExecutor> AnnotationStore for LacrymiraStore<E> {
                 };
                 Ok((parse_key(&text)?, decode(&value)?))
             })
+            // mutate: M4 (foreign key skipped)
             .collect::<Result<_, _>>()?;
+        // mutate: M5 (unordered read) / M6 (sort by RVA instead of the whole key)
         entries.sort_by_key(|(key, _)| *key);
         Ok(entries)
     }

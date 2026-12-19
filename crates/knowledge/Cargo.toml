@@ -11,8 +11,8 @@ publish.workspace = true
 
 [dependencies]
 kotama.workspace = true
-lacrymira = "^0.2"
-lacrymira-redb = "^0.2"
+lacrymira.workspace = true
+lacrymira-redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

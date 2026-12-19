@@ -1,0 +1,79 @@
+{
+  "test": [
+    "-p",
+    "kotama-knowledge",
+    "--lib"
+  ],
+  "files": {
+    "l": "crates/knowledge/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 key ignored (get returns the first stored annotation regardless of key)",
+      "file": "l",
+      "find": "            Reply::Value(Some(value)) => decode(&value).map(Some),",
+      "repl": "            Reply::Value(Some(_)) => { let e = self.entries()?; decode(&encode(&e[0].1).unwrap()).map(Some) },"
+    },
+    {
+      "name": "M2 empty annotation kept (an emptied entry stays in the store)",
+      "file": "l",
+      "find": "        let op = if annotation.is_empty() {",
+      "repl": "        let op = if false {"
+    },
+    {
+      "name": "M3 decode error read as absent (a corrupt row looks like no annotation)",
+      "file": "l",
+      "find": "            Reply::Value(Some(value)) => decode(&value).map(Some),",
+      "repl": "            Reply::Value(Some(_)) => Ok(None),"
+    },
+    {
+      "name": "M4 foreign key skipped (a row with a bad key vanishes silently)",
+      "file": "l",
+      "find": "            .collect::<Result<_, _>>()?;",
+      "repl": "            .filter_map(|r| r.ok())\n            .collect::<Vec<_>>();\n        let _ = ();"
+    },
+    {
+      "name": "M5 unordered read (the driver's order leaks to callers)",
+      "file": "l",
+      "find": "        entries.sort_by_key(|(key, _)| *key);\n        Ok(entries)",
+      "repl": "        Ok(entries)"
+    },
+    {
+      "name": "M6 sort by RVA instead of the whole key",
+      "file": "l",
+      "find": "        entries.sort_by_key(|(key, _)| *key);",
+      "repl": "        entries.sort_by_key(|(key, _)| key.rva);"
+    },
+    {
+      "name": "M7 field order drift in the encoded value",
+      "file": "l",
+      "find": "    let json = serde_json::to_string(annotation)",
+      "repl": "    let json = serde_json::to_string(&serde_json::json!({\"comment\": annotation.comment, \"name\": annotation.name, \"prototype\": annotation.prototype}))"
+    },
+    {
+      "name": "M8 non-canonical key accepted (the length check alone lets a multi-byte module through)",
+      "file": "l",
+      "find": "    if !is_canonical_hex(module, 64) {",
+      "repl": "    if module.len() != 64 {"
+    },
+    {
+      "name": "M9 driver error flattened (the driver's kind and sqlstate are lost)",
+      "file": "l",
+      "find": "    StoreError::Driver(error)\n}",
+      "repl": "    StoreError::Driver(LacrymiraError::Config(error.to_string()))\n}"
+    },
+    {
+      "name": "M10 all-null row read as an empty annotation",
+      "file": "l",
+      "find": "    if annotation.is_empty() {\n        return Err(StoreError::Decode(format!(\n            \"a stored annotation must record at least one fact, got {json}\"\n        )));\n    }\n",
+      "repl": ""
+    },
+    {
+      "name": "M11 store error stops chaining its cause",
+      "file": "l",
+      "find": "impl std::error::Error for StoreError {\n    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {\n        match self {\n            Self::Driver(error) => Some(error),\n            Self::Decode(_) => None,\n        }\n    }\n}",
+      "repl": "impl std::error::Error for StoreError {}"
+    }
+  ]
+}
