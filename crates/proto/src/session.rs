@@ -36,11 +36,37 @@ pub struct TargetRef {
 
 impl TargetRef {
     /// 用 PID 与启动令牌构造。
-    #[must_use]
-    pub const fn new(pid: i32, boot_token: String) -> Self {
-        Self { pid, boot_token }
+    ///
+    /// 令牌**不能为空**：空令牌会让同 PID 的两个引用相等，「防 PID 复用」静默失效。
+    /// 取不到 starttime / creation time 时，调用方应当报错，而不是回退成空串。
+    ///
+    /// # Errors
+    /// [`TargetError::EmptyBootToken`] 当 `boot_token` 为空。
+    pub fn new(pid: i32, boot_token: String) -> Result<Self, TargetError> {
+        // mutate: M7 (empty boot token accepted)
+        if boot_token.is_empty() {
+            return Err(TargetError::EmptyBootToken);
+        }
+        Ok(Self { pid, boot_token })
     }
 }
+
+/// 构造 [`TargetRef`] 的失败。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum TargetError {
+    /// 启动令牌为空——同 PID 的两个引用会因此相等。
+    EmptyBootToken,
+}
+
+impl std::fmt::Display for TargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyBootToken => write!(f, "a target's boot token must not be empty"),
+        }
+    }
+}
+
+impl std::error::Error for TargetError {}
 
 /// 一个会话里被授予的能力。
 ///
@@ -113,7 +139,8 @@ impl Grant {
 /// 按 [`Capability`] 的声明序排序用的键。
 ///
 /// `Capability` 没有派生 `Ord`（它的变体会加，派生序会随声明位置漂）；
-/// 这里把 `as_str` 的顺序显式钉死，变体新增时 `_` 分支让编译器提醒补行。
+/// 这里把 `as_str` 的顺序显式钉死。`rank()` 的 `match` **刻意穷尽、不写 `_`**：
+/// 给 `Capability` 加变体时它会编译失败，逼着这里补一行——加了 `_` 反而会静默漏掉。
 #[derive(Clone, Copy)]
 struct CapabilityIndex(Capability);
 

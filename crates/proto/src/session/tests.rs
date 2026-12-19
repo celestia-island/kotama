@@ -4,7 +4,7 @@
 use super::*;
 
 fn target() -> TargetRef {
-    TargetRef::new(4242, "starttime-1234".to_string())
+    TargetRef::new(4242, "starttime-1234".to_string()).expect("a non-empty boot token")
 }
 
 /// A fresh session is read-only: it can list modules and read memory, and it
@@ -20,6 +20,12 @@ fn a_fresh_session_is_read_only() {
     assert!(!session.grant.has(Capability::WriteMemory));
     assert!(!session.grant.has(Capability::Freeze));
     assert!(!session.grant.has(Capability::InstallHook));
+    assert!(!session.grant.has(Capability::StackSnapshot));
+    assert_eq!(
+        session.grant.capabilities(),
+        crate::READ_ONLY_CAPABILITIES,
+        "read-only is exactly the read-only set, nothing more"
+    );
 }
 
 /// A write capability is present only after it is added explicitly.
@@ -135,8 +141,8 @@ fn the_same_session_encodes_to_the_same_bytes() {
 /// PID look like the same target).
 #[test]
 fn a_recycled_pid_is_a_different_target() {
-    let first = TargetRef::new(4242, "starttime-1234".to_string());
-    let second = TargetRef::new(4242, "starttime-9999".to_string());
+    let first = TargetRef::new(4242, "starttime-1234".to_string()).unwrap();
+    let second = TargetRef::new(4242, "starttime-9999".to_string()).unwrap();
     assert_eq!(first.pid, second.pid);
     assert_ne!(first, second);
 }
@@ -166,5 +172,19 @@ fn a_grant_from_the_wire_keeps_the_read_only_base() {
             Capability::WriteMemory,
         ],
         "the read-only base is restored and the order is the declared one"
+    );
+}
+/// An empty boot token is refused rather than accepted: two references with
+/// the same PID and no token would compare equal, and the PID-reuse
+/// protection would silently be gone. A caller that cannot get the token
+/// must fail, not fall back to an empty one.
+///
+/// MUT: empty-boot-token-accepted (`new` returning `Ok` for `""` makes two
+/// different processes with one PID look like the same target).
+#[test]
+fn an_empty_boot_token_is_refused() {
+    assert_eq!(
+        TargetRef::new(4242, String::new()),
+        Err(TargetError::EmptyBootToken)
     );
 }

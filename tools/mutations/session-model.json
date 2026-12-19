@@ -36,16 +36,22 @@
       "repl": ""
     },
     {
-      "name": "M5 boot token ignored (target compared on PID alone)",
-      "file": "s",
-      "find": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct TargetRef {",
-      "repl": "#[derive(Clone, Serialize, Deserialize, Debug)]\npub struct TargetRef {"
-    },
-    {
       "name": "M6 grant taken as stored (a derived Deserialize hands back what was encoded)",
       "file": "s",
       "find": "#[derive(Clone, PartialEq, Eq, Serialize, Debug)]\npub struct Grant {",
       "repl": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct Grant {"
+    },
+    {
+      "name": "M5 target compared on PID alone (a recycled PID looks like the same target)",
+      "file": "s",
+      "find": "#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]\npub struct TargetRef {\n    /// 目标进程 ID。\n    pub pid: i32,\n    /// 区分 PID 复用的不透明令牌；由打开目标的一方填。\n    pub boot_token: String,\n}",
+      "repl": "#[derive(Clone, Serialize, Deserialize, Debug)]\npub struct TargetRef {\n    /// 目标进程 ID。\n    pub pid: i32,\n    /// 区分 PID 复用的不透明令牌；由打开目标的一方填。\n    pub boot_token: String,\n}\nimpl PartialEq for TargetRef {\n    fn eq(&self, other: &Self) -> bool {\n        self.pid == other.pid\n    }\n}\nimpl Eq for TargetRef {}"
+    },
+    {
+      "name": "M7 empty boot token accepted",
+      "file": "s",
+      "find": "        if boot_token.is_empty() {\n            return Err(TargetError::EmptyBootToken);\n        }\n",
+      "repl": ""
     }
   ]
 }
