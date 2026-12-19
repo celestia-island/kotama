@@ -8,9 +8,11 @@
 //!
 //! - **不持句柄**。这里是*引用*，不是*资源*：目标进程的句柄只在 `kotama-host` 里，
 //!   本 crate 永不打开进程、不读内存。
-//! - **能力只记名字**。[`Capability`] 的稳定短名是唯一家（见 [`Capability::as_str`]），
-//!   这里不另造一套枚举；写类能力（`write-memory` / `freeze` / `install-hook`）
-//!   **默认不授**，由调用方显式加进 [`Grant`]。
+//! - **能力不另造枚举**。[`Grant`] 直接装 [`Capability`]，不平行定义一套；
+//!   写类能力（`WriteMemory` / `Freeze` / `InstallHook`）**默认不授**，由调用方
+//!   显式加进 [`Grant`]。⚠️ 线上名字是 serde 的变体名（`"ListModules"`，PascalCase），
+//!   **不是** [`Capability::as_str`] 的 kebab 短名（`"list-modules"`）——短名是
+//!   manifest / CLI 的家，线格式是 serde 的家，两者不同，跨语言硬解时别混。
 //! - **目标身份由调用方给**。PID 会被复用，所以 [`TargetRef`] 带一个不透明的
 //!   `boot_token`（Linux 的 starttime、Windows 的 creation time 都行）；本 crate 只承载，
 //!   不负责取它。
