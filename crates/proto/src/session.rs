@@ -1,0 +1,164 @@
+//! 会话与项目的可序列化模型。
+//!
+//! [`crate::Handshake`] 回答「对端能做什么」；这里回答「**这次**在跟谁做、
+//! 被允许做到什么程度」。没有它，会话只是一把活体句柄：跨不了进程、存不进文件、
+//! 上不了 UI——而 MCP 的 `session_id` 与桌面的项目页都需要一个能传来传去的对象。
+//!
+//! 三条边界：
+//!
+//! - **不持句柄**。这里是*引用*，不是*资源*：目标进程的句柄只在 `kotama-host` 里，
+//!   本 crate 永不打开进程、不读内存。
+//! - **能力只记名字**。[`Capability`] 的稳定短名是唯一家（见 [`Capability::as_str`]），
+//!   这里不另造一套枚举；写类能力（`write-memory` / `freeze` / `install-hook`）
+//!   **默认不授**，由调用方显式加进 [`Grant`]。
+//! - **目标身份由调用方给**。PID 会被复用，所以 [`TargetRef`] 带一个不透明的
+//!   `boot_token`（Linux 的 starttime、Windows 的 creation time 都行）；本 crate 只承载，
+//!   不负责取它。
+
+use serde::{Deserialize, Serialize};
+
+use crate::Capability;
+
+/// 一个被分析目标的可序列化引用。
+///
+/// 只有 PID 不够：PID 会被复用，同一台机器上前后两个无关进程可能拿到同一个数字。
+/// `boot_token` 把「哪一个」钉住——由打开目标的一方从 OS 取（Linux
+/// `/proc/<pid>/stat` 第 22 字段、Windows `GetProcessTimes` 的 creation time），
+/// 本 crate 不解释它，只保证它跟着引用走。
+// mutate: M5 (boot token ignored)
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct TargetRef {
+    /// 目标进程 ID。
+    pub pid: i32,
+    /// 区分 PID 复用的不透明令牌；由打开目标的一方填。
+    pub boot_token: String,
+}
+
+impl TargetRef {
+    /// 用 PID 与启动令牌构造。
+    #[must_use]
+    pub const fn new(pid: i32, boot_token: String) -> Self {
+        Self { pid, boot_token }
+    }
+}
+
+/// 一个会话里被授予的能力。
+///
+/// 恒含只读集（[`crate::READ_ONLY_CAPABILITIES`]）；写类能力只有显式加进来才在。
+/// 顺序固定为 [`Capability`] 的声明序，所以序列化字节稳定、两份授予可直接比较。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct Grant {
+    capabilities: Vec<Capability>,
+}
+
+impl Grant {
+    /// 只读授予：任何会话的起点。
+    #[must_use]
+    pub fn read_only() -> Self {
+        Self {
+            // mutate: M1 (write granted by default)
+            capabilities: crate::READ_ONLY_CAPABILITIES.to_vec(),
+        }
+    }
+
+    /// 显式追加一项能力；重复追加不产生重复项。
+    #[must_use]
+    pub fn with(mut self, capability: Capability) -> Self {
+        // mutate: M2 (grant ignored) / M3 (grant duplicated)
+        if !self.capabilities.contains(&capability) {
+            self.capabilities.push(capability);
+            // mutate: M4 (grant order unsorted)
+            self.capabilities
+                .sort_by_key(|capability| CapabilityIndex(*capability));
+        }
+        self
+    }
+
+    /// 这项能力在授予里吗。
+    #[must_use]
+    pub fn has(&self, capability: Capability) -> bool {
+        self.capabilities.contains(&capability)
+    }
+
+    /// 授予的能力，按 [`Capability`] 声明序。
+    #[must_use]
+    pub fn capabilities(&self) -> &[Capability] {
+        &self.capabilities
+    }
+}
+
+/// 按 [`Capability`] 的声明序排序用的键。
+///
+/// `Capability` 没有派生 `Ord`（它的变体会加，派生序会随声明位置漂）；
+/// 这里把 `as_str` 的顺序显式钉死，变体新增时 `_` 分支让编译器提醒补行。
+#[derive(Clone, Copy)]
+struct CapabilityIndex(Capability);
+
+impl CapabilityIndex {
+    const fn rank(self) -> u8 {
+        match self.0 {
+            Capability::ListModules => 0,
+            Capability::ReadMemory => 1,
+            Capability::WriteMemory => 2,
+            Capability::Freeze => 3,
+            Capability::StackSnapshot => 4,
+            Capability::InstallHook => 5,
+        }
+    }
+}
+
+impl PartialEq for CapabilityIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.rank() == other.rank()
+    }
+}
+
+impl Eq for CapabilityIndex {}
+
+impl PartialOrd for CapabilityIndex {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for CapabilityIndex {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+/// 一个分析会话的可序列化引用：在跟谁做、被允许做到什么程度。
+///
+/// 这是 UI 与 MCP 唯一该持有的东西——一个 id、一个目标、一份授予。
+/// 目标进程的句柄不在这里，在 `kotama-host`。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct SessionRef {
+    /// 会话 ID，由会话注册表发；本 crate 只承载。
+    pub id: String,
+    /// 目标。
+    pub target: TargetRef,
+    /// 当前授予。恒含只读集；写类能力只有显式加进来才在。
+    pub grant: Grant,
+}
+
+impl SessionRef {
+    /// 一个只读会话。
+    #[must_use]
+    pub fn read_only(id: impl Into<String>, target: TargetRef) -> Self {
+        Self {
+            id: id.into(),
+            target,
+            grant: Grant::read_only(),
+        }
+    }
+
+    /// 换一份授予。
+    #[must_use]
+    pub fn with_grant(mut self, grant: Grant) -> Self {
+        self.grant = grant;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests;

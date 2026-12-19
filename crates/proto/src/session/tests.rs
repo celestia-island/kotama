@@ -1,0 +1,142 @@
+//! The session model's contract: read-only by default, writes only when
+//! granted, and a reference that survives a round trip through msgpack.
+
+use super::*;
+
+fn target() -> TargetRef {
+    TargetRef::new(4242, "starttime-1234".to_string())
+}
+
+/// A fresh session is read-only: it can list modules and read memory, and it
+/// cannot write, freeze or install a hook.
+///
+/// MUT: write-granted-by-default (starting a session with a write capability
+/// makes this fail on the first `!has`).
+#[test]
+fn a_fresh_session_is_read_only() {
+    let session = SessionRef::read_only("s-1", target());
+    assert!(session.grant.has(Capability::ListModules));
+    assert!(session.grant.has(Capability::ReadMemory));
+    assert!(!session.grant.has(Capability::WriteMemory));
+    assert!(!session.grant.has(Capability::Freeze));
+    assert!(!session.grant.has(Capability::InstallHook));
+}
+
+/// A write capability is present only after it is added explicitly.
+///
+/// MUT: grant-ignored (`with` dropping its argument leaves the grant
+/// read-only however it is called).
+#[test]
+fn a_write_capability_needs_an_explicit_grant() {
+    let session = SessionRef::read_only("s-2", target())
+        .with_grant(Grant::read_only().with(Capability::WriteMemory));
+    assert!(session.grant.has(Capability::WriteMemory));
+    assert!(
+        session.grant.has(Capability::ReadMemory),
+        "the read set stays"
+    );
+    assert!(
+        !session.grant.has(Capability::Freeze),
+        "other writes stay out"
+    );
+}
+
+/// Granting the same capability twice does not duplicate it.
+///
+/// MUT: grant-duplicated (`with` pushing without the containment check).
+#[test]
+fn granting_twice_grants_once() {
+    let grant = Grant::read_only()
+        .with(Capability::Freeze)
+        .with(Capability::Freeze);
+    assert_eq!(
+        grant
+            .capabilities()
+            .iter()
+            .filter(|capability| **capability == Capability::Freeze)
+            .count(),
+        1
+    );
+}
+
+/// Whatever order capabilities are granted in, they are kept in declaration
+/// order, so two grants of the same set are equal and serialise identically.
+///
+/// MUT: grant-order-unsorted (keeping insertion order makes `a.with(Freeze)`
+/// differ from `a.with(WriteMemory).with(Freeze)` reordered).
+#[test]
+fn grants_keep_declaration_order_whatever_the_insertion_order() {
+    let forward = Grant::read_only()
+        .with(Capability::WriteMemory)
+        .with(Capability::Freeze);
+    let backward = Grant::read_only()
+        .with(Capability::Freeze)
+        .with(Capability::WriteMemory);
+    assert_eq!(
+        forward, backward,
+        "insertion order must not reach the grant"
+    );
+    assert_eq!(
+        forward.capabilities(),
+        &[
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::WriteMemory,
+            Capability::Freeze,
+        ],
+    );
+}
+
+/// A session reference survives msgpack: what comes back is what went,
+/// target and grant included. This is what lets a UI or an MCP peer hold a
+/// session without holding the process.
+///
+/// MUT: grant-not-serialised (skipping the grant leaves it empty after a
+/// round trip and the write capability disappears).
+#[test]
+fn a_session_ref_survives_msgpack() {
+    let session = SessionRef::read_only("s-3", target())
+        .with_grant(Grant::read_only().with(Capability::Freeze));
+    let bytes = rmp_serde::to_vec(&session).expect("encode");
+    let back: SessionRef = rmp_serde::from_slice(&bytes).expect("decode");
+    assert_eq!(back, session);
+    assert_eq!(back.target.pid, 4242);
+    assert_eq!(back.target.boot_token, "starttime-1234");
+    assert!(back.grant.has(Capability::Freeze));
+}
+
+/// The same session encodes to the same bytes twice, so a stored reference is
+/// diffable.
+///
+/// MUT: grant-order-unsorted (an order that depends on insertion makes the
+/// bytes differ between two equal grants).
+#[test]
+fn the_same_session_encodes_to_the_same_bytes() {
+    let first = SessionRef::read_only("s-4", target()).with_grant(
+        Grant::read_only()
+            .with(Capability::Freeze)
+            .with(Capability::WriteMemory),
+    );
+    let second = SessionRef::read_only("s-4", target()).with_grant(
+        Grant::read_only()
+            .with(Capability::WriteMemory)
+            .with(Capability::Freeze),
+    );
+    assert_eq!(
+        rmp_serde::to_vec(&first).unwrap(),
+        rmp_serde::to_vec(&second).unwrap()
+    );
+}
+
+/// Two sessions on the same PID but different boot tokens are different
+/// targets: a PID is reused, the token is not.
+///
+/// MUT: boot-token-ignored (comparing targets on PID alone makes a recycled
+/// PID look like the same target).
+#[test]
+fn a_recycled_pid_is_a_different_target() {
+    let first = TargetRef::new(4242, "starttime-1234".to_string());
+    let second = TargetRef::new(4242, "starttime-9999".to_string());
+    assert_eq!(first.pid, second.pid);
+    assert_ne!(first, second);
+}
