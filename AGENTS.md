@@ -62,6 +62,7 @@
   分配、加锁、I/O 与阻塞（lock-free ring 车道随 hook 原语引入）；写方法与宿主 capability
   门禁成对开放。
 - `kotama-host`：会话与注入。**唯一**持有目标进程句柄的地方。
+- `kotama-knowledge`：按 `FuncKey` 键的标注持久化。**唯一**持有持久化数据库的库 crate（redb 单文件，只经 `KvExecutor` 接缝做存储 I/O、`lacrymira-redb` 为今日唯一驱动）；**不**持目标进程句柄、不碰 `/proc` / 目标内存；依赖方向 `knowledge → kotama`（只读根包的 `FuncKey`），根包仍无 I/O。（文件 I/O 本身不是它的专利——`pack` / `backend-ghidra` / `proxy` / `host` 的库代码也读写文件。）
 - `kotama-server`：面（REST / WS / MCP），不直接碰目标进程；所有写能力经 capability 校验。
 - 跨语言契约只从 Rust 声明；TS/前端类型是生成物，禁止先写 TS 再回填。
 
