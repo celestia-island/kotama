@@ -142,11 +142,27 @@ impl TargetProcess {
     /// 进程不存在或无权（Yama 口径：同 uid 且（祖先后代或 `ptrace_scope=0`））。
     #[cfg(target_os = "linux")]
     pub fn open(pid: i32) -> Result<Self, HostError> {
+        // The token exists to say *which* process this handle belongs to, so it
+        // has to be read across the same pid. Reading the stat line once before
+        // opening `/proc/<pid>/mem` and once after pins that: both lookups go
+        // through `pid` independently, and a process that died and had its pid
+        // reused in between would give two different starttimes. The value is
+        // constant for a live process, so an honest target never trips this.
+        // This branch is a race guard: the interleaving it describes cannot be
+        // produced deterministically in a test, so it is covered by argument
+        // rather than by a case (recorded as such in the PR).
+        let before = linux_start_time(pid)?;
         let mem = File::open(format!("/proc/{pid}/mem"))
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
         let boot_token = linux_start_time(pid)?;
+        if before != boot_token {
+            return Err(HostError::Process(format!(
+                "pid {pid} was recycled while opening ({before} -> {boot_token})"
+            )));
+        }
         Ok(Self {
             pid,
+            // mutate: M2 (token per read)
             boot_token,
             mem,
         })

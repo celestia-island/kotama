@@ -40,6 +40,17 @@ mod linux {
         assert_eq!(token, oracle, "the token is the target's own starttime");
     }
 
+    /// Opening the same process twice yields the same token: it identifies the
+    /// process, not the handle or the moment of opening.
+    ///
+    /// MUT: token-per-open (a value that changes per `open` makes two references
+    /// to one target compare unequal).
+    #[test]
+    fn two_opens_of_one_process_agree() {
+        let first = self_process().boot_token().to_string();
+        let second = self_process().boot_token().to_string();
+        assert_eq!(first, second);
+    }
     /// Two children started a tick apart get different tokens: the token
     /// identifies the process, not just the PID number.
     ///
