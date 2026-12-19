@@ -81,7 +81,10 @@ def main() -> int:
     # spec names must have such a comment in the files it mutates: a mutant
     # with no comment is a claim nobody can trace back to a test's intent.
     # The reverse (a comment naming an `M` this spec does not have) is not an
-    # error, because one source file is shared by several specs.
+    # error, because one source file is shared by several specs: `lib.rs` carries
+    # both this spec's M1-M16 and `proxy-built-table.json`'s M1-M13, which are
+    # two unrelated numbering. That is also why only ONE spec per source file may
+    # opt in — a second one would read the first's comments as its own anchors.
     # Opt-in per spec (`"anchor_comments": true`): the existing specs were
     # written before comments carried ids, and refusing them all would be a gate
     # rejecting what it was never asked to check.
@@ -112,9 +115,9 @@ def main() -> int:
                 for start, end in re.findall(r"\bM(\d+)(?:-M(\d+))?\b", stripped):
                     commented |= {str(n) for n in range(int(start), int(end or start) + 1)}
             anchored |= commented
-        for key, rel in spec["files"].items():
-            for missing in sorted(ids - anchored, key=int):
-                print(f"  ORPHAN      M{missing} has no `mutate: M{missing}` comment in {rel}")
+        files = ", ".join(spec["files"].values())
+        for missing in sorted(ids - anchored, key=int):
+            print(f"  ORPHAN      M{missing} has no `mutate: M{missing}` comment in {files}")
         if ids - anchored:
             print("REFUSED: a mutant without its comment anchor is a claim nobody can trace")
             return 6

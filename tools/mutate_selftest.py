@@ -129,7 +129,17 @@ def main() -> int:
             code == 6 and "ORPHAN" in out and "M1" in out,
             f"{code} {out}",
         )
-        check("the refusal runs before any mutant, so the file is untouched", lib.read_bytes() == original)
+        # The refusal must come before any mutant runs. "The file is untouched"
+        # does not show that — the engine restores after every mutant, so an
+        # untouched file is true even when the mutants ran first. What shows it
+        # is the absence of a verdict line: a mutant that ran prints CAUGHT or
+        # MISSED before the refusal.
+        check(
+            "the refusal runs before any mutant (no verdict line printed)",
+            "CAUGHT" not in out and "MISSED" not in out,
+            f"{code} {out}",
+        )
+        check("the refusal leaves the file untouched", lib.read_bytes() == original)
 
         # Without the opt-in the same spec runs as before: caught, exit 0.
         code, out = anchored(spec_path, False)
