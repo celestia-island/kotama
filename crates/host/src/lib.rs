@@ -93,12 +93,48 @@ impl std::error::Error for HostError {}
 /// 一个已打开的目标进程（只读句柄）。
 pub struct TargetProcess {
     pid: i32,
+    /// 区分 PID 复用的启动令牌：Linux 取 `/proc/<pid>/stat` 第 22 字段（starttime，
+    /// 自 boot 起的 clock ticks），Windows 取 `GetProcessTimes` 的 creation time。
+    /// 两者都是 OS 给的、PID 复用后必变的值；这里是 `kotama-proto` 里
+    /// `TargetRef.boot_token` 的**唯一生产者**。
+    boot_token: String,
     #[cfg(target_os = "linux")]
     mem: File,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
 
+/// Linux：读 `/proc/<pid>/stat`，取 starttime（第 22 字段，自 boot 起的 clock ticks）。
+/// 解析细节（按字节、最后一个 `)`、字段下标）见 [`parse_start_time`]。
+#[cfg(target_os = "linux")]
+fn linux_start_time(pid: i32) -> Result<String, HostError> {
+    let stat = std::fs::read(format!("/proc/{pid}/stat"))
+        .map_err(|e| HostError::Process(format!("pid {pid} stat: {e}")))?;
+    // mutate: M1 (token empty) / M5 (token constant) / M6 (stat read from self)
+    parse_start_time(&stat)
+        .ok_or_else(|| HostError::Process(format!("pid {pid} stat: no starttime")))
+}
+
+/// 从一行 `/proc/<pid>/stat` 的**字节**里取出 starttime（第 22 字段）。
+///
+/// 按字节而不是按 `&str`：comm 是任意字节串（文件名、`prctl(PR_SET_NAME)` 都可能
+/// 含非 UTF-8），`read_to_string` 会让整个 `open()` 对这类进程失败——那是回退，
+/// 此前它们是能打开的。第二个字段（comm）还可能含空格与括号，所以从**最后一个**
+/// `)` 之后再切。`)` 之后依次是 state ppid pgrp session tty_nr tpgid flags
+/// minflt cminflt majflt cmajflt utime stime cutime cstime priority nice
+/// num_threads itrealvalue starttime —— 即第 20 个 token（下标 19），全是 ASCII。
+///
+/// 单独成函数是为了能被直接测到：拿真进程测只能证明「能解析」，
+/// 不能证明「comm 带空格 / 带非 UTF-8 字节时也解析对」。
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub fn parse_start_time(stat: &[u8]) -> Option<String> {
+    // mutate: M3 (comm closed at the first paren) / M7 (parse failure as empty token)
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let after_comm = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    // mutate: M4 (starttime off by one)
+    Some(after_comm.split_whitespace().nth(19)?.to_string())
+}
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -106,15 +142,43 @@ impl TargetProcess {
     /// 进程不存在或无权（Yama 口径：同 uid 且（祖先后代或 `ptrace_scope=0`））。
     #[cfg(target_os = "linux")]
     pub fn open(pid: i32) -> Result<Self, HostError> {
+        // The token exists to say *which* process this handle belongs to, so it
+        // has to be read across the same pid. Reading the stat line once before
+        // opening `/proc/<pid>/mem` and once after pins that: both lookups go
+        // through `pid` independently, and a process that died and had its pid
+        // reused in between would give two different starttimes. The value is
+        // constant for a live process, so an honest target never trips this.
+        // This branch is a race guard: the interleaving it describes cannot be
+        // produced deterministically in a test, so it is covered by argument
+        // rather than by a case (recorded as such in the PR).
+        let before = linux_start_time(pid)?;
         let mem = File::open(format!("/proc/{pid}/mem"))
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
-        Ok(Self { pid, mem })
+        let boot_token = linux_start_time(pid)?;
+        if before != boot_token {
+            return Err(HostError::Process(format!(
+                "pid {pid} was recycled while opening ({before} -> {boot_token})"
+            )));
+        }
+        Ok(Self {
+            pid,
+            boot_token,
+            mem,
+        })
     }
 
     /// 目标 PID。
     #[must_use]
     pub const fn pid(&self) -> i32 {
         self.pid
+    }
+
+    /// 区分 PID 复用的启动令牌（见字段文档）。`kotama-proto` 的 `TargetRef::new`
+    /// 要的非空令牌就从这里来。
+    #[must_use]
+    pub fn boot_token(&self) -> &str {
+        // mutate: M2 (token per read)
+        &self.boot_token
     }
 
     /// 读一段进程内存（绝对地址）。

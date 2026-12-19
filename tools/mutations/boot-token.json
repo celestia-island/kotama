@@ -1,0 +1,56 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--test",
+    "boot_token"
+  ],
+  "files": {
+    "h": "crates/host/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 token empty (every target looks like a recycled PID)",
+      "file": "h",
+      "find": "    parse_start_time(&stat)\n        .ok_or_else(|| HostError::Process(format!(\"pid {pid} stat: no starttime\")))",
+      "repl": "    Ok(String::new())"
+    },
+    {
+      "name": "M2 token per read (two reads of one target compare unequal)",
+      "file": "h",
+      "find": "        &self.boot_token",
+      "repl": "        Box::leak(format!(\"{}-{}\", self.boot_token, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()).into_boxed_str())"
+    },
+    {
+      "name": "M3 comm closed at the first paren (a comm with ) reads the wrong tail)",
+      "file": "h",
+      "find": "    let close = stat.iter().rposition(|byte| *byte == b')')?;",
+      "repl": "    let close = stat.iter().position(|byte| *byte == b')')?;"
+    },
+    {
+      "name": "M4 starttime off by one",
+      "file": "h",
+      "find": "    Some(after_comm.split_whitespace().nth(19)?.to_string())",
+      "repl": "    Some(after_comm.split_whitespace().nth(18)?.to_string())"
+    },
+    {
+      "name": "M5 token constant (the kernel is never consulted)",
+      "file": "h",
+      "find": "    parse_start_time(&stat)\n        .ok_or_else(|| HostError::Process(format!(\"pid {pid} stat: no starttime\")))",
+      "repl": "    Ok(\"12345\".to_string())"
+    },
+    {
+      "name": "M6 stat read from self (every target gets the host's token)",
+      "file": "h",
+      "find": "    let stat = std::fs::read(format!(\"/proc/{pid}/stat\"))",
+      "repl": "    let stat = std::fs::read(format!(\"/proc/{}/stat\", std::process::id()))"
+    },
+    {
+      "name": "M7 parse failure as empty token (the None branch hands back Some(\"\"))",
+      "file": "h",
+      "find": "    let close = stat.iter().rposition(|byte| *byte == b')')?;",
+      "repl": "    let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {\n        return Some(String::new());\n    };"
+    }
+  ]
+}
