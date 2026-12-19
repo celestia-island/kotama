@@ -1239,6 +1239,37 @@ mod tests {
             .contains("Forwarded=OTHER.DATA @5"));
     }
 
+    /// `proxy inspect` describes an input it cannot mirror. A forwarder whose module
+    /// name cannot be written bare is one: the manifest's `forwarded_to` says so
+    /// instead of printing a quoted string a reader would take for the plan. (The
+    /// fallback already existed for names with quotes or control characters; before
+    /// this change a name with a space reached it too and showed `\"my lib\".Foo`,
+    /// which is not what lld would store.)
+    ///
+    /// mutate: inspect-lies (returning the quoted rendering for an unrepresentable
+    /// forwarder puts `\"my lib\".Foo` back in the field).
+    #[test]
+    fn the_manifest_says_an_unrepresentable_forwarder_is_invalid() {
+        let table = tables(&[entry(
+            5,
+            &[b"W"],
+            forwarder(b"my lib", PeForwardTarget::Name(b"Foo".to_vec())),
+        )]);
+        let facts = manifest("input.dll", b"input", &table, &options(), None);
+        assert!(
+            facts.exports[0].forwarded_to.starts_with("invalid: "),
+            "unexpected field: {}",
+            facts.exports[0].forwarded_to
+        );
+        assert!(
+            facts.exports[0]
+                .forwarded_to
+                .contains("cannot be written in a .def file"),
+            "the field must say why: {}",
+            facts.exports[0].forwarded_to
+        );
+    }
+
     /// A backing name that cannot be written bare is refused for the same reason a
     /// forwarder's library is: it goes into every forwarder unquoted. The mirror's
     /// own library name is exempt — it is written inside quotes.
