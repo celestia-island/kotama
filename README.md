@@ -34,7 +34,7 @@ injection libraries. Both a CLI and a library — and a view inside shittim-ches
 | --- | --- | --- |
 | Static | load → function discovery → basic-block decompilation → SEH/RTTI/PDB evidence and Ghidra differential ✅ / type inference · structs | P0 ✅ / P1 |
 | Dynamic | Windows injection (named pipe / TCP) → memory / stack snapshots → scan / freeze ✅; hook / trace and Linux injection matrix pending | P2–P4 |
-| Packaging | per-platform agent + manifest lanes for GNU x64/x86 and MSVC ✅; lossless PE export facts + buildable forwarding mirrors ✅; hook overrides / logging and `hooks.toml` hook ABI pending | P4 |
+| Packaging | per-platform agent + manifest lanes for GNU x64/x86 and MSVC ✅; lossless PE export facts + buildable forwarding mirrors ✅; selected export overrides and entry logging ✅ (alias groups refused); `hooks.toml` hook ABI pending | P4 |
 | Surface | services (REST / WS / MCP) + hikari web UI + evernight remote nodes | P5–P6 |
 
 Two foundations, everything else stands on them:
@@ -80,9 +80,16 @@ copy the original to that name (drop-in replacement). For a DLL that cannot load
 `mirror.dll` explicitly under its own name — the mirror then forwards to the real system module.
 
 Selected overrides need `--hooks <file.c>`; the generated manifest lists the exact
-`KOTAMA_OVERRIDE_<ordinal>` symbol for every overridden export group (aliases share one symbol),
-records `action: override|log|forward` per export, and hashes the hooks source. No function ABI is
+`KOTAMA_OVERRIDE_<ordinal>` symbol for every overridden export group, records
+`action: override|log|forward` per export, and hashes the hooks source. No function ABI is
 guessed: the hooks file must declare the correct signature.
+
+An export name that is also a module-definition directive (`DATA`, `VERSION`, `NAME`, …) is quoted
+in the generated `.def`, because lld otherwise reads it as a directive and stops at
+`unknown directive: DATA`; a name that differs only in case needs no quoting. An input that gives
+one ordinal more than one name is refused, naming the ordinal and its names: a `.def` cannot state
+more than one name on one ordinal, and dropping the ordinal only moves the alias to its own (lld
+exits 0 and the mirror is no longer the plan's).
 
 Selected entry logging (`--log-all`, `--log`, `--log-ordinal`, `--log-regex`, narrowed by
 `--log-exclude*`) generates `KOTAMA_LOG_STUB_<ordinal>` assembly: general registers, flags and
@@ -149,9 +156,10 @@ Proven scope:
 Known limits: type inference and struct recovery are still P1; PDB-less PE boundaries rely on
 the exception directory plus call targets; the generic vtable scan stays narrower than MSVC
 RTTI; Windows injection is x64-to-x64; `--pid` attach is same-user, expects no non-empty
-`KOTAMA_PAYLOAD_*` in the target, and resolves the main `.exe` by path; the pure forwarding
-mirror preserves exports, ordinals and original forwarders but hook overrides/logging are not
-implemented yet; the GUI/service surface is not started.
+`KOTAMA_PAYLOAD_*` in the target, and resolves the main `.exe` by path; the forwarding mirror
+preserves exports, ordinals and original forwarders and can override or log selected export
+groups, but an input that gives one ordinal more than one name is refused rather than mirrored
+(a `.def` cannot express it); the GUI/service surface is not started.
 
 Design decisions and process records live in pull-request descriptions (design documents do
 not enter the source tree).

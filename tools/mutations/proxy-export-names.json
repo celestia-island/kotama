@@ -1,0 +1,119 @@
+{
+  "test": [
+    "-p",
+    "kotama-proxy",
+    "--lib",
+    "--",
+    "backing_name",
+    "directive_keyword",
+    "forwarder_that_cannot",
+    "alias_group",
+    "later_ordinal",
+    "manifest_",
+    "rendered_definition",
+    "cannot_hold",
+    "reported_before"
+  ],
+  "files": {
+    "l": "crates/proxy/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 alias groups allowed (the shape lld rejects comes back)",
+      "file": "l",
+      "find": "    refuse_alias_groups(table)?;\n",
+      "repl": ""
+    },
+    {
+      "name": "M2 alias-group error loses the ordinal and the names",
+      "file": "l",
+      "find": "        \"ordinal {} has {} export names ({names}); one ordinal carrying more than one name \\\n         cannot be written in a .def file, so the mirror could not be the plan's\",\n        entry.ordinal,\n        entry.names.len()",
+      "repl": "        \"an export group cannot be written in a .def file\","
+    },
+    {
+      "name": "M3 only the first ordinal is scanned (a later alias group passes)",
+      "file": "l",
+      "find": "    let Some(entry) = table.entries.iter().find(|entry| entry.names.len() > 1) else {",
+      "repl": "    let Some(entry) = table.entries.first().filter(|entry| entry.names.len() > 1) else {"
+    },
+    {
+      "name": "M4 a directive keyword is left bare (lld reads it as a directive)",
+      "file": "l",
+      "find": "    if safe && !DEF_DIRECTIVES.contains(&text) {",
+      "repl": "    if safe {"
+    },
+    {
+      "name": "M5 every export name is quoted (a shape change for names that already worked)",
+      "file": "l",
+      "find": "    if safe && !DEF_DIRECTIVES.contains(&text) {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M6 case-insensitive directive matching (quotes `data`, which needs none)",
+      "file": "l",
+      "find": "    if safe && !DEF_DIRECTIVES.contains(&text) {",
+      "repl": "    if safe && !DEF_DIRECTIVES.iter().any(|word| word.eq_ignore_ascii_case(text)) {"
+    },
+    {
+      "name": "M7 a forwarder library/target that needs quoting is quoted (links, and forwards elsewhere)",
+      "file": "l",
+      "find": "            let library = forward_atom(library)?;\n            match target {\n                PeForwardTarget::Name(name) => Ok(format!(\"{library}.{}\", forward_atom(name)?)),",
+      "repl": "            let library = atom(library)?;\n            match target {\n                PeForwardTarget::Name(name) => Ok(format!(\"{library}.{}\", atom(name)?)),"
+    },
+    {
+      "name": "M8 the backing name is never checked when rendering the mirror",
+      "file": "l",
+      "find": "    forward_atom(backing.as_bytes())?;\n    refuse_alias_groups(table)?;",
+      "repl": "    refuse_alias_groups(table)?;"
+    },
+    {
+      "name": "M9 the manifest prints a bare backing it cannot write (inspect lies)",
+      "file": "l",
+      "find": "            let backing = forward_atom(backing.as_bytes())?;\n            Ok(format!(\"{backing}.#{ordinal}\"))",
+      "repl": "            Ok(format!(\"{backing}.#{ordinal}\"))"
+    },
+    {
+      "name": "M10 an empty name passes the input gate",
+      "file": "l",
+      "find": "    if bytes.is_empty()\n        || bytes",
+      "repl": "    if bytes"
+    },
+    {
+      "name": "M11 control characters pass the input gate",
+      "file": "l",
+      "find": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\"' || *byte == b'\\\\')",
+      "repl": ".any(|byte| *byte > 0x7e || *byte == b'\"' || *byte == b'\\\\')"
+    },
+    {
+      "name": "M12 non-ASCII bytes pass the input gate",
+      "file": "l",
+      "find": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\"' || *byte == b'\\\\')",
+      "repl": ".any(|byte| *byte < 0x20 || *byte == b'\"' || *byte == b'\\\\')"
+    },
+    {
+      "name": "M13 a quote passes the input gate",
+      "file": "l",
+      "find": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\"' || *byte == b'\\\\')",
+      "repl": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\\\\')"
+    },
+    {
+      "name": "M14 a backslash passes the input gate",
+      "file": "l",
+      "find": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\"' || *byte == b'\\\\')",
+      "repl": ".any(|byte| *byte < 0x20 || *byte > 0x7e || *byte == b'\"')"
+    },
+    {
+      "name": "M15 the alias-group message lies about the count (says two for three)",
+      "file": "l",
+      "find": "        \"ordinal {} has {} export names ({names}); one ordinal carrying more than one name \\\n         cannot be written in a .def file, so the mirror could not be the plan's\",\n        entry.ordinal,\n        entry.names.len()",
+      "repl": "        \"ordinal {} has {} export names ({names}); one ordinal with two names cannot be \\\n         written in a .def file, so the mirror could not be the plan's\",\n        entry.ordinal,\n        entry.names.len()"
+    },
+    {
+      "name": "M16 the alias-group message lists only the first name",
+      "file": "l",
+      "find": "        .collect::<Vec<_>>()\n        .join(\", \");\n    Err(ProxyError(format!(",
+      "repl": "        .collect::<Vec<_>>();\n    let names = names.first().cloned().unwrap_or_default();\n    Err(ProxyError(format!("
+    }
+  ]
+}

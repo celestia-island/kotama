@@ -76,6 +76,9 @@ struct GenerateJson {
 
 fn usage() -> ExitCode {
     eprintln!("usage:\n  kotama proxy inspect <dll>\n  kotama proxy generate <dll> --output <dir> [--backing <name>] [--build]\n      [--override <name>]... [--override-ordinal <n>]... [--exclude <name>]... [--exclude-ordinal <n>]... [--hooks <file.c>]\n      [--log-all] [--log <name>]... [--log-ordinal <n>]... [--log-regex <re>]...\n      [--log-exclude <name>]... [--log-exclude-ordinal <n>]... [--log-exclude-regex <re>]...");
+    eprintln!(
+        "  A .def file cannot give one ordinal more than one name: such an input is refused."
+    );
     ExitCode::from(2)
 }
 
@@ -620,6 +623,9 @@ fn generate(args: &[String]) -> ExitCode {
     let (Some(input), Some(output)) = (input, output) else {
         return usage();
     };
+    // Whether the backing below is the caller's or derived from the input's name,
+    // so a refusal can say which — a derived name is one the user never typed.
+    let backing_given = backing.is_some();
     let backing = backing.unwrap_or_else(|| {
         let stem = input
             .file_stem()
@@ -677,7 +683,16 @@ fn generate(args: &[String]) -> ExitCode {
             }
         }
         let definition = mirror_def_with(&table, &options, plan.as_ref(), log_plan.as_ref())
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| {
+                if backing_given {
+                    error.to_string()
+                } else {
+                    format!(
+                        "{error}; the backing is derived from the input's file name, pass \
+                         --backing <name> to choose one a .def can write"
+                    )
+                }
+            })?;
         fs::create_dir_all(&output)
             .map_err(|error| format!("create output directory {}: {error}", output.display()))?;
         let def_path = output.join("proxy.def");

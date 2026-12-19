@@ -29,7 +29,8 @@ number before the rule existed:
 
 Exit code: 0 when every mutant that ran was caught and the tree is green;
 1 when some mutant that ran survived; 3 or 4 when the baseline is refused;
-5 when an anchor matched nothing (a mutant that never ran is not a pass).
+5 when an anchor matched nothing (a mutant that never ran is not a pass);
+6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 """
 
 from __future__ import annotations
@@ -74,6 +75,52 @@ def main() -> int:
     if ran == 0:
         print("REFUSED: the selection ran zero tests; a mutant cannot be caught by nothing")
         return 4
+
+    # A `mutate: M<n>` comment in the source is the claim that this mutant is
+    # the one a named test catches. Before any mutant runs, every `M<n>` this
+    # spec names must have such a comment in the files it mutates: a mutant
+    # with no comment is a claim nobody can trace back to a test's intent.
+    # The reverse (a comment naming an `M` this spec does not have) is not an
+    # error, because one source file is shared by several specs: `lib.rs` carries
+    # both this spec's M1-M16 and `proxy-built-table.json`'s M1-M13, which are
+    # two unrelated numbering. That is also why only ONE spec per source file may
+    # opt in — a second one would read the first's comments as its own anchors.
+    # Opt-in per spec (`"anchor_comments": true`): the existing specs were
+    # written before comments carried ids, and refusing them all would be a gate
+    # rejecting what it was never asked to check.
+    ids = {
+        match.group(1)
+        for mutation in spec["mutations"]
+        if (match := re.match(r"^M(\d+)\b", mutation["name"]))
+    }
+    if spec.get("anchor_comments", False):
+        # A `mutate:` doc line anchors every `M<n>` written on it, and `M10-M14`
+        # covers the whole range, not just its ends. Only doc comments count:
+        # the mutation names themselves live in the spec, not the source.
+        anchored: set[str] = set()
+        for key, rel in spec["files"].items():
+            source = originals[key].decode("utf-8")
+            commented: set[str] = set()
+            # A `mutate:` line and the `///` lines that continue it are one block.
+            in_block = False
+            for line in source.splitlines():
+                stripped = line.lstrip()
+                if not stripped.startswith("///") and not stripped.startswith("//"):
+                    in_block = False
+                    continue
+                if "mutate:" in stripped:
+                    in_block = True
+                if not in_block:
+                    continue
+                for start, end in re.findall(r"\bM(\d+)(?:-M(\d+))?\b", stripped):
+                    commented |= {str(n) for n in range(int(start), int(end or start) + 1)}
+            anchored |= commented
+        files = ", ".join(spec["files"].values())
+        for missing in sorted(ids - anchored, key=int):
+            print(f"  ORPHAN      M{missing} has no `mutate: M{missing}` comment in {files}")
+        if ids - anchored:
+            print("REFUSED: a mutant without its comment anchor is a claim nobody can trace")
+            return 6
 
     results: list[tuple[str, str]] = []
     for mutation in spec["mutations"]:
