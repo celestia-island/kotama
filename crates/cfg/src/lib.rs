@@ -1,8 +1,9 @@
 //! kotama.cfg/1 — the control-flow-graph projection, as a library.
 //!
-//! `cfg_document` is the load -> discover -> build-CFG -> project path; the
-//! `kotama` binary prints what it returns, the desktop shell hands the same
-//! document to its frontend. Keeping it in a crate of its own keeps the
+//! `load_module` reads a binary and hands back its diagnostics; `project` is
+//! the discover -> build-CFG -> project step. The `kotama` binary prints the
+//! diagnostics, then the document; the desktop shell drops the former and hands
+//! the latter to its frontend. Keeping it in a crate of its own keeps the
 //! shell's dependency graph honest: this crate depends on the static pipeline
 //! only — never on `kotama-host`, the one crate that opens a process handle.
 //!
@@ -141,11 +142,10 @@ impl Options {
     }
 }
 
-/// `kotama cfg` 失败的三种方式，文案与 CLI 既有输出逐字相同。
+/// 投影失败的三种方式，文案与 CLI 既有输出逐字相同（装载失败走 `load_module` 的 `Err(String)`，
+/// 文案同样不变）。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum CfgError {
-    /// 装载失败（读不到 / 不认识的容器）。
-    Load(String),
     /// 请求的函数不存在。
     NoFunction {
         /// 请求的 RVA；`None` = 入口点。
@@ -163,7 +163,6 @@ pub enum CfgError {
 impl std::fmt::Display for CfgError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Load(err) => write!(f, "{err}"),
             Self::NoFunction {
                 requested,
                 discovered,
@@ -192,7 +191,7 @@ impl std::error::Error for CfgError {}
 /// order it always did, on every path, and the shell can drop them.
 ///
 /// # Errors
-/// 两种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
+/// 失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
 pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, CfgError> {
     let functions = kotama_scan::discover(module);
     let Some(function) = pick_function(&functions, request.function) else {

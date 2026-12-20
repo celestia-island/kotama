@@ -193,12 +193,20 @@ fn invoke_reaches_the_cfg_command() {
     let json: serde_json::Value = serde_json::from_str(&text).expect("cfg answers valid JSON");
     assert_eq!(json["schema"], "kotama.cfg/1", "{json}");
     // `page_size` arrived as `page_size` — a camelCase wire would have left it
-    // at the default and this would be a 256-node page.
+    // at the default. Prove the knob moves: one node now, and the default page
+    // for the same function has more than one.
     let nodes = json["nodes"].as_array().expect("nodes is an array");
-    assert!(
-        nodes.len() <= 2,
+    assert_eq!(
+        nodes.len(),
+        1,
         "page_size was not honoured: {} nodes",
         nodes.len()
+    );
+    let (module, _) = load_module(sample).unwrap();
+    let default_page = project(&module, &PageRequest::default()).unwrap();
+    assert!(
+        default_page.nodes.len() > 1,
+        "the sample's first function is too small to tell pages apart"
     );
 }
 
