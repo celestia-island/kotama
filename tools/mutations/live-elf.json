@@ -109,8 +109,14 @@
     {
       "name": "M22 a readonly data copy is accepted",
       "file": "l",
-      "find": "    let write_honoured = !wants_write || maps.iter().any(|entry| entry.writable);",
-      "repl": "    let write_honoured = true;\n    let _ = (wants_write, maps);"
+      "find": "    let write_honoured = !wants_write\n        || maps\n            .iter()\n            .any(|entry| entry.writable && entry.start < image_end && entry.end > image.base);",
+      "repl": "    let write_honoured = true;\n    let _ = (wants_write, image_end, maps);"
+    },
+    {
+      "name": "M23 the coverage guard is bypassed for every candidate",
+      "file": "l",
+      "find": "            Ok(image) if image_is_covered(&image, &members, &entries) => return Ok(image),",
+      "repl": "            Ok(image) if { let _ = image_is_covered(&image, &members, &entries); true } => return Ok(image),"
     }
   ]
 }

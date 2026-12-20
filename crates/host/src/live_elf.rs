@@ -277,7 +277,18 @@ fn image_is_covered(
     // with any writable segment has a writable mapping somewhere, a private
     // copy that maps its data read-only has none.
     let wants_write = image.segments.iter().any(|segment| segment.perms.write);
-    let write_honoured = !wants_write || maps.iter().any(|entry| entry.writable);
+    // Scope matters: the process always has writable mappings (stack, heap, the
+    // real loader), so asking the whole maps is always true. The writable mapping
+    // must lie inside the candidate image span — a private copy that maps its data
+    // read-only has none there, while a loaded image has its `rw-p` inside its own
+    // range.
+    let image_end = image.segments.iter().fold(image.base, |end, segment| {
+        end.max(image.base + segment.rva + segment.size.max(1))
+    });
+    let write_honoured = !wants_write
+        || maps
+            .iter()
+            .any(|entry| entry.writable && entry.start < image_end && entry.end > image.base);
     backed_ok && exec_ok && perm_ok && write_honoured
 }
 
@@ -927,10 +938,11 @@ mod tests {
     }
 
     /// 同一路径的只读私有 mmap 副本不能冒充真实映像：探针把自己的文件整份私有映射到
-    /// 高于 loader 基址的固定地址，解析必须仍选 loader 那个基址（只读副本的代码段没有
-    /// 可执行映射，可执行覆盖守卫因此拒掉它）。
+    /// 高于 loader 基址的固定地址（文件也补零到段跨度，保证副本能被解析），解析必须仍
+    /// 选 loader 那个基址——只读副本的代码段没有可执行映射，覆盖守卫因此拒掉它。
     ///
-    /// mutate: M20 (the executable-coverage half is skipped).
+    /// mutate: M20 (the executable-coverage half is skipped) /
+    /// M23 (the coverage guard is bypassed for every candidate).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_private_copy_of_the_same_path_does_not_impersonate_the_image() {
@@ -940,7 +952,7 @@ mod tests {
         let binary = dir.join("live-copy");
         std::fs::write(
             &source,
-            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void){int fd=open(\"/proc/self/exe\",O_RDONLY);struct stat st;fstat(fd,&st);void*p=mmap((void*)0x700000000000ull,(size_t)st.st_size,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
+            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <stdlib.h>\n#include <unistd.h>\nint main(int argc,char**argv){int fd=open(\"/proc/self/exe\",O_RDONLY);struct stat st;fstat(fd,&st);unsigned long want=(argc>1)?strtoul(argv[1],0,0):(unsigned long)st.st_size;void*p=mmap((void*)0x700000000000ull,(size_t)want,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
         )
         .unwrap();
         let built = std::process::Command::new("cc")
@@ -959,7 +971,31 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let child = Spawned::new(&binary, &[]);
+        // Map enough of the file that every PT_LOAD file-backed range is inside' the copy:
+        // otherwise the copy is rejected by a failed read before the coverage check
+        // sees it, and this test would not exercise the guard at all.
+        let loads = crate::pointer::elf_loads_from_path(binary.to_str().unwrap())
+            .expect("the probe has PT_LOADs");
+        let needed = loads
+            .segments
+            .iter()
+            .map(|(vaddr, _offset, filesz, _memsz, _flags)| vaddr + filesz)
+            .max()
+            .unwrap_or(0)
+            .div_ceil(0x1000)
+            * 0x1000;
+        // The mapping can only be read where the file has bytes: pad the file out
+        // to the span the segments claim, or the copy is rejected by a failed read
+        // and the coverage check is never consulted.
+        {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&binary)
+                .unwrap();
+            file.set_len(needed).unwrap();
+        }
+        let wanted = needed.to_string();
+        let child = Spawned::new(&binary, &[&wanted]);
         let _ = std::fs::remove_dir_all(&dir);
         let process = TargetProcess::open(child.pid()).expect("open probe");
         let image = live_main_elf(&process).expect("the real image resolves");
@@ -1176,7 +1212,28 @@ mod tests {
         };
         let split = [executable.clone(), ro_data];
         let split_refs: Vec<&crate::MapEntry> = split.iter().collect();
+        // The process maps always contain writable pages far from this image (stack,
+        // heap); they must not satisfy the image's own PF_W requirement.
+        let unrelated_stack = crate::MapEntry {
+            start: 0x9000,
+            end: 0xa000,
+            readable: true,
+            writable: true,
+            executable: false,
+            offset: 0,
+            path: "[stack]".to_string(),
+        };
+        let split_with_stack = [
+            executable.clone(),
+            crate::MapEntry {
+                writable: false,
+                ..data.clone()
+            },
+            unrelated_stack,
+        ];
+        let split_refs2: Vec<&crate::MapEntry> = split_with_stack.iter().collect();
         assert!(!image_is_covered(&image, &split_refs, &split));
+        assert!(!image_is_covered(&image, &split_refs2, &split_with_stack));
         // A faithful copy (data mapped writable) is accepted: the disclosed boundary.
         let faithful = [executable.clone(), data.clone()];
         let faithful_refs: Vec<&crate::MapEntry> = faithful.iter().collect();
