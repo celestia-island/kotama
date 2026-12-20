@@ -5,34 +5,40 @@
     "--lib"
   ],
   "files": {
-    "cfg": "crates/decomp/src/cfg.rs",
+    "cfg": "crates/contract/src/cfg.rs",
     "lib": "crates/contract/src/lib.rs"
   },
   "anchor_comments": true,
   "mutations": [
     {
-      "name": "M1 an address typed as a JSON number",
+      "name": "M1 an address typed as a number",
       "file": "cfg",
-      "find": "    pub rva: u64,",
-      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"number\"))]\n    pub rva: u64,"
+      "find": "    pub start: String,",
+      "repl": "    pub start: u64,"
     },
     {
-      "name": "M2 a byte length typed as an address",
+      "name": "M2 a bounds limit typed as a number",
       "file": "cfg",
-      "find": "    pub size: u8,",
-      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"bigint\"))]\n    pub size: u8,"
+      "find": "    pub limit: String,",
+      "repl": "    pub limit: u64,"
     },
     {
-      "name": "M3 a count typed as an address",
+      "name": "M3 an omitted field rendered as required",
       "file": "cfg",
-      "find": "    pub insn_count: u32,",
-      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"bigint\"))]\n    pub insn_count: u32,"
+      "find": "    #[ts(optional)]\n    pub branch_cond: Option<String>,",
+      "repl": "    pub branch_cond: Option<String>,"
     },
     {
-      "name": "M4 a re-export dropped",
+      "name": "M4 the top-level nodes renamed",
+      "file": "cfg",
+      "find": "    pub nodes: Vec<NodeJson>,",
+      "repl": "    pub blocks: Vec<NodeJson>,"
+    },
+    {
+      "name": "M5 a re-export dropped",
       "file": "lib",
-      "find": "    HoleReason,\n",
-      "repl": ""
+      "find": "    PageJson, SymbolJson, TableSlotJson, TerminatorJson,\n};",
+      "repl": "    SymbolJson, TableSlotJson, TerminatorJson,\n};"
     }
   ]
 }

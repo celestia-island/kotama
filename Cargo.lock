@@ -309,6 +309,7 @@ dependencies = [
  "flate2",
  "kotama",
  "kotama-backend-ghidra",
+ "kotama-contract",
  "kotama-decomp",
  "kotama-host",
  "kotama-image",
@@ -328,7 +329,7 @@ dependencies = [
 name = "kotama-contract"
 version = "0.1.0"
 dependencies = [
- "kotama-decomp",
+ "serde",
  "ts-rs",
 ]
 
@@ -343,7 +344,6 @@ dependencies = [
  "kotama-lift-arm",
  "kotama-lift-riscv",
  "kotama-scan",
- "ts-rs",
 ]
 
 [[package]]

@@ -1,22 +1,20 @@
-//! The \.ts under `bindings/` is a build artefact with a generator behind it.
-//! These pin that it is current, complete, and says `bigint` where an address
-//! lives.
+//! The committed `.ts` is a build artefact of the `kotama.cfg/1` DTOs in [`crate::cfg`].
+//! These pin that it is current, that the wire shape matches `docs/kotama.cfg.md`
+//! (addresses as `0x%x` strings, short-name open enums), and that the optional
+//! fields are optional on both sides of the line.
 
-// Every type the crate promises is *named* here. A dropped `pub use` stops this
-// file from compiling, which is the only way a test can notice a re-export that
-// disappeared: the `.ts` set alone cannot, because the bindings are written by
-// the types, not by the re-export.
-#[allow(unused_imports)]
+// Imported from the crate root on purpose: these `pub use`s are the public
+// surface, and a dropped re-export has to fail the build (mutate M5).
 use crate::{
-    Block, Bounds, ChainedFacts, Edge, EdgeKind, EdgeVia, ExceptionFacts, FunctionCfg,
-    FunctionText, Hole, HoleReason, Insn, Table, Terminator, TerminatorKind, UnwindFacts,
+    default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
+    LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
-use std::any::type_name;
-use ts_rs::TS;
+use std::collections::BTreeMap;
+use std::path::Path;
 
-fn export_fresh() -> std::path::PathBuf {
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "kotama-contract-{}-{}",
+        "kotama-contract-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -24,14 +22,11 @@ fn export_fresh() -> std::path::PathBuf {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let cfg = ts_rs::Config::default().with_out_dir(dir.clone());
-    FunctionCfg::export_all(&cfg).expect("export the CFG closure");
-    FunctionText::export(&cfg).expect("export FunctionText");
     dir
 }
 
-fn read_dir(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
-    let mut files = std::collections::BTreeMap::new();
+fn read_dir(dir: &Path) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -42,25 +37,28 @@ fn read_dir(dir: &std::path::Path) -> std::collections::BTreeMap<String, String>
     files
 }
 
-fn committed() -> std::collections::BTreeMap<String, String> {
-    read_dir(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bindings")
-            .as_path(),
-    )
+fn committed() -> BTreeMap<String, String> {
+    read_dir(&default_out_dir())
 }
 
-/// The committed bindings are what the Rust types export today. A type that
-/// moved and left its `.ts` behind — or a `.ts` edited by hand — fails here,
-/// and `cargo run -p kotama-contract --example regen` is the fix.
+fn binding(name: &str) -> String {
+    committed()
+        .remove(name)
+        .unwrap_or_else(|| panic!("missing binding {name}"))
+}
+
+/// The committed bindings are what `export_bindings` writes today, byte for byte.
+/// A DTO that moved and left its `.ts` behind — or a `.ts` edited by hand — fails
+/// here, and `cargo run -p kotama-contract --example regen` is the fix.
 ///
-/// mutate: bindings-not-compared (a drift test that skips the comparison lets
-/// the shell compile against a contract that no longer exists).
+/// A drift test that skipped the comparison would let the frontend compile
+/// against a contract that no longer exists.
 #[test]
 fn the_bindings_are_current() {
-    let fresh_dir = export_fresh();
-    let fresh = read_dir(&fresh_dir);
-    std::fs::remove_dir_all(&fresh_dir).ok();
+    let tmp = fresh_dir("drift");
+    export_bindings(&tmp).unwrap();
+    let fresh = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
     let committed = committed();
     assert_eq!(
         fresh.keys().collect::<Vec<_>>(),
@@ -70,69 +68,181 @@ fn the_bindings_are_current() {
     for (name, fresh_text) in &fresh {
         assert_eq!(
             fresh_text, &committed[name],
-            "{name} drifted from the Rust type; run the regen example"
+            "{name} drifted from the DTOs; run the regen example"
         );
     }
 }
 
-/// Every type the crate re-exports has a binding, and every binding is
-/// re-exported: nothing reaches TypeScript that Rust does not own, and
-/// nothing Rust owns is missing from the contract.
+/// Two exports in a row are identical, so `regen` is idempotent and the drift
+/// test has a stable baseline.
 #[test]
-fn every_re_exported_type_has_a_binding() {
-    let names = committed();
-    for expected in [
-        "Block",
-        "Bounds",
-        "ChainedFacts",
-        "Edge",
-        "EdgeKind",
-        "EdgeVia",
-        "ExceptionFacts",
-        "FunctionCfg",
-        "FunctionText",
-        "Hole",
-        "HoleReason",
-        "Insn",
-        "Table",
-        "Terminator",
-        "TerminatorKind",
-        "UnwindFacts",
-    ] {
-        assert!(
-            names.contains_key(&format!("{expected}.ts")),
-            "{expected} has no binding"
-        );
-    }
-    assert_eq!(names.len(), 16, "no binding without a re-export");
+fn export_bindings_is_deterministic() {
+    let a = fresh_dir("det-a");
+    let b = fresh_dir("det-b");
+    export_bindings(&a).unwrap();
+    export_bindings(&b).unwrap();
+    let left = read_dir(&a);
+    let right = read_dir(&b);
+    std::fs::remove_dir_all(&a).ok();
+    std::fs::remove_dir_all(&b).ok();
+    assert_eq!(left, right);
 }
 
-/// An address is a `bigint`. A `u64` does not fit a JSON number, and a shell
-/// that received one as `number` would silently lose the top bits of every
-/// address above 2^53 — the kind of bug that looks like a disassembly error.
+/// The twelve DTOs are named from the crate root (a dropped re-export fails to
+/// compile), and they live in the `cfg` module so nothing is a hand-written alias
+/// of another type.
 ///
-/// mutate: address-as-number (exporting `u64` as `number` loses the high bits
-/// of every address the shell reads).
+/// mutate: M5 (a re-export dropped).
 #[test]
-fn addresses_are_bigint_and_small_integers_are_numbers() {
-    let cfg = committed();
-    let function_cfg = &cfg["FunctionCfg.ts"];
-    assert!(
-        function_cfg.contains("rva: bigint"),
-        "the entry RVA is a u64"
-    );
-    let insn = &cfg["Insn.ts"];
-    assert!(
-        insn.contains("addr: bigint"),
-        "an instruction address is a u64"
-    );
-    // Not every integer is an address: a byte length is a `u8`, and a `number`
-    // is what JavaScript wants for it.
-    assert!(insn.contains("size: number"), "a byte length is a u8");
+fn the_crate_root_names_all_twelve_types() {
+    let names = [
+        std::any::type_name::<CfgJson>(),
+        std::any::type_name::<ModuleJson>(),
+        std::any::type_name::<FunctionMetaJson>(),
+        std::any::type_name::<BoundsJson>(),
+        std::any::type_name::<PageJson>(),
+        std::any::type_name::<NodeJson>(),
+        std::any::type_name::<TerminatorJson>(),
+        std::any::type_name::<EdgeJson>(),
+        std::any::type_name::<TableSlotJson>(),
+        std::any::type_name::<SymbolJson>(),
+        std::any::type_name::<LayoutJson>(),
+        std::any::type_name::<HoleJson>(),
+    ];
+    assert_eq!(names.len(), 12);
+    for name in names {
+        assert!(
+            name.starts_with("kotama_contract::cfg::"),
+            "{name}: the DTOs live in this crate's cfg module"
+        );
+    }
 }
 
-/// The committed bindings are what a fresh export produces, byte for byte,
-/// including the generator's own header — so a reader can see they are
+/// `docs/kotama.cfg.md` says addresses are lower-case `0x%x` **strings** — a
+/// 64-bit address does not fit a JavaScript number, and `JSON.parse` never
+/// yields a `bigint`. No binding may promise `bigint` or a numeric address.
+///
+/// mutate: M1 (an address typed as a number) / M2 (a bounds limit as a number).
+#[test]
+fn addresses_are_strings_and_never_bigint() {
+    let node = binding("NodeJson.ts");
+    assert!(
+        node.contains("start: string,"),
+        "node start is an address string"
+    );
+    assert!(
+        node.contains("end: string,"),
+        "node end is an address string"
+    );
+    assert!(node.contains("id: string,"), "node id is an address string");
+    let edge = binding("EdgeJson.ts");
+    assert!(edge.contains("from: string,"));
+    assert!(edge.contains("to: string,"));
+    assert!(edge.contains("insn: string,"));
+    let bounds = binding("BoundsJson.ts");
+    assert!(
+        bounds.contains("limit: string,"),
+        "bounds limit is an address string"
+    );
+    for (name, text) in committed() {
+        assert!(
+            !text.contains("bigint"),
+            "{name}: JSON never carries a bigint"
+        );
+    }
+}
+
+/// The top-level shape is the `kotama.cfg/1` document from the doc, not the
+/// in-memory CFG: `nodes[]` not `blocks[]`, `symbols`/`layout`/`incomplete` at
+/// the top, `bounds{trust, limit}`, and a nested `table` on the edge.
+///
+/// mutate: M4 (the top-level `nodes` renamed).
+#[test]
+fn the_wire_shape_is_the_cfg_document() {
+    let cfg = binding("CfgJson.ts");
+    for field in [
+        "schema: string,",
+        "module: ModuleJson,",
+        "function: FunctionMetaJson,",
+        "page: PageJson,",
+        "nodes: Array<NodeJson>,",
+        "edges: Array<EdgeJson>,",
+        "symbols: Array<SymbolJson>,",
+        "layout: LayoutJson,",
+        "incomplete: Array<HoleJson>,",
+    ] {
+        assert!(cfg.contains(field), "CfgJson.ts is missing {field}");
+    }
+    assert!(!cfg.contains("blocks:"), "the wire calls them nodes");
+    let bounds = binding("BoundsJson.ts");
+    assert!(bounds.contains("trust: string,"));
+    assert!(bounds.contains("limit: string,"));
+    let edge = binding("EdgeJson.ts");
+    assert!(
+        edge.contains("table?: TableSlotJson,"),
+        "table is nested and optional"
+    );
+    assert!(
+        edge.contains("external?: boolean,"),
+        "external is omitted when false"
+    );
+    assert!(
+        edge.contains("confidence?: number,"),
+        "confidence is optional"
+    );
+}
+
+/// The enums on the wire are open: `docs/kotama.cfg.md` says a consumer must
+/// render an unknown short name rather than reject the document, so the TS type
+/// is `string` and not a closed union.
+#[test]
+fn enums_are_open_strings_not_closed_unions() {
+    let edge = binding("EdgeJson.ts");
+    assert!(
+        edge.contains("kind: string,"),
+        "edge.kind is an open short name"
+    );
+    assert!(
+        edge.contains("via: string,"),
+        "edge.via is an open short name"
+    );
+    let terminator = binding("TerminatorJson.ts");
+    assert!(terminator.contains("kind: string,"));
+    let hole = binding("HoleJson.ts");
+    assert!(hole.contains("reason: string,"));
+    let symbol = binding("SymbolJson.ts");
+    assert!(symbol.contains("kind: string,"));
+    for (name, text) in committed() {
+        assert!(
+            !text.contains("\"fallthrough\"") && !text.contains("\"cond-true\""),
+            "{name}: an enum was closed into a union"
+        );
+    }
+}
+
+/// Fields that serde omits (`skip_serializing_if`) are optional (`?:`) in TS,
+/// not `T | null`: an absent property is `undefined` at runtime.
+///
+/// mutate: M3 (an omitted field rendered as required).
+#[test]
+fn omitted_fields_are_optional_properties() {
+    assert!(binding("NodeJson.ts").contains("branch_cond?: string,"));
+    assert!(binding("TerminatorJson.ts").contains("mnemonic?: string,"));
+    assert!(binding("TerminatorJson.ts").contains("target?: string,"));
+    assert!(binding("HoleJson.ts").contains("insn?: string,"));
+    // Fields that are always present but nullable stay `T | null`: `name` and `next`.
+    assert!(binding("FunctionMetaJson.ts").contains("name: string | null,"));
+    assert!(binding("PageJson.ts").contains("next: string | null,"));
+    for (name, text) in committed() {
+        let nullable = text.matches("| null").count();
+        assert!(
+            nullable <= 2,
+            "{name}: only name/next may be nullable, found {nullable} nullable fields"
+        );
+    }
+}
+
+/// Every binding carries the generator header, so a reader can see it is
 /// generated and not hand-written.
 #[test]
 fn every_binding_says_it_is_generated() {
@@ -143,38 +253,12 @@ fn every_binding_says_it_is_generated() {
         );
     }
 }
-/// The 16 names above are reachable through the crate root, and each one is a
-/// real type (not an alias). Naming them in `use crate::{…}` already fails the
-/// build if one disappears; this also pins the count, so adding a type without
-/// its binding is noticed in the same place.
-///
-/// mutate: M4 (a re-export dropped: the crate's public surface shrinks while the
-/// bindings and their test still look complete).
+
+/// The committed directory *is* the crate's `bindings/` (so `regen` — which
+/// writes [`default_out_dir`] — is the one path that restores it).
 #[test]
-fn the_crate_root_names_all_sixteen_types() {
-    let names = [
-        type_name::<Block>(),
-        type_name::<Bounds>(),
-        type_name::<ChainedFacts>(),
-        type_name::<Edge>(),
-        type_name::<EdgeKind>(),
-        type_name::<EdgeVia>(),
-        type_name::<ExceptionFacts>(),
-        type_name::<FunctionCfg>(),
-        type_name::<FunctionText>(),
-        type_name::<Hole>(),
-        type_name::<HoleReason>(),
-        type_name::<Insn>(),
-        type_name::<Table>(),
-        type_name::<Terminator>(),
-        type_name::<TerminatorKind>(),
-        type_name::<UnwindFacts>(),
-    ];
-    assert_eq!(names.len(), 16);
-    for name in names {
-        assert!(
-            name.starts_with("kotama_decomp::"),
-            "{name} should be re-exported from kotama_decomp, not redefined here"
-        );
-    }
+fn the_committed_dir_is_the_default_out_dir() {
+    let dir = default_out_dir();
+    assert!(dir.ends_with("bindings"), "{}", dir.display());
+    assert!(dir.is_dir());
 }

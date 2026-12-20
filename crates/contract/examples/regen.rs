@@ -1,17 +1,11 @@
-//! Regenerates `bindings/` from the Rust types.
+//! Regenerates `bindings/` from the `kotama.cfg/1` DTOs.
 //!
 //! Run with `cargo run -p kotama-contract --example regen`. The drift test
-//! compares the tree against a fresh export; this writes the fresh one in.
-
-use kotama_contract::{FunctionCfg, FunctionText};
-use ts_rs::TS;
+//! compares the committed tree against a fresh export through the same
+//! [`kotama_contract::export_bindings`].
 
 fn main() {
-    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings");
-    std::fs::create_dir_all(&out).expect("mkdir bindings");
-    let cfg = ts_rs::Config::default().with_out_dir(out.clone());
-    // FunctionCfg pulls its whole closure; FunctionText stands alone.
-    FunctionCfg::export_all(&cfg).expect("export the CFG closure");
-    FunctionText::export(&cfg).expect("export FunctionText");
+    let out = kotama_contract::default_out_dir();
+    kotama_contract::export_bindings(&out).expect("export the kotama.cfg/1 bindings");
     println!("wrote {}", out.display());
 }

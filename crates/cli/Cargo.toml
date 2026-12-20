@@ -23,6 +23,7 @@ resource-tga = ["kotama-resource/tga"]
 
 [dependencies]
 kotama.workspace = true
+kotama-contract.workspace = true
 kotama-image.workspace = true
 kotama-scan.workspace = true
 kotama-decomp.workspace = true
