@@ -52,7 +52,8 @@ Commands:
                              [--then unchanged|changed|increased|decreased --times N]
                              Scan live memory (writable regions) and narrow;
                              --unknown records every aligned slot first (Cheat
-                             Engine's unknown-initial-value entry), then narrows
+                             Engine's unknown-initial-value entry), then narrows;
+                             candidates stop at 200000 and `truncated` says so
   live write <pid> <addr> u32:N|... --write   Write memory (requires --write)
   live trace <pid> <addr-hex> [--seconds N]  INT3 breakpoint hit counting (Linux)
   live launch --preload <so> -- <cmd...>    Own-launch with the payload agent (Linux)
@@ -1169,6 +1170,10 @@ fn parse_value_spec(spec: &str) -> Result<kotama_host::scanner::Value, String> {
     }
 }
 
+/// 续扫轮数上限：每轮之间要等 400ms（给目标时间改值），不设上限就是让一个
+/// 参数把命令挂上几小时。
+const MAX_SCAN_ROUNDS: usize = 100;
+
 /// `--unknown` 的宽度模板：只要宽度与对齐，取值本身被忽略。
 fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
     match kind {
@@ -1211,8 +1216,12 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--times" => match iter.next().and_then(|v| v.parse().ok()) {
-                Some(value) => times = value,
+            "--times" => match iter.next().and_then(|v| v.parse::<usize>().ok()) {
+                Some(value) if value <= MAX_SCAN_ROUNDS => times = value,
+                Some(_) => {
+                    eprintln!("kotama: --times wants at most {MAX_SCAN_ROUNDS} rounds");
+                    return ExitCode::from(2);
+                }
                 None => {
                     eprintln!("kotama: --times wants a number");
                     return ExitCode::from(2);
@@ -1268,10 +1277,13 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     struct ScanJson {
         hits: Vec<String>,
         count: usize,
+        /// 候选集是否撞过保险丝（`MAX_HITS`）；true 时 `hits` 只是前缀。
+        truncated: bool,
     }
     match serde_json::to_string_pretty(&ScanJson {
         hits,
         count: session.hits.len(),
+        truncated: session.truncated,
     }) {
         Ok(json) => {
             println!("{json}");

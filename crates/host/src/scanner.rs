@@ -212,9 +212,22 @@ impl Value {
     fn as_key(&self) -> u64 {
         match self {
             Self::U32(value) => u64::from(*value),
-            Self::I32(value) => (i64::from(*value)) as u64,
+            // Signed integers need the same monotonic trick as floats: a bare cast
+            // puts negatives above positives in the unsigned view.
+            Self::I32(value) => u64::from((*value as u32) ^ 0x8000_0000),
             Self::U64(value) => *value,
-            Self::F32(value) => u64::from(value.to_bits()),
+            Self::F32(value) => {
+                // Order-preserving map (the classic RadixSort trick): negative floats
+                // compare by their inverted bits, positives with the sign bit set — the
+                // plain bit pattern puts -1.0 above 1.0, which made `increased` on a
+                // float wrong for every negative value.
+                let bits = value.to_bits();
+                u64::from(if bits & 0x8000_0000 != 0 {
+                    !bits
+                } else {
+                    bits | 0x8000_0000
+                })
+            }
             Self::Bytes(bytes) => bytes
                 .iter()
                 .fold(0u64, |acc, b| acc.rotate_left(8) ^ u64::from(*b)),
@@ -253,6 +266,11 @@ pub struct ScanSession {
     pub kind: Value,
     /// 当前命中集（升序，带上轮值）。
     pub hits: Vec<ScanHit>,
+    /// 首扫是否撞上 `MAX_HITS` 保险丝——**候选集不完整**。
+    ///
+    /// 保险丝静默丢候选是这类工具最常见的谎：不给标记，调用方会把
+    /// 「200k 个候选」当成「全部候选」。续扫沿用首扫的这个事实（缺的候选不会回来）。
+    pub truncated: bool,
 }
 
 /// 首扫：在全部可写区域里找精确值。
@@ -288,19 +306,21 @@ fn scan_regions(
     keep: &dyn Fn(&Value) -> bool,
 ) -> Result<ScanSession, HostError> {
     let mut hits = Vec::new();
+    let mut truncated = false;
     for region in writable_regions(process)? {
         let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
         let Ok(bytes) = process.read_absolute(region.start, size) else {
             continue;
         };
-        collect_region(region.start, &bytes, kind, keep, &mut hits, MAX_HITS);
-        if hits.len() >= MAX_HITS {
+        if collect_region(region.start, &bytes, kind, keep, &mut hits, MAX_HITS) {
+            truncated = true;
             break;
         }
     }
     Ok(ScanSession {
         kind: kind.clone(),
         hits,
+        truncated,
     })
 }
 
@@ -312,10 +332,14 @@ fn collect_region(
     keep: &dyn Fn(&Value) -> bool,
     hits: &mut Vec<ScanHit>,
     cap: usize,
-) {
+) -> bool {
     let width = kind.width();
-    let alignment = kind.alignment();
-    let mut offset = 0usize;
+    let alignment = usize::try_from(kind.alignment()).unwrap_or(1);
+    // Absolute alignment, like Cheat Engine: the slot address `region_start + offset`
+    // must be a multiple of the alignment, not the offset inside the region. maps
+    // hands out page-aligned regions, so this is usually a no-op — but a region that
+    // starts mid-page must not shift every candidate slot.
+    let mut offset = (alignment - region_start as usize % alignment) % alignment;
     while let Some(window) = bytes.get(offset..offset.saturating_add(width)) {
         if let Some(found) = kind.from_bytes(window) {
             if keep(&found) {
@@ -324,12 +348,13 @@ fn collect_region(
                     value: found,
                 });
                 if hits.len() >= cap {
-                    return;
+                    return true;
                 }
             }
         }
-        offset += alignment as usize;
+        offset += alignment;
     }
+    false
 }
 
 /// 续扫：对命中集重读，按谓词过滤并**刷新历史值**（下一轮增/减判断的依据）。
@@ -374,6 +399,7 @@ pub fn next_scan(
     ScanSession {
         kind: session.kind.clone(),
         hits,
+        truncated: session.truncated,
     }
 }
 
@@ -428,6 +454,7 @@ mod tests {
         let session = ScanSession {
             kind: value.clone(),
             hits: vec![hit(0x1000, 10)],
+            truncated: false,
         };
         let mut after = session.clone();
         after.hits[0].value = Value::U32(12);
@@ -454,6 +481,48 @@ mod tests {
                 )
             }
         }
+    }
+
+    /// 对齐看**绝对地址**：region 从奇址起时，第一个候选是下一个对齐槽。
+    ///
+    /// mutate: M6 (alignment counted from the region start instead of the address).
+    #[test]
+    fn collect_region_aligns_on_absolute_addresses() {
+        let bytes = vec![0u8; 16];
+        let mut hits = Vec::new();
+        collect_region(
+            0x1003,
+            &bytes,
+            &Value::U32(0),
+            &|_found| true,
+            &mut hits,
+            100,
+        );
+        let addresses: Vec<u64> = hits.iter().map(|h| h.address).collect();
+        // 16 white-box bytes from offset 1 hold three u32 slots.
+        assert_eq!(addresses, vec![0x1004, 0x1008, 0x100c]);
+    }
+
+    /// 浮点的 `increased`/`decreased` 按**数值序**，不是位模式序：负数不能比正数大。
+    ///
+    /// 有符号整数同理：`increased` 对 -5 → 0 必须成立，不能靠无符号位模式。
+    ///
+    /// mutate: M9 (the i32 key casts instead of flipping the sign bit).
+    #[test]
+    fn integer_keys_order_negatives_below_positives() {
+        assert!(Value::I32(-5).as_key() < Value::I32(0).as_key());
+        assert!(Value::I32(-1).as_key() < Value::I32(1).as_key());
+        assert!(Value::I32(1).as_key() < Value::I32(2).as_key());
+    }
+
+    /// mutate: M7 (the float key falls back to the raw bit pattern).
+    #[test]
+    fn float_keys_order_negatives_below_positives() {
+        assert!(Value::F32(-2.0).as_key() < Value::F32(-1.0).as_key());
+        assert!(Value::F32(-1.0).as_key() < Value::F32(0.0).as_key());
+        assert!(Value::F32(0.0).as_key() < Value::F32(1.0).as_key());
+        // -0.0 and 0.0 tie-break as ordered neighbours; both compare below 1.0.
+        assert!(Value::F32(-0.0).as_key() < Value::F32(1.0).as_key());
     }
 
     /// 未知初值的保留策略对零与非零一视同仁（`first_scan_unknown` 用的就是它）。
@@ -500,9 +569,21 @@ mod tests {
     fn collect_region_stops_at_the_cap() {
         let bytes = vec![0u8; 4096];
         let mut hits = Vec::new();
-        collect_region(0x2000, &bytes, &Value::U64(0), &|_found| true, &mut hits, 3);
+        let capped = collect_region(0x2000, &bytes, &Value::U64(0), &|_found| true, &mut hits, 3);
+        assert!(capped, "hitting the cap must say so");
         assert_eq!(hits.len(), 3);
         assert_eq!(hits[2].address, 0x2010);
+        let mut all = Vec::new();
+        let capped = collect_region(
+            0x2000,
+            &bytes,
+            &Value::U64(0),
+            &|_found| true,
+            &mut all,
+            1000,
+        );
+        assert!(!capped, "an unbounded run is not truncated");
+        assert_eq!(all.len(), 512);
     }
 
     /// 对齐由 kind 决定：AOB（`Bytes`）按 1 字节步进，`u64` 按 8。
