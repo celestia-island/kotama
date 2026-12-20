@@ -113,7 +113,7 @@ pub fn check() -> Result<BudgetReport, BudgetError> {
 /// Check a given catalog — the shipped one, or one a test broke on purpose.
 pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
     // mutate: M2 (tool ceiling removed)
-    if all.len() > MAX_TOOLS {
+    if all.len() >= MAX_TOOLS {
         return Err(BudgetError::TooManyTools {
             count: all.len(),
             max: MAX_TOOLS,
@@ -185,24 +185,82 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
 /// # Errors
 /// Serialisation of `ToolSpec` cannot fail in practice; the `Result` is serde's.
 pub fn wire_tools(all: &[Tool], default_only: bool) -> Result<Vec<u8>, serde_json::Error> {
+    let read_only = kotama_proto::Grant::read_only();
     let wire: Vec<ToolSpec> = all
         .iter()
-        .filter(|t| !default_only || t.registered_by_default())
+        .filter(|t| !default_only || t.registered_for(&read_only))
         .map(Tool::to_wire)
         .collect();
     serde_json::to_vec(&wire)
 }
 
-/// Does this JSON contain a `pattern` key anywhere, at any depth?
-// mutate: M10 (shallow pattern search: arrays are not walked)
+/// Does this schema carry a regex, or a reference that could bring one in?
+///
+/// Two things are refused, and both are about what a *client* will end up
+/// validating against — not about what this crate happens to spell:
+///
+/// - **regex keywords**: `pattern` on a string, and `patternProperties`, which
+///   is a whole map of them with no key named `pattern` at all. Both are
+///   checked by position — a *property named* `pattern` is an argument, not a
+///   regex, and must not be refused;
+/// - **references**: `$ref`, `$dynamicRef`, `$recursiveRef`. A schema that
+///   points elsewhere makes every ceiling here a ceiling on the shell only;
+///   the client resolves the rest. This catalog has no need of them.
+///
+/// This is a walker over JSON Schema's shape, not a string search: it knows
+/// which positions hold subschemas (`properties` values, `items`, combinator
+/// arrays) and which hold plain data (`enum`, `const`, `default`).
 pub(crate) fn has_pattern(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Object(map) => map
-            .iter()
-            .any(|(key, child)| key == "pattern" || has_pattern(child)),
-        serde_json::Value::Array(items) => items.iter().any(has_pattern),
-        _ => false,
+    walks_regex_or_reference(value, false)
+}
+
+/// `keys_are_arguments` = this object is a `properties` (or `$defs`) map, so
+/// its keys are argument names and must not be read as keywords; its values
+/// are schemas and are walked as such.
+fn walks_regex_or_reference(value: &serde_json::Value, keys_are_arguments: bool) -> bool {
+    let Some(object) = value.as_object() else {
+        return match value {
+            // mutate: M10 (shallow pattern search: arrays are not walked)
+            serde_json::Value::Array(items) => items
+                .iter()
+                .any(|item| walks_regex_or_reference(item, false)),
+            _ => false,
+        };
+    };
+
+    if !keys_are_arguments {
+        // mutate: M12 (references allowed)
+        const REFUSES: [&str; 6] = [
+            "pattern",
+            "patternProperties",
+            "$ref",
+            "$dynamicRef",
+            "$recursiveRef",
+            "additionalProperties", // a schema here is a subschema; `false` is the closed-world guard
+        ];
+        for key in REFUSES {
+            if let Some(child) = object.get(key) {
+                if key == "additionalProperties" && child == &serde_json::Value::Bool(false) {
+                    continue;
+                }
+                return true;
+            }
+        }
     }
+
+    object.iter().any(|(key, child)| {
+        // `enum`, `const`, `default`, `examples` hold data, not schemas.
+        if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
+            return false;
+        }
+        // The next object's keys are arguments if this key opens a name→schema map.
+        // mutate: M11 (argument names read as keywords)
+        let child_keys_are_arguments = matches!(
+            key.as_str(),
+            "properties" | "$defs" | "definitions" | "patternProperties"
+        );
+        walks_regex_or_reference(child, child_keys_are_arguments)
+    })
 }
 
 #[allow(dead_code)]

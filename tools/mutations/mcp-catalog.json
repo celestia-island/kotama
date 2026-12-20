@@ -19,7 +19,7 @@
     {
       "name": "M2 tool ceiling removed",
       "file": "b",
-      "find": "    if all.len() > MAX_TOOLS {",
+      "find": "    if all.len() >= MAX_TOOLS {",
       "repl": "    if false {"
     },
     {
@@ -67,8 +67,26 @@
     {
       "name": "M10 shallow pattern search: arrays are not walked",
       "file": "b",
-      "find": "        serde_json::Value::Array(items) => items.iter().any(has_pattern),",
-      "repl": "        serde_json::Value::Array(_) => false,"
+      "find": "            serde_json::Value::Array(items) => items\n                .iter()\n                .any(|item| walks_regex_or_reference(item, false)),",
+      "repl": "            serde_json::Value::Array(_) => false,"
+    },
+    {
+      "name": "M11 walker reads argument names as keywords",
+      "file": "b",
+      "find": "        let child_keys_are_arguments = matches!(\n            key.as_str(),\n            \"properties\" | \"$defs\" | \"definitions\" | \"patternProperties\"\n        );",
+      "repl": "        let child_keys_are_arguments = false;"
+    },
+    {
+      "name": "M12 references allowed",
+      "file": "b",
+      "find": "            \"$ref\",\n            \"$dynamicRef\",\n            \"$recursiveRef\",",
+      "repl": ""
+    },
+    {
+      "name": "M13 registered_for ignores the grant",
+      "file": "l",
+      "find": "        self.capability\n            .is_none_or(|capability| grant.has(capability))",
+      "repl": "        self.registered_by_default()"
     }
   ]
 }

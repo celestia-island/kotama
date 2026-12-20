@@ -26,14 +26,16 @@
 use kotama_proto::Capability;
 use serde::{Deserialize, Serialize};
 
-/// How many tools the face may declare. A ceiling, not a target.
+/// How many tools the face may declare at most. The ruling says **fewer than
+/// 24**; this is that exclusive bound, so the check is `>=`, not `>`. A
+/// ceiling, not a target.
 pub const MAX_TOOLS: usize = 24;
 
 /// How many bytes the whole `tools/list` body may take, serialised.
 ///
-/// Two orders of magnitude under the incident's ~798 KB. The point is not the
-/// exact figure but that there is one: a catalog that grows past it fails to
-/// build instead of failing a gateway at runtime.
+/// About eight times under the incident's ~798 KB. The point is not the exact
+/// figure but that there is one: a catalog that grows past it fails to build
+/// instead of failing a gateway at runtime.
 pub const MAX_TOTAL_BYTES: usize = 96 * 1024;
 
 /// How many bytes one tool's `inputSchema` may take.
@@ -118,6 +120,19 @@ impl Tool {
             description: self.description,
             input_schema: self.schema.clone(),
         }
+    }
+
+    /// Is this tool in the `tools/list` a session with this grant sees?
+    ///
+    /// This is the gate the transport consults. `registered_by_default` is the
+    /// same question with no grant; a write tool reaches a list only when the
+    /// grant names its capability — and the grant is the registry's record,
+    /// never a reference the caller handed back.
+    #[must_use]
+    pub fn registered_for(&self, grant: &kotama_proto::Grant) -> bool {
+        // mutate: M13 (registered_for ignores the grant)
+        self.capability
+            .is_none_or(|capability| grant.has(capability))
     }
 
     /// Is this tool in the default `tools/list`? Only read-only tools are.

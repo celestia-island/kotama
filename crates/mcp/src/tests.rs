@@ -3,6 +3,7 @@
 //! out of the default list.
 
 use super::*;
+use kotama_proto::Grant;
 
 /// The shipped catalog is under every ceiling, and reports what it weighs.
 ///
@@ -88,7 +89,7 @@ fn no_tool_asks_for_a_base_address() {
 fn each_limit_bites() {
     // Too many tools.
     let mut many = tools();
-    while many.len() <= MAX_TOOLS {
+    while many.len() < MAX_TOOLS {
         many.push(Tool::new(
             "filler",
             Group::Contract,
@@ -100,11 +101,12 @@ fn each_limit_bites() {
     }
     assert!(matches!(
         check_catalog(many),
-        Err(BudgetError::TooManyTools { count: 25, max: 24 })
+        Err(BudgetError::TooManyTools { count: 24, max: 24 })
     ));
 
     // A description over the limit.
     let mut long = tools();
+    long.pop();
     let long_text: &'static str = Box::leak("x".repeat(MAX_DESCRIPTION_CHARS + 1).into_boxed_str());
     long.push(Tool::new(
         "long_desc",
@@ -121,6 +123,7 @@ fn each_limit_bites() {
 
     // A pattern in a schema.
     let mut with_pattern = tools();
+    with_pattern.pop();
     with_pattern.push(Tool::new(
         "bad_pattern",
         Group::Contract,
@@ -136,6 +139,7 @@ fn each_limit_bites() {
 
     // A duplicate name.
     let mut duplicate = tools();
+    duplicate.pop();
     duplicate.push(Tool::new(
         "session_open",
         Group::Contract,
@@ -151,6 +155,7 @@ fn each_limit_bites() {
 
     // An empty description.
     let mut empty = tools();
+    empty.pop();
     empty.push(Tool::new(
         "empty_desc",
         Group::Contract,
@@ -169,7 +174,7 @@ fn each_limit_bites() {
 /// the incident's ~798 KB. Compile-time assertions — they are facts about
 /// constants, and the build refuses if they stop being true.
 const _: () = {
-    assert!(MAX_TOOLS == 24);
+    assert!(MAX_TOOLS == 24, "an exclusive bound: fewer than 24");
     assert!(
         MAX_TOTAL_BYTES == 96 * 1024,
         "the ceiling is a ruling, not a default"
@@ -296,6 +301,8 @@ impl<'a> From<&'a Tool> for McpRecord<'a> {
 /// arrays, lets the exact schema that broke a gateway pass the gate).
 #[test]
 fn a_buried_pattern_is_still_found() {
+    // Built directly: `Tool::new` nests its argument under `properties`, where
+    // every key is an argument name and no key is a keyword.
     for (name, schema) in [
         (
             "deep_pattern",
@@ -315,14 +322,14 @@ fn a_buried_pattern_is_still_found() {
         ),
     ] {
         let mut buried = tools();
-        buried.push(Tool::new(
+        buried.pop();
+        buried.push(Tool {
             name,
-            Group::Contract,
-            None,
-            "A tool whose regex is buried in a combinator.",
+            group: Group::Contract,
+            capability: None,
+            description: "A tool whose regex is buried in a combinator.",
             schema,
-            &[],
-        ));
+        });
         assert!(
             matches!(check_catalog(buried), Err(BudgetError::PatternRegex { tool }) if tool == name),
             "{name}: a pattern in a combinator's array must still be found"
@@ -366,4 +373,107 @@ fn the_wire_list_matches_its_snapshot() {
             "the wire list moved; diff snapshots/tools-list.fresh.json against snapshots/tools-list.json"
         );
     }
+}
+
+/// The gate a transport actually consults takes the session's grant. A write
+/// tool reaches the list only when the grant names its capability; with the
+/// read-only grant, it does not.
+///
+/// mutate: grant-ignored (a `registered_for` that answers like the default
+/// hands every session the means to write before any capability was granted).
+#[test]
+fn the_grant_decides_which_tools_a_session_sees() {
+    let read_only = Grant::read_only();
+    let writer = Grant::read_only().with(Capability::WriteMemory);
+    for tool in tools() {
+        let executes = matches!(tool.name, "write_apply" | "freeze_ctl" | "hook_ctl");
+        assert_eq!(tool.registered_for(&read_only), !executes, "{}", tool.name);
+    }
+    let write_apply = tools()
+        .into_iter()
+        .find(|t| t.name == "write_apply")
+        .unwrap();
+    assert!(!write_apply.registered_for(&read_only));
+    assert!(write_apply.registered_for(&writer));
+    // Freeze and hook need their own capability, not write-memory.
+    assert!(!tools()
+        .iter()
+        .find(|t| t.name == "freeze_ctl")
+        .unwrap()
+        .registered_for(&writer));
+    assert!(!tools()
+        .iter()
+        .find(|t| t.name == "hook_ctl")
+        .unwrap()
+        .registered_for(&writer));
+}
+
+/// Injection is not on this face at all — the ruling keeps it behind the
+/// host/CLI switch. No tool may require it, whatever the grant.
+///
+/// mutate: inject-tool (a tool gated on `Inject` puts remote injection one
+/// `tools/call` away from any agent whose session was granted it).
+#[test]
+fn no_tool_requires_inject() {
+    for tool in tools() {
+        assert_ne!(
+            tool.capability,
+            Some(Capability::Inject),
+            "{}: injection is not an MCP capability",
+            tool.name
+        );
+        assert!(
+            !tool.description.to_lowercase().contains("inject"),
+            "{}: the description must not offer injection either",
+            tool.name
+        );
+    }
+}
+
+/// The regex gate knows schema from data: a *property named* `pattern` is an
+/// argument, `enum`/`const`/`default` hold values, and neither is a regex.
+/// `patternProperties` and references are refused outright — a reference makes
+/// every ceiling here a ceiling on the shell, with the client resolving the rest.
+#[test]
+fn the_gate_knows_schema_from_data() {
+    // Build the Tool directly: `Tool::new` wraps its argument under `properties`,
+    // which would turn every keyword here into an argument name.
+    let fine = |schema: serde_json::Value| {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name: "probe",
+            group: Group::Contract,
+            capability: None,
+            description: "A probe.",
+            schema,
+        });
+        check_catalog(catalog).is_ok()
+    };
+    // A property that happens to be called `pattern`: an argument, not a regex.
+    assert!(fine(
+        serde_json::json!({"properties": {"pattern": {"type": "string"}}})
+    ));
+    // Data positions may contain the word.
+    assert!(fine(serde_json::json!({"enum": ["pattern", "$ref"]})));
+    assert!(fine(serde_json::json!({"const": "pattern"})));
+    assert!(fine(serde_json::json!({"default": {"pattern": "x"}})));
+    // The closed-world guard every tool uses.
+    assert!(fine(serde_json::json!({"additionalProperties": false})));
+    // A regex map with no key named `pattern`.
+    assert!(!fine(
+        serde_json::json!({"patternProperties": {"^[a-z]+$": {"type": "string"}}})
+    ));
+    // References, near or far.
+    assert!(!fine(
+        serde_json::json!({"$ref": "https://example.invalid/schemas/pat.json"})
+    ));
+    assert!(!fine(
+        serde_json::json!({"$ref": "#/$defs/p", "$defs": {"p": {"type": "string"}}})
+    ));
+    assert!(!fine(serde_json::json!({"$dynamicRef": "#p"})));
+    // A subschema under additionalProperties.
+    assert!(!fine(
+        serde_json::json!({"additionalProperties": {"pattern": "^x"}})
+    ));
 }
