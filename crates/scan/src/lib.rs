@@ -2188,7 +2188,14 @@ fn thunk_targets(
                     .is_some_and(|slot| !in_exec_range(exec_ranges, slot));
                 let after_stub =
                     offset >= 6 && bytes[offset - 6] == 0xFF && bytes[offset - 5] == 0x25;
-                if in_data && (matches!(bytes[offset - 1], 0xC3 | 0xCC) || after_stub) {
+                // mutate: M1 (the offset guard dropped) / M2 (one byte is not enough) /
+                // M3 (int3 is not a boundary) / M4 (a segment start is not a boundary) /
+                // M5 (no boundary at all) / M6 (a nop taken as a boundary)
+                // 段首本身就是边界（与 `has_structural_boundary` 同一条规则）：`.plt.got`
+                // 的首项就是一个 `jmp [iat]`，IDA / Ghidra 都把它列为函数。
+                let at_boundary =
+                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));
+                if in_data && (at_boundary || after_stub) {
                     starts.insert(rva);
                 }
                 continue;
@@ -2829,6 +2836,105 @@ mod tests {
             eh_frame_functions: &[],
             space,
         }
+    }
+
+    /// 导入跳转 stub 的边界判定，两个方向都钉。
+    ///
+    /// 起点：offset 0（段首本身就是边界——与 `has_structural_boundary` 同一条规则；
+    /// stripped 动态链接 PIE 的 `.plt.got` 首项就撞这里，`offset - 1` 对 `usize` 下溢，
+    /// debug 是 rc=101，release 是越界索引）、offset 1（守卫必须是 `>= 1`）、`ret` 后、
+    /// `int3` 后。
+    ///
+    /// 非起点：`0xB8`（指令中间字节）后、`nop` 后——`0x90` 也常是上一条指令的尾字节。
+    ///
+    /// mutate: M1 (every protection dropped) … M6 (a nop taken as a boundary).
+    #[test]
+    fn import_stub_at_segment_start_does_not_underflow() {
+        let segment = |rva, size, execute| kotama::Segment {
+            rva,
+            size,
+            perms: kotama::Perms {
+                read: true,
+                write: false,
+                execute,
+            },
+        };
+        let mut space = SyntheticSpace {
+            base: 0x1000,
+            bytes: vec![0u8; 0x4000],
+            segments: vec![
+                segment(0x1000, 0x1000, true),
+                segment(0x2000, 0x1000, false),
+                segment(0x3000, 0x1000, true),
+            ],
+        };
+        // 段 A 首字节：`jmp [rip+disp]`，槽位落在数据段。0x1000 + 6 + 0xFFA = 0x2000。
+        space.write(0x1000, &[0xFF, 0x25]);
+        space.write(0x1002, &0xFFAu32.to_le_bytes());
+        // 段 A 中：`ret` 填充后跟一个 stub——这个该被认出来。0x1011 + 6 + 0xFE9 = 0x2000。
+        space.write(0x1010, &[0xC3]);
+        space.write(0x1011, &[0xFF, 0x25]);
+        space.write(0x1013, &0xFE9u32.to_le_bytes());
+        // 段 B：`ret` 恰好在段首，stub 在 offset 1——只有一个前字节，守卫必须是 `>= 1`。
+        // 0x3001 + 6 - 0x1007 = 0x2000。
+        space.write(0x3000, &[0xC3]);
+        space.write(0x3001, &[0xFF, 0x25]);
+        space.write(0x3003, &(-0x1007i32).to_le_bytes());
+        // 段 B：`int3` 填充后跟一个 stub——`0xCC` 也是边界。0x3021 + 6 - 0x1027 = 0x2000。
+        space.write(0x3020, &[0xCC]);
+        space.write(0x3021, &[0xFF, 0x25]);
+        space.write(0x3023, &(-0x1027i32).to_le_bytes());
+        // 段 B：前一字节是指令中间的 `0xB8`——不是边界，这个 stub 不该被认出来。
+        // 0x3041 + 6 - 0x1047 = 0x2000。
+        space.write(0x3040, &[0xB8]);
+        space.write(0x3041, &[0xFF, 0x25]);
+        space.write(0x3043, &(-0x1047i32).to_le_bytes());
+        // 段 B：`nop` 后跟一个 stub——`0x90` 也常是上一条指令的尾字节，不是边界。
+        // 0x3061 + 6 - 0x1067 = 0x2000。
+        space.write(0x3060, &[0x90]);
+        space.write(0x3061, &[0xFF, 0x25]);
+        space.write(0x3063, &(-0x1067i32).to_le_bytes());
+        let sections = vec![
+            SectionInfo {
+                rva: 0x1000,
+                size: 0x1000,
+                name: ".text".into(),
+                executable: true,
+            },
+            SectionInfo {
+                rva: 0x3000,
+                size: 0x1000,
+                name: ".text2".into(),
+                executable: true,
+            },
+        ];
+        let adapter = synthetic_adapter(&sections, &space);
+        let exec_ranges = vec![(0x1000u64, 0x1000u64), (0x3000u64, 0x1000u64)];
+        let (starts, _jumps) = thunk_targets(&adapter, &exec_ranges);
+        assert!(
+            starts.contains(&0x1000),
+            "a segment's first byte is a boundary: {starts:?}"
+        );
+        assert!(
+            starts.contains(&0x1011),
+            "a stub after a ret is a start: {starts:?}"
+        );
+        assert!(
+            starts.contains(&0x3001),
+            "one preceding byte is enough: {starts:?}"
+        );
+        assert!(
+            starts.contains(&0x3021),
+            "int3 padding is a boundary too: {starts:?}"
+        );
+        assert!(
+            !starts.contains(&0x3041),
+            "a stub after an instruction's middle byte is not a start: {starts:?}"
+        );
+        assert!(
+            !starts.contains(&0x3061),
+            "a stub after a nop is not a start: {starts:?}"
+        );
     }
 
     #[test]

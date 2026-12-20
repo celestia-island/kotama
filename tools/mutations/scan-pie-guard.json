@@ -1,0 +1,51 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--lib",
+    "--",
+    "import_stub_at_segment_start"
+  ],
+  "files": {
+    "s": "crates/scan/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 every protection dropped (the original bug)",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary = matches!(bytes[offset - 1], 0xC3 | 0xCC);"
+    },
+    {
+      "name": "M2 one preceding byte is not enough",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary =\n                    offset == 0 || (offset >= 2 && matches!(bytes[offset - 1], 0xC3 | 0xCC));"
+    },
+    {
+      "name": "M3 int3 padding is not a boundary",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3));"
+    },
+    {
+      "name": "M4 a segment start is not a boundary",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary = offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC);"
+    },
+    {
+      "name": "M5 the boundary concept dropped",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary = true;"
+    },
+    {
+      "name": "M6 a nop is taken as a boundary",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC | 0x90));"
+    }
+  ]
+}
