@@ -112,8 +112,10 @@ pub struct Grant {
 }
 
 /// A grant is rebuilt through [`Grant::with`] on the way in, never taken as
-/// stored: a hand-written payload must not be able to hand a session a write
-/// capability, or a set with no read-only base, just by encoding it.
+/// stored, so a hand-written payload cannot leave out the read-only base or
+/// smuggle in a duplicate. What it *can* do is name a write capability: a
+/// payload that says `Inject` decodes to a grant holding `Inject`. The shape
+/// is enforced here; who approved it is not — that is the reader's registry.
 impl<'de> Deserialize<'de> for Grant {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]

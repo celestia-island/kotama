@@ -312,9 +312,9 @@ mod tests {
     }
 
     /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。
-    /// 既有测试已钉住 `WriteMemory` / `Freeze` 不在（名字测试与 `Grant` 顺序测试都会
-    /// 红），这里补的是把它们作为**一组**断言：以后再加写类能力，往这个列表里添一行
-    /// 就行，不必再靠别的测试间接覆盖。
+    /// 既有测试已钉住 `WriteMemory` / `Freeze` 不在（名字测试会红），这里补的是把它们
+    /// 作为**一组**断言：以后再加写类能力，往这个列表里添一行就行，不必再靠别的
+    /// 测试间接覆盖。
     ///
     /// mutate: inject-in-read-only (putting `Inject` into `READ_ONLY_CAPABILITIES`
     /// hands every fresh session the right to inject).
