@@ -12,3 +12,5 @@ __pycache__/
 crates/mcp/snapshots/tools-list.fresh.json
 # tauri-build writes capability schemas here on every build
 crates/desktop/gen/
+crates/desktop/ui-dist/
+crates/desktop/ui/node_modules/

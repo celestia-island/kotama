@@ -120,6 +120,17 @@ ui-check:
     cargo clippy --manifest-path ui/Cargo.toml --workspace --all-targets -- -D warnings
     cargo test --manifest-path ui/Cargo.toml --workspace
 
+# The desktop shell's Vue + hikari view (crates/desktop/ui): install from the
+# committed lockfile, typecheck against the generated bindings, unit-test the
+# pure helpers, build into the gitignored ui-dist/. Not part of `gate`: the
+# cargo gate must stay runnable on a clean checkout without pnpm, and the
+# committed crates/desktop/dist/ placeholder is what keeps it that way.
+desktop-ui *args:
+    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui install --frozen-lockfile
+    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui typecheck
+    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui test
+    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui build
+
 # Native Windows bench: fixtures, gate, pack/load and live e2e.
 bench-windows *args:
     python tools/windows_bench.py {{args}}

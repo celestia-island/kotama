@@ -1,0 +1,11 @@
+{
+  "build": {
+    "frontendDist": "ui-dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "pnpm --dir ui dev",
+    "beforeBuildCommand": "pnpm --dir ui build"
+  },
+  "app": {
+    "withGlobalTauri": false
+  }
+}
