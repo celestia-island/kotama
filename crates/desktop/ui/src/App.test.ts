@@ -2,9 +2,17 @@
 // The guard the first cut lacked: mount the whole shell in a DOM and assert the
 // page's primary action actually reached the cluster. `provideActionBar` and
 // `useActionBar` in one component silently drop every registration (Vue's
-// `inject` never sees the component's own `provide`) and nothing else fails —
-// no type error, no unit test — so this is the only line of defence. It has
-// to be a mount, not an SSR string: the cluster renders before the page
+// `inject` never sees the component's own `provide`) — no type error, no unit
+// test. The mount below is the line of defence:
+//
+// mutate: provide-and-use-in-one-component (the page reads the no-op stub;
+//   "renders the Open action" fails)
+// mutate: open-unreachable (the `usePagePrimaryAction` call removed;
+//   two of the four tests fail)
+// mutate: cluster-not-rendered (App.vue stops rendering ActionBarCluster;
+//   "renders the Open action" fails)
+//
+// It has to be a mount, not an SSR string: the cluster renders before the page
 // registers, and only the reactive re-render (which SSR never does) shows it.
 import { describe, expect, it, vi } from "vitest";
 import { mount } from "@vue/test-utils";
