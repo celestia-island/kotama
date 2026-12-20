@@ -64,7 +64,7 @@
 - `kotama-host`：会话与注入。**唯一**打开目标进程句柄的地方（`TargetProcess` / `Session`）；别的 crate 只能经 `Arc<Session>` 共享它已打开的句柄，不能自己再开。⚠️ `Session` 的写路径**不串行化**（Windows 上是改页保护→写→恢复的不可重入 RMW），跨任务共享时由调用方串行化写调用。
 - `kotama-knowledge`：按 `FuncKey` 键的标注持久化。**唯一**持有持久化数据库的库 crate（redb 单文件，只经 `KvExecutor` 接缝做存储 I/O、`lacrymira-redb` 为今日唯一驱动）；**不**持目标进程句柄、不碰 `/proc` / 目标内存；依赖方向 `knowledge → kotama`（只读根包的 `FuncKey`），根包仍无 I/O。（文件 I/O 本身不是它的专利——`pack` / `backend-ghidra` / `proxy` / `host` 的库代码也读写文件。）
 - `kotama-registry`：会话注册表——**唯一**回答「这个 id 能不能做这件事」的地方。持 host 打开的 `Arc<Session>`、发 `SessionRef`（不含句柄）、记审计（每次判定含拒绝）。**授权判据只来自注册时的 `Grant`**，从不来自调用方递回的 `SessionRef`（线上的引用是声明不是授权，#224/#226）；句柄只随「允许」的判定一起交出（`authorize_handle`）。**不串行化目标写**——那是调用方的责任。零网络：JSON-RPC / HTTP 面建在它之上。
-- `kotama-server`：面（REST / WS / MCP），不直接碰目标进程；每个请求先经 `kotama-registry::authorize`（按注册的 `Grant` 判 + 审计），拿到句柄后才落到 host 的 writer 门禁——两道门、两种判据，server 不另造第三套。
+- `kotama-server`：面（REST / WS / MCP），不直接碰目标进程；每个请求经 `kotama-registry::authorize_handle`（按注册的 `Grant` 判 + 审计 + 在同一临界区交出句柄；拒绝不交），拿到句柄后才落到 host 的 writer 门禁——两道门、两种判据，server 不另造第三套。
 - 跨语言契约只从 Rust 声明；TS/前端类型是生成物，禁止先写 TS 再回填。
 
 ## 安全与伦理边界（红线）

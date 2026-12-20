@@ -207,14 +207,6 @@ impl Registry {
         (verdict, handle)
     }
 
-    /// The handle for a session, if it is registered — **without** a capability
-    /// check. For acting on a session use [`Registry::authorize_handle`], which
-    /// decides and hands out together; this is for callers that already hold a
-    /// decision, or for read-only inspection.
-    #[must_use]
-    pub fn session(&self, id: &str) -> Option<Arc<Session>> {
-        self.lock().sessions.get(id).map(|r| Arc::clone(&r.session))
-    }
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {
