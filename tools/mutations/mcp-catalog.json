@@ -45,6 +45,18 @@
       "file": "l",
       "find": "        self.capability\n            .is_none_or(|capability| kotama_proto::READ_ONLY_CAPABILITIES.contains(&capability))",
       "repl": "        true"
+    },
+    {
+      "name": "M7 record on the wire: the schema field is named `schema`, not `inputSchema`",
+      "file": "l",
+      "find": "    #[serde(rename = \"inputSchema\")]\n    pub input_schema: serde_json::Value,",
+      "repl": "    pub input_schema: serde_json::Value,"
+    },
+    {
+      "name": "M8 total weighs only the default list",
+      "file": "b",
+      "find": "    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());",
+      "repl": "    let total_bytes = wire_tools(&all, true).map_or(0, |v| v.len());"
     }
   ]
 }

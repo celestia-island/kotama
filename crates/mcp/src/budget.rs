@@ -6,7 +6,9 @@
 //! runtime; the only place to stop it is before the catalog ships. So the
 //! catalog is checked as data, and a test fails the build when it drifts.
 
-use super::{tools, Tool, MAX_DESCRIPTION_CHARS, MAX_SCHEMA_BYTES, MAX_TOOLS, MAX_TOTAL_BYTES};
+use super::{
+    tools, Tool, ToolSpec, MAX_DESCRIPTION_CHARS, MAX_SCHEMA_BYTES, MAX_TOOLS, MAX_TOTAL_BYTES,
+};
 use std::fmt;
 
 /// What went over, and by how much.
@@ -155,13 +157,13 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
         }
     }
 
-    let default_bytes = serde_json::to_vec(
-        &all.iter()
-            .filter(|t| t.registered_by_default())
-            .collect::<Vec<_>>(),
-    )
-    .map_or(0, |v| v.len());
-    let total_bytes = serde_json::to_vec(&all).map_or(0, |v| v.len());
+    // Weigh what goes on the wire, not the catalog's own records: the two differ
+    // (the record carries `group` and `capability`; the wire carries neither), and
+    // a budget measured on the wrong shape protects nothing.
+    let wire: Vec<ToolSpec> = all.iter().map(Tool::to_wire).collect();
+    let default_bytes = wire_tools(&all, true).map_or(0, |v| v.len());
+    // mutate: M8 (weigh the record, not the wire)
+    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());
     if total_bytes > MAX_TOTAL_BYTES {
         return Err(BudgetError::TooManyBytes {
             bytes: total_bytes,
@@ -175,6 +177,20 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
         default_bytes,
         total_bytes,
     })
+}
+
+/// The `tools/list` body a client would receive, serialised. `default_only`
+/// picks the list a fresh session sees.
+///
+/// # Errors
+/// Serialisation of `ToolSpec` cannot fail in practice; the `Result` is serde's.
+pub fn wire_tools(all: &[Tool], default_only: bool) -> Result<Vec<u8>, serde_json::Error> {
+    let wire: Vec<ToolSpec> = all
+        .iter()
+        .filter(|t| !default_only || t.registered_by_default())
+        .map(Tool::to_wire)
+        .collect();
+    serde_json::to_vec(&wire)
 }
 
 /// Does this JSON contain a `pattern` key anywhere, at any depth?

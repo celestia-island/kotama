@@ -61,8 +61,9 @@ pub enum Group {
     Contract,
 }
 
-/// One declared tool.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// One declared tool — the catalog's own record. Not what goes on the wire:
+/// see [`Tool::to_wire`].
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Tool {
     /// The name an agent calls. Stable; snake_case.
     pub name: &'static str,
@@ -105,6 +106,20 @@ impl Tool {
         }
     }
 
+    /// The MCP tool object as a client reads it from `tools/list`: `name`,
+    /// `description`, `inputSchema` — and nothing else. `group` and `capability`
+    /// are this crate's routing, not the protocol's, and a client that saw them
+    /// would be reading an invented schema.
+    #[must_use]
+    pub fn to_wire(&self) -> ToolSpec {
+        // mutate: M7 (record on the wire: ship `group` and `capability` too)
+        ToolSpec {
+            name: self.name,
+            description: self.description,
+            input_schema: self.schema.clone(),
+        }
+    }
+
     /// Is this tool in the default `tools/list`? Only read-only tools are.
     #[must_use]
     pub fn registered_by_default(&self) -> bool {
@@ -114,7 +129,21 @@ impl Tool {
     }
 }
 
+/// The wire shape of one tool, exactly as MCP's `tools/list` carries it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ToolSpec {
+    /// The name an agent calls.
+    pub name: &'static str,
+    /// What it does.
+    pub description: &'static str,
+    /// The arguments schema. Serialised as `inputSchema` — the field name MCP
+    /// clients read.
+    #[serde(rename = "inputSchema")]
+    pub input_schema: serde_json::Value,
+}
+
 mod catalog;
+pub use budget::wire_tools;
 pub use catalog::tools;
 mod budget;
 pub use budget::{check, check_catalog, BudgetError, BudgetReport};

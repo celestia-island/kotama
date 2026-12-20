@@ -207,3 +207,78 @@ fn tool_names_are_snake_case() {
 fn the_report_is_stable() {
     assert_eq!(check().unwrap(), check().unwrap());
 }
+/// The wire shape is MCP's, not the catalog's: `name`, `description`,
+/// `inputSchema` and nothing else. A client reading `tools/list` must not see
+/// `group` or `capability`, and must find the schema under `inputSchema`.
+///
+/// mutate: record-on-the-wire (shipping the catalog record leaks `group` and
+/// `capability` as invented schema keys and leaves `inputSchema` missing).
+#[test]
+fn the_wire_shape_is_mcp_s() {
+    for tool in tools() {
+        let wire = serde_json::to_value(tool.to_wire()).unwrap();
+        let object = wire.as_object().expect("a tool is an object");
+        assert_eq!(
+            object.len(),
+            3,
+            "{}: exactly name/description/inputSchema, got {:?}",
+            tool.name,
+            object.keys().collect::<Vec<_>>()
+        );
+        assert!(object.contains_key("inputSchema"), "{}", tool.name);
+        assert!(object.contains_key("name"));
+        assert!(object.contains_key("description"));
+        assert!(
+            !object.contains_key("schema"),
+            "{}: the record's field name",
+            tool.name
+        );
+        assert_eq!(wire["inputSchema"], tool.schema, "{}", tool.name);
+    }
+}
+
+/// The budget weighs the wire body, not the catalog records — they differ.
+///
+/// mutate: weigh-the-record (a budget measured on the record's shape, which
+/// carries `group` and `capability`, is not the body a gateway will see).
+#[test]
+fn the_budget_weighs_the_wire_body() {
+    let all = tools();
+    let report = check().unwrap();
+    let total = wire_tools(&all, false).unwrap().len();
+    let default = wire_tools(&all, true).unwrap().len();
+    assert_eq!(report.total_bytes, total);
+    assert_eq!(report.default_bytes, default);
+    // The record is heavier than the wire: it carries routing the wire drops.
+    let record: usize = all
+        .iter()
+        .map(|t| serde_json::to_string(&McpRecord::from(t)).unwrap().len())
+        .sum();
+    assert!(
+        total < record,
+        "wire {total} must be lighter than the record {record} — otherwise the budget is weighing the wrong thing"
+    );
+}
+
+/// A mirror of the catalog record's old serialised shape, to show the wire is
+/// not it. Test-only; the real `Tool` no longer serialises at all.
+#[derive(serde::Serialize)]
+struct McpRecord<'a> {
+    name: &'a str,
+    group: Group,
+    capability: Option<Capability>,
+    description: &'a str,
+    schema: &'a serde_json::Value,
+}
+
+impl<'a> From<&'a Tool> for McpRecord<'a> {
+    fn from(tool: &'a Tool) -> Self {
+        Self {
+            name: tool.name,
+            group: tool.group,
+            capability: tool.capability,
+            description: tool.description,
+            schema: &tool.schema,
+        }
+    }
+}
