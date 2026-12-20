@@ -184,13 +184,12 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
             )))
         }
     };
-    let table_len = u64::from(phentsize) * u64::from(phnum);
-    if table_len == 0 || table_len > MAX_PHDR_BYTES {
+    let Some(table_len) = phdr_table_len(phentsize, phnum) else {
         return Err(HostError::Inject(format!(
-            "{path} in pid {} has a {table_len}-byte program header table",
+            "{path} in pid {} has an empty or oversized program header table ({phentsize} bytes x {phnum} entries, cap {MAX_PHDR_BYTES})",
             process.pid()
         )));
-    }
+    };
     let table = process.read_absolute(base + phoff, usize::try_from(table_len).unwrap())?;
     let mut loads = Vec::new();
     for index in 0..u64::from(phnum) {
@@ -283,6 +282,14 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
         sections,
         image: buffer,
     })
+}
+
+/// 程序头表的总字节数：0 与超过 MAX_PHDR_BYTES 都返回 None。
+///
+/// 纯函数，因此上限本身可被单测钉住——真实进程里造不出一个畸形表来触发它。
+fn phdr_table_len(phentsize: u16, phnum: u16) -> Option<u64> {
+    let len = u64::from(phentsize) * u64::from(phnum);
+    (len != 0 && len <= MAX_PHDR_BYTES).then_some(len)
 }
 
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
@@ -484,7 +491,7 @@ mod tests {
 
     /// 主映像解析：`/proc/<pid>/exe` 的文件名即要解析的模块名。
     ///
-    /// mutate: M7 (the main module is taken from modules() base).
+    /// mutate: M7 (the main image is taken from another module).
     #[cfg(target_os = "linux")]
     #[test]
     fn the_main_image_is_the_exe() {
@@ -496,6 +503,177 @@ mod tests {
             crate::exports::same_module_name(&image.path, &expected),
             "{} vs {expected}",
             image.path
+        );
+    }
+
+    /// 程序头表长度上限：空表、单entry边界、超过 1 MiB 都按 `None` 拒绝。
+    ///
+    /// mutate: M12 (the phdr table cap is dropped).
+    #[test]
+    fn the_program_header_table_cap_is_enforced() {
+        assert_eq!(phdr_table_len(56, 4), Some(224));
+        assert_eq!(phdr_table_len(32, 1), Some(32));
+        assert_eq!(phdr_table_len(0, 10), None, "an empty table is refused");
+        assert_eq!(phdr_table_len(56, 0), None, "zero entries is refused");
+        assert_eq!(
+            phdr_table_len(56, 0xFFFF),
+            None,
+            "3.6 MB exceeds the 1 MiB cap"
+        );
+        // Exactly at the cap is accepted; one chunk past it is not.
+        assert_eq!(phdr_table_len(256, 4096), Some(1_048_576));
+        assert_eq!(phdr_table_len(256, 4097), None);
+    }
+
+    /// `p_flags` 到 `Perms` 的位映射：可执行段不可写、可写段不可执行。
+    ///
+    /// mutate: M13 (the write and execute bits are swapped).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn segment_permissions_come_from_p_flags() {
+        let process = TargetProcess::open(std::process::id() as i32).expect("open self");
+        let image = live_elf(&process, "libc.so.6").expect("libc is mapped");
+        assert!(
+            image
+                .segments_table()
+                .iter()
+                .any(|segment| segment.perms.execute && !segment.perms.write),
+            "libc has a read+execute segment: {:?}",
+            image.segments_table()
+        );
+        assert!(
+            image
+                .segments_table()
+                .iter()
+                .any(|segment| segment.perms.write && !segment.perms.execute),
+            "libc has a read+write segment: {:?}",
+            image.segments_table()
+        );
+        // 段表与节视图的可执行位必须一致（ScanView 用的就是节视图）。
+        for (segment, section) in image.segments_table().iter().zip(image.sections()) {
+            assert_eq!(section.rva, segment.rva);
+            assert_eq!(section.size, segment.size);
+            assert_eq!(section.executable, segment.perms.execute);
+        }
+    }
+
+    /// 文件背书部分读自目标、`.bss` 保持零：ET_EXEC 靶子带一个未初始化的静态数组，
+    /// 末段的 `.bss` 尾必须全零，而整段读出的字节与 `/proc/<pid>/mem` 同址读取一致。
+    ///
+    /// 不与磁盘字节比较：重定位区（`.got`/`.data.rel.ro`/`.init_array`）在磁盘上是零，
+    /// 加载后是已重定位的指针——活体视图读的是内存，这正是它存在的理由。
+    ///
+    /// mutate: M14 (the buffer is not zeroed where .bss begins).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_bss_tail_is_zero_and_the_file_part_matches_disk() {
+        let dir = std::env::temp_dir().join(format!("kotama-live-bss-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("probe");
+        std::fs::write(
+            &source,
+            // Reads .bss without writing it: the view is a load-time snapshot, so a",
+            // probe that wrote its own data would legitimately differ from memory."
+            b"#include <unistd.h>\nstatic unsigned char big[262144];\nint main(void){for(;;)pause();return big[1];}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-no-pie", "-O0", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the bss probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let loads = crate::pointer::elf_loads_from_path(binary.to_str().unwrap())
+            .expect("the probe has PT_LOADs");
+        let lowest = loads.segments[0].0;
+        let child = Spawned::new(&binary, &[]);
+        let process = TargetProcess::open(child.pid()).expect("open probe");
+        let image = live_main_elf(&process).expect("probe is an ELF");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut saw_bss = false;
+        for &(vaddr, _offset, filesz, memsz, _flags) in &loads.segments {
+            let rva = vaddr - lowest;
+            let filesz = usize::try_from(filesz).unwrap();
+            let memsz = usize::try_from(memsz).unwrap();
+            let whole = memsz;
+            if whole > 0 {
+                let from_view = image.read(rva, whole).expect("segment readable");
+                let direct = process
+                    .read_absolute(image.base + rva, whole)
+                    .expect("read the target");
+                if from_view != direct.as_slice() {
+                    let at = from_view
+                        .iter()
+                        .zip(direct.iter())
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    panic!("rva {rva:#x} vaddr {vaddr:#x} filesz {filesz} memsz {memsz} first_diff {at:#x} view {:?} direct {:?}", &from_view[at.saturating_sub(4)..(at + 8).min(from_view.len())], &direct[at.saturating_sub(4)..(at + 8).min(direct.len())]);
+                }
+            }
+            if memsz > filesz {
+                saw_bss = true;
+                let tail = image
+                    .read(rva + filesz as u64, memsz - filesz)
+                    .expect(".bss tail readable");
+                assert!(
+                    tail.iter().all(|byte| *byte == 0),
+                    ".bss tail above filesz must be zero, found a non-zero byte"
+                );
+            }
+        }
+        assert!(saw_bss, "the probe's last PT_LOAD must carry a .bss tail");
+    }
+
+    /// `p_memsz` 跨度超过 64 MiB 的映像按名拒绝（不整份搬进内存）。
+    ///
+    /// mutate: M15 (the 64 MiB live cap is dropped).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_above_the_live_cap_is_refused_by_name() {
+        let dir = std::env::temp_dir().join(format!("kotama-live-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("probe");
+        // 100 MiB of .bss: no file bytes, but 100 MiB of p_memsz on the last LOAD.
+        std::fs::write(
+            &source,
+            b"#include <unistd.h>\nstatic unsigned char huge[104857600];\nint main(void){huge[0]=1;for(;;)pause();return huge[1];}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-no-pie", "-O0", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the oversized probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let name = binary.to_string_lossy().into_owned();
+        let child = Spawned::new(&binary, &[]);
+        let process = TargetProcess::open(child.pid()).expect("open probe");
+        let error = live_elf(&process, &name).expect_err("100 MiB of PT_LOAD exceeds the cap");
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = error.to_string();
+        assert!(
+            text.contains("above the") && text.contains("live cap"),
+            "the error must name the cap: {text}"
         );
     }
 }

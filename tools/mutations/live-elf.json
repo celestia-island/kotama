@@ -47,10 +47,28 @@
       "repl": "    let entry_rva = (entry > 0).then_some(entry);"
     },
     {
-      "name": "M7 the main module is taken from the first module",
+      "name": "M12 the phdr table cap is dropped",
       "file": "l",
-      "find": "    live_elf(process, name)",
-      "repl": "    let _ = name;\n    live_elf(process, \"libc.so.6\")"
+      "find": "    (len != 0 && len <= MAX_PHDR_BYTES).then_some(len)",
+      "repl": "    (len != 0).then_some(len)"
+    },
+    {
+      "name": "M13 the write and execute bits are swapped",
+      "file": "l",
+      "find": "                write: load.flags & 2 != 0,\n                execute: load.flags & 1 != 0,",
+      "repl": "                write: load.flags & 1 != 0,\n                execute: load.flags & 2 != 0,"
+    },
+    {
+      "name": "M14 the bss tail is filled instead of zero",
+      "file": "l",
+      "find": "    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];",
+      "repl": "    let mut buffer = vec![0xa5u8; usize::try_from(total).unwrap()];"
+    },
+    {
+      "name": "M15 the live size cap is dropped",
+      "file": "l",
+      "find": "    if total > MAX_LIVE_ELF_BYTES {",
+      "repl": "    if total > u64::MAX {"
     }
   ]
 }

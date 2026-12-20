@@ -528,7 +528,13 @@ fn live(args: &[String]) -> ExitCode {
             let process = open_process();
             // --module <name> chooses the image; without it a PE image (wine or
             // native) is tried first, then the process's main ELF image.
-            let module = flag_value(args, "--module");
+            let module = match require_flag_value(args, "--module") {
+                Ok(value) => value,
+                Err(()) => {
+                    eprintln!("kotama: --module wants a module name");
+                    return ExitCode::from(2);
+                }
+            };
             if module.is_some() || process.pe_image(None).is_err() {
                 return live_analyze_elf(&process, pid, module.as_deref());
             }
@@ -1201,11 +1207,15 @@ fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
     }
 }
 
-/// `live ptrscan`：把目标地址反推到静态模块锚，输出链 JSON。
-/// `--flag value` 扫描：取一个可选参数的值。
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    let index = args.iter().position(|arg| arg == flag)?;
-    args.get(index + 1).cloned()
+/// `--flag value` 扫描：标记存在但没带值时是用法错误，不能静默当成「没给」。
+fn require_flag_value(args: &[String], flag: &str) -> Result<Option<String>, ()> {
+    let Some(index) = args.iter().position(|arg| arg == flag) else {
+        return Ok(None);
+    };
+    match args.get(index + 1) {
+        Some(value) => Ok(Some(value.clone())),
+        None => Err(()),
+    }
 }
 
 /// `live analyze` 的活体 ELF 分支：`module` 给出模块名，缺省取进程主映像。
@@ -1303,6 +1313,7 @@ fn live_analyze_elf(
     eprintln!("kotama: no PE module in pid {pid} (live ELF analysis is Linux-only)");
     ExitCode::from(2)
 }
+/// `live ptrscan`：把目标地址反推到静态模块锚，输出链 JSON。
 fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     use kotama_host::pointer;
     let mut target: Option<u64> = None;
