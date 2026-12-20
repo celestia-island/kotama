@@ -61,8 +61,12 @@ impl std::error::Error for ImageError {}
 /// `name|rva|len\n` 头 + 节字节（**按虚拟尺寸零填充 / 截断**）。
 ///
 /// 静态侧（文件映像，raw 可能短于 virtual）与活体侧（进程内存，天然满尺寸）
-/// 都走这一个函数——两侧产出同一个 [`ModuleId`] 是「内容寻址身份跨静态/动态」
-/// 的验收断言（`kotama-host` 的活体 e2e 钉住）。
+/// 都走这一个函数。同一份**输入**必然得出同一个 [`ModuleId`]（`kotama-host` 的 PE
+/// 活体 e2e 钉住这一条，因为 PE 两侧都能给出同一套执行节）。
+///
+/// 「两侧相等」不是对任意容器都成立：ELF 的活体视图没有节头表，喂进来的是 PT_LOAD
+/// 合成的条目，与静态侧的真实节不是同一份输入——那里它是 per-view 指纹，别拿它做
+/// 跨静态/活体的身份判据。假设相等会在 ELF 上得出错误的「不是同一个模块」。
 pub fn module_id_from_sections(sections: &[(String, u64, u64, Vec<u8>)]) -> ModuleId {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

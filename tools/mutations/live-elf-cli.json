@@ -26,7 +26,7 @@
       "name": "M10 sections are not exposed",
       "file": "m",
       "find": "        sections: image\n            .sections()\n            .iter()",
-      "repl": "        sections: Vec::<SectionJson>::new().iter()"
+      "repl": "        sections: Vec::<SectionJson>::new()\n            .into_iter()"
     },
     {
       "name": "M11 a missing module reports success",

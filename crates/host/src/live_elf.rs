@@ -1,12 +1,14 @@
 //! 活体 ELF 映像的 [`AddressSpace`]：从目标进程内存读 ELF 头、程序头表与 PT_LOAD，
 //! 按「最低 `p_vaddr` = RVA 0」归一成 RVA 寻址的字节空间。
 //!
-//! 为什么不读磁盘文件：目标进程可以删掉或替换那个文件（maps 里会显示 `(deleted)`），
-//! 而且映像本身可以被 `mprotect` 改权限、被写入。这里读的是目标进程**当下映射**的字节，
-//! 因此与 `image::LoadedModule` 对同一文件算出的 RVA 同口径（`rva = vaddr - min p_vaddr`），
-//! 静态管线与活体管线共用同一套发现算法。
+//! 为什么不读磁盘文件：目标进程可以删掉或替换那个文件（maps 里路径带 ` (deleted)` 等
+//! 后缀），而且映像可以被 `mprotect` 改权限。读到的是**打开时那一刻**的目标内存快照：
+//! 加载器已经做过的重定位（`.got`/`.data.rel.ro`）在里面，程序之后自己写的数据不在；
+//! `.bss` 因为是快照里没有文件背书的部分，保持零。RVA 与 `image::LoadedModule` 对同一
+//! 文件算出的同口径（`rva = vaddr - min p_vaddr`），静态管线与活体管线共用同一套发现算法。
 //!
-//! 只支持小端 ELF32/ELF64 的 PT_LOAD 布局；大端与其它容器返回 [`HostError::Unsupported`]。
+//! 只支持小端 ELF32/ELF64 的 PT_LOAD 布局；其它情形一律返回 [`HostError::Inject`]，
+//! 文案点名模块、pid 与原因。
 
 use crate::{HostError, TargetProcess};
 use kotama::{AddressSpace, ModuleId, Perms, Segment};
@@ -39,6 +41,9 @@ pub struct LiveElf {
     segments: Vec<Segment>,
     /// 与 `segments` 同范围的节视图（供 `ScanView` 判定可执行范围）。
     sections: Vec<SectionInfo>,
+    /// 每条 PT_LOAD 的**文件背书**区间 `(rva, filesz)`：覆盖判定只看这些，
+    /// `.bss` 尾是匿名页、不在任何带路径的映射里。
+    backed: Vec<(u64, u64)>,
     /// RVA 寻址的字节缓冲：文件背书部分读自目标内存，`.bss` 部分保持零。
     image: Vec<u8>,
 }
@@ -118,6 +123,15 @@ struct Load {
 /// 进程缺该模块、该模块的映射不是可解释的 ELF 布局、程序头表或段读取失败、
 /// 或映像超过 [`MAX_LIVE_ELF_BYTES`]。
 pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostError> {
+    live_elf_preferring(process, module, None)
+}
+
+/// 同 [`live_elf`]，但当 `prefer` 给出时优先选路径与它完全相同的分组。
+fn live_elf_preferring(
+    process: &TargetProcess,
+    module: &str,
+    prefer: Option<&str>,
+) -> Result<LiveElf, HostError> {
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
         .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
     let entries = crate::parse_maps(&maps);
@@ -127,7 +141,10 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
     // starts there), and nothing here `stat`s the path: a module whose file was
     // removed or replaced is still analysable, which is the whole point of reading
     // memory instead of disk.
-    let mut groups: Vec<(String, u64)> = Vec::new();
+    // Group by (path, load bias): a private re-map of the same file shares the path
+    // but not the bias, and merging the two would take the copy's low address as
+    // the image base. `start - offset` is the bias for a file mapping.
+    let mut groups: Vec<(String, u64, u64)> = Vec::new();
     for entry in &entries {
         if entry.path.is_empty() || entry.path.starts_with('[') {
             continue;
@@ -135,9 +152,12 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
         if !module_name_matches(&entry.path, module) {
             continue;
         }
-        match groups.iter_mut().find(|(path, _)| path == &entry.path) {
-            Some((_, lowest)) => *lowest = (*lowest).min(entry.start),
-            None => groups.push((entry.path.clone(), entry.start)),
+        let bias = entry.start.saturating_sub(entry.offset);
+        match groups.iter_mut().find(|(path, kept_bias, _)| {
+            path == &entry.path && bias.abs_diff(*kept_bias) <= 8 * 0x1000
+        }) {
+            Some((_, _, lowest)) => *lowest = (*lowest).min(entry.start),
+            None => groups.push((entry.path.clone(), bias, entry.start)),
         }
     }
     if groups.is_empty() {
@@ -149,11 +169,22 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
     // Try the lowest cluster first. A same-named private copy parses as an ELF
     // too, so the candidate must also be the one the loader's own mappings
     // cover; that keeps a copy from answering for the real image.
-    groups.sort_by_key(|(_, lowest)| *lowest);
+    // The preferred path first, then the rest by lowest start.
+    groups.sort_by_key(|(path, _bias, lowest)| {
+        let preferred = prefer.is_some_and(|prefer| prefer == path);
+        (!preferred, *lowest)
+    });
     let mut last_error = None;
-    for (path, lowest) in groups {
-        let members: Vec<&crate::MapEntry> =
-            entries.iter().filter(|entry| entry.path == path).collect();
+    for (path, bias, lowest) in groups {
+        // Members are this cluster only (same path and load bias): a private re-map
+        // of the same file must not lend its mappings to the real image's coverage.
+        let members: Vec<&crate::MapEntry> = entries
+            .iter()
+            .filter(|entry| {
+                entry.path == path
+                    && entry.start.saturating_sub(entry.offset).abs_diff(bias) <= 8 * 0x1000
+            })
+            .collect();
         match parse_live(process, &path, lowest) {
             Ok(image) if image_is_covered(&image, &members) => return Ok(image),
             Ok(image) => {
@@ -174,21 +205,47 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
     }))
 }
 
-/// `path`（maps 的写法，可能带 ` (deleted)`）是否就是 `module`。
+/// `path` 是否就是 `module`。
+///
+/// 不需要处理 ` (deleted)`：`parse_maps` 按空白切分取第二列，带空格的路径后缀在那里
+/// 已经被截断。要剥后缀的是 `/proc/<pid>/exe` 的 readlink 结果（见 `live_main_elf`）。
 fn module_name_matches(path: &str, module: &str) -> bool {
-    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
     crate::exports::same_module_name(path, module)
 }
 
-/// 每条段的页区间是否都被同路径的映射覆盖（挑真实映像用）。
+/// 每条段的整段区间是否都被同路径映射的**并集**覆盖（挑真实映像用）。
+///
+/// 逐段求并集而不是只查起点：一条段可能横跨多个 mapping（代码段被拆着映射，
+/// 或数据段与相邻匿名页相接），只看起点会让「只覆盖了头一页」的副本通过。
 fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
-    image.segments.iter().all(|segment| {
-        let start = image.base + segment.rva;
-        let end = start.saturating_add(segment.size.max(1));
-        members.iter().any(|entry| {
-            entry.start <= start && start < entry.end && entry.end >= end.min(entry.end)
-        })
+    let mut ranges: Vec<(u64, u64)> = members
+        .iter()
+        .map(|entry| (entry.start, entry.end))
+        .collect();
+    ranges.sort_unstable();
+    image.backed.iter().all(|(rva, filesz)| {
+        let start = image.base + rva;
+        let end = start.saturating_add((*filesz).max(1));
+        covers(&ranges, start, end)
     })
+}
+
+/// 区间 `[start, end)` 是否被若干映射的**并集**覆盖（输入需已按起点排序）。
+///
+/// 纯函数，因此「跨两个 mapping 的段」「中间有洞」这两种形状可以直接单测——真实进程
+/// 里造不出一个只覆盖半条段的同名副本。
+fn covers(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let mut covered_to = start;
+    for (member_start, member_end) in ranges {
+        if *member_start > covered_to {
+            break;
+        }
+        covered_to = covered_to.max(*member_end);
+        if covered_to >= end {
+            return true;
+        }
+    }
+    covered_to >= end
 }
 
 /// 同 [`live_elf`]，但取进程主映像（`/proc/<pid>/exe`）。
@@ -202,12 +259,16 @@ pub fn live_main_elf(process: &TargetProcess) -> Result<LiveElf, HostError> {
     // /proc/<pid>/exe keeps the " (deleted)" marker for an unlinked image; strip it so
     // the name matching is the same one maps uses.
     let raw = raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string();
-    let path = std::path::PathBuf::from(raw);
+    let path = std::path::PathBuf::from(&raw);
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
-        .ok_or_else(|| HostError::Proc(format!("exe path has no file name: {}", exe.display())))?;
-    live_elf(process, name)
+        .ok_or_else(|| HostError::Proc(format!("exe path has no file name: {}", exe.display())))?
+        .to_string();
+    // Prefer the mapping whose path is exactly this exe: a second file with the same
+    // basename can be mapped at a lower address, and basename matching alone would
+    // hand back that copy.
+    live_elf_preferring(process, &name, Some(&raw))
 }
 
 /// 从 `base`（该映像最低映射地址）读 ELF 头与程序头表，按 PT_LOAD 建立缓冲。
@@ -308,6 +369,7 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
     let mut buffer = vec![0u8; usize::try_from(total).unwrap()];
     let mut segments = Vec::new();
     let mut sections = Vec::new();
+    let mut backed_ranges: Vec<(u64, u64)> = Vec::new();
     for load in &loads {
         let rva = load.vaddr - lowest;
         let size = load.memsz;
@@ -332,13 +394,18 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
         // 文件背书部分读自目标；`.bss`（memsz - filesz）保持零，与加载器给匿名页清零一致。
         let backed = load.filesz.min(load.memsz);
         if backed > 0 {
+            backed_ranges.push((rva, backed));
+        }
+        if backed > 0 {
             let start = usize::try_from(rva).unwrap();
             let end = start + usize::try_from(backed).unwrap();
             let bytes = process.read_absolute(load_bias + load.vaddr, end - start)?;
             buffer[start..end].copy_from_slice(&bytes);
         }
     }
-    let entry_rva = (entry >= lowest).then(|| entry - lowest);
+    // `e_entry == 0` means the image declares no entry point (a shared object
+    // typically does); reporting rva 0 would invent a function at the image base.
+    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);
     Ok(LiveElf {
         path: path.to_string(),
         base: load_bias + lowest,
@@ -347,6 +414,7 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
         entry_rva,
         segments,
         sections,
+        backed: backed_ranges,
         image: buffer,
     })
 }
@@ -616,6 +684,19 @@ mod tests {
             "libc has a read+write segment: {:?}",
             image.segments_table()
         );
+        // 非对称断言：入口所在段必须可执行且不可写——把 write/execute 两位整体互换
+        // 会让「libc 有 R+X 段、也有 R+W 段」这两条对称断言同时成立，只有这一条能咬住。
+        let entry = image.entry_rva.expect("libc has an entry point");
+        let entry_segment = image
+            .segments_table()
+            .iter()
+            .find(|segment| segment.rva <= entry && entry < segment.rva + segment.size)
+            .expect("the entry lies in a segment");
+        assert!(
+            entry_segment.perms.execute && !entry_segment.perms.write,
+            "the entry segment is executable and not writable: {:?}",
+            entry_segment.perms
+        );
         // 段表与节视图的可执行位必须一致（ScanView 用的就是节视图）。
         for (segment, section) in image.segments_table().iter().zip(image.sections()) {
             assert_eq!(section.rva, segment.rva);
@@ -633,7 +714,7 @@ mod tests {
     /// mutate: M14 (the buffer is not zeroed where .bss begins).
     #[cfg(target_os = "linux")]
     #[test]
-    fn the_bss_tail_is_zero_and_the_file_part_matches_disk() {
+    fn the_bss_tail_is_zero_and_the_segment_matches_memory() {
         let dir = std::env::temp_dir().join(format!("kotama-live-bss-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let source = dir.join("probe.c");
@@ -792,5 +873,133 @@ mod tests {
         let entry = image.entry_rva.expect("an executable has an entry");
         let bytes = image.read(entry, 4).expect("entry readable from memory");
         assert!(bytes.iter().any(|byte| *byte != 0), "{bytes:?}");
+    }
+
+    /// 同一路径的私有 mmap 副本不能冒充真实映像：探针把自己的文件整份私有映射到
+    /// 低地址，解析必须仍选 loader 装载的那个簇（覆盖守卫要求文件背书区间被同路径
+    /// 映射的并集盖满，副本的尾部不在任何映射里）。
+    ///
+    /// mutate: M17 (the coverage guard accepts a partial copy).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_private_copy_of_the_same_path_does_not_impersonate_the_image() {
+        let dir = std::env::temp_dir().join(format!("kotama-live-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("live-copy");
+        std::fs::write(
+            &source,
+            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(void){int fd=open(\"/proc/self/exe\",O_RDONLY);void*p=mmap((void*)0x10000000,4096,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .arg("-O0")
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the private-copy probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let child = Spawned::new(&binary, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let process = TargetProcess::open(child.pid()).expect("open probe");
+        let image = live_main_elf(&process).expect("the real image resolves");
+        assert!(
+            image.base >= 0x400000,
+            "the low private copy must not win: base {:#x}",
+            image.base
+        );
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid())).unwrap();
+        assert!(
+            maps.contains("10000000-"),
+            "the probe is expected to hold the low copy: {maps}"
+        );
+    }
+
+    /// 共享库通常没有入口点（`e_entry == 0`）：视图必须报 `None`，不能在 RVA 0 造一个
+    /// 幽灵函数。
+    ///
+    /// mutate: M18 (an absent entry becomes RVA 0).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_library_without_an_entry_reports_none() {
+        // Build a shared object we control and dlopen it in a child: a library
+        // picked from this host's module list could be absent (the test then skips)
+        // or carry an entry point (libc does), and either way it would pin nothing.
+        let dir = std::env::temp_dir().join(format!("kotama-live-dso-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("mark.c");
+        let library = dir.join("libkotamark.so");
+        let driver = dir.join("driver.c");
+        let binary = dir.join("driver");
+        std::fs::write(&source, b"int kotama_mark(void){return 7;}\n").unwrap();
+        let mut dlopen_line =
+            String::from("#include <dlfcn.h>\n#include <unistd.h>\nint main(void){dlopen(\"");
+        dlopen_line.push_str(&library.to_string_lossy());
+        dlopen_line.push_str("\",RTLD_NOW);for(;;)pause();return 0;}\n");
+        std::fs::write(&driver, dlopen_line).unwrap();
+        let build = |args: &[&std::ffi::OsStr]| {
+            std::process::Command::new("cc")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .is_some_and(|out| out.status.success())
+        };
+        let built = build(&[
+            std::ffi::OsStr::new("-shared"),
+            std::ffi::OsStr::new("-fPIC"),
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            library.as_os_str(),
+            source.as_os_str(),
+        ]) && build(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            driver.as_os_str(),
+            std::ffi::OsStr::new("-ldl"),
+        ]);
+        if !built {
+            eprintln!("skip: no cc to build the dlopen probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let child = Spawned::new(&binary, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let process = TargetProcess::open(child.pid()).expect("open the dlopen probe");
+        let image = live_elf(&process, "libkotamark.so").expect("the shared object is mapped");
+        assert_eq!(image.entry_rva, None, "a shared object declares no entry");
+    }
+
+    /// 覆盖判定本身：并集、跨洞、恰好到边界三种形状。
+    ///
+    /// mutate: M17 (the coverage guard accepts a partial copy).
+    #[test]
+    fn the_coverage_predicate_handles_gaps_and_touching_ranges() {
+        // Two touching ranges cover the span.
+        assert!(covers(&[(0, 10), (10, 20)], 0, 20));
+        // A gap inside means not covered, however the pieces are arranged.
+        assert!(!covers(&[(0, 10), (11, 20)], 0, 20));
+        // An overlapping, out-of-order tail still counts once sorted input is given.
+        assert!(covers(&[(0, 10), (5, 30)], 0, 25));
+        // A range that starts after the span begins leaves the head uncovered.
+        assert!(!covers(&[(1, 30)], 0, 20));
+        // A shorter range in the middle must not lower the covered frontier, so the
+        // later range that starts inside the union still closes the span.
+        assert!(covers(&[(0, 25), (5, 10), (20, 40)], 0, 40));
+        // Ending exactly at the boundary is covered; one byte short is not.
+        assert!(covers(&[(0, 20)], 0, 20));
+        assert!(!covers(&[(0, 19)], 0, 20));
     }
 }

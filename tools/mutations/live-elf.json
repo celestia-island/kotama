@@ -43,8 +43,8 @@
     {
       "name": "M6 the entry RVA keeps the link address",
       "file": "l",
-      "find": "    let entry_rva = (entry >= lowest).then(|| entry - lowest);",
-      "repl": "    let entry_rva = (entry > 0).then_some(entry);"
+      "find": "    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);",
+      "repl": "    let entry_rva = (entry != 0 && entry >= lowest).then_some(entry);"
     },
     {
       "name": "M12 the phdr table cap is dropped",
@@ -69,6 +69,30 @@
       "file": "l",
       "find": "    if total > MAX_LIVE_ELF_BYTES {",
       "repl": "    if total > u64::MAX {"
+    },
+    {
+      "name": "M7 the main image is taken from another module",
+      "file": "l",
+      "find": "    live_elf_preferring(process, &name, Some(&raw))",
+      "repl": "    let _ = (&name, &raw);\n    live_elf(process, \"libc.so.6\")"
+    },
+    {
+      "name": "M16 the deleted suffix is not stripped from /proc/pid/exe",
+      "file": "l",
+      "find": "    let raw = raw.strip_suffix(\" (deleted)\").unwrap_or(&raw).to_string();",
+      "repl": "    let raw = raw.clone();"
+    },
+    {
+      "name": "M17 the coverage guard accepts a partial copy",
+      "file": "l",
+      "find": "        covered_to = covered_to.max(*member_end);",
+      "repl": "        covered_to = *member_end;"
+    },
+    {
+      "name": "M18 an absent entry becomes RVA 0",
+      "file": "l",
+      "find": "    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);",
+      "repl": "    let entry_rva = (entry >= lowest).then(|| entry - lowest);"
     }
   ]
 }
