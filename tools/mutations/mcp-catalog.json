@@ -105,6 +105,18 @@
       "file": "b",
       "find": "const REFUSES: [&str; 5] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n];",
       "repl": "const REFUSES: [&str; 2] = [\"pattern\", \"patternProperties\"];"
+    },
+    {
+      "name": "M17 all keys must refuse",
+      "file": "b",
+      "find": "                if object.keys().any(|key| REFUSES.contains(&key.as_str())) {",
+      "repl": "                if object.keys().all(|key| REFUSES.contains(&key.as_str())) {"
+    },
+    {
+      "name": "M18 additionalProperties treated as a refusal",
+      "file": "b",
+      "find": "const REFUSES: [&str; 5] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n];",
+      "repl": "const REFUSES: [&str; 6] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n    \"additionalProperties\",\n];"
     }
   ]
 }

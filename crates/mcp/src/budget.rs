@@ -229,7 +229,7 @@ enum Where {
     NameToSchemaMap,
 }
 
-// mutate: M12 (references allowed)
+// mutate: M12 (references allowed) / M18 (additionalProperties as a refusal)
 const REFUSES: [&str; 5] = [
     "pattern",
     "patternProperties",

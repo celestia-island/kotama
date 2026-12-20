@@ -620,7 +620,7 @@ fn a_name_that_spells_a_keyword_is_still_a_name() {
 /// explicit open world, `false` the closed one every tool uses, and a schema
 /// is a subschema — only what is *inside* that subschema can be refused.
 ///
-/// mutate: additional-refused (treating `additionalProperties` itself as a
+/// mutate: M18 (treating `additionalProperties` itself as a
 /// refusal rejects every open-world schema and lies about why).
 #[test]
 fn additional_properties_is_not_a_refusal() {
