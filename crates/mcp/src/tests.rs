@@ -35,9 +35,9 @@ fn the_catalog_is_within_budget() {
 fn write_tools_are_not_registered_by_default() {
     let all = tools();
     for tool in &all {
-        // The two *_plan tools carry a write-class capability but only compute;
-        // they are registered because they change nothing. The three that
-        // execute a change are not.
+        // The two *_plan tools only compute and are marked `ReadMemory`; they
+        // are registered because they change nothing. The ones that execute a
+        // change are not, whatever their capability.
         let executes_a_change = matches!(tool.name, "write_apply" | "freeze_ctl" | "hook_ctl");
         assert_eq!(
             tool.registered_by_default(),
