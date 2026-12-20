@@ -571,3 +571,207 @@ fn the_byte_ceilings_bite_on_their_own() {
         Err(BudgetError::TooManyBytes { .. })
     ));
 }
+
+/// A property whose *name* spells a map keyword is still a property, and its
+/// value is still a schema. The first walker conflated "a name → schema map"
+/// with "a schema" in one boolean, so a property called `properties` — natural
+/// for a contract-shaped tool — had its value read as a map and never checked.
+/// Four shapes escaped through that; each is pinned here.
+///
+/// mutate: name-read-as-map (walking a map's values as maps again lets a
+/// property called `properties` hide a regex or a reference behind its name).
+#[test]
+fn a_name_that_spells_a_keyword_is_still_a_name() {
+    for (name, schema) in [
+        (
+            "prop_named_properties_pattern",
+            serde_json::json!({"properties": {"properties": {"pattern": "^a"}}}),
+        ),
+        (
+            "prop_named_properties_ref",
+            serde_json::json!({"properties": {"properties": {"$ref": "https://example.invalid/x"}}}),
+        ),
+        (
+            "defs_named_definitions_pattern",
+            serde_json::json!({"$defs": {"definitions": {"pattern": "^a"}}}),
+        ),
+        (
+            "prop_named_patternProperties",
+            serde_json::json!({"properties": {"patternProperties": {"patternProperties": {"^a": {"type": "string"}}}}}),
+        ),
+    ] {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name,
+            group: Group::Contract,
+            capability: None,
+            description: "A tool whose argument is named like a keyword.",
+            schema,
+        });
+        assert!(
+            matches!(check_catalog(catalog), Err(BudgetError::PatternRegex { tool }) if tool == name),
+            "{name}: a property named like a keyword must still have its schema walked"
+        );
+    }
+}
+
+/// `additionalProperties` is not a regex and not a reference. `true` is the
+/// explicit open world, `false` the closed one every tool uses, and a schema
+/// is a subschema — only what is *inside* that subschema can be refused.
+///
+/// mutate: M18 (treating `additionalProperties` itself as a
+/// refusal rejects every open-world schema and lies about why).
+#[test]
+fn additional_properties_is_not_a_refusal() {
+    let fine = |schema: serde_json::Value| {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name: "probe",
+            group: Group::Contract,
+            capability: None,
+            description: "A probe.",
+            schema,
+        });
+        check_catalog(catalog).is_ok()
+    };
+    assert!(fine(serde_json::json!({"additionalProperties": true})));
+    assert!(fine(serde_json::json!({"additionalProperties": false})));
+    assert!(fine(
+        serde_json::json!({"additionalProperties": {"type": "string"}})
+    ));
+    assert!(!fine(
+        serde_json::json!({"additionalProperties": {"pattern": "^x"}})
+    ));
+}
+
+/// The refusal comes from the key that carries it, not from the schema being
+/// non-empty: a schema with siblings — `type`, `properties` with a clean
+/// argument, and one argument whose subschema hides a regex — is refused for
+/// that argument alone. A walker that demands *every* key refuse (`.all`)
+/// passes this; one that checks *any* (`.any`) catches it.
+///
+/// mutate: all-keys-must-refuse (an `.all` over keys lets every real schema
+/// through, since `type` and `description` never carry a regex).
+#[test]
+fn a_refusal_among_siblings_is_still_a_refusal() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "description": "Looks clean.",
+        "properties": {
+            "clean": {"type": "string"},
+            "guilty": {"type": "string", "pattern": "^x"}
+        },
+        "required": ["clean"]
+    });
+    let mut catalog = tools();
+    catalog.pop();
+    catalog.push(Tool {
+        name: "siblings",
+        group: Group::Contract,
+        capability: None,
+        description: "A tool with one guilty argument among clean siblings.",
+        schema,
+    });
+    assert!(matches!(
+        check_catalog(catalog),
+        Err(BudgetError::PatternRegex { tool }) if tool == "siblings"
+    ));
+}
+
+/// The map keywords JSON Schema has, not only the four the first fix named.
+/// `dependentSchemas` and draft-07 `dependencies` are name → schema maps too,
+/// and a property behind them was escaping; a definition named `pattern` under
+/// them was being refused. Both directions are pinned, for each map keyword.
+///
+/// mutate: map-keywords-narrow (a walker that knows four of the six map
+/// keywords lets a regex hide behind the other two, and refuses a definition
+/// named `pattern` under them).
+#[test]
+fn every_map_keyword_is_a_map_in_both_directions() {
+    const MAPS: [&str; 6] = [
+        "properties",
+        "$defs",
+        "definitions",
+        "patternProperties",
+        "dependentSchemas",
+        "dependencies",
+    ];
+    let probe = |schema: serde_json::Value| {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name: "probe",
+            group: Group::Contract,
+            capability: None,
+            description: "A probe.",
+            schema,
+        });
+        check_catalog(catalog).is_ok()
+    };
+    for map in MAPS {
+        if map == "patternProperties" {
+            // The keyword is a regex map in itself; refused before any name is read.
+            assert!(
+                !probe(serde_json::json!({ map: { "^a": { "type": "string" } } })),
+                "patternProperties is refused as a whole"
+            );
+            continue;
+        }
+        // A regex behind a name that spells a map keyword is refused.
+        assert!(
+            !probe(serde_json::json!({ map: { "properties": { "pattern": "^a" } } })),
+            "{map}: a regex behind a keyword-spelled name must be refused"
+        );
+        // A regex behind an ordinary name is refused.
+        assert!(
+            !probe(serde_json::json!({ map: { "x": { "$ref": "https://example.invalid" } } })),
+            "{map}: a reference behind an ordinary name must be refused"
+        );
+        // `patternProperties` is itself a regex map — the whole keyword is
+        // refused, so nothing under it can be clean. For the other five, a
+        // definition named `pattern` is a definition, and a clean value under
+        // a keyword-spelled name is clean.
+        assert!(
+            probe(serde_json::json!({ map: { "pattern": { "type": "string" } } })),
+            "{map}: a name that spells `pattern` is a name"
+        );
+        assert!(
+            probe(serde_json::json!({ map: { "definitions": { "type": "string" } } })),
+            "{map}: a clean schema under a keyword-spelled name is clean"
+        );
+    }
+    // `dependentRequired` holds names, not schemas: a name that spells a
+    // regex keyword is a name.
+    assert!(probe(
+        serde_json::json!({ "dependentRequired": { "pattern": ["x"] } })
+    ));
+}
+
+/// `additionalProperties` carrying a reference is refused — the subschema is
+/// walked — and a *property named* `additionalProperties` is a property.
+///
+/// mutate: M20 (not walking the subschema lets a reference in
+/// through the open-world keyword).
+#[test]
+fn additional_properties_is_walked_not_refused() {
+    let probe = |schema: serde_json::Value| {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name: "probe",
+            group: Group::Contract,
+            capability: None,
+            description: "A probe.",
+            schema,
+        });
+        check_catalog(catalog).is_ok()
+    };
+    assert!(!probe(
+        serde_json::json!({"additionalProperties": {"$ref": "https://example.invalid"}})
+    ));
+    assert!(probe(
+        serde_json::json!({"properties": {"additionalProperties": {"type": "string"}}})
+    ));
+}
