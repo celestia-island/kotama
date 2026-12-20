@@ -38,6 +38,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import sys
 
@@ -66,6 +67,23 @@ def main() -> int:
     # Keep the original bytes, not the decoded text: a restore that re-encodes
     # changes line endings and leaves the worktree dirty after a clean run.
     originals = {key: (root / rel).read_bytes() for key, rel in spec["files"].items()}
+
+
+    # A mutant is on disk between apply and restore. If the process dies there —
+    # a timeout, a Ctrl-C — the mutant stays, and the next `git add` commits it.
+    # Restore on every signal we can catch; SIGKILL is beyond reach, so a run
+    # that was killed hard still deserves a `git diff` before committing.
+    def restore_all() -> None:
+        for key, rel in spec["files"].items():
+            (root / rel).write_bytes(originals[key])
+
+    def on_signal(signum: int, _frame: object) -> None:
+        restore_all()
+        print(f"restored on signal {signum}; the tree is clean, the run is not a result")
+        sys.exit(130)
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
 
     baseline, ran = run_tests(root, spec["test"], env)
     print(f"baseline: {baseline} ({ran} tests)")
@@ -138,8 +156,10 @@ def main() -> int:
         # Write the mutant with the file's own line endings so only the mutation differs.
         mutated = source.replace(find, repl)
         path.write_bytes(mutated.encode("utf-8"))
-        code, _ = run_tests(root, spec["test"], env)
-        path.write_bytes(raw)
+        try:
+            code, _ = run_tests(root, spec["test"], env)
+        finally:
+            path.write_bytes(raw)
         results.append((mutation["name"], "CAUGHT" if code != 0 else "MISSED"))
 
     for name, verdict in results:

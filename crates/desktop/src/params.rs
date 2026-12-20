@@ -57,7 +57,7 @@ impl std::error::Error for ArgError {}
 /// See [`ArgError`].
 pub fn request_from(args: &CfgArgs) -> Result<PageRequest, ArgError> {
     // mutate: M5
-    if false {
+    if args.path.is_empty() {
         return Err(ArgError::EmptyPath);
     }
     let address = |field: &'static str, value: &Option<String>| -> Result<Option<u64>, ArgError> {
