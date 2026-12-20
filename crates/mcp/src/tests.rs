@@ -176,12 +176,12 @@ fn each_limit_bites() {
 const _: () = {
     assert!(MAX_TOOLS == 24, "an exclusive bound: fewer than 24");
     assert!(
-        MAX_TOTAL_BYTES == 96 * 1024,
-        "the ceiling is a ruling, not a default"
+        MAX_TOTAL_BYTES == 48 * 1024,
+        "reachable: under 23 × 4 KiB, or nothing can trip it"
     );
     assert!(
-        MAX_TOTAL_BYTES * 8 < 798 * 1024,
-        "at least eight times under the incident"
+        MAX_TOTAL_BYTES * 16 < 798 * 1024,
+        "sixteen times under the incident"
     );
     assert!(MAX_SCHEMA_BYTES == 4 * 1024);
     assert!(MAX_DESCRIPTION_CHARS == 400);
@@ -475,5 +475,55 @@ fn the_gate_knows_schema_from_data() {
     // A subschema under additionalProperties.
     assert!(!fine(
         serde_json::json!({"additionalProperties": {"pattern": "^x"}})
+    ));
+}
+
+/// The two byte ceilings bite on their own. A catalog whose heaviest schema is
+/// over the per-tool ceiling, or whose whole wire is over the total, is
+/// refused — and neither is reachable from the shipped catalog, so each is
+/// built here and sent through the gate.
+///
+/// mutate: byte-ceilings-removed (turning either comparison off lets a schema
+/// or a list grow past the ceiling the incident set).
+#[test]
+fn the_byte_ceilings_bite_on_their_own() {
+    // One schema over the per-tool ceiling: a description-length string is
+    // cheap to build and weighs exactly what it says.
+    let fat = Tool {
+        name: "fat",
+        group: Group::Contract,
+        capability: None,
+        description: "A schema over the per-tool ceiling.",
+        schema: serde_json::json!({ "blob": "x".repeat(MAX_SCHEMA_BYTES) }),
+    };
+    let mut catalog = tools();
+    catalog.pop();
+    catalog.push(fat);
+    assert!(matches!(
+        check_catalog(catalog),
+        Err(BudgetError::SchemaTooLarge { tool, .. }) if tool == "fat"
+    ));
+
+    // The whole wire over the total: twenty tools each just under the
+    // per-tool ceiling weigh well past it. The blob is sized so the *serialised*
+    // schema stays under, not the raw string — the wrapper adds bytes.
+    let mut heavy = Vec::new();
+    for i in 0..20 {
+        let candidate = Tool {
+            name: Box::leak(format!("heavy_{i}").into_boxed_str()),
+            group: Group::Contract,
+            capability: None,
+            description: "A heavy tool.",
+            schema: serde_json::json!({ "blob": "y".repeat(MAX_SCHEMA_BYTES - 400) }),
+        };
+        assert!(
+            candidate.schema.to_string().len() < MAX_SCHEMA_BYTES,
+            "each heavy tool must itself be under the per-tool ceiling"
+        );
+        heavy.push(candidate);
+    }
+    assert!(matches!(
+        check_catalog(heavy),
+        Err(BudgetError::TooManyBytes { .. })
     ));
 }

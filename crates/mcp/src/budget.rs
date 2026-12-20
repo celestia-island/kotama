@@ -142,6 +142,7 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
             });
         }
         let schema_bytes = tool.schema.to_string().len();
+        // mutate: M14 (per-schema byte ceiling removed)
         if schema_bytes > MAX_SCHEMA_BYTES {
             return Err(BudgetError::SchemaTooLarge {
                 tool: tool.name.to_string(),
@@ -164,6 +165,7 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
     let default_bytes = wire_tools(&all, true).map_or(0, |v| v.len());
     // mutate: M8 (weigh only the default list) / M9 (report hard-codes its byte counts)
     let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());
+    // mutate: M15 (total byte ceiling removed)
     if total_bytes > MAX_TOTAL_BYTES {
         return Err(BudgetError::TooManyBytes {
             bytes: total_bytes,

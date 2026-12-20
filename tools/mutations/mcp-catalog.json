@@ -87,6 +87,18 @@
       "file": "l",
       "find": "        self.capability\n            .is_none_or(|capability| grant.has(capability))",
       "repl": "        self.registered_by_default()"
+    },
+    {
+      "name": "M14 per-schema byte ceiling removed",
+      "file": "b",
+      "find": "        if schema_bytes > MAX_SCHEMA_BYTES {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M15 total byte ceiling removed",
+      "file": "b",
+      "find": "    if total_bytes > MAX_TOTAL_BYTES {",
+      "repl": "    if false {"
     }
   ]
 }

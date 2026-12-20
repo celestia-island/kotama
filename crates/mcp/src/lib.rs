@@ -33,10 +33,12 @@ pub const MAX_TOOLS: usize = 24;
 
 /// How many bytes the whole `tools/list` body may take, serialised.
 ///
-/// About eight times under the incident's ~798 KB. The point is not the exact
-/// figure but that there is one: a catalog that grows past it fails to build
-/// instead of failing a gateway at runtime.
-pub const MAX_TOTAL_BYTES: usize = 96 * 1024;
+/// Sixteen times under the incident's ~798 KB, and **reachable**: at 96 KiB it
+/// was dead — fewer than 24 tools at under 4 KiB each cannot exceed 92 KiB, so
+/// the per-tool and count ceilings already implied it and no catalog could
+/// ever trip it. A ceiling nothing can reach is a ceiling nothing tests.
+/// The shipped list weighs 8 KiB; this leaves room to grow and still bite.
+pub const MAX_TOTAL_BYTES: usize = 48 * 1024;
 
 /// How many bytes one tool's `inputSchema` may take.
 pub const MAX_SCHEMA_BYTES: usize = 4 * 1024;
@@ -145,7 +147,11 @@ impl Tool {
 }
 
 /// The wire shape of one tool, exactly as MCP's `tools/list` carries it.
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+///
+/// Serialise-only: the name and description are `'static`, so a deserialised
+/// value could not exist. Deriving `Deserialize` would have been an impl that
+/// cannot be called.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct ToolSpec {
     /// The name an agent calls.
     pub name: &'static str,
