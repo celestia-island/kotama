@@ -173,13 +173,11 @@ fn live_elf_preferring(
             process.pid()
         )));
     }
-    // The preferred path first, then the widest coverage, then the highest base:
-    // a copy made with a read-only mapping has no executable mapping for the
-    // image's code, which the coverage check below rejects.
-    candidates.sort_by_key(|(path, start)| {
-        let preferred = prefer.is_some_and(|prefer| prefer == path);
-        (!preferred, std::cmp::Reverse(*start))
-    });
+    // The preferred path first, then the highest base. The coverage check below is
+    // what rejects a copy; this order only decides which acceptable candidate wins
+    // when several survive it (a faithful copy at a high address is the disclosed
+    // boundary, and `live_main_elf` names the exe path to avoid exactly that).
+    candidates.sort_by_key(|(path, start)| candidate_order(path, *start, prefer));
     let mut last_error = None;
     for (path, lowest) in candidates {
         // Members are every mapping of that path: a segment's file offset may sit
@@ -205,6 +203,14 @@ fn live_elf_preferring(
             process.pid()
         ))
     }))
+}
+
+/// 候选的排序键：exe 完整路径优先（`prefer`），其余按基址从高到低。
+///
+/// 纯函数，因此「同名不同目录、副本地址更高」这类形状可以直接单测。
+fn candidate_order(path: &str, start: u64, prefer: Option<&str>) -> (bool, std::cmp::Reverse<u64>) {
+    let preferred = prefer.is_some_and(|prefer| prefer == path);
+    (!preferred, std::cmp::Reverse(start))
 }
 
 /// `path` 是否就是 `module`。
@@ -276,19 +282,27 @@ fn image_is_covered(
     // writable requirement is checked once for the whole image: a loaded image
     // with any writable segment has a writable mapping somewhere, a private
     // copy that maps its data read-only has none.
-    let wants_write = image.segments.iter().any(|segment| segment.perms.write);
-    // Scope matters: the process always has writable mappings (stack, heap, the
-    // real loader), so asking the whole maps is always true. The writable mapping
-    // must lie inside the candidate image span — a private copy that maps its data
-    // read-only has none there, while a loaded image has its `rw-p` inside its own
-    // range.
-    let image_end = image.segments.iter().fold(image.base, |end, segment| {
-        end.max(image.base + segment.rva + segment.size.max(1))
-    });
-    let write_honoured = !wants_write
-        || maps
-            .iter()
-            .any(|entry| entry.writable && entry.start < image_end && entry.end > image.base);
+    // A writable mapping must overlap one of the PF_W segments. Checking every
+    // PF_W segment is too strict (a fully RELRO-protected one is read-only at
+    // rest, its writable part living in the next segment); checking the whole
+    // image span is too loose (an anonymous writable page in a gap between
+    // segments would satisfy it).
+    let write_ranges: Vec<(u64, u64)> = image
+        .segments
+        .iter()
+        .filter(|segment| segment.perms.write)
+        .map(|segment| {
+            let start = image.base + segment.rva;
+            (start, start.saturating_add(segment.size.max(1)))
+        })
+        .collect();
+    let write_honoured = write_ranges.is_empty()
+        || maps.iter().any(|entry| {
+            entry.writable
+                && write_ranges
+                    .iter()
+                    .any(|(start, end)| entry.start < *end && entry.end > *start)
+        });
     backed_ok && exec_ok && perm_ok && write_honoured
 }
 
@@ -1234,6 +1248,28 @@ mod tests {
         let split_refs2: Vec<&crate::MapEntry> = split_with_stack.iter().collect();
         assert!(!image_is_covered(&image, &split_refs, &split));
         assert!(!image_is_covered(&image, &split_refs2, &split_with_stack));
+        // A writable anonymous page in the gap BETWEEN the two segments (0x1100-0x1200)
+        // must not satisfy the writable requirement either: it lies inside the image
+        // span but outside every PF_W segment.
+        let gap_page = crate::MapEntry {
+            start: 0x1100,
+            end: 0x1200,
+            readable: true,
+            writable: true,
+            executable: false,
+            offset: 0,
+            path: String::new(),
+        };
+        let split_with_gap = [
+            executable.clone(),
+            crate::MapEntry {
+                writable: false,
+                ..data.clone()
+            },
+            gap_page,
+        ];
+        let split_refs3: Vec<&crate::MapEntry> = split_with_gap.iter().collect();
+        assert!(!image_is_covered(&image, &split_refs3, &split_with_gap));
         // A faithful copy (data mapped writable) is accepted: the disclosed boundary.
         let faithful = [executable.clone(), data.clone()];
         let faithful_refs: Vec<&crate::MapEntry> = faithful.iter().collect();
@@ -1277,5 +1313,24 @@ mod tests {
         let exec_copy = [executable.clone(), exec_data];
         let exec_copy_refs: Vec<&crate::MapEntry> = exec_copy.iter().collect();
         assert!(!image_is_covered(&image, &exec_copy_refs, &exec_copy));
+    }
+
+    /// 候选顺序：exe 完整路径优先，否则基址高者先。同名不同目录、副本在更高地址时，
+    /// 优先路径必须压过地址；没有优先路径时，高地址先试。
+    ///
+    /// mutate: M24 (the preferred path is not tried first) /
+    /// M25 (candidates are tried lowest base first).
+    #[test]
+    fn candidate_order_prefers_the_exe_path_then_the_highest_base() {
+        let exe = "/proc/42/exe";
+        let copy = "/tmp/copy/exe";
+        // Same basename, the copy sits higher: the exe path must still sort first.
+        let a = candidate_order(copy, 0x7000_0000_0000, Some(exe));
+        let b = candidate_order(exe, 0x5555_0000_0000, Some(exe));
+        assert!(b < a, "the preferred path sorts first: {b:?} vs {a:?}");
+        // Without a preference the higher base is tried first.
+        let low = candidate_order(copy, 0x1000, None);
+        let high = candidate_order(copy, 0x9000, None);
+        assert!(high < low, "highest base first: {high:?} vs {low:?}");
     }
 }
