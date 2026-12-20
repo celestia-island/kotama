@@ -175,7 +175,9 @@ fn each_limit_bites() {
 /// constants, and the build refuses if they stop being true.
 const _: () = {
     assert!(MAX_TOOLS == 24, "an exclusive bound: fewer than 24");
-    assert!(MAX_TOTAL_BYTES == 96 * 1024, "the ruling's figure");
+    // The ruling asks for a total byte ceiling under the design's "≪ 100 KB";
+    // 96 KiB is this crate's figure for it.
+    assert!(MAX_TOTAL_BYTES == 96 * 1024);
     assert!(
         MAX_TOTAL_BYTES * 8 < 798 * 1024,
         "about eight times under the incident"
