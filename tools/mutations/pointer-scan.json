@@ -19,8 +19,8 @@
     {
       "name": "M2 the offsets are built inside-out",
       "file": "p",
-      "find": "                    let mut offsets = Vec::with_capacity(tail.len() + 1);\n                    offsets.push(offset);\n                    offsets.extend_from_slice(&tail);",
-      "repl": "                    let mut offsets = tail.clone();\n                    offsets.push(offset);"
+      "find": "            tail.insert(0, offset);",
+      "repl": "            tail.push(offset);"
     },
     {
       "name": "M3 any slot may be a chain root",
@@ -31,14 +31,14 @@
     {
       "name": "M4 the depth bound is inclusive",
       "file": "p",
-      "find": "    while !frontier.is_empty() && depth < options.max_depth {",
-      "repl": "    while !frontier.is_empty() && depth <= options.max_depth {"
+      "find": "    if depth >= depth_cap || chains.len() >= max_chains {",
+      "repl": "    if depth > depth_cap || chains.len() >= max_chains {"
     },
     {
       "name": "M5 the offset window is ignored",
       "file": "p",
-      "find": "            let low = address.saturating_sub(options.max_offset);",
-      "repl": "            let low = 0;"
+      "find": "    let low = address.saturating_sub(max_offset);",
+      "repl": "    let low = 0;"
     },
     {
       "name": "M7 the final sort is skipped",
@@ -49,14 +49,68 @@
     {
       "name": "M8 the truncation flag is never set",
       "file": "p",
-      "find": "                scan.truncated = true;\n                return index;",
-      "repl": "                return index;"
+      "find": "                    scan.truncated = true;\n                    return index;",
+      "repl": "                    return index;"
     },
     {
       "name": "M9 every 8-byte word is indexed",
       "file": "p",
       "find": "            if in_regions(regions, value, 1) {",
       "repl": "            if true {"
+    },
+    {
+      "name": "M6 the ancestor set is not consulted",
+      "file": "p",
+      "find": "            if ancestors.contains(&slot) {\n                continue;\n            }",
+      "repl": ""
+    },
+    {
+      "name": "M13 the region width is added to the containment check",
+      "file": "p",
+      "find": "            if in_regions(regions, value, 1) {",
+      "repl": "            if in_regions(regions, value, 8) {"
+    },
+    {
+      "name": "M14 the module end is treated as inside",
+      "file": "p",
+      "find": "        .find(|(base, end, _)| *base <= slot && slot < *end)",
+      "repl": "        .find(|(base, end, _)| *base <= slot && slot <= *end)"
+    },
+    {
+      "name": "M15 the slot budget is off by one",
+      "file": "p",
+      "find": "            if scan.slots_scanned >= options.max_slots {",
+      "repl": "            if scan.slots_scanned > options.max_slots {"
+    },
+    {
+      "name": "M16 the chain cap is off by one",
+      "file": "p",
+      "find": "                if chains.len() < max_chains {",
+      "repl": "                if chains.len() <= max_chains {"
+    },
+    {
+      "name": "M20 same-path mappings are merged into one envelope",
+      "file": "p",
+      "find": "            Some(last) if last.2 == path && last.1 == entry.start => last.1 = entry.end,",
+      "repl": "            Some(last) if last.2 == path => last.1 = entry.end,"
+    },
+    {
+      "name": "M21 the slot width is ignored",
+      "file": "p",
+      "find": "    let width = if options.slot_width == 4 { 4 } else { 8 };",
+      "repl": "    let width = 8;"
+    },
+    {
+      "name": "M22 only the first chunk of a region is read",
+      "file": "p",
+      "find": "                inner += width;\n            }\n            offset += take;",
+      "repl": "                inner += width;\n            }\n            offset = size;"
+    },
+    {
+      "name": "M24 any mapping of a real file counts",
+      "file": "p",
+      "find": "        if path.is_empty() || path.starts_with('[') || !executable_paths.contains(path) {",
+      "repl": "        if path.is_empty() || path.starts_with('[') {"
     }
   ]
 }

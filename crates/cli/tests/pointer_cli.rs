@@ -32,8 +32,7 @@ fn stdout_of(output: &std::process::Output) -> String {
 /// that its offsets ([0, 0]) evaluate back to the leaf — the semantics the
 /// module promises, not just a non-empty list.
 ///
-/// mutate: M10 (chains are rooted anywhere, not only in modules) / M2 (offsets
-/// reversed).
+/// mutate: M2 (the offsets are built inside-out) / M3 (any slot may be a root).
 #[test]
 fn a_chain_from_a_static_root_to_a_heap_leaf_is_found() {
     let leaf: Box<u64> = Box::new(0xdead_beef_1234_5678);
@@ -112,7 +111,7 @@ fn a_chain_from_a_static_root_to_a_heap_leaf_is_found() {
 /// On a real, unmodified process the scan finds static-anchored chains and
 /// shapes them: one module path, a base, and at least one offset per chain.
 ///
-/// mutate: M11 (chains are emitted empty).
+/// mutate: M10 (only the first chain is emitted).
 #[test]
 fn a_real_process_yields_static_anchored_chains() {
     let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
@@ -133,7 +132,8 @@ fn a_real_process_yields_static_anchored_chains() {
     let stdout = stdout_of(&output);
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     let count = report["count"].as_u64().unwrap();
-    assert!(count > 0, "expected chains, got {stdout}");
+    assert!(count > 1, "expected several chains, got {stdout}");
+    assert_eq!(report["chains"].as_array().unwrap().len() as u64, count);
     assert!(!report["truncated"].as_bool().unwrap());
     for chain in report["chains"].as_array().unwrap() {
         assert!(chain["module"].as_str().unwrap().starts_with('/'));
@@ -146,7 +146,7 @@ fn a_real_process_yields_static_anchored_chains() {
 /// and still reports the scan size, so the caller can tell "nothing" from "did
 /// not scan".
 ///
-/// mutate: M12 (an empty result is reported as a failure).
+/// An empty result is a success with count 0, not an error.
 #[test]
 fn an_unreachable_target_reports_zero_chains() {
     let output = kotama()
@@ -160,6 +160,8 @@ fn an_unreachable_target_reports_zero_chains() {
 }
 
 /// Both address spellings are accepted: `0x…` hex and plain decimal.
+///
+/// mutate: M12 (decimal targets are refused).
 #[test]
 fn the_target_accepts_hex_and_decimal() {
     let decimal = kotama()
@@ -177,7 +179,64 @@ fn the_target_accepts_hex_and_decimal() {
     assert!(stdout_of(&hex).contains("\"target\": \"0x1000\""));
 }
 
+/// `--limit 0` asks for zero chains and gets zero — the cap is checked before a
+/// chain is recorded.
+///
+/// mutate: M18 (the chain limit is not applied).
+#[test]
+fn limit_zero_returns_no_chains() {
+    let output = kotama()
+        .args([&std::process::id().to_string(), "0x1", "--limit", "0"])
+        .output()
+        .unwrap();
+    let stdout = stdout_of(&output);
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["count"].as_u64().unwrap(), 0);
+    assert!(report["chains"].as_array().unwrap().is_empty());
+}
+
+/// `--max-offset` and the target share one parser: hex `0x…` and decimal both
+/// work, and garbage is a usage error instead of a silent zero.
+///
+/// mutate: M17 (hex amounts are refused).
+#[test]
+fn max_offset_accepts_hex_and_refuses_garbage() {
+    let hex = kotama()
+        .args([
+            &std::process::id().to_string(),
+            "0x1",
+            "--max-offset",
+            "0x1000",
+        ])
+        .output()
+        .unwrap();
+    let _ = stdout_of(&hex);
+    let decimal = kotama()
+        .args([
+            &std::process::id().to_string(),
+            "0x1",
+            "--max-offset",
+            "4096",
+        ])
+        .output()
+        .unwrap();
+    let _ = stdout_of(&decimal);
+    let garbage = kotama()
+        .args([
+            &std::process::id().to_string(),
+            "0x1",
+            "--max-offset",
+            "0xzz",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(garbage.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&garbage.stderr).contains("--max-offset wants a byte distance"));
+}
+
 /// A missing target and unknown flags are usage errors.
+///
+/// mutate: M11 (a missing target defaults to zero).
 #[test]
 fn usage_errors_are_refused() {
     let missing = kotama()
@@ -192,4 +251,25 @@ fn usage_errors_are_refused() {
         .unwrap();
     assert_eq!(flag.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&flag.stderr).contains("unexpected argument"));
+}
+
+/// `--width` names the target's pointer width; anything else is a usage error
+/// (silently treating 3 as 8 would scan the wrong slots).
+///
+/// mutate: M13 (any width is accepted).
+#[test]
+fn width_accepts_four_or_eight_only() {
+    for width in ["4", "8"] {
+        let ok = kotama()
+            .args([&std::process::id().to_string(), "0x1", "--width", width])
+            .output()
+            .unwrap();
+        let _ = stdout_of(&ok);
+    }
+    let bad = kotama()
+        .args([&std::process::id().to_string(), "0x1", "--width", "3"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("--width wants 4 or 8"));
 }

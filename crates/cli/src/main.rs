@@ -55,9 +55,11 @@ Commands:
                              Engine's unknown-initial-value entry), then narrows;
                              candidates stop at 200000 and `truncated` says so
   live ptrscan <pid> <target> [--max-depth N] [--max-offset N] [--max-slots N] [--limit N]
+                             [--width 4|8]
                              Pointer scan: walk back from the target address to static
                              module anchors, one offset per level (Cheat Engine's
-                             pointer scan). Target is 0x… or decimal.
+                             pointer scan). Target is 0x… or decimal; --width
+                             defaults to the target's own pointer width.
   live write <pid> <addr> u32:N|... --write   Write memory (requires --write)
   live trace <pid> <addr-hex> [--seconds N]  INT3 breakpoint hit counting (Linux)
   live launch --preload <so> -- <cmd...>    Own-launch with the payload agent (Linux)
@@ -1182,14 +1184,6 @@ fn parse_value_spec(spec: &str) -> Result<kotama_host::scanner::Value, String> {
 /// 参数把命令挂上几小时。
 const MAX_SCAN_ROUNDS: usize = 100;
 
-/// 地址解析：0x 十六进制或十进制。
-fn parse_address(raw: &str) -> Option<u64> {
-    match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => raw.parse().ok(),
-    }
-}
-
 /// `--unknown` 的宽度模板：只要宽度与对齐，取值本身被忽略。
 fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
     match kind {
@@ -1216,10 +1210,17 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
                     return ExitCode::from(2);
                 }
             },
-            "--max-offset" => match iter.next().and_then(|v| parse_address(v)) {
+            "--max-offset" => match iter.next().and_then(|v| cfg::parse_address(v)) {
                 Some(value) => options.max_offset = value,
                 None => {
-                    eprintln!("kotama: --max-offset wants an address (0x1000 or 4096)");
+                    eprintln!("kotama: --max-offset wants a byte distance (0x1000 or 4096)");
+                    return ExitCode::from(2);
+                }
+            },
+            "--width" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value @ (4 | 8)) => options.slot_width = value,
+                Some(_) | None => {
+                    eprintln!("kotama: --width wants 4 or 8");
                     return ExitCode::from(2);
                 }
             },
@@ -1237,7 +1238,7 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
                     return ExitCode::from(2);
                 }
             },
-            other => match parse_address(other) {
+            other => match cfg::parse_address(other) {
                 Some(address) if target.is_none() => target = Some(address),
                 _ => {
                     eprintln!("kotama: unexpected argument `{other}`");

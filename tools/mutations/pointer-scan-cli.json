@@ -20,8 +20,32 @@
     {
       "name": "M12 decimal targets are refused",
       "file": "m",
-      "find": "        None => raw.parse().ok(),",
-      "repl": "        None => None,"
+      "find": "            other => match cfg::parse_address(other) {",
+      "repl": "            other => match other.strip_prefix(\"0x\").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {"
+    },
+    {
+      "name": "M10 only the first chain is emitted",
+      "file": "m",
+      "find": "    let chains: Vec<ChainJson> = scan\n        .chains\n        .iter()\n        .map(|chain| ChainJson {",
+      "repl": "    let chains: Vec<ChainJson> = scan\n        .chains\n        .iter()\n        .take(1)\n        .map(|chain| ChainJson {"
+    },
+    {
+      "name": "M17 hex amounts are refused",
+      "file": "m",
+      "find": "            \"--max-offset\" => match iter.next().and_then(|v| cfg::parse_address(v)) {",
+      "repl": "            \"--max-offset\" => match iter.next().and_then(|v| v.parse().ok()) {"
+    },
+    {
+      "name": "M18 the chain limit is not applied",
+      "file": "m",
+      "find": "                Some(value) => options.max_chains = value,",
+      "repl": "                Some(_value) => {}"
+    },
+    {
+      "name": "M13 any width is accepted",
+      "file": "m",
+      "find": "                Some(value @ (4 | 8)) => options.slot_width = value,",
+      "repl": "                Some(value) => options.slot_width = value,"
     }
   ]
 }
