@@ -733,16 +733,14 @@ fn every_map_keyword_is_a_map_in_both_directions() {
         // refused, so nothing under it can be clean. For the other five, a
         // definition named `pattern` is a definition, and a clean value under
         // a keyword-spelled name is clean.
-        if map != "patternProperties" {
-            assert!(
-                probe(serde_json::json!({ map: { "pattern": { "type": "string" } } })),
-                "{map}: a name that spells `pattern` is a name"
-            );
-            assert!(
-                probe(serde_json::json!({ map: { "definitions": { "type": "string" } } })),
-                "{map}: a clean schema under a keyword-spelled name is clean"
-            );
-        }
+        assert!(
+            probe(serde_json::json!({ map: { "pattern": { "type": "string" } } })),
+            "{map}: a name that spells `pattern` is a name"
+        );
+        assert!(
+            probe(serde_json::json!({ map: { "definitions": { "type": "string" } } })),
+            "{map}: a clean schema under a keyword-spelled name is clean"
+        );
     }
     // `dependentRequired` holds names, not schemas: a name that spells a
     // regex keyword is a name.
@@ -754,7 +752,7 @@ fn every_map_keyword_is_a_map_in_both_directions() {
 /// `additionalProperties` carrying a reference is refused — the subschema is
 /// walked — and a *property named* `additionalProperties` is a property.
 ///
-/// mutate: additional-unwalked (not walking the subschema lets a reference in
+/// mutate: M20 (not walking the subschema lets a reference in
 /// through the open-world keyword).
 #[test]
 fn additional_properties_is_walked_not_refused() {

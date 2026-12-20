@@ -214,11 +214,13 @@ pub fn wire_tools(all: &[Tool], default_only: bool) -> Result<Vec<u8>, serde_jso
 ///   the client resolves the rest. This catalog has no need of them.
 ///
 /// The walker has two states and keeps them apart. In [`Where::Schema`] the
-/// keys are keywords. In [`Where::NameToSchemaMap`] — under `properties`,
-/// `$defs`, `definitions`, `patternProperties` — the keys are *names* and are
-/// never read as keywords, and **every value is walked as a schema whatever
-/// its name is**. That last clause is the point: a property called `properties`
-/// is a property, not a map, and its value is a schema that must be checked.
+/// keys are keywords. In [`Where::NameToSchemaMap`] — under any of JSON
+/// Schema's six name → schema maps, `properties`, `$defs`, `definitions`,
+/// `patternProperties`, `dependentSchemas`, `dependencies` — the keys are
+/// *names* and are never read as keywords, and **every value is walked as a
+/// schema whatever its name is**. That last clause is the point: a property
+/// called `properties` is a property, not a map, and its value is a schema
+/// that must be checked.
 pub(crate) fn has_pattern(value: &serde_json::Value) -> bool {
     walk(value, Where::Schema)
 }
@@ -228,8 +230,8 @@ pub(crate) fn has_pattern(value: &serde_json::Value) -> bool {
 enum Where {
     /// Keys are keywords.
     Schema,
-    /// Keys are names (a `properties` / `$defs` / `definitions` /
-    /// `patternProperties` map); values are schemas, whatever the names say.
+    /// Keys are names (one of the six name → schema maps); values are
+    /// schemas, whatever the names say.
     NameToSchemaMap,
 }
 
@@ -271,8 +273,7 @@ fn walk_child(key: &str, child: &serde_json::Value, where_: Where) -> bool {
         return walk(child, Where::Schema);
     }
     // In a schema, these keys hold data, not subschemas.
-    // mutate: M11 (data positions walked as schemas)
-    // mutate: M11 (data positions walked as schemas)
+    // mutate: M11 (data positions walked as schemas) / M20 (additionalProperties not walked)
     if matches!(
         key,
         "enum" | "const" | "default" | "examples" | "dependentRequired"
