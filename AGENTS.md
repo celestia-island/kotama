@@ -57,6 +57,7 @@
   **无 I/O、无 `unsafe`**。是库形态的唯一入口——外部以库调用 kotama 时依赖的就是它。
 - 静态管线（`scan` / `lift` / `decomp`）：输入 `AddressSpace`，输出可序列化事实；**必须确定性**
   （排序稳定、无时间戳、同一输入两次输出逐字节相同），否则差分与知识库复用全部失效。
+  **回看前一字节必须带守卫**（`offset >= 1 && matches!(bytes[offset - 1], …)` 或 `bytes.get(offset - 1)`）：执行段第一个字节前面没有字节，`bytes[offset - 1]` 在段首对 `usize` 下溢（debug 报 subtract overflow、release 报 `index out of bounds`，都是 rc=101；clippy 抓不到——L14638 是 14 处回看漏的 1 处）。**但段首本身就是边界**（与 `has_structural_boundary` 的「或节首」同一条规则）：`offset == 0 ||` 是语义不是补丁，`.plt.got` 首项就是 `jmp [iat]`，要认。
 - `kotama-payload`（注入载荷，cdylib + rlib）：登记点（`.init_array` / DllMain）**只做登记**——
   Linux 用裸 `pthread_create` 起线程（loader lock 里不碰 std 锁）；后续 hook 回调内**禁止**
   分配、加锁、I/O 与阻塞（lock-free ring 车道随 hook 原语引入）；写方法与宿主 capability
