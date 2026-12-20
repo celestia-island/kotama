@@ -422,20 +422,34 @@ fn the_grant_decides_which_tools_a_session_sees() {
         .registered_for(&hook_only));
 }
 
-/// Injection is not on this face at all — the ruling keeps it behind the
-/// host/CLI switch. No tool may require it, whatever the grant.
+/// No tool gates on a capability that belongs to the payload, not the
+/// session. `Inject` is not on this face at all — the ruling keeps it behind
+/// the host/CLI switch. `InstallHook` is what a payload declares about itself;
+/// the handshake asks that, and gating a tool on it showed a session a tool
+/// it could not use — the host writes a hook through the writer, so the gate
+/// must ask `WriteMemory`. `StackSnapshot` is a payload declaration the same
+/// way. Whatever the grant, no tool requires these.
 ///
-/// mutate: inject-tool (a tool gated on `Inject` puts remote injection one
-/// `tools/call` away from any agent whose session was granted it).
+/// mutate: payload-capability-gate (a tool gated on `Inject` puts remote
+/// injection one `tools/call` away; one gated on `InstallHook` is shown to a
+/// session that cannot write the hook in).
 #[test]
-fn no_tool_requires_inject() {
+fn no_tool_gates_on_a_payload_capability() {
+    const PAYLOAD_CAPABILITIES: [Capability; 3] = [
+        Capability::Inject,
+        Capability::InstallHook,
+        Capability::StackSnapshot,
+    ];
     for tool in tools() {
-        assert_ne!(
-            tool.capability,
-            Some(Capability::Inject),
-            "{}: injection is not an MCP capability",
-            tool.name
-        );
+        for capability in PAYLOAD_CAPABILITIES {
+            assert_ne!(
+                tool.capability,
+                Some(capability),
+                "{}: {} is the payload's to declare, not a session's to be granted",
+                tool.name,
+                capability.as_str()
+            );
+        }
         assert!(
             !tool.description.to_lowercase().contains("inject"),
             "{}: the description must not offer injection either",

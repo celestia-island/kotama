@@ -13,10 +13,12 @@
 //! - **a total byte ceiling** on the tool list, so the face cannot creep back
 //!   toward the ~798 KB that broke the gateway.
 //!
-//! Write-class tools (`WriteMemory` / `Freeze` / `InstallHook` / `Inject`) are
-//! **declared but not registered by default**: they only reach a `tools/list`
-//! once the session's grant names the capability. The read-only set is the
-//! default state the red lines require.
+//! Write-class tools (`WriteMemory` / `Freeze`) are **declared but not
+//! registered by default**: they only reach a `tools/list` once the session's
+//! grant names the capability. `Inject` is not on this face at all, and
+//! `InstallHook` is the payload's declaration, asked by the handshake rather
+//! than granted to a session. The read-only set is the default state the red
+//! lines require.
 //!
 //! Nothing here speaks a protocol. The stdio and HTTP transports go on top;
 //! they serialise this catalog and hand the calls to the registry.
