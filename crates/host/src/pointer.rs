@@ -316,6 +316,11 @@ pub struct ElfLoads {
     pub segments: Vec<(u64, u64, u64)>,
 }
 
+/// 程序头表读取上限：真实 ELF 的 phdr 表只有几百字节；上限只防畸形头部
+/// （`e_phoff` 与表长都受它约束）。
+#[cfg(target_os = "linux")]
+const MAX_PHDR_BYTES: u64 = 1024 * 1024;
+
 /// 从 ELF 文件字节读出 PT_LOAD 布局（ELF32/ELF64 都认；不是 ELF 返回 `None`）。
 #[cfg(target_os = "linux")]
 #[must_use]
@@ -325,6 +330,55 @@ pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
     }
     let class = bytes[4];
     let little = bytes.get(5) == Some(&1);
+    let (phoff, phentsize, phnum) = header_fields(bytes, class, little)?;
+    let table_len = u64::from(phentsize) * u64::from(phnum);
+    let start = usize::try_from(phoff).ok()?;
+    let end = start.checked_add(usize::try_from(table_len).ok()?)?;
+    let table = bytes.get(start..end)?;
+    Some(ElfLoads {
+        segments: parse_segments(class, little, table, phentsize, phnum)?,
+    })
+}
+
+/// 从**文件**读 PT_LOAD 布局：只读 ehdr 与程序头表，绝不整读文件。
+///
+/// 映像文件可能有数 GiB（资源包、数据库、日志），整读一次就会把工具喂成 OOM；
+/// 而 `elf_loads` 只需要 `e_phoff` 处的那张表。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn elf_loads_from_path(path: &str) -> Option<ElfLoads> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 64];
+    let read = file.read(&mut header).ok()?;
+    if read < 64 || &header[..4] != b"\x7fELF" {
+        return None;
+    }
+    let class = header[4];
+    let little = header[5] == 1;
+    let (phoff, phentsize, phnum) = header_fields(&header, class, little)?;
+    let table_len = u64::from(phentsize) * u64::from(phnum);
+    if table_len == 0 || table_len > MAX_PHDR_BYTES || phoff > MAX_PHDR_BYTES {
+        return None;
+    }
+    // The offset must be inside the file and bounded: allocating `phoff + len`
+    // on a header-controlled offset is an allocation of whatever the header
+    // says.
+    let file_len = file.metadata().ok()?.len();
+    if phoff.checked_add(table_len)? > file_len {
+        return None;
+    }
+    let mut table = vec![0u8; usize::try_from(table_len).ok()?];
+    file.seek(SeekFrom::Start(phoff)).ok()?;
+    file.read_exact(&mut table).ok()?;
+    Some(ElfLoads {
+        segments: parse_segments(class, little, &table, phentsize, phnum)?,
+    })
+}
+
+/// ehdr 的三个字段：程序头表位置、条目大小、条目数。
+#[cfg(target_os = "linux")]
+fn header_fields(bytes: &[u8], class: u8, little: bool) -> Option<(u64, u16, u16)> {
     let u16_at = |offset: usize| -> Option<u16> {
         let raw = bytes.get(offset..offset + 2)?;
         Some(if little {
@@ -351,14 +405,43 @@ pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
             u64::from_be_bytes(array)
         })
     };
-    let (phoff, phentsize, phnum) = match class {
-        1 => (u64::from(u32_at(0x1c)?), u16_at(0x2a)?, u16_at(0x2c)?),
-        2 => (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?),
-        _ => return None,
+    match class {
+        1 => Some((u64::from(u32_at(0x1c)?), u16_at(0x2a)?, u16_at(0x2c)?)),
+        2 => Some((u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?)),
+        _ => None,
+    }
+}
+
+/// 从程序头表字节里取 PT_LOAD 段（`table` 从 `e_phoff` 开始）。
+#[cfg(target_os = "linux")]
+fn parse_segments(
+    class: u8,
+    little: bool,
+    table: &[u8],
+    phentsize: u16,
+    phnum: u16,
+) -> Option<Vec<(u64, u64, u64)>> {
+    let u32_at = |offset: usize| -> Option<u32> {
+        let raw = table.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let u64_at = |offset: usize| -> Option<u64> {
+        let raw = table.get(offset..offset + 8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Some(if little {
+            u64::from_le_bytes(array)
+        } else {
+            u64::from_be_bytes(array)
+        })
     };
     let mut segments = Vec::new();
     for index in 0..u64::from(phnum) {
-        let header = usize::try_from(phoff + index * u64::from(phentsize)).ok()?;
+        let header = usize::try_from(index * u64::from(phentsize)).ok()?;
         if u32_at(header)? != 1 {
             continue; // PT_LOAD
         }
@@ -379,9 +462,8 @@ pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
         segments.push((vaddr, filesz, memsz));
     }
     segments.sort_by_key(|(vaddr, _, _)| *vaddr);
-    Some(ElfLoads { segments })
+    Some(segments)
 }
-
 /// 把区间按页对齐、相邻合并——maps 的样子。
 #[cfg(target_os = "linux")]
 fn page_merge(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
@@ -399,108 +481,20 @@ fn page_merge(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
     }
     merged
 }
-
 /// maps 里一组区间是否就是 PT_LOAD 布局（按 bias 平移）。
 ///
-/// 每个 PT_LOAD 段都必须被 maps **完整覆盖**；maps 允许比段多出对齐空洞
-/// （段与段之间常见一页没映射），但总多出量不超过「段数 × 2 页」——
-/// 一个私有副本（多出几页、缺一段、错位）都过不了。
+/// **精确的 page-merged 相等**，不是「每段都在某个区间里」：整文件一条私有重映射
+/// 会把全部段都盖住、通过覆盖式校验，然后在随机地址上冒充静态锚；真映像有每条
+/// PT_LOAD 一条区间，段之间有 loader 的对齐空隙，整块副本没有这些空隙。
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> bool {
-    let actual = page_merge(spans);
-    let total_actual: u64 = actual.iter().map(|(start, end)| end - start).sum();
-    let mut total_expected = 0u64;
-    for (vaddr, filesz, _memsz) in &loads.segments {
-        let start = bias + vaddr;
-        let end = start + filesz;
-        total_expected += end - start;
-        let covered = actual
-            .iter()
-            .any(|(a_start, a_end)| *a_start <= start && end <= *a_end);
-        if !covered {
-            return false;
-        }
-    }
-    let slack = 2 * 0x1000 * loads.segments.len() as u64;
-    total_actual <= total_expected.saturating_add(slack)
-}
-
-/// 程序头表读取上限：真实 ELF 的 phdr 表只有几百字节；上限只防畸形头部。
-#[cfg(target_os = "linux")]
-const MAX_PHDR_BYTES: u64 = 1024 * 1024;
-
-/// 从**文件**读 PT_LOAD 布局：只读 ehdr 与程序头表，绝不整读文件。
-///
-/// 映像文件可能有数 GiB（资源包、数据库、日志），整读一次就会把工具喂成 OOM；
-/// 而 `elf_loads` 只需要 `e_phoff` 处的那张表。
-#[cfg(target_os = "linux")]
-#[must_use]
-pub fn elf_loads_from_path(path: &str) -> Option<ElfLoads> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut header = [0u8; 64];
-    let read = file.read(&mut header).ok()?;
-    if read < 64 || &header[..4] != b"\x7fELF" {
-        return None;
-    }
-    let class = header[4];
-    let little = header[5] == 1;
-    let u16_at = |bytes: &[u8], offset: usize| -> Option<u16> {
-        let raw = bytes.get(offset..offset + 2)?;
-        Some(if little {
-            u16::from_le_bytes([raw[0], raw[1]])
-        } else {
-            u16::from_be_bytes([raw[0], raw[1]])
-        })
-    };
-    let u32_at = |bytes: &[u8], offset: usize| -> Option<u32> {
-        let raw = bytes.get(offset..offset + 4)?;
-        Some(if little {
-            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
-        } else {
-            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-        })
-    };
-    let u64_at = |bytes: &[u8], offset: usize| -> Option<u64> {
-        let raw = bytes.get(offset..offset + 8)?;
-        let mut array = [0u8; 8];
-        array.copy_from_slice(raw);
-        Some(if little {
-            u64::from_le_bytes(array)
-        } else {
-            u64::from_be_bytes(array)
-        })
-    };
-    let (phoff, phentsize, phnum) = match class {
-        1 => (
-            u64::from(u32_at(&header, 0x1c)?),
-            u16_at(&header, 0x2a)?,
-            u16_at(&header, 0x2c)?,
-        ),
-        2 => (
-            u64_at(&header, 0x20)?,
-            u16_at(&header, 0x36)?,
-            u16_at(&header, 0x38)?,
-        ),
-        _ => return None,
-    };
-    let table_len = u64::from(phentsize) * u64::from(phnum);
-    if table_len == 0 || table_len > MAX_PHDR_BYTES {
-        return None;
-    }
-    // One buffer of exactly the header table: re-parse through `elf_loads` so the
-    // two readers cannot drift.
-    let mut buffer = vec![0u8; usize::try_from(phoff.saturating_add(table_len)).ok()?];
-    buffer.get_mut(..64)?.copy_from_slice(&header);
-    file.seek(SeekFrom::Start(phoff)).ok()?;
-    file.read_exact(
-        buffer
-            .get_mut(usize::try_from(phoff).ok()?..)
-            .unwrap_or(&mut []),
-    )
-    .ok()?;
-    elf_loads(&buffer)
+    let expected: Vec<(u64, u64)> = loads
+        .segments
+        .iter()
+        .map(|(vaddr, filesz, _memsz)| (bias + vaddr, bias + vaddr + filesz))
+        .collect();
+    page_merge(spans) == page_merge(&expected)
 }
 /// 目标进程（真实文件）的模块映射：每条模块一条，见 [`module_mappings_with`]。
 ///
@@ -554,10 +548,6 @@ pub fn module_mappings_with(
             }
         }
         buckets.sort_by_key(|(bias, _)| *bias);
-        // A path mapped at one bias only is its image by construction; the
-        // PT_LOAD check is for telling two same-path buckets apart (a private
-        // re-map next to the loaded image).
-        let single_bucket = buckets.len() == 1;
         for (bias, members) in buckets {
             let has_exec = members.iter().any(|entry| entry.executable);
             let start = members
@@ -566,21 +556,22 @@ pub fn module_mappings_with(
                 .min()
                 .unwrap_or(bias);
             let path_end = members.iter().map(|entry| entry.end).max().unwrap_or(start);
-            let is_image = if single_bucket {
-                has_exec
-            } else {
-                match &loads {
-                    Some(loads) => {
-                        let spans: Vec<(u64, u64)> = members
-                            .iter()
-                            .map(|entry| (entry.start, entry.end))
-                            .collect();
-                        let vaddr_bias =
-                            start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
-                        has_exec && matches_elf_loads(loads, &spans, vaddr_bias)
-                    }
-                    None => has_exec,
+            // Every ELF bucket goes through the PT_LOAD check — including a
+            // lone one: a whole-file private re-map is also a single bucket, and
+            // accepting single buckets by `has_exec` alone let it anchor at a
+            // random address. Non-ELF images (wine PE, scripts) have no PT_LOAD
+            // and fall back to having an executable mapping.
+            let is_image = match &loads {
+                Some(loads) => {
+                    let spans: Vec<(u64, u64)> = members
+                        .iter()
+                        .map(|entry| (entry.start, entry.end))
+                        .collect();
+                    let vaddr_bias =
+                        start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
+                    has_exec && matches_elf_loads(loads, &spans, vaddr_bias)
                 }
+                None => has_exec,
             };
             if !is_image {
                 continue;
@@ -1278,6 +1269,105 @@ mod tests {
             parsed.is_none(),
             "a non-ELF file is refused from its header"
         );
+    }
+
+    /// 整文件一条私有重映射不是映像：真映像的段之间有对齐空隙，整块副本把它们
+    /// 一并吞掉，page-merge 后的区间集合对不上。单桶也要过 PT_LOAD 校验——整份
+    /// 文件复制正是只有一个桶。
+    ///
+    /// mutate: M41 (single buckets skip the PT_LOAD check).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_whole_file_copy_is_not_the_image() {
+        // One r-xp mapping covering the whole file, at a random address.
+        let maps = "7f0000000000-7f0000005000 r-xp 00000000 08:01 1 /copy\n";
+        let loads = ElfLoads {
+            segments: vec![
+                (0x400000, 0x1000, 0x1000),
+                (0x402000, 0x1000, 0x1000), // a 4 KiB gap at 0x401000
+            ],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/copy" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert!(
+            mappings.is_empty(),
+            "a monolithic copy must not be an image: {mappings:?}"
+        );
+    }
+
+    /// 真实映像的区间集合与 PT_LOAD 精确相等（单桶也走校验）——`/bin/sleep` 的
+    /// 四段在 maps 里就是四条，合并后逐区间相同。
+    ///
+    /// mutate: M42 (matches requires only coverage, not equality).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_image_matches_exactly() {
+        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
+        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let mappings = module_mappings_with(&maps, &|path| {
+            if path == "/bin/sleep" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(mappings[0].base, 0x400000);
+    }
+
+    /// 畸形 ELF 头：`e_phoff` 指向几百 MiB 之外——从头部拒绝，不按头部的大小分配。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_elf_header_with_a_huge_phoff_is_refused() {
+        let path = std::env::temp_dir().join(format!("kotama-ptr-phoff-{}", std::process::id()));
+        let name = path.to_string_lossy().into_owned();
+        {
+            use std::io::Write;
+            let mut header = [0u8; 64];
+            header[..4].copy_from_slice(b"\x7fELF");
+            header[4] = 2; // ELF64
+            header[5] = 1; // little-endian
+            header[0x20..0x28].copy_from_slice(&0x2000_0000u64.to_le_bytes()); // e_phoff
+            header[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            header[0x38..0x3a].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&header).unwrap();
+            file.set_len(1024 * 1024 * 1024).unwrap();
+        }
+        let parsed = elf_loads_from_path(&name);
+        let _ = std::fs::remove_file(&path);
+        assert!(parsed.is_none(), "a header-controlled phoff is refused");
+    }
+
+    /// 程序头表超过 1 MiB 上限的合成 ELF 被拒绝（不按头部的数字分配/解析）。
+    ///
+    /// mutate: M43 (the phdr table cap is dropped).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_elf_header_with_an_oversized_phdr_table_is_refused() {
+        let path = std::env::temp_dir().join(format!("kotama-ptr-pertable-{}", std::process::id()));
+        let name = path.to_string_lossy().into_owned();
+        {
+            use std::io::Write;
+            let mut header = [0u8; 64];
+            header[..4].copy_from_slice(b"\x7fELF");
+            header[4] = 2;
+            header[5] = 1;
+            header[0x20..0x28].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            header[0x36..0x38].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            header[0x38..0x3a].copy_from_slice(&0x8000u16.to_le_bytes()); // e_phnum -> 1.8 MiB
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&header).unwrap();
+            file.set_len(2 * 1024 * 1024).unwrap();
+        }
+        let parsed = elf_loads_from_path(&name);
+        let _ = std::fs::remove_file(&path);
+        assert!(parsed.is_none(), "a >1 MiB phdr table is refused");
     }
 
     /// 锚偏移相对映像 load base（bias），不是相对槽所在段。在 PT_LOAD 校验下

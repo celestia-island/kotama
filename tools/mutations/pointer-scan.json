@@ -165,6 +165,18 @@
       "file": "p",
       "find": "                        .map(|(vaddr, _, memsz)| vaddr_bias + vaddr + memsz)",
       "repl": "                        .map(|(vaddr, _, _memsz)| vaddr_bias + vaddr)"
+    },
+    {
+      "name": "M42 coverage replaces exact equality",
+      "file": "p",
+      "find": "    page_merge(spans) == page_merge(&expected)",
+      "repl": "    let actual = page_merge(spans);\n    expected\n        .iter()\n        .all(|(start, end)| actual.iter().any(|(a_start, a_end)| a_start <= start && end <= a_end))"
+    },
+    {
+      "name": "M43 the phdr table cap is dropped",
+      "file": "p",
+      "find": "    if table_len == 0 || table_len > MAX_PHDR_BYTES || phoff > MAX_PHDR_BYTES {",
+      "repl": "    if table_len == 0 {"
     }
   ]
 }

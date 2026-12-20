@@ -63,7 +63,7 @@
       "name": "M37 the max-visits flag is ignored",
       "file": "m",
       "find": "                Some(value) => options.max_visits = value,",
-      "repl": "                Some(_value) => {\n                    let _keep: usize = value;\n                }"
+      "repl": "                Some(_value) => {\n                    let _keep: usize = _value;\n                }"
     },
     {
       "name": "M38 visits are not reported",
