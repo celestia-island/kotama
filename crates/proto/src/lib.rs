@@ -48,6 +48,10 @@ pub enum Capability {
     /// 把能力分项记，host 的门禁按句柄记，两者**不是**一一对应——接服务面时要以
     /// 注册表为准，不能从「有 `Inject`」推出「只有 `Inject`」。缺了这一项，注入就是
     /// 一门账外能力：只看 `Grant` 判授权的服务面会把它漏掉。
+    ///
+    /// `Inject` **不会出现在 [`Handshake`]** 里：载荷不声明它（载荷声明的是自己能
+    /// 应答什么），宿主的 Hello 也只发只读集。所以 `handshake.supports(Inject)` 恒为
+    /// false，判据只有 [`Grant::has`]。
     Inject,
 }
 
@@ -68,7 +72,7 @@ impl Capability {
     }
 }
 
-/// 当前载荷与 manifest 共同声明的只读能力集；写/冻结必须走显式门禁，不在此列。
+/// 当前载荷与 manifest 共同声明的只读能力集；写 / 冻结 / 注入必须走显式门禁，不在此列。
 // mutate: M1 (inject in read-only)
 pub const READ_ONLY_CAPABILITIES: &[Capability] =
     &[Capability::ListModules, Capability::ReadMemory];
