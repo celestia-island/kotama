@@ -1,119 +1,86 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref } from "vue";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { defineComponent, h, onMounted, onUnmounted, ref } from "vue";
 import {
-  HkButton,
   HTitleBar,
-  PageActionSlot,
   provideActionBar,
-  useActionBar,
+  resolveWindowApi,
+  watchMaximizedState,
 } from "@celestia-island/hikari";
-import type { CfgJson } from "../../../contract/bindings/CfgJson";
-import { cfg } from "./cfg";
-import { nextCursor, parseAddress, summarize } from "./paging";
+import CfgPage from "./CfgPage.vue";
 
-// The chrome: hikari's title bar reads its actions from this context, and the
-// page registers its own into it with `useActionBar`. Nothing here is hand-
-// drawn — the ruling is HkTitleBar / useActionBar, not a custom bar.
-provideActionBar();
-const bar = useActionBar();
-const maximized = ref(false);
-const win = getCurrentWindow();
-onMounted(async () => {
-  maximized.value = await win.isMaximized();
+// The shell. `provideActionBar` and the page's `useActionBar` MUST live in
+// different components: Vue's `inject` only walks the parent chain, so a
+// component that provides and then injects in the same setup gets hikari's
+// no-op stub and every `setActions` call vanishes (the first cut did exactly
+// that, and the Open button never existed). Here the shell provides, renders
+// the title bar and the cluster the registrations flow into; the page, one
+// level down, registers.
+const bar = provideActionBar();
+
+// The cluster: every registration's renderer, in slot order. A tiny render
+// component is the honest minimum — chest has whole layouts for this; the
+// point is that *something* owned by the provider draws the VNodes.
+const ActionBarCluster = defineComponent({
+  setup() {
+    return () => h("div", { class: "kotama-bar" }, [
+      h("div", { class: "kotama-bar-center" }, bar.center.value ? bar.center.value() : []),
+      h("div", { class: "kotama-bar-actions" }, bar.actions.value.flatMap((render) => render())),
+    ]);
+  },
 });
 
-const path = ref("");
-const address = ref("");
-const cursor = ref<string | null>(null);
-const doc = ref<CfgJson | null>(null);
-const error = ref("");
-const busy = ref(false);
-const summary = computed(() => (doc.value ? summarize(doc.value) : null));
-
-async function load(next: string | null = null): Promise<void> {
-  const fn = address.value.trim() ? parseAddress(address.value) : undefined;
-  if (address.value.trim() && fn === null) {
-    error.value = "Not an address (0x1040 or 4160).";
-    return;
-  }
-  busy.value = true;
-  error.value = "";
-  try {
-    doc.value = await cfg({ path: path.value, function: fn ?? undefined, cursor: next ?? undefined });
-    cursor.value = nextCursor(doc.value);
-  } catch (err) {
-    doc.value = null;
-    error.value = String(err);
-  } finally {
-    busy.value = false;
-  }
-}
-
-// The page's primary action sits in the create seat of the action bar, per
-// the page-chrome rule: a page whose main entry is not a create still rides
-// the cluster's left edge in the plus's shape.
-bar.setActions(
-  () => [
-    h(
-      HkButton,
-      {
-        variant: "primary",
-        disabled: busy.value || path.value === "",
-        onClick: () => void load(),
-      },
-      () => (busy.value ? "Opening…" : "Open"),
-    ),
-  ],
-  PageActionSlot.Create,
-);
-
-async function toggleMaximize(): Promise<void> {
-  await win.toggleMaximize();
-  maximized.value = await win.isMaximized();
-}
+// The caption buttons' state comes from hikari's one read path, which
+// re-reads on resize — so a double-click on the drag region, not just our
+// own button, keeps the glyph honest.
+const api = resolveWindowApi();
+const maximized = ref(false);
+let stop: (() => void) | undefined;
+onMounted(() => {
+  stop = watchMaximizedState(api, (value) => {
+    maximized.value = value;
+  });
+});
+onUnmounted(() => stop?.());
 </script>
 
 <template>
   <HTitleBar
     title="kotama"
-    :subtitle="summary ? summary.title : ''"
     :maximized="maximized"
-    @minimize="win.minimize()"
-    @toggle-maximize="toggleMaximize"
-    @close="win.close()"
+    @minimize="api?.minimize()"
+    @toggle-maximize="api?.toggleMaximize()"
+    @close="api?.close()"
   />
-  <main class="kotama-page">
-    <form class="kotama-form" @submit.prevent="load()">
-      <label>Binary <input v-model="path" placeholder="/bin/ls" /></label>
-      <label>Function <input v-model="address" placeholder="0x1040 (optional)" /></label>
-    </form>
-    <p v-if="error" class="kotama-error">{{ error }}</p>
-    <section v-if="doc && summary" class="kotama-cfg">
-      <header>
-        <strong>{{ summary.title }}</strong>
-        <span>{{ summary.range }} ({{ summary.trust }}) · {{ summary.blocks }} · {{ summary.covered }}</span>
-      </header>
-      <ol class="kotama-nodes">
-        <li v-for="node in doc.nodes" :key="node.id">
-          <code>{{ node.start }}–{{ node.end }}</code> · {{ node.insn_count }} insns →
-          {{ node.terminator.kind }}
-        </li>
-      </ol>
-      <footer>
-        <button type="button" :disabled="cursor === null" @click="load(cursor)">
-          Next page
-        </button>
-      </footer>
-    </section>
-  </main>
+  <ActionBarCluster />
+  <CfgPage />
 </template>
 
-<style scoped>
-.kotama-page { padding: 16px; display: grid; gap: 12px; }
-.kotama-form { display: flex; gap: 12px; }
-.kotama-form label { display: grid; gap: 4px; }
-.kotama-error { color: light-dark(#b42318, #f97066); }
-.kotama-nodes { margin: 0; padding-left: 20px; font-variant-numeric: tabular-nums; }
-.kotama-cfg footer { display: flex; justify-content: flex-end; }
+<style>
+/* The title bar is a fixed band; everything below it must make room (the
+ * host offsets — hikari's reset does not). */
+html,
+body,
+#app {
+  margin: 0;
+  min-height: 100%;
+}
+#app {
+  padding-top: var(--hk-tb-height, 32px);
+  box-sizing: border-box;
+}
+.kotama-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 16px 0;
+}
+.kotama-bar-center {
+  margin-right: auto;
+  font-variant-numeric: tabular-nums;
+}
+.kotama-bar-actions {
+  display: flex;
+  gap: 8px;
+}
 </style>

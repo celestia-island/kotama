@@ -6,7 +6,7 @@
 
 import type { CfgJson } from "../../../contract/bindings/CfgJson";
 
-/** What the view shows above the graph. */
+/** What the view shows above the block list. */
 export interface PageSummary {
   /** Function name when the module has one, else its address. */
   readonly title: string;
@@ -43,8 +43,11 @@ export function nextCursor(doc: CfgJson): string | null {
 /** Parse what a person types into the address box: `0x1040` or `4160`. The
  * shell's Rust side parses the same way; this only decides whether to send. */
 export function parseAddress(text: string): string | null {
-  const trimmed = text.trim();
-  if (/^(0x|0X)[0-9a-fA-F]+$/.test(trimmed)) return trimmed.toLowerCase();
-  if (/^\d+$/.test(trimmed)) return `0x${Number.parseInt(trimmed, 10).toString(16)}`;
+  // Rust's `parse_address` is the reference: trim, an optional leading `+`,
+  // `0x`/`0X` hex, else decimal as an exact u64. BigInt, not Number — an
+  // address past 2^53 would otherwise lose bits on the way to hex.
+  const trimmed = text.trim().replace(/^\+/, "");
+  if (/^(0x|0X)[0-9a-fA-F]+$/.test(trimmed)) return `0x${BigInt(trimmed).toString(16)}`;
+  if (/^\d+$/.test(trimmed)) return `0x${BigInt(trimmed).toString(16)}`;
   return null;
 }

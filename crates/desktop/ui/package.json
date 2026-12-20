@@ -16,6 +16,9 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "^6",
+    "@vitejs/plugin-vue-jsx": "^5.1.8",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^18.0.1",
     "sass": "^1",
     "typescript": "^5",
     "vite": "^7",

@@ -71,8 +71,10 @@ FORBIDDEN = [
 ]
 COMPILED = [re.compile(term, re.IGNORECASE) for term in FORBIDDEN]
 
-SCAN_SUFFIXES = {".rs", ".toml", ".md", ".json", ".yml", ".yaml", ".py", ".ts", ".js", ".c", ".cpp", ".h"}
-SKIP_DIRS = {"target", "node_modules", ".git", "dist", "fixtures"}
+# `.vue` / `.html` joined when the desktop view landed: a template can carry a
+# work's name as surely as a source file can.
+SCAN_SUFFIXES = {".rs", ".toml", ".md", ".json", ".yml", ".yaml", ".py", ".ts", ".js", ".vue", ".html", ".c", ".cpp", ".h"}
+SKIP_DIRS = {"target", "node_modules", ".git", "dist", "ui-dist", "fixtures"}
 ALLOWED_PREFIXES = ("examples/engine-formats",)
 
 

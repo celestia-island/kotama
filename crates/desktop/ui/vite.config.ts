@@ -1,12 +1,16 @@
 import { defineConfig } from "vite";
 import vue from "@vitejs/plugin-vue";
+import vueJsx from "@vitejs/plugin-vue-jsx";
 
 // Builds into `crates/desktop/ui-dist/` (gitignored). The committed
 // `crates/desktop/dist/` placeholder keeps the cargo gate independent of
 // pnpm; `tauri dev` / `tauri build` merge `tauri.ui.conf.json` on top to
 // point the webview here instead.
 export default defineConfig({
-  plugins: [vue()],
+  // hikari ships TSX components; without the Vue JSX transform esbuild emits
+  // React runtime calls ("React is not defined" at test time, a bundle that
+  // throws at run time).
+  plugins: [vue(), vueJsx()],
   build: {
     outDir: "../ui-dist",
     emptyOutDir: true,

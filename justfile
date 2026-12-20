@@ -125,11 +125,14 @@ ui-check:
 # pure helpers, build into the gitignored ui-dist/. Not part of `gate`: the
 # cargo gate must stay runnable on a clean checkout without pnpm, and the
 # committed crates/desktop/dist/ placeholder is what keeps it that way.
-desktop-ui *args:
-    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui install --frozen-lockfile
-    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui typecheck
-    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui test
-    COREPACK_HOME=/mnt/work/corepack corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui build
+# `COREPACK_HOME` is set with `export` above for the same reason as
+# `KOTAMA_REQUIRE_FIXTURES`: a `VAR=value cmd` prefix is POSIX-only.
+export COREPACK_HOME := "/mnt/work/corepack"
+desktop-ui:
+    corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui install --frozen-lockfile
+    corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui typecheck
+    corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui test
+    corepack pnpm@11.18.0 --config.verify-deps-before-run=false --dir crates/desktop/ui build
 
 # Native Windows bench: fixtures, gate, pack/load and live e2e.
 bench-windows *args:

@@ -1,16 +1,15 @@
 {
   "identifier": "default",
-  "description": "The main window may drive its own chrome; nothing else is granted.",
+  "description": "The main window: the read-only window queries (core:window:default) plus the four controls its title bar drives and the resize listener that keeps the maximize glyph honest. No path, event emit, app, image, menu, tray or webview grants.",
   "windows": ["main"],
   "permissions": [
-    "core:default",
     "core:window:default",
     "core:window:allow-minimize",
-    "core:window:allow-maximize",
-    "core:window:allow-unmaximize",
     "core:window:allow-toggle-maximize",
+    "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
     "core:window:allow-start-dragging",
-    "core:window:allow-is-maximized"
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
   ]
 }
