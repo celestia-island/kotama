@@ -323,15 +323,52 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
     // Seed one span per executable mapping; a same-path mapping joins a span
     // when its bias is within a page of the span's executable bias and it is
     // adjacent (or inside).
-    // The image's own bias per path: the lowest-addressed executable mapping's.
+    // The image's own bias per path = the bias that explains the most mappings of
+    // that file, data segments included (ties go to the lowest address). A private
+    // re-map of the image is one mapping with a bias of its own; the loaded image
+    // has all its segments, which agree. Taking the minimum instead would let a copy at
+    // a lower address hijack the image's bias and drop every real anchor.
     let mut image_bias: BTreeMap<&str, u64> = BTreeMap::new();
-    for entry in &entries {
-        if entry.executable && !entry.path.is_empty() {
-            let bias = bias_of(entry);
-            image_bias
-                .entry(entry.path.as_str())
-                .and_modify(|kept| *kept = (*kept).min(bias))
-                .or_insert(bias);
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.executable && !entry.path.is_empty())
+    {
+        let bias = bias_of(entry);
+        // Every mapping of the file near this bias votes, data segments included:
+        // the loaded image has several, a private re-map has one.
+        let peers = entries
+            .iter()
+            .filter(|other| other.path == entry.path)
+            .filter(|other| bias_of(other).abs_diff(bias) <= BIAS_SLACK)
+            .count();
+        let candidate = (peers, entry.start);
+        match image_bias.get_mut(entry.path.as_str()) {
+            Some(kept) => {
+                // Recompute the incumbent's score to compare like with like.
+                let incumbent_bias = *kept;
+                let incumbent_peers = entries
+                    .iter()
+                    .filter(|other| other.path == entry.path)
+                    .filter(|other| bias_of(other).abs_diff(incumbent_bias) <= BIAS_SLACK)
+                    .count();
+                let incumbent_start = entries
+                    .iter()
+                    .find(|other| {
+                        other.executable
+                            && other.path == entry.path
+                            && bias_of(other) == incumbent_bias
+                    })
+                    .map_or(0, |other| other.start);
+                // More peers wins; on a tie the lower address wins.
+                if candidate.0 > incumbent_peers
+                    || (candidate.0 == incumbent_peers && entry.start < incumbent_start)
+                {
+                    *kept = bias;
+                }
+            }
+            None => {
+                image_bias.insert(entry.path.as_str(), bias);
+            }
         }
     }
     // Every executable mapping seeds a span, but only when its load bias is the
@@ -854,6 +891,36 @@ mod tests {
         assert_eq!(
             mappings[0].base, 0x400000,
             "load base is the image's lowest page"
+        );
+    }
+
+    /// 映像 bias 是**大多数可执行映射共享的那个**，不是最低地址的：把自身映像私有重映射
+    /// 到**更低**地址并 mprotect 成可执行的副本只有一条映射，不能劫持映像 bias 把主映像
+    /// 的 `.bss` 锚全部滤掉。
+    ///
+    /// mutate: M31 (the image bias is the lowest address instead of the majority).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_low_address_executable_copy_cannot_hijack_the_image_bias() {
+        // 主映像在 0x55…（两段可执行、bias 一致）；低地址副本在 0x100000 只有一条 r-xp。
+        let maps = "00100000-00101000 r-xp 00000000 08:01 1 /proc/self/exe\n\
+                    555555554000-555555555000 r--p 00000000 08:01 1 /proc/self/exe\n\
+                    555555555000-555555556000 r-xp 00000000 08:01 1 /proc/self/exe\n\
+                    555555556000-555555557000 r--p 00001000 08:01 1 /proc/self/exe\n\
+                    555555557000-555555558000 rw-p 00002000 08:01 1 /proc/self/exe\n";
+        let mappings = module_mappings_from_maps(maps);
+        let covered = |address: u64| {
+            mappings
+                .iter()
+                .any(|m| m.start <= address && address < m.end)
+        };
+        assert!(
+            covered(0x555555557100),
+            "the image's data segment must stay a module: {mappings:?}"
+        );
+        assert!(
+            !covered(0x1000100),
+            "the low-address executable copy must not be a module: {mappings:?}"
         );
     }
 

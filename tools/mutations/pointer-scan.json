@@ -141,6 +141,12 @@
       "file": "p",
       "find": "                if bias.abs_diff(span.3) > BIAS_SLACK {\n                    continue;\n                }",
       "repl": "                let _ = bias;"
+    },
+    {
+      "name": "M31 the image bias is the lowest address",
+      "file": "p",
+      "find": "                if candidate.0 > incumbent_peers\n                    || (candidate.0 == incumbent_peers && entry.start < incumbent_start)\n                {\n                    *kept = bias;\n                }",
+      "repl": "                if entry.start < incumbent_start {\n                    *kept = bias;\n                }"
     }
   ]
 }
