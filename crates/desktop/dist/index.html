@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>kotama</title>
+  </head>
+  <body>
+    <!-- Placeholder: the Vue + hikari view is the next slice. Until then the
+         shell exposes its `cfg` command and nothing draws it. -->
+    <p id="status">The desktop view is not wired yet.</p>
+    <script>
+      window.__TAURI__.core
+        .invoke("cfg", { path: window.__KOTAMA_PROBE__ || "/bin/ls" })
+        .then(function (doc) {
+          document.getElementById("status").textContent =
+            "cfg: " + doc.nodes.length + " nodes, " + doc.edges.length + " edges";
+        })
+        .catch(function (err) {
+          document.getElementById("status").textContent = "cfg failed: " + err;
+        });
+    </script>
+  </body>
+</html>

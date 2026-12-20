@@ -1,0 +1,231 @@
+//! The shell's own logic is argument handling; the projection is the CLI's and
+//! is tested there. These pin that `invoke`'s flat arguments become the same
+//! request `kotama cfg` would build, and that the wiring reaches the CLI.
+
+use crate::params::{request_from, ArgError, CfgArgs};
+use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
+
+/// A real binary the pipeline can read; `None` where the bench has none, so
+/// the test skips instead of panicking (the `cfg_cli` lane does the same via
+/// its `fixture()` helper).
+fn host_sample() -> Option<&'static str> {
+    ["/usr/bin/gzip", "/bin/gzip", "/bin/cat"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+}
+
+fn args(path: &str) -> CfgArgs {
+    CfgArgs {
+        path: path.to_string(),
+        ..CfgArgs::default()
+    }
+}
+
+/// mutate: defaults-not-the-cli-s (a shell that pages differently from the CLI
+/// shows the view one page and the terminal another).
+#[test]
+fn absent_fields_take_the_cli_defaults() {
+    let request = request_from(&args("/bin/ls")).unwrap();
+    assert_eq!(
+        request,
+        PageRequest {
+            function: None,
+            page_size: DEFAULT_PAGE_SIZE,
+            cursor: None,
+        }
+    );
+}
+
+/// mutate: address-not-parsed (passing the raw string through would make the
+/// pipeline read a function at a nonsense address).
+#[test]
+fn addresses_accept_both_spellings() {
+    let hex = request_from(&CfgArgs {
+        function: Some("0x1040".into()),
+        ..args("/bin/ls")
+    })
+    .unwrap();
+    let dec = request_from(&CfgArgs {
+        function: Some("4160".into()),
+        ..args("/bin/ls")
+    })
+    .unwrap();
+    assert_eq!(hex.function, Some(0x1040));
+    assert_eq!(dec.function, Some(0x1040));
+}
+
+/// mutate: zero-page-allowed (a zero page is a typo; letting it through yields
+/// an empty document that looks like a function with no blocks).
+#[test]
+fn a_zero_page_size_is_refused() {
+    assert_eq!(
+        request_from(&CfgArgs {
+            page_size: Some(0),
+            ..args("/bin/ls")
+        }),
+        Err(ArgError::ZeroPageSize)
+    );
+}
+
+/// mutate: bad-address-passed (an unparseable address must be rejected here,
+/// not downstream where it would read as "function not found").
+#[test]
+fn a_bad_address_names_the_field() {
+    let err = request_from(&CfgArgs {
+        function: Some("bc50".into()),
+        ..args("/bin/ls")
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ArgError::Address {
+            field: "function",
+            value: "bc50".into()
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "function wants an address (0x1040 or 4160), got \"bc50\""
+    );
+}
+
+#[test]
+fn an_empty_path_is_refused() {
+    assert_eq!(request_from(&args("")), Err(ArgError::EmptyPath));
+}
+
+/// The wiring: the same request through the shell's path gives the same
+/// document the CLI's own function gives — they are the same function.
+#[test]
+fn the_shell_projects_what_the_cli_projects() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let request = request_from(&args(sample)).unwrap();
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let direct = project(&module, &request).unwrap();
+    assert_eq!(direct.schema, "kotama.cfg/1");
+    assert!(!direct.nodes.is_empty());
+    let through = crate::cfg_for(&args(sample)).unwrap();
+    assert_eq!(
+        serde_json::to_string(&direct).unwrap(),
+        serde_json::to_string(&through).unwrap()
+    );
+}
+
+/// A failure from the CLI arrives as its own text, so the frontend shows what
+/// `kotama cfg` would have printed.
+#[test]
+fn cli_failures_keep_their_text() {
+    let err = match crate::cfg_for(&args("/nonexistent/path/kotama-232")) {
+        Err(err) => err,
+        Ok(_) => panic!("a missing path must not project"),
+    };
+    assert!(
+        err.starts_with("cannot read /nonexistent/path/kotama-232"),
+        "{err}"
+    );
+}
+
+/// mutate: cursor-dropped (a shell that loses the cursor always shows page one).
+#[test]
+fn a_cursor_reaches_the_request() {
+    let request = request_from(&CfgArgs {
+        cursor: Some("0x5000".into()),
+        page_size: Some(3),
+        ..args("/bin/ls")
+    })
+    .unwrap();
+    assert_eq!(request.cursor, Some(0x5000));
+    assert_eq!(request.page_size, 3);
+}
+
+/// mutate: arg-errors-defaulted (`.ok().unwrap_or_default()` would turn a bad
+/// address into the entry point's first page — a wrong document, not an error).
+#[test]
+fn a_bad_address_through_cfg_for_is_an_error_not_a_default() {
+    let err = match crate::cfg_for(&CfgArgs {
+        function: Some("bc50".into()),
+        ..args("/bin/ls")
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a bad address must not project"),
+    };
+    assert_eq!(
+        err,
+        "function wants an address (0x1040 or 4160), got \"bc50\""
+    );
+}
+
+/// The registration line and the wire keys: driving `invoke` through Tauri's
+/// mock runtime must reach `cfg_command` and honour a snake_case `page_size`.
+/// An empty `generate_handler![]` fails here, and so does camelCase — not in a
+/// webview someone has to open by hand.
+#[test]
+fn invoke_reaches_the_cfg_command() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = InvokeRequest {
+        cmd: "cfg".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample, "page_size": 1 })),
+    };
+    let body = get_ipc_response(&webview, request).expect("cfg should resolve");
+    let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+        panic!("cfg should answer JSON");
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).expect("cfg answers valid JSON");
+    assert_eq!(json["schema"], "kotama.cfg/1", "{json}");
+    // `page_size` arrived as `page_size` — a camelCase wire would have left it
+    // at the default. Prove the knob moves: one node now, and the default page
+    // for the same function has more than one.
+    let nodes = json["nodes"].as_array().expect("nodes is an array");
+    assert_eq!(
+        nodes.len(),
+        1,
+        "page_size was not honoured: {} nodes",
+        nodes.len()
+    );
+    let (module, _) = load_module(sample).unwrap();
+    let default_page = project(&module, &PageRequest::default()).unwrap();
+    assert!(
+        default_page.nodes.len() > 1,
+        "the sample's first function is too small to tell pages apart"
+    );
+}
+
+/// A missing function is reported the CLI's way — count included — through
+/// the shell too.
+#[test]
+fn a_missing_function_keeps_the_cli_text() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let err = match crate::cfg_for(&CfgArgs {
+        function: Some("0xdeadbeef".into()),
+        ..args(sample)
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a missing function must not project"),
+    };
+    assert!(
+        err.starts_with("no function at 0xdeadbeef (") && err.ends_with(" discovered)"),
+        "{err}"
+    );
+}

@@ -1,3 +1,12 @@
+//! kotama.cfg/1 — the control-flow-graph projection, as a library.
+//!
+//! `load_module` reads a binary and hands back its diagnostics; `project` is
+//! the discover -> build-CFG -> project step. The `kotama` binary prints the
+//! diagnostics, then the document; the desktop shell drops the former and hands
+//! the latter to its frontend. Keeping it in a crate of its own keeps the
+//! shell's dependency graph honest: this crate depends on the static pipeline
+//! only — never on `kotama-host`, the one crate that opens a process handle.
+//!
 //! `kotama cfg <path>`：把函数的基本块与边发成 `kotama.cfg/1` 的 JSON 文档。
 //!
 //! **契约的唯一家 = 本仓代码与 `docs/` 里的规格（不是 PR 描述）**：PR 描述不可
@@ -27,8 +36,43 @@
 //! `symbols.kind` 这五个字段都是 **open enum**：值域会增长，消费者按上面的规则
 //! 兜底。
 //!
-//! 地址一律是小写 `0x%x` 字符串（与 analyze 报告同构）：JS 的 53 位安全整数装不下
-//! 64 位 RVA。
+//! 地址一律是小写 `0x%x` 字符串（与 analyze 报告同构）：JS 的 53 位安全整数装不下 64 位 RVA。
+
+#![forbid(unsafe_code)]
+
+use kotama_image::LoadedModule;
+use std::path::Path;
+
+fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
+    let base = Path::new(path);
+    [
+        base.with_extension("pdb"),
+        std::path::PathBuf::from(format!("{path}.pdb")),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败），
+/// 外加装载过程中产生的诊断行。
+///
+/// 诊断随返回值走、不写 stderr：CLI 把它们原样打到 stderr，桌面壳自己决定
+/// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
+pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
+    let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
+    let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
+    let mut diagnostics = Vec::new();
+    if let Some(pdb) = companion_pdb(path) {
+        match module.load_pdb(&pdb) {
+            Ok(added) => {
+                diagnostics.push(format!("# pdb: {} (+{added} procedures)", pdb.display()))
+            }
+            Err(err) => diagnostics.push(format!("# pdb: {pdb:?} ignored: {err}")),
+        }
+    }
+    Ok((module, diagnostics))
+}
+
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
@@ -43,12 +87,11 @@ use kotama_decomp::EdgeKind;
 use kotama_decomp::FunctionCfg;
 use kotama_decomp::Hole;
 use kotama_decomp::Table;
-use kotama_image::LoadedModule;
 
 /// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
 const SCHEMA: &str = "kotama.cfg/1";
-/// 一页默认返回多少个块。
-const DEFAULT_PAGE_SIZE: usize = 256;
+/// 一页默认返回多少个块；桌面壳与 CLI 共用。
+pub const DEFAULT_PAGE_SIZE: usize = 256;
 
 /// 一个地址 → 小写十六进制字符串。
 fn hex(address: u64) -> String {
@@ -64,6 +107,128 @@ struct Options {
     /// 在 656 块的函数上只回 256 块且没有任何提示）。
     page_size: usize,
     cursor: Option<u64>,
+}
+
+/// 一页请求：看哪个函数、从哪一页起、一页多少块。
+///
+/// CLI 从 argv 填它，桌面壳从 `invoke` 参数填它；[`project`] 只认这个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    /// 函数入口 RVA；`None` = 入口点。
+    pub function: Option<u64>,
+    /// 一页多少块（`--page-size` 与 `--limit` 是同一格）。
+    pub page_size: usize,
+    /// 页游标；`None` = 第一页。
+    pub cursor: Option<u64>,
+}
+
+impl Default for PageRequest {
+    fn default() -> Self {
+        Self {
+            function: None,
+            page_size: DEFAULT_PAGE_SIZE,
+            cursor: None,
+        }
+    }
+}
+
+impl Options {
+    fn request(&self) -> PageRequest {
+        PageRequest {
+            function: self.function,
+            page_size: self.page_size,
+            cursor: self.cursor,
+        }
+    }
+}
+
+/// 投影失败的三种方式，文案与 CLI 既有输出逐字相同（装载失败走 `load_module` 的 `Err(String)`，
+/// 文案同样不变）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CfgError {
+    /// 请求的函数不存在。
+    NoFunction {
+        /// 请求的 RVA；`None` = 入口点。
+        requested: Option<u64>,
+        /// 发现了多少函数。
+        discovered: usize,
+    },
+    /// 这个架构没有反编译器。
+    NoGraph {
+        /// 架构短名。
+        arch: String,
+    },
+}
+
+impl std::fmt::Display for CfgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoFunction {
+                requested,
+                discovered,
+            } => write!(
+                f,
+                "no function at {} ({discovered} discovered)",
+                requested.map_or_else(|| "entry".to_string(), hex)
+            ),
+            Self::NoGraph { arch } => write!(
+                f,
+                "no control-flow graph for {arch} (only x86 / x86_64 are covered)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CfgError {}
+
+/// 入口。
+///
+/// 发现 → 建 CFG → 投影成 `kotama.cfg/1` 文档。
+///
+/// The second half of the CLI's `cfg` command, after [`load_module`]. Split
+/// there on purpose: the loader's diagnostics belong to the caller at load
+/// time — before any projection failure — so the CLI prints them in the same
+/// order it always did, on every path, and the shell can drop them.
+///
+/// # Errors
+/// 失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
+pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, CfgError> {
+    let functions = kotama_scan::discover(module);
+    let Some(function) = pick_function(&functions, request.function) else {
+        return Err(CfgError::NoFunction {
+            requested: request.function,
+            discovered: functions.len(),
+        });
+    };
+    // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
+    let body_limit = functions
+        .iter()
+        .find(|entry| entry.rva == function.rva)
+        .and_then(|entry| {
+            functions
+                .iter()
+                .find(|next| next.rva > entry.rva)
+                .map(|next| next.rva)
+                .or_else(|| {
+                    module
+                        .section_at(entry.rva)
+                        .map(|section| section.rva + section.size)
+                })
+        });
+    let exceptions = kotama_scan::exception_functions(module);
+    let space = module.address_space();
+    let cfg = build_cfg(
+        &space,
+        module.module_id(),
+        module.arch,
+        function,
+        body_limit,
+        &exceptions,
+    )
+    .ok_or_else(|| CfgError::NoGraph {
+        arch: module.arch.short().to_string(),
+    })?;
+    Ok(self::project_json(module, &cfg, function, request))
 }
 
 /// 入口。
@@ -83,54 +248,23 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(2);
     };
-    let module = match crate::load_module(&options.path) {
-        Ok(module) => module,
+    let (module, diagnostics) = match load_module(&options.path) {
+        Ok(document) => document,
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
         }
     };
-    let functions = kotama_scan::discover(&module);
-    let Some(function) = pick_function(&functions, options.function) else {
-        eprintln!(
-            "kotama: no function at {} ({} discovered)",
-            options.function.map_or_else(|| "entry".to_string(), hex),
-            functions.len()
-        );
-        return ExitCode::from(2);
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    let document = match project(&module, &options.request()) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
     };
-    // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
-    let body_limit = functions
-        .iter()
-        .find(|entry| entry.rva == function.rva)
-        .and_then(|entry| {
-            functions
-                .iter()
-                .find(|next| next.rva > entry.rva)
-                .map(|next| next.rva)
-                .or_else(|| {
-                    module
-                        .section_at(entry.rva)
-                        .map(|section| section.rva + section.size)
-                })
-        });
-    let exceptions = kotama_scan::exception_functions(&module);
-    let space = module.address_space();
-    let Some(cfg) = build_cfg(
-        &space,
-        module.module_id(),
-        module.arch,
-        function,
-        body_limit,
-        &exceptions,
-    ) else {
-        eprintln!(
-            "kotama: no control-flow graph for {} (only x86 / x86_64 are covered)",
-            module.arch.short()
-        );
-        return ExitCode::from(2);
-    };
-    let document = project(&module, &cfg, function, &options);
     match serde_json::to_string_pretty(&document) {
         Ok(json) => {
             println!("{json}");
@@ -214,7 +348,9 @@ fn parse(args: &[String]) -> Option<Options> {
 /// 纯数字**不会**回退成十六进制读：`1040` 是十进制 1040，不是 `0x1040`。地址数据面一律
 /// 输出 `0x` 前缀，所以这个歧义只会出现在人写的命令行参数里；选十进制是因为它读起来
 /// 就是人写的那个数。要十六进制请写 `0x`。
-fn parse_address(value: &str) -> Option<u64> {
+/// `0x` 前缀是十六进制，否则十进制；认不出返回 `None`。桌面壳与 CLI 共用。
+#[must_use]
+pub fn parse_address(value: &str) -> Option<u64> {
     let trimmed = value.trim();
     if let Some(digits) = trimmed
         .strip_prefix("0x")
@@ -241,18 +377,18 @@ fn pick_function(
 }
 
 /// 把结构投影成 JSON 文档（分页只切输出切片，不改语义）。
-fn project(
+fn project_json(
     module: &LoadedModule,
     cfg: &FunctionCfg,
     function: &kotama::FunctionEntry,
-    options: &Options,
+    request: &PageRequest,
 ) -> CfgJson {
     let blocks_total = cfg.blocks.len();
     // 游标 = 本页首块地址。三种情形必须分开，不能都退化成第 0 页：
     //   1. 没有游标          → 第一页
     //   2. 游标落在某块内      → 回退到**包含**它的那块（丢掉它等于丢代码）
     //   3. 游标 >= 最后一个块尾 → 空页 + complete:true（越界不是「再来一遍第一页」）
-    let first = match options.cursor {
+    let first = match request.cursor {
         None => 0,
         Some(cursor) => {
             match cfg
@@ -270,7 +406,7 @@ fn project(
             }
         }
     };
-    let take = options.page_size;
+    let take = request.page_size;
     // `saturating_add`：`--cursor 0xfffffffffffffff0` + 极大 `--page-size` 曾在这里
     // 让 release 二进制 panic（attempt to add with overflow，EXIT=101）。参数是外部输入，
     // 越界只能退化成「到末尾」，不能崩。
@@ -318,7 +454,7 @@ fn project(
             cursor: hex(page
                 .first()
                 .map(|block| block.start)
-                .or(options.cursor)
+                .or(request.cursor)
                 .unwrap_or(cfg.rva)),
             blocks_total,
             blocks_returned: page.len(),

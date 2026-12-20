@@ -10,3 +10,5 @@ __pycache__/
 # A failed snapshot test writes the fresh body here so the diff is one command.
 # It is a failure dump, never a source of truth.
 crates/mcp/snapshots/tools-list.fresh.json
+# tauri-build writes capability schemas here on every build
+crates/desktop/gen/
