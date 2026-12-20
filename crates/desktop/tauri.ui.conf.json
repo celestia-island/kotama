@@ -1,0 +1,20 @@
+{
+  "build": {
+    "frontendDist": "ui-dist",
+    "devUrl": "http://localhost:5173",
+    "beforeDevCommand": "corepack pnpm@11.18.0 --dir ui dev",
+    "beforeBuildCommand": "corepack pnpm@11.18.0 --dir ui build"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "kotama",
+        "width": 1200,
+        "height": 800,
+        "decorations": false
+      }
+    ]
+  }
+}

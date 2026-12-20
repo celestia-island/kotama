@@ -1,0 +1,7 @@
+# pnpm 11 refuses to run dependency build scripts until each is decided.
+# Both are unnecessary here: esbuild's platform binary arrives through its
+# optional @esbuild/<os>-<arch> package (the script only validates), and
+# @parcel/watcher falls back to its prebuilt binding. Least trust wins.
+allowBuilds:
+  '@parcel/watcher': false
+  esbuild: false

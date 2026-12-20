@@ -1,0 +1,28 @@
+{
+  "name": "kotama-desktop-ui",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@celestia-island/hikari": "^0.55",
+    "@tauri-apps/api": "^2",
+    "vue": "^3"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6",
+    "@vitejs/plugin-vue-jsx": "^5",
+    "@vue/test-utils": "^2",
+    "happy-dom": "^18",
+    "sass": "^1",
+    "typescript": "^5",
+    "vite": "^7",
+    "vitest": "^3",
+    "vue-tsc": "^3"
+  }
+}
