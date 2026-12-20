@@ -16,6 +16,7 @@
 //! wine）。两者与 Linux 的 unix socket 共用 [`wire`] 的帧编解码与只读巡检步骤。
 
 pub mod control;
+pub mod exports;
 #[cfg(target_os = "windows")]
 pub mod inject;
 #[cfg(target_os = "linux")]

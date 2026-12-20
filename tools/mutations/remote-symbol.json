@@ -1,0 +1,44 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "exports"
+  ],
+  "files": {
+    "e": "crates/host/src/exports.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an empty side is accepted",
+      "file": "e",
+      "find": "    if module.is_empty() || name.is_empty() {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M2 a spec without ! is accepted",
+      "file": "e",
+      "find": "    let (module, name) = spec.split_once('!').ok_or_else(|| {",
+      "repl": "    let (module, name) = spec.split_once('!').unwrap_or((spec, spec));"
+    },
+    {
+      "name": "M3 the compare is case-sensitive",
+      "file": "e",
+      "find": "            .map(|name| name.to_ascii_lowercase())",
+      "repl": "            .map(|name| name.to_string())"
+    },
+    {
+      "name": "M4 only / separates a file name",
+      "file": "e",
+      "find": "        path.rsplit(['/', '\\\\'])",
+      "repl": "        path.rsplit('/')"
+    },
+    {
+      "name": "M5 a forwarder is returned as its own RVA",
+      "file": "e",
+      "find": "        if dir_rva <= function_rva && function_rva < dir_rva.saturating_add(dir_size) {",
+      "repl": "        if false {"
+    }
+  ]
+}
