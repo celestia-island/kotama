@@ -39,6 +39,12 @@
       "file": "lib",
       "find": "    PageJson, SymbolJson, TableSlotJson, TerminatorJson,\n};",
       "repl": "    SymbolJson, TableSlotJson, TerminatorJson,\n};"
+    },
+    {
+      "name": "M6 the serde attribute dropped while the TS one stayed",
+      "file": "cfg",
+      "find": "    #[serde(skip_serializing_if = \"Option::is_none\")]\n    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,",
+      "repl": "    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,"
     }
   ]
 }

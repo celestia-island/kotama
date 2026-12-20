@@ -122,6 +122,7 @@ pub struct NodeJson {
     /// 终结符信息。
     pub terminator: TerminatorJson,
     /// 条件分支的条件码原文（`jne` / `je`）；非条件分支块缺省。
+    // mutate: M6 (the serde attribute dropped while the TS one stayed)
     #[serde(skip_serializing_if = "Option::is_none")]
     // mutate: M3 (an omitted field rendered as required)
     #[ts(optional)]
@@ -159,6 +160,8 @@ pub struct EdgeJson {
     /// 边的来源短名（open enum：`direct` / `jump-table` / `exception-directory`）。
     pub via: &'static str,
     /// 目标是否落在本函数任何块之外（缺省 = `false`）。
+    // `nullable` 只借它拿到 `?:`（`#[ts(optional)]` 要求 `Option`，这里是 `bool`）；
+    // 类型保持原样，所以线上只会缺省或 `true`，永不为 `null`。这行不进 .ts。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional = nullable)]
     pub external: bool,

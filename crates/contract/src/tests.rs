@@ -261,10 +261,12 @@ fn the_committed_dir_is_the_default_out_dir() {
 }
 /// Every field of every DTO has the TypeScript type `docs/kotama.cfg.md` gives it.
 ///
-/// The table is the doc's field table in TypeScript; a field that changes type
-/// (an address becoming `number`, a byte count becoming `bigint`, an open enum
-/// closing into a union) fails by name. The drift test catches an unregenerated
-/// binding; this catches a regenerated one that is wrong.
+/// The table is a transcription of `docs/kotama.cfg.md` — change the doc and this
+/// table in the same commit. A field that changes type (an address becoming
+/// `number`, a byte count becoming `bigint`, an open enum closing into a union)
+/// fails by name, and a field that is added without a row here fails the count.
+/// The drift test catches an unregenerated binding; this catches a regenerated
+/// one that is wrong.
 ///
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
@@ -393,5 +395,90 @@ fn every_field_has_the_documented_type() {
                 "{file} is missing `{declaration}`"
             );
         }
+        // `contains` catches a field that changed; counting declarations catches
+        // one that was added without a row here. ts-rs separates fields with
+        // `", "` and lets the last one share its line with ` };`, so count
+        // segments, not lines. A declaration is an identifier, an optional `?`,
+        // then `: `.
+        let declared = text
+            .lines()
+            .flat_map(|line| line.split(", "))
+            .filter(|segment| {
+                let name = segment.split(": ").next().unwrap_or("");
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c == '?')
+                    && name.chars().any(|c| c.is_ascii_lowercase())
+            })
+            .count();
+        assert_eq!(
+            declared,
+            declarations.len(),
+            "{file} has {declared} fields but the table lists {}",
+            declarations.len()
+        );
     }
+}
+/// The serde side of the optional fields: what `skip_serializing_if` omits is
+/// absent from the JSON, and what is always present but nullable is `null`.
+/// The TypeScript `?:` is only true if serde really omits the key.
+///
+/// mutate: M6 (the serde attribute dropped while the TS one stayed: the
+/// bindings still say `?:`, but the JSON now carries a `null`).
+#[test]
+fn the_json_omits_what_serde_omits() {
+    let node = NodeJson {
+        id: "0x10".to_string(),
+        start: "0x10".to_string(),
+        end: "0x20".to_string(),
+        insn_count: 1,
+        terminator: TerminatorJson {
+            kind: "return",
+            insn: "0x1f".to_string(),
+            mnemonic: None,
+            target: None,
+        },
+        branch_cond: None,
+    };
+    let json = serde_json::to_string(&node).unwrap();
+    assert!(!json.contains("branch_cond"), "omitted: {json}");
+    assert!(!json.contains("mnemonic"));
+    assert!(!json.contains("target"));
+
+    let edge = EdgeJson {
+        from: "0x10".to_string(),
+        to: "0x20".to_string(),
+        kind: "jump",
+        insn: "0x1f".to_string(),
+        via: "direct",
+        external: false,
+        table: None,
+        confidence: None,
+    };
+    let json = serde_json::to_string(&edge).unwrap();
+    assert!(!json.contains("external"), "false is omitted: {json}");
+    assert!(!json.contains("table"));
+
+    // Every `skip_serializing_if` field, not only the ones a sample happened to
+    // carry: `confidence` and HoleJson's `insn` are omitted too.
+    assert!(!json.contains("confidence"));
+    let hole = HoleJson {
+        at: "0x30".to_string(),
+        reason: "decode-stop-invalid",
+        insn: None,
+    };
+    let json = serde_json::to_string(&hole).unwrap();
+    assert!(!json.contains("insn"), "{json}");
+
+    // Always present, nullable: the key is there with `null`.
+    let page = PageJson {
+        cursor: "0x10".to_string(),
+        blocks_total: 0,
+        blocks_returned: 0,
+        complete: true,
+        next: None,
+    };
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains("\"next\":null"), "{json}");
 }
