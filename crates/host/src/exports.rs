@@ -34,7 +34,7 @@ pub struct ResolvedSymbol {
 
 /// 解析一个符号描述：`module!name`，`module` 是文件名（不含路径、大小写不敏感）。
 ///
-/// 返回全部候选，按（模块基址, 符号名）排序，确定性。
+/// 返回全部候选，按（模块基址, 地址, 符号名）排序，确定性。
 ///
 /// # Errors
 /// 描述里没有 `!`、目标进程缺该模块、模块既不是 PE 也不是 ELF、符号不存在。
@@ -126,10 +126,23 @@ fn resolve_in(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (process, module, name);
-        Err(HostError::Unsupported(
-            "ELF symbols resolve on a Linux host only",
-        ))
+        // A module that is there but is not a PE is an ELF, and this host does
+        // not read ELF symbols; a module that is not there at all is simply
+        // missing. The two deserve different messages.
+        if process
+            .modules()?
+            .iter()
+            .any(|candidate| same_module_name(&candidate.path, module))
+        {
+            Err(HostError::Unsupported(
+                "ELF symbols resolve on a Linux host only",
+            ))
+        } else {
+            Err(HostError::Inject(format!(
+                "target pid {} lacks module {module} needed to resolve {name}",
+                process.pid()
+            )))
+        }
     }
 }
 
@@ -568,12 +581,16 @@ mod tests {
         // directory image; it must be refused, not resolved to 0.
         //
         // mutate: M8 (the ordinal bound is not checked).
-        let mut runaway = image.clone();
-        write_u16(&mut runaway, 0x38, 9);
-        assert!(
-            find_export(&runaway, dir_rva, 0x80, "Alpha").is_err(),
-            "an ordinal past NumberOfFunctions must be refused"
-        );
+        // 9 is far past the bound; 2 is exactly the bound (NumberOfFunctions is
+        // 2, so the last valid ordinal is 1) — the check must be `>=`, not `>`.
+        for bad in [9u16, 2] {
+            let mut runaway = image.clone();
+            write_u16(&mut runaway, 0x38, bad);
+            assert!(
+                find_export(&runaway, dir_rva, 0x80, "Alpha").is_err(),
+                "ordinal {bad} must be refused (NumberOfFunctions is 2)"
+            );
+        }
     }
 
     /// The spec parser refuses what it cannot name, by name.
@@ -709,10 +726,10 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// glibc lists `clock_gettime` once; its `@GLIBC_2.2.5` / `@@GLIBC_2.17` twins
-    /// are version definitions, not symbol rows, and `object` strips the version.
-    /// So the resolver yields one row, named bare — stated here so nobody reads
-    /// the row count as a claim about versioned symbols.
+    /// glibc's dynsym has two `clock_gettime` rows (`@GLIBC_2.2.5` and
+    /// `@@GLIBC_2.17`), one address; `object` strips the version from the name, and
+    /// `LoadedModule` dedups by (rva, name), so the resolver yields one bare row.
+    /// Stated here so nobody reads the row count as a claim about versioned symbols.
     ///
     #[cfg(target_os = "linux")]
     #[test]
@@ -908,5 +925,16 @@ mod tests {
             clock.iter().all(|row| !row.is_ifunc_resolver),
             "clock_gettime is a plain function: {clock:?}"
         );
+        // The IFUNC table must not have swallowed an UND row (section index None,
+        // rva 0): every row is a real resolver address inside libc.
+        let loaded = kotama_image::LoadedModule::parse(
+            &std::fs::read("/usr/lib/x86_64-linux-gnu/libc.so.6").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            loaded.dynamic_ifuncs.iter().all(|row| row.rva != 0),
+            "an UND row leaked into the IFUNC table"
+        );
+        assert_eq!(loaded.dynamic_ifuncs.len(), 58, "glibc's IFUNC count");
     }
 }

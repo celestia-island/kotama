@@ -19,7 +19,7 @@
     {
       "name": "M2 a spec without ! is accepted",
       "file": "e",
-      "find": "    let (module, name) = spec.split_once('!').ok_or_else(|| {",
+      "find": "    let (module, name) = spec.split_once('!').ok_or_else(|| {\n        HostError::Inject(format!(\n            \"symbol spec {spec:?} has no '!': expected module!name\"\n        ))\n    })?;",
       "repl": "    let (module, name) = spec.split_once('!').unwrap_or((spec, spec));"
     },
     {
