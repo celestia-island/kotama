@@ -15,7 +15,7 @@ workspace = true
 [workspace]
 resolver = "2"
 exclude = ["ui"]
-members = ["crates/cli", "crates/image", "crates/knowledge", "crates/registry", "crates/mcp", "crates/contract", "crates/desktop", "crates/scan", "crates/decomp", "crates/backend-ghidra", "crates/proto", "crates/host", "crates/payload", "crates/pack", "crates/proxy", "crates/resource", "crates/overlay", "examples/engine-formats", "crates/runtime-jni", "crates/runtime-lua", "crates/runtime-mount", "crates/lift-a64", "crates/lift-riscv", "crates/lift-arm", "crates/lift-loongarch", "crates/runtime-quickjs", "crates/runtime-resolve"]
+members = ["crates/cli", "crates/image", "crates/knowledge", "crates/registry", "crates/mcp", "crates/cfg", "crates/contract", "crates/desktop", "crates/scan", "crates/decomp", "crates/backend-ghidra", "crates/proto", "crates/host", "crates/payload", "crates/pack", "crates/proxy", "crates/resource", "crates/overlay", "examples/engine-formats", "crates/runtime-jni", "crates/runtime-lua", "crates/runtime-mount", "crates/lift-a64", "crates/lift-riscv", "crates/lift-arm", "crates/lift-loongarch", "crates/runtime-quickjs", "crates/runtime-resolve"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +33,7 @@ kotama-image = { path = "crates/image", version = "^0.1" }
 kotama-knowledge = { path = "crates/knowledge", version = "^0.1" }
 kotama-registry = { path = "crates/registry", version = "^0.1" }
 kotama-mcp = { path = "crates/mcp", version = "^0.1" }
+kotama-cfg = { path = "crates/cfg", version = "^0.1" }
 kotama-cli = { path = "crates/cli", version = "^0.1" }
 kotama-contract = { path = "crates/contract", version = "^0.1" }
 kotama-scan = { path = "crates/scan", version = "^0.1" }

@@ -1,7 +1,7 @@
 //! Turning `invoke` arguments into a [`PageRequest`] — the only logic in the
 //! shell, kept free of Tauri so it can be tested without a webview.
 
-use kotama_cli::cfg::{parse_address, PageRequest, DEFAULT_PAGE_SIZE};
+use kotama_cfg::{parse_address, PageRequest, DEFAULT_PAGE_SIZE};
 
 /// The `cfg` command's arguments as the frontend sends them.
 #[derive(Clone, Debug, Default, serde::Deserialize)]

@@ -9,10 +9,6 @@ repository.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
-[lib]
-name = "kotama_cli"
-path = "src/lib.rs"
-
 [[bin]]
 name = "kotama"
 path = "src/main.rs"
@@ -28,6 +24,7 @@ resource-tga = ["kotama-resource/tga"]
 [dependencies]
 kotama.workspace = true
 kotama-contract.workspace = true
+kotama-cfg.workspace = true
 kotama-image.workspace = true
 kotama-scan.workspace = true
 kotama-decomp.workspace = true

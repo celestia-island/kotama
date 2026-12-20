@@ -2,7 +2,7 @@
 //!
 //! One Tauri command per thing the view needs, each a thin wrapper over the
 //! CLI's library half so the shell and `kotama cfg` cannot drift: [`cfg`] calls
-//! [`kotama_cli::cfg::cfg_document`] and returns the `kotama.cfg/1` document
+//! [`kotama_cfg::cfg_document`] and returns the `kotama.cfg/1` document
 //! as-is — the same DTOs the TypeScript bindings are generated from.
 //!
 //! Nothing here touches a live process. The shell reads files; sessions,
@@ -18,7 +18,7 @@ pub mod params;
 #[cfg(test)]
 mod tests;
 
-use kotama_cli::cfg::{cfg_document, PageRequest};
+use kotama_cfg::{cfg_document, PageRequest};
 use kotama_contract::CfgJson;
 use params::request_from;
 

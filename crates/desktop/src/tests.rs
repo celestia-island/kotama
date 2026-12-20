@@ -3,7 +3,7 @@
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
 use crate::params::{request_from, ArgError, CfgArgs};
-use kotama_cli::cfg::{cfg_document, PageRequest, DEFAULT_PAGE_SIZE};
+use kotama_cfg::{cfg_document, PageRequest, DEFAULT_PAGE_SIZE};
 
 fn args(path: &str) -> CfgArgs {
     CfgArgs {

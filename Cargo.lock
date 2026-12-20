@@ -1607,12 +1607,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "kotama-cfg"
+version = "0.1.0"
+dependencies = [
+ "kotama",
+ "kotama-contract",
+ "kotama-decomp",
+ "kotama-image",
+ "kotama-scan",
+ "serde_json",
+]
+
+[[package]]
 name = "kotama-cli"
 version = "0.1.0"
 dependencies = [
  "flate2",
  "kotama",
  "kotama-backend-ghidra",
+ "kotama-cfg",
  "kotama-contract",
  "kotama-decomp",
  "kotama-host",
@@ -1655,7 +1668,7 @@ dependencies = [
 name = "kotama-desktop"
 version = "0.1.0"
 dependencies = [
- "kotama-cli",
+ "kotama-cfg",
  "kotama-contract",
  "serde",
  "serde_json",

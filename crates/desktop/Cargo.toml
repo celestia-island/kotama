@@ -21,7 +21,7 @@ path = "src/main.rs"
 tauri-build = { version = "^2", features = [] }
 
 [dependencies]
-kotama-cli.workspace = true
+kotama-cfg.workspace = true
 kotama-contract.workspace = true
 serde.workspace = true
 tauri = { version = "^2", features = [] }

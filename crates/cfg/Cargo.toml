@@ -1,0 +1,21 @@
+[package]
+name = "kotama-cfg"
+description = "The kotama.cfg/1 projection as a library, shared by the CLI and the desktop shell."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+kotama.workspace = true
+kotama-contract.workspace = true
+kotama-decomp.workspace = true
+kotama-image.workspace = true
+kotama-scan.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
