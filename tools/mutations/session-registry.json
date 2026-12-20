@@ -48,8 +48,8 @@
     {
       "name": "M7 handle handed out without an allowed decision",
       "file": "r",
-      "find": "        if verdict != Verdict::Allowed {\n            return None;\n        }",
-      "repl": ""
+      "find": "            // mutate: M7 (handle handed out without an allowed decision)\n            None",
+      "repl": "            state.sessions.get(id).map(|registered| Arc::clone(&registered.session))"
     }
   ]
 }

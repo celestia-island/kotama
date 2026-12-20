@@ -162,32 +162,31 @@ impl Registry {
     /// Is this session allowed that capability?
     ///
     /// Every call is audited, allowed or not — a refused request is exactly
-    /// what an audit is for. To act on an allowed answer, use
-    /// [`Registry::authorize_handle`], which hands back the handle in the same
-    /// critical section as the decision; this method is for asking alone.
+    /// what an audit is for. The answer is this call's own verdict, taken
+    /// from the same critical section that recorded it; it is never looked up
+    /// afterwards, where another call's decision could be mistaken for it.
     pub fn authorize(&self, id: &str, capability: Capability) -> Verdict {
-        self.authorize_handle(id, capability)
-            .map_or_else(|| self.verdict_of_last(id), |(_, verdict)| verdict)
+        self.authorize_handle(id, capability).0
     }
 
     /// Decide, record, and — if allowed — hand back the handle to act with,
     /// all in one critical section.
     ///
-    /// The handle is only ever handed out next to the decision that permits
-    /// it. There is no gap between "allowed" and "act" in which the session
-    /// could be closed or re-registered, and no way to get a handle from this
-    /// registry without a grant that names the capability.
+    /// The verdict is always this call's own, and the handle comes only with
+    /// an allowed one. There is no gap between "allowed" and "act" in which
+    /// the session could be closed or re-registered, and no other way to get
+    /// a handle out of this registry.
     pub fn authorize_handle(
         &self,
         id: &str,
         capability: Capability,
-    ) -> Option<(Arc<Session>, Verdict)> {
+    ) -> (Verdict, Option<Arc<Session>>) {
         let mut state = self.lock();
         let verdict = match state.sessions.get(id) {
             // mutate: M1 (authorize answers from anything but the registered grant)
             Some(registered) if registered.reference.grant.has(capability) => Verdict::Allowed,
             Some(_) => Verdict::Refused,
-            // mutate: M4 (unknown reported as refused)
+            // mutate: M4 (unknown session reported as refused)
             None => Verdict::Unknown,
         };
         // mutate: M2 (audit skips refusals)
@@ -196,23 +195,16 @@ impl Registry {
             capability,
             verdict,
         });
-        // mutate: M7 (handle handed out without an allowed decision)
-        if verdict != Verdict::Allowed {
-            return None;
-        }
-        state
-            .sessions
-            .get(id)
-            .map(|registered| (Arc::clone(&registered.session), verdict))
-    }
-
-    fn verdict_of_last(&self, id: &str) -> Verdict {
-        self.lock()
-            .audit
-            .iter()
-            .rev()
-            .find(|decision| decision.session == id)
-            .map_or(Verdict::Unknown, |decision| decision.verdict)
+        let handle = if verdict == Verdict::Allowed {
+            state
+                .sessions
+                .get(id)
+                .map(|registered| Arc::clone(&registered.session))
+        } else {
+            // mutate: M7 (handle handed out without an allowed decision)
+            None
+        };
+        (verdict, handle)
     }
 
     /// The handle for a session, if it is registered — **without** a capability
