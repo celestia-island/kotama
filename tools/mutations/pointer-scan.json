@@ -13,8 +13,8 @@
     {
       "name": "M1 the static anchor is no longer recognised",
       "file": "p",
-      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The anchor's base is the module's load base, not the mapping's start.\n        .map(|(_, _, base, path)| (*base, path))",
-      "repl": "    let _ = (modules, slot);\n    None"
+      "find": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let found = modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;",
+      "repl": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let _ = (modules, slot);\n    let found: Option<&(u64, u64, u64, String)> = None?;"
     },
     {
       "name": "M2 the offsets are built inside-out",
@@ -103,14 +103,32 @@
     {
       "name": "M24 the cluster starts from any mapping",
       "file": "p",
-      "find": "        if entry.executable && !entry.path.is_empty() {\n            spans\n                .entry(entry.path.as_str())\n                .or_insert((entry.start, entry.end));\n        }",
-      "repl": "        if !entry.path.is_empty() {\n            spans\n                .entry(entry.path.as_str())\n                .or_insert((entry.start, entry.end));\n        }"
+      "find": "    let mut spans: Vec<(&str, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();",
+      "repl": "    let mut spans: Vec<(&str, u64, u64)> = entries\n        .iter()\n        .filter(|entry| !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();"
     },
     {
       "name": "M27 the anchor base is the mapping start",
       "file": "p",
-      "find": "        .map(|(_, _, base, path)| (*base, path))",
-      "repl": "        .map(|(start, _, _, path)| (*start, path))"
+      "find": "        .map(|(_, _, base, _)| *base)\n        .min()\n        .unwrap_or(found.2);\n    Some((base, &found.3))",
+      "repl": "        .map(|(_, _, base, _)| *base)\n        .min()\n        .unwrap_or(found.2);\n    let _ = base;\n    Some((found.2, &found.3))"
+    },
+    {
+      "name": "M28 only the first executable cluster is kept",
+      "file": "p",
+      "find": "        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();",
+      "repl": "        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .take(1)\n        .collect();"
+    },
+    {
+      "name": "M29 an unreadable chunk is not reported",
+      "file": "p",
+      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
+      "repl": "                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;"
+    },
+    {
+      "name": "M30 an unreadable chunk does not truncate",
+      "file": "p",
+      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
+      "repl": "                scan.unreadable_chunks += 1;"
     }
   ]
 }

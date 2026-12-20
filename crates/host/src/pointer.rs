@@ -28,7 +28,7 @@ pub struct PointerScanOptions {
     pub max_chains: usize,
     /// 指针槽宽度：8 = 64 位目标，4 = 32 位目标；0 = 自动探测。
     ///
-    /// 32 位目标（ELF class 1 / WOW64）的指针只占 4 字节，按 8 字节扫会漏链。
+    /// 32 位目标（ELF class 1 / PE32，含 WOW64）的指针只占 4 字节，按 8 字节扫会漏链。
     pub slot_width: usize,
     /// 单次读取的块大小——区间按块读，大区不再被整块丢弃。
     pub chunk_bytes: usize,
@@ -76,8 +76,10 @@ pub struct PointerScan {
     pub slots_scanned: usize,
     /// 索引过的「像指针的值」条数。
     pub slots_indexed: usize,
-    /// 索引是否被 `max_slots` 截断——候选集不完整。
+    /// 候选集不完整：撞了 `max_slots`，或有区间读不进来（`[vvar]` 这类内核页）。
     pub truncated: bool,
+    /// 读失败被跳过的块数（区域消失、内核页 EIO）；`truncated` 因它们置位时看这里。
+    pub unreadable_chunks: usize,
 }
 
 /// 内存读数回调：失败 = 该区间读不到（读竞争 / 区域消失属常态）。
@@ -140,6 +142,9 @@ pub fn build_index(
             // A failed chunk is skipped (region vanished or unreadable); the rest
             // of the region is still tried in the next chunk.
             let Some(bytes) = read(start, take) else {
+                scan.unreadable_chunks += 1;
+                // Skipping a chunk loses its slots: the candidate set is incomplete.
+                scan.truncated = true;
                 offset += take;
                 continue;
             };
@@ -281,10 +286,10 @@ fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, u64, String)> {
         .collect()
 }
 
-/// 一个模块映射：区间 + 该模块的 **load base**（`start - offset`，对所有映射一致）。
+/// 一个模块簇：连续映射的区间 + 该簇的起点。
 ///
-/// `base` 与区间起点不同：一个模块的 .data 映射起点比 load base 高，
-/// 链的 `module_offset` 永远相对 load base 算。
+/// 链的锚偏移相对**该路径所有簇里最低的起点**算（见 `module_of`），
+/// 不是相对槽所在的簇——同一个模块的偏移必须有一种写法。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ModuleMapping {
     /// 映射起点。
@@ -299,10 +304,10 @@ pub struct ModuleMapping {
 
 /// 从 maps 文本算模块映射（纯函数，便于用合成 maps 钉住「按映射 + 连续簇」）。
 ///
-/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② 该路径**有一条
-/// 可执行映射**（否则 locale-archive 一类数据 mmap 会混进来）；③ 这条映射与同路径的
-/// 可执行映射**连续相邻**（`end == next.start`）——把自身映像用 `MAP_PRIVATE` 再映射
-/// 到远地址的副本中间隔着别的映射，不连着可执行段，不是模块的一部分。
+/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② **每个可执行映射**
+/// 起一个簇（一个大程序可以有多个可执行簇——Node 的 JIT 段与主映像都带执行位）；
+/// ③ 簇只向**连续相邻**的同路径映射生长，相邻簇合并；簇外的同路径映射——被匿名页
+/// 隔开的那段、把自身映像 `MAP_PRIVATE` 重映射到远地址的副本——不是模块的一部分。
 ///
 /// 不用 `start - offset` 恒等判 bias：ELF 的段之间常有 `p_vaddr`/`p_offset` 不等差
 /// （`.bss` 对齐填充就会差一页），恒等会把合法的数据段踢出去。
@@ -310,40 +315,56 @@ pub struct ModuleMapping {
 #[must_use]
 pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
     let entries = crate::parse_maps(maps_text);
-    // Per path: the span over mappings contiguous with an executable mapping of it.
-    let mut spans: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    for entry in &entries {
-        if entry.executable && !entry.path.is_empty() {
-            spans
-                .entry(entry.path.as_str())
-                .or_insert((entry.start, entry.end));
-        }
-    }
-    // Grow each span while a same-path mapping is adjacent to (or inside) it.
+    // Seed one span per executable mapping, then grow every span while a
+    // same-path mapping is adjacent to (or inside) it; neighbouring spans
+    // of one path merge.
+    let mut spans: Vec<(&str, u64, u64)> = entries
+        .iter()
+        .filter(|entry| entry.executable && !entry.path.is_empty())
+        .map(|entry| (entry.path.as_str(), entry.start, entry.end))
+        .collect();
     loop {
         let mut grew = false;
         for entry in &entries {
             if entry.path.is_empty() {
                 continue;
             }
-            let Some(span) = spans.get_mut(entry.path.as_str()) else {
-                continue;
-            };
-            if entry.start > span.1 || entry.end < span.0 {
-                continue;
-            }
-            let new = (span.0.min(entry.start), span.1.max(entry.end));
-            if new != *span {
-                *span = new;
-                grew = true;
+            for span in spans.iter_mut() {
+                if span.0 != entry.path || entry.start > span.2 || entry.end < span.1 {
+                    continue;
+                }
+                let new = (span.1.min(entry.start), span.2.max(entry.end));
+                if new != (span.1, span.2) {
+                    (span.1, span.2) = new;
+                    grew = true;
+                }
             }
         }
+        // Merge spans of one path that now touch or overlap.
+        let mut merged: Vec<(&str, u64, u64)> = Vec::with_capacity(spans.len());
+        for span in spans.iter() {
+            match merged
+                .iter_mut()
+                .find(|m| m.0 == span.0 && span.1 <= m.2 && span.2 >= m.1)
+            {
+                Some(m) => {
+                    let new = (m.1.min(span.1), m.2.max(span.2));
+                    if new != (m.1, m.2) {
+                        (m.1, m.2) = new;
+                        grew = true;
+                    }
+                }
+                None => merged.push(*span),
+            }
+        }
+        spans = merged;
         if !grew {
             break;
         }
     }
+    spans.sort_by_key(|(path, start, _)| (*path, *start));
     let mut out: Vec<ModuleMapping> = Vec::new();
-    for (path, (start, end)) in spans {
+    for (path, start, end) in spans {
         // Only a real file is a module: memfd:, anon_inode:, socket:, deleted
         // files and devices all fail this check.
         let Ok(meta) = std::fs::metadata(path) else {
@@ -355,7 +376,7 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
         out.push(ModuleMapping {
             start,
             end,
-            // Load base = the image's lowest mapped address (the offset-0 page).
+            // Load base = the cluster's lowest mapped address (the offset-0 page).
             base: start,
             path: path.to_string(),
         });
@@ -381,8 +402,36 @@ fn detect_slot_width(process: &TargetProcess) -> usize {
     }
 }
 
+/// 目标进程的指针宽度（Windows）：读第一个模块的 PE 头——`PE32`（Magic `0x10b`）= 32 位
+/// （含 WOW64 目标），`PE32+` = 64 位；读不到一律 8。
 #[cfg(target_os = "windows")]
-fn detect_slot_width(_process: &TargetProcess) -> usize {
+fn detect_slot_width(process: &TargetProcess) -> usize {
+    let Ok(modules) = process.modules() else {
+        return 8;
+    };
+    for module in &modules {
+        let Ok(dos) = process.read_absolute(module.base, 0x40) else {
+            continue;
+        };
+        if dos.get(..2) != Some(b"MZ") {
+            continue;
+        }
+        let Some(pe_offset) = dos.get(0x3c..0x40) else {
+            continue;
+        };
+        let pe_offset =
+            u32::from_le_bytes([pe_offset[0], pe_offset[1], pe_offset[2], pe_offset[3]]);
+        let Ok(pe) = process.read_absolute(module.base + u64::from(pe_offset), 6) else {
+            continue;
+        };
+        if pe.get(..4) != Some(b"PE\0\0") {
+            continue;
+        }
+        return match pe.get(4..6) {
+            Some([0x0b, 0x01]) => 4, // PE32
+            _ => 8,                  // PE32+
+        };
+    }
     8
 }
 
@@ -408,11 +457,18 @@ fn in_regions(regions: &[Region], address: u64, width: u64) -> bool {
 
 /// 槽落在哪个模块里（返回模块基址与路径）。
 fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {
-    modules
+    let found = modules
         .iter()
-        .find(|(start, end, _, _)| *start <= slot && slot < *end)
-        // The anchor's base is the module's load base, not the mapping's start.
-        .map(|(_, _, base, path)| (*base, path))
+        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;
+    // The anchor's base is the module's load base (the lowest cluster of that
+    // path), not the cluster the slot sits in: offsets stay stable per module.
+    let base = modules
+        .iter()
+        .filter(|(_, _, _, path)| path == &found.3)
+        .map(|(_, _, base, _)| *base)
+        .min()
+        .unwrap_or(found.2);
+    Some((base, &found.3))
 }
 
 fn sort_chains(chains: &mut [PointerChain]) {
@@ -770,6 +826,51 @@ mod tests {
         );
     }
 
+    /// 大程序有**多个可执行簇**（Node 的主映像与 JIT 段都带执行位）：每个簇各带自己的
+    /// 数据段；两簇之间被匿名页隔开，互不吞并。锚的 base 是该路径所有簇里最低的。
+    ///
+    /// mutate: M28 (only the first executable cluster is kept).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_executable_cluster_keeps_its_own_data() {
+        // `/proc/self/exe` stands in for the image: a real file, so the metadata
+        // check passes; the shape is Node's (two executable clusters, each with data).
+        let maps = "00400000-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
+                    00401000-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
+                    00410000-00420000 rw-p 00000000 00:00 0\n\
+                    00600000-00680000 r-xp 00000000 08:01 1 /proc/self/exe\n\
+                    00680000-006b90000 r--p 00100000 08:01 1 /proc/self/exe\n\
+                    006b90000-006ba0000 rw-p 00680000 08:01 1 /proc/self/exe\n";
+        let mappings = module_mappings_from_maps(maps);
+        let covered = |address: u64| {
+            mappings
+                .iter()
+                .any(|m| m.start <= address && address < m.end)
+        };
+        assert!(
+            covered(0x400100) && covered(0x401100),
+            "cluster 1 + its data"
+        );
+        assert!(
+            covered(0x600100) && covered(0x681000) && covered(0x6b95000),
+            "cluster 2 + its data: {mappings:?}"
+        );
+        assert!(!covered(0x415000), "the anonymous gap belongs to neither");
+        // Each cluster carries its own start as base; `module_of` resolves an
+        // anchor's base to the lowest cluster of that path.
+        let slot = 0x6b95000;
+        let tuples: Vec<(u64, u64, u64, String)> = mappings
+            .iter()
+            .map(|m| (m.start, m.end, m.base, m.path.clone()))
+            .collect();
+        let (base, path) = module_of(&tuples, slot).unwrap();
+        assert_eq!(
+            base, 0x400000,
+            "anchors are relative to the image's load base"
+        );
+        assert!(path.ends_with("exe"));
+    }
+
     /// 32 位目标用 4 字节槽：8 字节读会把两个相邻 32 位值粘成一个不存在的指针。
     ///
     /// mutate: M21 (the slot width is ignored).
@@ -809,6 +910,42 @@ mod tests {
         let scan = scan_mem(&memory, &module(), 0x200000, &options);
         assert_eq!(scan.slots_scanned, 8);
         assert!(!scan.truncated);
+    }
+
+    /// 读不进来的块（`[vvar]` 这类内核页、被 munmap 的区）被**计数并置 `truncated`**：
+    /// 候选集确实不完整，调用方必须看得到。
+    ///
+    /// mutate: M29 (an unreadable chunk is not counted) / M30 (it does not truncate).
+    #[test]
+    fn an_unreadable_chunk_is_counted_and_truncates() {
+        let memory = [
+            (0x200000, block(0x200000, 0x40, &[])),
+            (0x300000, block(0x300000, 0x40, &[])),
+        ];
+        let regions: Vec<Region> = memory
+            .iter()
+            .map(|(start, bytes)| Region {
+                start: *start,
+                end: *start + bytes.len() as u64,
+            })
+            .collect();
+        // The second block reads as None, like [vvar] does.
+        let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+            memory
+                .iter()
+                .find(|(start, bytes)| {
+                    *start == address && bytes.len() >= length && *start != 0x300000
+                })
+                .map(|(_, bytes)| bytes[..length].to_vec())
+        };
+        let options = PointerScanOptions {
+            chunk_bytes: 0x40,
+            ..PointerScanOptions::default()
+        };
+        let scan = scan_in(&regions, &read, &[], 0x200000, &options);
+        assert_eq!(scan.slots_scanned, 8, "the readable block is still scanned");
+        assert_eq!(scan.unreadable_chunks, 1);
+        assert!(scan.truncated);
     }
 
     /// 同一个槽经两条不同地址到达时，两条链都成立：祖先集只挡环，不剪汇合。

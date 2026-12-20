@@ -137,7 +137,14 @@ fn a_real_process_yields_static_anchored_chains() {
     let count = report["count"].as_u64().unwrap();
     assert!(count > 1, "expected several chains, got {stdout}");
     assert_eq!(report["chains"].as_array().unwrap().len() as u64, count);
-    assert!(!report["truncated"].as_bool().unwrap());
+    // A live process always carries [vvar] (EIO on read): that chunk is skipped,
+    // reported in `unreadable_chunks`, and it always turns `truncated` on — the
+    // candidate set is incomplete and the JSON never hides it.
+    assert!(report["truncated"].as_bool().unwrap(), "{stdout}");
+    assert!(
+        report["unreadable_chunks"].as_u64().unwrap() > 0,
+        "{stdout}"
+    );
     for chain in report["chains"].as_array().unwrap() {
         assert!(chain["module"].as_str().unwrap().starts_with('/'));
         assert!(chain["module_offset"].as_str().unwrap().starts_with("0x"));
