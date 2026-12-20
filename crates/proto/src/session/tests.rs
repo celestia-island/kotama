@@ -98,7 +98,8 @@ fn grants_keep_declaration_order_whatever_the_insertion_order() {
 /// only uses the first four, so it never told them apart.
 ///
 /// MUT: inject-ranked-with-install-hook (giving `Inject` `InstallHook`'s rank
-/// lets `sort_by_key` drop one of them from a grant holding both).
+/// puts the two in the wrong order in a grant holding both; `sort_by_key` is
+/// stable, so neither is dropped — the order assertion is what catches it).
 #[test]
 fn inject_ranks_after_install_hook_in_a_grant() {
     let grant = Grant::read_only()

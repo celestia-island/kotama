@@ -7,8 +7,7 @@
     "session::tests"
   ],
   "files": {
-    "s": "crates/proto/src/session.rs",
-    "s2": "crates/proto/src/session.rs"
+    "s": "crates/proto/src/session.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -62,7 +61,7 @@
     },
     {
       "name": "M9 inject ranked with install-hook (the two collapse in a grant's order)",
-      "file": "s2",
+      "file": "s",
       "find": "            Capability::Inject => 6,",
       "repl": "            Capability::Inject => 5,"
     }

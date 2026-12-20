@@ -9,7 +9,7 @@
 //! - **不持句柄**。这里是*引用*，不是*资源*：目标进程的句柄只在 `kotama-host` 里，
 //!   本 crate 永不打开进程、不读内存。
 //! - **能力不另造枚举**。[`Grant`] 直接装 [`Capability`]，不平行定义一套；
-//!   写类能力（`WriteMemory` / `Freeze` / `InstallHook`）**默认不授**，由调用方
+//!   写类能力（`WriteMemory` / `Freeze` / `InstallHook` / `Inject`）**默认不授**，由调用方
 //!   显式加进 [`Grant`]。⚠️ 线上名字是 serde 的变体名（`"ListModules"`，PascalCase），
 //!   **不是** [`Capability::as_str`] 的 kebab 短名（`"list-modules"`）——短名是
 //!   manifest / CLI 的家，线格式是 serde 的家，两者不同，跨语言硬解时别混。
@@ -103,8 +103,9 @@ impl std::error::Error for TargetError {}
 /// 顺序固定为 [`Capability`] 的声明序，所以序列化字节稳定、两份授予可直接比较。
 ///
 /// 反序列化**也**走这条规矩：存下来的授予经 [`Grant::with`] 重建，所以一条手写的
-/// 载荷解出来恒含只读集、恒有序、恒去重——它带进来的写能力只能是显式写在那的，
-/// 但「只读是底座」不因来源是线/盘而失效。
+/// 载荷解出来恒含只读集、恒有序、恒去重。**但它带进来的写能力会被保留**——载荷
+/// 写了 `WriteMemory` 或 `Inject`，解出来就在。这个类型只保证形状，不保证出处：
+/// 「这份授予是谁批准的」得由服务面拿自己的注册表核对，不能信任线上的 `Grant`。
 #[derive(Clone, PartialEq, Eq, Serialize, Debug)]
 pub struct Grant {
     capabilities: Vec<Capability>,

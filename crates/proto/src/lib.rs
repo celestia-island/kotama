@@ -41,8 +41,13 @@ pub enum Capability {
     /// 把载荷注入目标进程（宿主端能力；默认不授）。与 [`Capability::InstallHook`]
     /// 不是一件事：`InstallHook` 是**载荷**声明「我有一个钩子体入口」，`Inject` 是
     /// **会话**被授权「可以把载荷送进目标」。前者是给什么，后者是准做什么。
-    /// 宿主侧唯一的授权入口是 `kotama-host` 的 `with_injection`；缺了这一项，
-    /// 注入就是一门账外能力——只看 `Grant` 判授权的服务面会把它漏掉。
+    ///
+    /// 宿主侧唯一的授权入口是 `kotama-host` 的 `with_injection`——它**只在 Windows
+    /// 上存在**（`#[cfg(target_os = "windows")]`），且它打开的句柄同时带写与分配
+    /// 权限：今天授予 `Inject` 的会话在 host 层也能写、能冻结、能装 hook。`Grant`
+    /// 把能力分项记，host 的门禁按句柄记，两者**不是**一一对应——接服务面时要以
+    /// 注册表为准，不能从「有 `Inject`」推出「只有 `Inject`」。缺了这一项，注入就是
+    /// 一门账外能力：只看 `Grant` 判授权的服务面会把它漏掉。
     Inject,
 }
 
@@ -303,8 +308,9 @@ mod tests {
     }
 
     /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。
-    /// 此前的测试只断言只读集里**有什么**，没断言写类**不在**——`Inject` 加入前，
-    /// 注入在 `Capability` 里根本没有名字，服务面只看 `Grant` 判授权就会把它漏成账外能力。
+    /// 既有测试已钉住 `WriteMemory` / `Freeze` 不在（名字测试与 `Grant` 顺序测试都会
+    /// 红），这里补的是把它们作为**一组**断言：以后再加写类能力，往这个列表里添一行
+    /// 就行，不必再靠别的测试间接覆盖。
     ///
     /// mutate: inject-in-read-only (putting `Inject` into `READ_ONLY_CAPABILITIES`
     /// hands every fresh session the right to inject).
@@ -325,7 +331,8 @@ mod tests {
 
     /// `Inject` 与 `InstallHook` 是两件事：前者是会话被准做什么，后者是载荷能给出什么。
     /// 两个名字不能互相替代——把 `Inject` 的短名写成 `install-hook` 会让握手把「可注入」
-    /// 读成「有钩子体」，门禁就错了位。
+    /// 读成「有钩子体」，门禁就错了位。（名字测试已经钉住了 `inject` 这个短名本身；
+    /// 这条把「不等于 `install-hook`」单独写出来，是让红线在代码里可读，不是补洞。）
     ///
     /// mutate: inject-named-as-install-hook (`Inject` borrowing `InstallHook`'s name
     /// collapses the two and makes the red line unreadable on the wire).
