@@ -2189,7 +2189,8 @@ fn thunk_targets(
                 let after_stub =
                     offset >= 6 && bytes[offset - 6] == 0xFF && bytes[offset - 5] == 0x25;
                 // mutate: M1 (the offset guard dropped) / M2 (one byte is not enough) /
-                // M3 (int3 is not a boundary) / M4 (a segment start is not a boundary)
+                // M3 (int3 is not a boundary) / M4 (a segment start is not a boundary) /
+                // M5 (no boundary at all) / M6 (a nop taken as a boundary)
                 // 段首本身就是边界（与 `has_structural_boundary` 同一条规则）：`.plt.got`
                 // 的首项就是一个 `jmp [iat]`，IDA / Ghidra 都把它列为函数。
                 let at_boundary =
@@ -2837,11 +2838,16 @@ mod tests {
         }
     }
 
-    /// 导入跳转 stub 落在段首（offset 0）：前面没有字节可看。stripped 动态链接
-    /// PIE（`/bin/ls` 一类）在真机上就撞这里——`offset - 1` 对 `usize` 下溢，
-    /// debug 是 rc=101，release 是越界索引。
+    /// 导入跳转 stub 的边界判定，两个方向都钉。
     ///
-    /// mutate: M1 (the offset guard dropped: the first byte has no predecessor).
+    /// 起点：offset 0（段首本身就是边界——与 `has_structural_boundary` 同一条规则；
+    /// stripped 动态链接 PIE 的 `.plt.got` 首项就撞这里，`offset - 1` 对 `usize` 下溢，
+    /// debug 是 rc=101，release 是越界索引）、offset 1（守卫必须是 `>= 1`）、`ret` 后、
+    /// `int3` 后。
+    ///
+    /// 非起点：`0xB8`（指令中间字节）后、`nop` 后——`0x90` 也常是上一条指令的尾字节。
+    ///
+    /// mutate: M1 (every protection dropped) … M6 (a nop taken as a boundary).
     #[test]
     fn import_stub_at_segment_start_does_not_underflow() {
         let segment = |rva, size, execute| kotama::Segment {
@@ -2878,6 +2884,16 @@ mod tests {
         space.write(0x3020, &[0xCC]);
         space.write(0x3021, &[0xFF, 0x25]);
         space.write(0x3023, &(-0x1027i32).to_le_bytes());
+        // 段 B：前一字节是指令中间的 `0xB8`——不是边界，这个 stub 不该被认出来。
+        // 0x3041 + 6 - 0x1047 = 0x2000。
+        space.write(0x3040, &[0xB8]);
+        space.write(0x3041, &[0xFF, 0x25]);
+        space.write(0x3043, &(-0x1047i32).to_le_bytes());
+        // 段 B：`nop` 后跟一个 stub——`0x90` 也常是上一条指令的尾字节，不是边界。
+        // 0x3061 + 6 - 0x1067 = 0x2000。
+        space.write(0x3060, &[0x90]);
+        space.write(0x3061, &[0xFF, 0x25]);
+        space.write(0x3063, &(-0x1067i32).to_le_bytes());
         let sections = vec![
             SectionInfo {
                 rva: 0x1000,
@@ -2910,6 +2926,14 @@ mod tests {
         assert!(
             starts.contains(&0x3021),
             "int3 padding is a boundary too: {starts:?}"
+        );
+        assert!(
+            !starts.contains(&0x3041),
+            "a stub after an instruction's middle byte is not a start: {starts:?}"
+        );
+        assert!(
+            !starts.contains(&0x3061),
+            "a stub after a nop is not a start: {starts:?}"
         );
     }
 

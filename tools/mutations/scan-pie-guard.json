@@ -34,6 +34,18 @@
       "file": "s",
       "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
       "repl": "                let at_boundary = offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC);"
+    },
+    {
+      "name": "M5 the boundary concept dropped",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary = true;"
+    },
+    {
+      "name": "M6 a nop is taken as a boundary",
+      "file": "s",
+      "find": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));",
+      "repl": "                let at_boundary =\n                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC | 0x90));"
     }
   ]
 }
