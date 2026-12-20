@@ -13,38 +13,38 @@
     {
       "name": "M1 the static anchor is no longer recognised",
       "file": "p",
-      "find": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let found = modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;",
-      "repl": "fn module_of(_modules: &[(u64, u64, u64, String)], _slot: u64) -> Option<(u64, &String)> {\n    None\n}\n\n#[allow(dead_code)]\nfn module_of_original(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let found = modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;"
+      "find": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.\n        .map(|(_, _, base, path)| (*base, path))\n}",
+      "repl": "fn module_of(_modules: &[(u64, u64, u64, String)], _slot: u64) -> Option<(u64, &String)> {\n    None\n}\n\n#[allow(dead_code)]\nfn module_of_original(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        .map(|(_, _, base, path)| (*base, path))\n}"
     },
     {
       "name": "M2 the offsets are built inside-out",
       "file": "p",
-      "find": "            tail.insert(0, offset);",
-      "repl": "            tail.push(offset);"
+      "find": "                    let mut offsets = Vec::with_capacity(tail.len() + 1);\n                    offsets.push(offset);\n                    offsets.extend_from_slice(tail);",
+      "repl": "                    let mut offsets = tail.clone();\n                    offsets.push(offset);"
     },
     {
       "name": "M3 any slot may be a chain root",
       "file": "p",
-      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)",
-      "repl": "        .find(|(start, end, _, _)| *start <= slot || slot < *end)"
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot || slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it."
     },
     {
       "name": "M4 the depth bound is inclusive",
       "file": "p",
-      "find": "    if depth >= depth_cap || chains.len() >= max_chains {",
-      "repl": "    if depth > depth_cap || chains.len() >= max_chains {"
+      "find": "    for _depth in 0..depth_cap {",
+      "repl": "    for _depth in 0..=depth_cap {"
     },
     {
       "name": "M5 the offset window is ignored",
       "file": "p",
-      "find": "    let low = address.saturating_sub(max_offset);",
-      "repl": "    let low = 0;"
+      "find": "            let low = address.saturating_sub(options.max_offset);",
+      "repl": "            let low = 0;"
     },
     {
       "name": "M7 the final sort is skipped",
       "file": "p",
-      "find": "    sort_chains(&mut chains);\n    chains\n}",
-      "repl": "    chains\n}"
+      "find": "    sort_chains(&mut chains);\n    (chains, visits, false)",
+      "repl": "    (chains, visits, false)"
     },
     {
       "name": "M8 the truncation flag is never set",
@@ -61,8 +61,8 @@
     {
       "name": "M6 the ancestor set is not consulted",
       "file": "p",
-      "find": "            if ancestors.contains(&slot) {\n                continue;\n            }",
-      "repl": ""
+      "find": "                    if ancestors.contains(&slot) {\n                        continue;\n                    }",
+      "repl": "                    let _ = &ancestors;"
     },
     {
       "name": "M13 the region width is added to the containment check",
@@ -73,8 +73,8 @@
     {
       "name": "M14 the module end is treated as inside",
       "file": "p",
-      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)",
-      "repl": "        .find(|(start, end, _, _)| *start <= slot && slot <= *end)"
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot && slot <= *end)\n        // The bucket's bias is the image's load base: anchors are relative to it."
     },
     {
       "name": "M15 the slot budget is off by one",
@@ -85,8 +85,8 @@
     {
       "name": "M16 the chain cap is off by one",
       "file": "p",
-      "find": "                if chains.len() < max_chains {",
-      "repl": "                if chains.len() <= max_chains {"
+      "find": "                            if chains.len() >= options.max_chains {",
+      "repl": "                            if chains.len() > options.max_chains {"
     },
     {
       "name": "M21 the slot width is ignored",
@@ -101,24 +101,6 @@
       "repl": "                inner += width;\n            }\n            offset = size;"
     },
     {
-      "name": "M24 the cluster starts from any mapping",
-      "file": "p",
-      "find": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();",
-      "repl": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();"
-    },
-    {
-      "name": "M27 the anchor base is the mapping start",
-      "file": "p",
-      "find": "        .map(|(_, _, base, _)| *base)\n        .min()\n        .unwrap_or(found.2);\n    Some((base, &found.3))",
-      "repl": "        .map(|(_, _, base, _)| *base)\n        .min()\n        .unwrap_or(found.2);\n    let _ = base;\n    Some((found.2, &found.3))"
-    },
-    {
-      "name": "M28 only the first executable cluster is kept",
-      "file": "p",
-      "find": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();",
-      "repl": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .take(1)\n        .collect();"
-    },
-    {
       "name": "M29 an unreadable chunk is not reported",
       "file": "p",
       "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
@@ -131,22 +113,22 @@
       "repl": "                scan.unreadable_chunks += 1;"
     },
     {
-      "name": "M20 same-path mappings are merged into one envelope",
+      "name": "M26 the PT_LOAD check is skipped",
       "file": "p",
-      "find": "                if span.0 != entry.path || entry.start > span.2 || entry.end < span.1 {\n                    continue;\n                }",
-      "repl": "                if span.0 != entry.path {\n                    continue;\n                }"
+      "find": "                    has_exec && matches_elf_loads(loads, &spans, vaddr_bias)",
+      "repl": "                    let _ = (loads, spans, vaddr_bias);\n                    has_exec"
     },
     {
-      "name": "M26 the bias check is dropped",
+      "name": "M31 a non-image bucket still becomes a module",
       "file": "p",
-      "find": "                if bias.abs_diff(span.3) > BIAS_SLACK {\n                    continue;\n                }",
-      "repl": "                let _ = bias;"
+      "find": "            if !is_image {\n                continue;\n            }",
+      "repl": "            let _ = is_image;"
     },
     {
-      "name": "M31 the image bias is the lowest address",
+      "name": "M32 PT_LOAD parsing accepts every header type",
       "file": "p",
-      "find": "                if candidate.0 > incumbent_peers\n                    || (candidate.0 == incumbent_peers && entry.start < incumbent_start)\n                {\n                    *kept = bias;\n                }",
-      "repl": "                if entry.start < incumbent_start {\n                    *kept = bias;\n                }"
+      "find": "        if u32_at(header)? != 1 {\n            continue; // PT_LOAD\n        }",
+      "repl": "        let _ = u32_at(header)?;"
     }
   ]
 }

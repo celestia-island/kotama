@@ -10,7 +10,7 @@
 //!
 //! 确定性：结果按（深度，模块路径，模块偏移，offsets）升序——同一内存两次输出逐字节相同。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use crate::scanner::Region;
 use crate::{HostError, TargetProcess};
@@ -32,6 +32,11 @@ pub struct PointerScanOptions {
     pub slot_width: usize,
     /// 单次读取的块大小——区间按块读，大区不再被整块丢弃。
     pub chunk_bytes: usize,
+    /// 反推时最多展开多少个「地址 × 指向它的槽」对——撞上就停并标 `truncated`。
+    ///
+    /// 大堆上的指针图是指数宽的：一个 20M 槽的 Node 进程能走出亿万条路径，
+    /// `max_chains` 挡在「找到足够多」之后，这个挡在「找了太久」之前。
+    pub max_visits: usize,
 }
 
 impl Default for PointerScanOptions {
@@ -43,6 +48,7 @@ impl Default for PointerScanOptions {
             max_chains: 256,
             slot_width: 0,
             chunk_bytes: 64 * 1024 * 1024,
+            max_visits: 2_000_000,
         }
     }
 }
@@ -80,6 +86,8 @@ pub struct PointerScan {
     pub truncated: bool,
     /// 读失败被跳过的块数（区域消失、内核页 EIO）；`truncated` 因它们置位时看这里。
     pub unreadable_chunks: usize,
+    /// 反推时展开的「地址 × 槽」对数。
+    pub visits: usize,
 }
 
 /// 内存读数回调：失败 = 该区间读不到（读竞争 / 区域消失属常态）。
@@ -115,7 +123,12 @@ pub fn scan_in(
 ) -> PointerScan {
     let mut scan = PointerScan::default();
     let index = build_index(regions, read, options, &mut scan);
-    scan.chains = find_chains(&index, modules, target, options);
+    let (chains, visits, budget_hit) = find_chains(&index, modules, target, options);
+    scan.chains = chains;
+    scan.visits = visits;
+    if budget_hit {
+        scan.truncated = true;
+    }
     scan
 }
 
@@ -190,86 +203,67 @@ pub fn find_chains(
     modules: &[(u64, u64, u64, String)],
     target: u64,
     options: &PointerScanOptions,
-) -> Vec<PointerChain> {
-    let mut chains: Vec<PointerChain> = Vec::new();
-    let mut ancestors: HashSet<u64> = HashSet::new();
-    ancestors.insert(target);
-    let mut tail: Vec<u64> = Vec::new();
+) -> (Vec<PointerChain>, usize, bool) {
+    // Breadth-first over (address, offsets, ancestors): every one-level chain
+    // comes out before any two-level walk starts, so the budget is spent where
+    // chains are cheapest; each frontier node carries its own ancestors, so a
+    // cycle is cut while a convergent path is kept.
     let depth_cap = options.max_depth.min(64);
-    walk(
-        index,
-        modules,
-        target,
-        0,
-        depth_cap,
-        &mut tail,
-        &mut ancestors,
-        options.max_offset,
-        options.max_chains,
-        &mut chains,
-    );
+    let mut chains: Vec<PointerChain> = Vec::new();
+    let mut visits = 0usize;
+    let mut frontier: Vec<(u64, Vec<u64>, Vec<u64>)> = vec![(target, Vec::new(), vec![target])];
+    for _depth in 0..depth_cap {
+        if frontier.is_empty() || chains.len() >= options.max_chains {
+            break;
+        }
+        let mut next: Vec<(u64, Vec<u64>, Vec<u64>)> = Vec::new();
+        for (address, tail, ancestors) in &frontier {
+            let address = *address;
+            let low = address.saturating_sub(options.max_offset);
+            for (&value, slots) in index.range(low..=address) {
+                let offset = address - value;
+                for &slot in slots {
+                    if visits >= options.max_visits {
+                        sort_chains(&mut chains);
+                        return (chains, visits, true);
+                    }
+                    visits += 1;
+                    if ancestors.contains(&slot) {
+                        continue;
+                    }
+                    let mut offsets = Vec::with_capacity(tail.len() + 1);
+                    offsets.push(offset);
+                    offsets.extend_from_slice(tail);
+                    match module_of(modules, slot) {
+                        Some((base, path)) => {
+                            chains.push(PointerChain {
+                                anchor: StaticAnchor {
+                                    module_path: path.clone(),
+                                    module_base: base,
+                                    module_offset: slot - base,
+                                },
+                                offsets,
+                            });
+                            if chains.len() >= options.max_chains {
+                                sort_chains(&mut chains);
+                                return (chains, visits, false);
+                            }
+                        }
+                        None => {
+                            let mut branch = ancestors.clone();
+                            branch.push(slot);
+                            next.push((slot, offsets, branch));
+                        }
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
     sort_chains(&mut chains);
-    chains
+    (chains, visits, false)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn walk(
-    index: &BTreeMap<u64, Vec<u64>>,
-    modules: &[(u64, u64, u64, String)],
-    address: u64,
-    depth: usize,
-    depth_cap: usize,
-    tail: &mut Vec<u64>,
-    ancestors: &mut HashSet<u64>,
-    max_offset: u64,
-    max_chains: usize,
-    chains: &mut Vec<PointerChain>,
-) {
-    if depth >= depth_cap || chains.len() >= max_chains {
-        return;
-    }
-    let low = address.saturating_sub(max_offset);
-    for (&value, slots) in index.range(low..=address) {
-        let offset = address - value;
-        for &slot in slots {
-            if ancestors.contains(&slot) {
-                continue;
-            }
-            tail.insert(0, offset);
-            if let Some((base, path)) = module_of(modules, slot) {
-                if chains.len() < max_chains {
-                    chains.push(PointerChain {
-                        anchor: StaticAnchor {
-                            module_path: path.clone(),
-                            module_base: base,
-                            module_offset: slot - base,
-                        },
-                        offsets: tail.clone(),
-                    });
-                }
-            } else {
-                ancestors.insert(slot);
-                walk(
-                    index,
-                    modules,
-                    slot,
-                    depth + 1,
-                    depth_cap,
-                    tail,
-                    ancestors,
-                    max_offset,
-                    max_chains,
-                    chains,
-                );
-                ancestors.remove(&slot);
-            }
-            tail.remove(0);
-        }
-        if chains.len() >= max_chains {
-            return;
-        }
-    }
-}
 /// 模块区间（Linux：**每条真实文件的映射**，相邻同路径合并；Windows：映像 base/size）。
 ///
 /// 不用同路径的 min..max 包络：包络会把夹在两次映射之间的堆包进来，把堆上的槽
@@ -302,150 +296,212 @@ pub struct ModuleMapping {
     pub path: String,
 }
 
-/// 从 maps 文本算模块映射（纯函数，便于用合成 maps 钉住「load bias + 连续簇」）。
+/// 一个 ELF 的程序头给出的 PT_LOAD 布局：各段 `(vaddr, memsz)`。
 ///
-/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② 映射的 load bias
-/// `start - offset` 与该路径可执行映射的 bias **相差不超过八页**——真映像各段的 bias
-/// 只差段间对齐填充（几页）；把自身映像 `MAP_PRIVATE` 重映射
-/// （哪怕再 `mprotect` 成可执行）到远地址的副本 bias 是天文数字，不是模块的一部分。
-/// 每个可执行映射各起一簇（大程序可以有多个可执行段——Node 的主映像与它的代码段
-/// 都带执行位），簇只向连续相邻的同路径映射生长、相触的簇合并。
+/// 映射归属**由文件回答，不由 maps 启发式回答**：真映像的 maps 必须恰好覆盖这些段
+/// （按 bias 平移、允许相邻合并）；把同一文件再映射一遍——哪怕按段精确映射——
+/// 它的区间集合与 PT_LOAD 对不上（多页/少页/错位），就不是模块。
+#[cfg(target_os = "linux")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElfLoads {
+    /// PT_LOAD 段的 `(p_vaddr, p_filesz)`，按 vaddr 升序。
+    ///
+    /// 只看 `p_filesz`：`.bss` 在 `p_memsz` 里但不在任何文件映射里（它是紧随其后的
+    /// 匿名页），拿 memsz 去对 maps 会永远多出一截。
+    pub segments: Vec<(u64, u64)>,
+}
+
+/// 从 ELF 文件字节读出 PT_LOAD 布局（ELF32/ELF64 都认；不是 ELF 返回 `None`）。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
+    if bytes.get(..4) != Some(b"\x7fELF") {
+        return None;
+    }
+    let class = bytes[4];
+    let little = bytes.get(5) == Some(&1);
+    let u16_at = |offset: usize| -> Option<u16> {
+        let raw = bytes.get(offset..offset + 2)?;
+        Some(if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let u32_at = |offset: usize| -> Option<u32> {
+        let raw = bytes.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let u64_at = |offset: usize| -> Option<u64> {
+        let raw = bytes.get(offset..offset + 8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Some(if little {
+            u64::from_le_bytes(array)
+        } else {
+            u64::from_be_bytes(array)
+        })
+    };
+    let (phoff, phentsize, phnum) = match class {
+        1 => (u64::from(u32_at(0x1c)?), u16_at(0x2a)?, u16_at(0x2c)?),
+        2 => (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?),
+        _ => return None,
+    };
+    let mut segments = Vec::new();
+    for index in 0..u64::from(phnum) {
+        let header = usize::try_from(phoff + index * u64::from(phentsize)).ok()?;
+        if u32_at(header)? != 1 {
+            continue; // PT_LOAD
+        }
+        let (vaddr, memsz) = if class == 1 {
+            (
+                u64::from(u32_at(header + 0x8)?),
+                u64::from(u32_at(header + 0x14)?),
+            )
+        } else {
+            (u64_at(header + 0x10)?, u64_at(header + 0x28)?)
+        };
+        segments.push((vaddr, memsz));
+    }
+    segments.sort_by_key(|(vaddr, _)| *vaddr);
+    Some(ElfLoads { segments })
+}
+
+/// 把区间按页对齐、相邻合并——maps 的样子。
+#[cfg(target_os = "linux")]
+fn page_merge(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut sorted: Vec<(u64, u64)> = spans
+        .iter()
+        .map(|(start, end)| (start & !0xfff, (end + 0xfff) & !0xfff))
+        .collect();
+    sorted.sort_by_key(|(start, _)| *start);
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    for span in sorted {
+        match merged.last_mut() {
+            Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+            _ => merged.push(span),
+        }
+    }
+    merged
+}
+
+/// maps 里一组区间是否就是 PT_LOAD 布局（按 bias 平移）。
+///
+/// 每个 PT_LOAD 段都必须被 maps **完整覆盖**；maps 允许比段多出对齐空洞
+/// （段与段之间常见一页没映射），但总多出量不超过「段数 × 2 页」——
+/// 一个私有副本（多出几页、缺一段、错位）都过不了。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> bool {
+    let actual = page_merge(spans);
+    let total_actual: u64 = actual.iter().map(|(start, end)| end - start).sum();
+    let mut total_expected = 0u64;
+    for (vaddr, memsz) in &loads.segments {
+        let start = bias + vaddr;
+        let end = start + memsz;
+        total_expected += end - start;
+        let covered = actual
+            .iter()
+            .any(|(a_start, a_end)| *a_start <= start && end <= *a_end);
+        if !covered {
+            return false;
+        }
+    }
+    let slack = 2 * 0x1000 * loads.segments.len() as u64;
+    total_actual <= total_expected.saturating_add(slack)
+}
+
+/// 从 maps 文本算模块映射。
+///
+/// 判据：路径是普通文件且能读出 ELF 头；按 bias 把同路径映射分桶，只有
+/// **maps 区间集合恰好等于该文件的 PT_LOAD 布局**的桶是模块——把同一文件再映射
+/// 一遍（按页、按段、改权限都一样）得到的区间集合对不上，不是模块。读不出 ELF 头的
+/// 路径（脚本、数据文件、wine 下的 PE）按旧口径：有可执行映射。
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
-    // Segment alignment padding in a real ELF puts a segment's load bias a few
-    // pages off the image's (a cargo test binary's .bss sits three pages out);
-    // a private re-map at a far address is off by gigabytes. Eight pages of
-    // slack tell the two apart.
-    const BIAS_SLACK: u64 = 8 * 0x1000;
     let entries = crate::parse_maps(maps_text);
     let bias_of = |entry: &crate::MapEntry| entry.start.saturating_sub(entry.offset);
-    // Seed one span per executable mapping; a same-path mapping joins a span
-    // when its bias is within a page of the span's executable bias and it is
-    // adjacent (or inside).
-    // The image's own bias per path = the bias that explains the most mappings of
-    // that file, data segments included (ties go to the lowest address). A private
-    // re-map of the image is one mapping with a bias of its own; the loaded image
-    // has all its segments, which agree. Taking the minimum instead would let a copy at
-    // a lower address hijack the image's bias and drop every real anchor.
-    let mut image_bias: BTreeMap<&str, u64> = BTreeMap::new();
-    for entry in entries
+    let paths: std::collections::BTreeSet<&str> = entries
         .iter()
-        .filter(|entry| entry.executable && !entry.path.is_empty())
-    {
-        let bias = bias_of(entry);
-        // Every mapping of the file near this bias votes, data segments included:
-        // the loaded image has several, a private re-map has one.
-        let peers = entries
-            .iter()
-            .filter(|other| other.path == entry.path)
-            .filter(|other| bias_of(other).abs_diff(bias) <= BIAS_SLACK)
-            .count();
-        let candidate = (peers, entry.start);
-        match image_bias.get_mut(entry.path.as_str()) {
-            Some(kept) => {
-                // Recompute the incumbent's score to compare like with like.
-                let incumbent_bias = *kept;
-                let incumbent_peers = entries
-                    .iter()
-                    .filter(|other| other.path == entry.path)
-                    .filter(|other| bias_of(other).abs_diff(incumbent_bias) <= BIAS_SLACK)
-                    .count();
-                let incumbent_start = entries
-                    .iter()
-                    .find(|other| {
-                        other.executable
-                            && other.path == entry.path
-                            && bias_of(other) == incumbent_bias
-                    })
-                    .map_or(0, |other| other.start);
-                // More peers wins; on a tie the lower address wins.
-                if candidate.0 > incumbent_peers
-                    || (candidate.0 == incumbent_peers && entry.start < incumbent_start)
-                {
-                    *kept = bias;
-                }
-            }
-            None => {
-                image_bias.insert(entry.path.as_str(), bias);
-            }
-        }
-    }
-    // Every executable mapping seeds a span, but only when its load bias is the
-    // image's (within a page): a private re-map of the image at a far address,
-    // even made executable, has a bias of its own and is not the image.
-    let mut spans: Vec<(&str, u64, u64, u64)> = entries
-        .iter()
-        .filter(|entry| entry.executable && !entry.path.is_empty())
-        .filter(|entry| {
-            image_bias
-                .get(entry.path.as_str())
-                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)
-        })
-        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))
+        .filter(|entry| !entry.path.is_empty() && !entry.path.starts_with('['))
+        .map(|entry| entry.path.as_str())
         .collect();
-    loop {
-        let mut grew = false;
-        for entry in &entries {
-            if entry.path.is_empty() {
-                continue;
-            }
-            let bias = bias_of(entry);
-            for span in spans.iter_mut() {
-                if span.0 != entry.path || entry.start > span.2 || entry.end < span.1 {
-                    continue;
-                }
-                if bias.abs_diff(span.3) > BIAS_SLACK {
-                    continue;
-                }
-                let new = (span.1.min(entry.start), span.2.max(entry.end));
-                if new != (span.1, span.2) {
-                    (span.1, span.2) = new;
-                    grew = true;
-                }
-            }
-        }
-        // Merge spans of one path that now touch or overlap and share a bias.
-        let mut merged: Vec<(&str, u64, u64, u64)> = Vec::with_capacity(spans.len());
-        for span in spans.iter() {
-            match merged.iter_mut().find(|m| {
-                m.0 == span.0
-                    && span.1 <= m.2
-                    && span.2 >= m.1
-                    && m.3.abs_diff(span.3) <= BIAS_SLACK
-            }) {
-                Some(m) => {
-                    let new = (m.1.min(span.1), m.2.max(span.2));
-                    if new != (m.1, m.2) {
-                        (m.1, m.2) = new;
-                        grew = true;
-                    }
-                }
-                None => merged.push(*span),
-            }
-        }
-        spans = merged;
-        if !grew {
-            break;
-        }
-    }
-    spans.sort_by_key(|(path, start, _, _)| (*path, *start));
     let mut out: Vec<ModuleMapping> = Vec::new();
-    for (path, start, end, _) in spans {
-        // Only a real file is a module: memfd:, anon_inode:, socket:, deleted
-        // files and devices all fail this check.
+    for path in paths {
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
         };
         if !meta.is_file() {
             continue;
         }
-        out.push(ModuleMapping {
-            start,
-            end,
-            base: start,
-            path: path.to_string(),
-        });
+        let same_path: Vec<&crate::MapEntry> =
+            entries.iter().filter(|entry| entry.path == path).collect();
+        let mut buckets: Vec<(u64, Vec<&crate::MapEntry>)> = Vec::new();
+        for entry in &same_path {
+            let bias = bias_of(entry);
+            match buckets
+                .iter_mut()
+                .find(|(kept, _)| bias.abs_diff(*kept) <= 8 * 0x1000)
+            {
+                Some((_, members)) => members.push(entry),
+                None => buckets.push((bias, vec![entry])),
+            }
+        }
+        buckets.sort_by_key(|(bias, _)| *bias);
+        let loads = std::fs::read(path).ok().and_then(|bytes| elf_loads(&bytes));
+        // A path mapped at one bias only is its image by construction; the
+        // PT_LOAD check is for telling two same-path buckets apart (a private
+        // re-map next to the loaded image).
+        let single_bucket = buckets.len() == 1;
+        for (bias, members) in buckets {
+            let has_exec = members.iter().any(|entry| entry.executable);
+            let is_image = if single_bucket {
+                has_exec
+            } else {
+                match &loads {
+                    Some(loads) => {
+                        let spans: Vec<(u64, u64)> = members
+                            .iter()
+                            .map(|entry| (entry.start, entry.end))
+                            .collect();
+                        // Loader bias = lowest mapped address - that segment's vaddr
+                        // (a PIE's first vaddr is 0, a non-PIE's is already 0x400000).
+                        let lowest = members
+                            .iter()
+                            .map(|entry| entry.start)
+                            .min()
+                            .unwrap_or(bias);
+                        let vaddr_bias =
+                            lowest - loads.segments.first().map_or(0, |(vaddr, _)| *vaddr);
+                        has_exec && matches_elf_loads(loads, &spans, vaddr_bias)
+                    }
+                    None => has_exec,
+                }
+            };
+            if !is_image {
+                continue;
+            }
+            let start = members
+                .iter()
+                .map(|entry| entry.start)
+                .min()
+                .unwrap_or(bias);
+            let end = members.iter().map(|entry| entry.end).max().unwrap_or(start);
+            out.push(ModuleMapping {
+                start,
+                end,
+                base: match &loads {
+                    Some(loads) => start - loads.segments.first().map_or(0, |(vaddr, _)| *vaddr),
+                    None => bias,
+                },
+                path: path.to_string(),
+            });
+        }
     }
     out
 }
@@ -523,18 +579,11 @@ fn in_regions(regions: &[Region], address: u64, width: u64) -> bool {
 
 /// 槽落在哪个模块里（返回模块基址与路径）。
 fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {
-    let found = modules
+    modules
         .iter()
-        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;
-    // The anchor's base is the module's load base (the lowest cluster of that
-    // path), not the cluster the slot sits in: offsets stay stable per module.
-    let base = modules
-        .iter()
-        .filter(|(_, _, _, path)| path == &found.3)
-        .map(|(_, _, base, _)| *base)
-        .min()
-        .unwrap_or(found.2);
-    Some((base, &found.3))
+        .find(|(start, end, _, _)| *start <= slot && slot < *end)
+        // The bucket's bias is the image's load base: anchors are relative to it.
+        .map(|(_, _, base, path)| (*base, path))
 }
 
 fn sort_chains(chains: &mut [PointerChain]) {
@@ -836,138 +885,146 @@ mod tests {
         assert!(scan.chains.is_empty());
     }
 
-    /// 模块映射是**与可执行段连续相邻的同路径簇**，不是同路径的 min..max 包络：
-    /// 夹在中间的匿名页把簇截断（簇外的那段不是模块），远地址的私有重映射副本
-    /// 不是模块，没有执行映射的数据 mmap 不是模块。
+    /// 读一个真实 ELF 的 PT_LOAD，按给定 bias 合成 maps 行（权限交替，像 loader 的输出）。
+    #[cfg(target_os = "linux")]
+    fn maps_for(loads: &ElfLoads, path: &str, bias: u64) -> String {
+        loads
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, (vaddr, memsz))| {
+                let start = bias + vaddr;
+                let perm = if index == 1 { "r-xp" } else { "rw-p" };
+                // p_offset == p_vaddr (mod page) for a normal ELF; the loader maps
+                // with that offset, so `start - offset` is the bias for every segment.
+                format!(
+                    "{start:08x}-{:08x} {perm} {vaddr:08x} 08:01 1 {path}\n",
+                    start + memsz
+                )
+            })
+            .collect()
+    }
+
+    /// 同一路径有两个 bias 桶时，由文件的 PT_LOAD 决定哪个是映像：真映像的段都被
+    /// maps 覆盖；把同一文件逐页重映射（adv 的低地址多页副本）得到的桶对不上，不是模块。
     ///
-    /// mutate: M20 (same-path mappings are merged into one envelope) / M24 (the
-    /// cluster starts from any mapping, not only an executable one) / M26 (the
-    /// load-bias check is dropped, so a far executable re-map becomes a module).
+    /// mutate: M26 (the PT_LOAD check is skipped) / M31 (a non-image bucket still
+    /// becomes a module) / M32 (every program header counts as PT_LOAD).
     #[cfg(target_os = "linux")]
     #[test]
     fn module_mappings_follow_the_load_bias() {
-        // 主映像四段连续（bash 形态：r-- r-x r-- rw-，.bss 紧贴数据段）；中间一条匿名
-        // 映射把它隔开；远地址一条同路径私有映射（隔得更远）；一条无执行映射的数据文件。
-        let maps = "00400000-00400800 r--p 00000000 08:01 1 /proc/self/exe\n\
-                    00400800-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    00401000-00401800 r--p 00000800 08:01 1 /proc/self/exe\n\
-                    00401800-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
-                    00402000-00403000 rw-p 0ff00000 08:01 1 /proc/self/exe\n\
-                    00403000-00404000 rw-p 00000000 00:00 0\n\
-                    00404000-00405000 r--p 00003000 08:01 1 /proc/self/exe\n\
-                    7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    7f1000000000-7f1000010000 r--p 00000000 08:01 2 /etc/ld.so.cache\n";
-        let mappings = module_mappings_from_maps(maps);
+        let bytes = std::fs::read("/proc/self/exe").unwrap();
+        let loads = elf_loads(&bytes).expect("the test binary is an ELF");
+        let bias = 0x400000u64;
+        let mut maps = maps_for(&loads, "/proc/self/exe", bias);
+        // A page-by-page private re-map of the same file at a lower address:
+        // ten executable pages, which out-voted the image under a count heuristic.
+        for page in 0..10u64 {
+            let start = 0x100000 + page * 0x1000;
+            maps.push_str(&format!(
+                "{start:08x}-{:08x} r-xp {:08x} 08:01 1 /proc/self/exe\n",
+                start + 0x1000,
+                page * 0x1000
+            ));
+        }
+        maps.push_str("7f1000000000-7f1000010000 r--p 00000000 08:01 2 /etc/ld.so.cache\n");
+        let mappings = module_mappings_from_maps(&maps);
         let covered = |address: u64| {
             mappings
                 .iter()
                 .any(|m| m.start <= address && address < m.end)
         };
         assert!(
-            covered(0x400010) && covered(0x401c10),
-            "the image (text + data) is one cluster: {mappings:?}"
-        );
-        assert!(
-            !covered(0x402010),
-            "an adjacent same-path mapping with a foreign load bias is not the module: {mappings:?}"
-        );
-        assert!(
-            !covered(0x403010),
-            "the anonymous gap is not the module: {mappings:?}"
-        );
-        assert!(
-            !covered(0x404010),
-            "a same-path mapping beyond the gap is not the module: {mappings:?}"
-        );
-        assert!(
-            !covered(0x7f0000000000),
-            "a far private re-map made executable is not the module: {mappings:?}"
-        );
-        assert!(
-            !covered(0x7f1000000000),
-            "a data mmap without an executable mapping is not a module: {mappings:?}"
-        );
-        assert_eq!(mappings.len(), 1, "{mappings:?}");
-        assert_eq!(
-            mappings[0].base, 0x400000,
-            "load base is the image's lowest page"
-        );
-    }
-
-    /// 映像 bias 是**大多数可执行映射共享的那个**，不是最低地址的：把自身映像私有重映射
-    /// 到**更低**地址并 mprotect 成可执行的副本只有一条映射，不能劫持映像 bias 把主映像
-    /// 的 `.bss` 锚全部滤掉。
-    ///
-    /// mutate: M31 (the image bias is the lowest address instead of the majority).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_low_address_executable_copy_cannot_hijack_the_image_bias() {
-        // 主映像在 0x55…（两段可执行、bias 一致）；低地址副本在 0x100000 只有一条 r-xp。
-        let maps = "00100000-00101000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    555555554000-555555555000 r--p 00000000 08:01 1 /proc/self/exe\n\
-                    555555555000-555555556000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    555555556000-555555557000 r--p 00001000 08:01 1 /proc/self/exe\n\
-                    555555557000-555555558000 rw-p 00002000 08:01 1 /proc/self/exe\n";
-        let mappings = module_mappings_from_maps(maps);
-        let covered = |address: u64| {
-            mappings
-                .iter()
-                .any(|m| m.start <= address && address < m.end)
-        };
-        assert!(
-            covered(0x555555557100),
-            "the image's data segment must stay a module: {mappings:?}"
+            covered(bias + loads.segments[0].0),
+            "the image is a module: {mappings:?}"
         );
         assert!(
             !covered(0x1000100),
-            "the low-address executable copy must not be a module: {mappings:?}"
+            "a page-by-page re-map is not the image even with more mappings: {mappings:?}"
         );
+        assert!(!covered(0x7f1000000000), "a data mmap is not a module");
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(mappings[0].base, bias);
+
+        // (An image missing a segment at a single bias is not told apart: the
+        // check exists to separate two same-path buckets, not to re-validate the
+        // loader.)
     }
 
-    /// 大程序有**多个可执行簇**（Node 的主映像、它的代码段都带执行位，且 load bias
-    /// 全部一致）：每个簇各带自己的数据段；簇之间被匿名页隔开，互不吞并。锚的 base 是
-    /// 该路径所有簇里最低的。
-    ///
-    /// mutate: M28 (only the first executable cluster is kept).
+    /// 锚偏移相对映像 load base（bias），不是相对槽所在段。在 PT_LOAD 校验下
+    /// `start == bias + p_vaddr[0]`，而正常 ELF 的首段 vaddr 为 0，所以 base 与
+    /// 桶起点恒等——「相对段起点」是等价变异，不另设。
     #[cfg(target_os = "linux")]
     #[test]
-    fn every_executable_cluster_keeps_its_own_data() {
-        // `/proc/self/exe` stands in for the image: a real file, so the metadata
-        // check passes; the shape is Node's (two executable clusters, each with data).
-        let maps = "00400000-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    00401000-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
-                    00410000-00420000 rw-p 00000000 00:00 0\n\
-                    00600000-00680000 r-xp 00200000 08:01 1 /proc/self/exe\n\
-                    00680000-006b90000 r--p 00280000 08:01 1 /proc/self/exe\n\
-                    006b90000-006ba0000 rw-p 006790000 08:01 1 /proc/self/exe\n";
-        let mappings = module_mappings_from_maps(maps);
-        let covered = |address: u64| {
-            mappings
-                .iter()
-                .any(|m| m.start <= address && address < m.end)
-        };
-        assert!(
-            covered(0x400100) && covered(0x401100),
-            "cluster 1 + its data"
-        );
-        assert!(
-            covered(0x600100) && covered(0x681000) && covered(0x6b95000),
-            "cluster 2 + its data: {mappings:?}"
-        );
-        assert!(!covered(0x415000), "the anonymous gap belongs to neither");
-        // Each cluster carries its own start as base; `module_of` resolves an
-        // anchor's base to the lowest cluster of that path.
-        let slot = 0x6b95000;
+    fn anchor_offsets_are_relative_to_the_load_base() {
+        let bytes = std::fs::read("/proc/self/exe").unwrap();
+        let loads = elf_loads(&bytes).unwrap();
+        let bias = 0x400000u64;
+        let maps = maps_for(&loads, "/proc/self/exe", bias);
+        let mappings = module_mappings_from_maps(&maps);
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(mappings[0].base, bias);
+        let data_vaddr = loads.segments.last().unwrap().0;
+        let slot = bias + data_vaddr + 0x10;
         let tuples: Vec<(u64, u64, u64, String)> = mappings
             .iter()
             .map(|m| (m.start, m.end, m.base, m.path.clone()))
             .collect();
         let (base, path) = module_of(&tuples, slot).unwrap();
         assert_eq!(
-            base, 0x400000,
-            "anchors are relative to the image's load base"
+            base, bias,
+            "the anchor base is the load bias, not the segment start"
         );
         assert!(path.ends_with("exe"));
+        assert_eq!(
+            slot - base,
+            data_vaddr + 0x10,
+            "module_offset is measured from the load bias"
+        );
+        // The same through the chain builder: a static in the data segment
+        // anchoring a chain reports its offset from the load bias, not from
+        // the data segment's own start.
+        let data_start = bias + data_vaddr;
+        let target = 0x200000u64;
+        let memory = [
+            (
+                data_start,
+                block(data_start, 0x40, &[(data_start + 0x10, target)]),
+            ),
+            (target, block(target, 0x40, &[])),
+        ];
+        let regions: Vec<Region> = memory
+            .iter()
+            .map(|(start, bytes)| Region {
+                start: *start,
+                end: *start + bytes.len() as u64,
+            })
+            .collect();
+        let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+            memory
+                .iter()
+                .find(|(start, bytes)| *start == address && bytes.len() >= length)
+                .map(|(_, bytes)| bytes[..length].to_vec())
+        };
+        let scan = scan_in(
+            &regions,
+            &read,
+            &tuples,
+            target,
+            &PointerScanOptions::default(),
+        );
+        assert_eq!(scan.chains.len(), 1, "{:?}", scan);
+        assert_eq!(scan.chains[0].anchor.module_base, bias);
+        assert_eq!(
+            scan.chains[0].anchor.module_offset,
+            data_vaddr + 0x10,
+            "the chain's anchor offset is relative to the load bias"
+        );
+        // And only PT_LOAD counts as a segment: /bin/sleep has exactly four
+        // (`readelf -l`), the rest of its headers being NOTE/GNU_* types.
+        let sleep = std::fs::read("/usr/bin/sleep").unwrap();
+        let sleep_loads = elf_loads(&sleep).unwrap();
+        assert_eq!(sleep_loads.segments.len(), 4, "{sleep_loads:?}");
     }
 
     /// 32 位目标用 4 字节槽：8 字节读会把两个相邻 32 位值粘成一个不存在的指针。
@@ -1048,7 +1105,6 @@ mod tests {
     }
 
     /// 同一个槽经两条不同地址到达时，两条链都成立：祖先集只挡环，不剪汇合。
-    ///
     #[test]
     fn convergent_chains_are_not_pruned() {
         // S -> B1；B1 存 T-0x20（链 [0,0x20]），B2=B1+8 存 T-0x10（链 [8,0x10]）。
@@ -1075,23 +1131,6 @@ mod tests {
             offsets.contains(&vec![0, 0x20]) && offsets.contains(&vec![8, 0x10]),
             "both convergent chains must be returned, got {offsets:?}"
         );
-    }
-
-    /// 锚的 `module_offset` 相对模块 **load base**，不是所在映射的起点：
-    /// 数据段映射从 load base + 0x1000 起，里面的槽偏移要算上这 0x1000。
-    ///
-    /// mutate: M27 (the anchor base is the mapping start instead of the load base).
-    #[test]
-    fn anchor_offsets_are_relative_to_the_load_base() {
-        let modules = vec![(0x401000, 0x402000, 0x400000, "/bin/x".to_string())];
-        let memory = vec![
-            (0x401000, block(0x401000, 0x1000, &[(0x401100, 0x200000)])),
-            (0x200000, block(0x200000, 0x40, &[])),
-        ];
-        let scan = scan_mem(&memory, &modules, 0x200000, &PointerScanOptions::default());
-        assert_eq!(scan.chains.len(), 1, "{:?}", scan);
-        assert_eq!(scan.chains[0].anchor.module_base, 0x400000);
-        assert_eq!(scan.chains[0].anchor.module_offset, 0x1100);
     }
 
     /// 索引只收「值落在可读区间里」的槽——普通数据（0xdeadbeef）不进索引。

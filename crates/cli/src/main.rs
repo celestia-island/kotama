@@ -55,7 +55,7 @@ Commands:
                              Engine's unknown-initial-value entry), then narrows;
                              candidates stop at 200000 and `truncated` says so
   live ptrscan <pid> <target> [--max-depth N] [--max-offset N] [--max-slots N] [--limit N]
-                             [--width 4|8]
+                             [--max-visits N] [--width 4|8]
                              Pointer scan: walk back from the target address to static
                              module anchors, one offset per level (Cheat Engine's
                              pointer scan). Target is 0x… or decimal; --width
@@ -1231,6 +1231,13 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
                     return ExitCode::from(2);
                 }
             },
+            "--max-visits" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value) => options.max_visits = value,
+                None => {
+                    eprintln!("kotama: --max-visits wants a number");
+                    return ExitCode::from(2);
+                }
+            },
             "--limit" => match iter.next().and_then(|v| v.parse().ok()) {
                 Some(value) => options.max_chains = value,
                 None => {
@@ -1274,6 +1281,7 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
         slots_indexed: usize,
         truncated: bool,
         unreadable_chunks: usize,
+        visits: usize,
     }
     let chains: Vec<ChainJson> = scan
         .chains
@@ -1294,6 +1302,7 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
         slots_indexed: scan.slots_indexed,
         truncated: scan.truncated,
         unreadable_chunks: scan.unreadable_chunks,
+        visits: scan.visits,
     }) {
         Ok(json) => {
             println!("{json}");
