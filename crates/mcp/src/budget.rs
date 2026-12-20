@@ -1,6 +1,6 @@
 //! The budget: the three limits the tool face must stay under.
 //!
-//! The 2026-11-15 incident (`_ledger/ports-and-domains.md`) was a gateway
+//! A 2026-11-15 incident was a gateway
 //! returning 400 because 56 of 286 tool schemas carried a `pattern` regex and
 //! the cumulative body tripped an edge filter. Nothing here can repair that at
 //! runtime; the only place to stop it is before the catalog ships. So the
@@ -264,6 +264,3 @@ fn walks_regex_or_reference(value: &serde_json::Value, keys_are_arguments: bool)
         walks_regex_or_reference(child, child_keys_are_arguments)
     })
 }
-
-#[allow(dead_code)]
-fn _assert_tool_is_used(_: &Tool) {}

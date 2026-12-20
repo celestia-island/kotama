@@ -57,12 +57,22 @@ fn write_tools_are_not_registered_by_default() {
 /// exact trigger.
 ///
 /// mutate: pattern-allowed (a `has_pattern` that returns false lets a regex
-/// through to the gateway that rated it as an attack).
+/// Every tool's schema carries no regex and no reference, at any depth — the
+/// incident's exact trigger, and the thing the gate refuses. This asks the
+/// gate itself rather than searching the text: a property *named* `pattern`
+/// is an argument, and a description saying "pattern" is prose.
+///
+/// mutate: pattern-allowed (a walker that returns false lets a regex through
+/// to the gateway that rated it as an attack).
 #[test]
 fn no_schema_carries_a_pattern_regex() {
     for tool in tools() {
-        let text = tool.schema.to_string();
-        assert!(!text.contains("\"pattern\""), "{}: {}", tool.name, text);
+        assert!(
+            !budget::has_pattern(&tool.schema),
+            "{}: {}",
+            tool.name,
+            tool.schema
+        );
     }
 }
 

@@ -5,11 +5,11 @@
 //!
 //! - **fewer than 24 tools** — coarse and parameterised (`kind` enums spelled out
 //!   in the description) instead of one tool per provider × grammar family, which
-//!   is how REA grew to 150+;
-//! - **zero `pattern` regex** — the 2026-11-15 incident (`ports-and-domains.md`)
-//!   had 56 of 286 tool schemas carrying a `pattern`, and a mobile-cloud edge
-//!   rated the cumulative body until it returned 400. Enumerations go in the
-//!   description; a regex goes nowhere;
+//!   is how the reference tool face grew past 150;
+//! - **zero `pattern` regex** — a 2026-11-15 incident had 56 of 286 tool
+//!   schemas carrying a `pattern`, and a mobile-cloud edge rated the cumulative
+//!   body until the gateway returned 400. Enumerations go in the description;
+//!   a regex goes nowhere;
 //! - **a total byte ceiling** on the tool list, so the face cannot creep back
 //!   toward the ~798 KB that broke the gateway.
 //!
@@ -57,7 +57,7 @@ pub enum Group {
     StaticFacts,
     /// Reading a live process: modules, memory, stacks, trace hits.
     LiveReadOnly,
-    /// Cheat-Engine-style value scans and pointer chains.
+    /// Value scans and pointer chains.
     Scan,
     /// Changing the target: writes, freezes, hooks. Declared, not registered by default.
     Mutation,
@@ -80,7 +80,8 @@ pub struct Tool {
     /// values are listed — enumerations belong in prose, never in a `pattern`.
     pub description: &'static str,
     /// The JSON Schema of the arguments, as the JSON an MCP client expects.
-    /// Built by [`Tool::schema`] from a value so the shape stays one source.
+    /// Assembled by [`Tool::new`] from the properties so the shape stays one
+    /// source.
     pub schema: serde_json::Value,
 }
 
