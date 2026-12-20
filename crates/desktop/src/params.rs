@@ -83,6 +83,7 @@ pub fn request_from(args: &CfgArgs) -> Result<PageRequest, ArgError> {
     Ok(PageRequest {
         function,
         page_size,
+        // mutate: M7 (the cursor is dropped)
         cursor,
     })
 }

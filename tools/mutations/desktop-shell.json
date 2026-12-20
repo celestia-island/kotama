@@ -5,7 +5,8 @@
     "--lib"
   ],
   "files": {
-    "p": "crates/desktop/src/params.rs"
+    "p": "crates/desktop/src/params.rs",
+    "l": "crates/desktop/src/lib.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -38,6 +39,24 @@
       "file": "p",
       "find": "    if args.path.is_empty() {",
       "repl": "    if false {"
+    },
+    {
+      "name": "M6 no command registered",
+      "file": "l",
+      "find": "    builder.invoke_handler(tauri::generate_handler![cfg_command])",
+      "repl": "    builder.invoke_handler(tauri::generate_handler![])"
+    },
+    {
+      "name": "M7 the cursor is dropped",
+      "file": "p",
+      "find": "        cursor,\n    })\n}",
+      "repl": "        cursor: None,\n    })\n}"
+    },
+    {
+      "name": "M8 argument errors defaulted",
+      "file": "l",
+      "find": "    let request: PageRequest = request_from(args).map_err(|err| err.to_string())?;",
+      "repl": "    let request: PageRequest = request_from(args).unwrap_or_default();"
     }
   ]
 }

@@ -34,7 +34,6 @@ kotama-knowledge = { path = "crates/knowledge", version = "^0.1" }
 kotama-registry = { path = "crates/registry", version = "^0.1" }
 kotama-mcp = { path = "crates/mcp", version = "^0.1" }
 kotama-cfg = { path = "crates/cfg", version = "^0.1" }
-kotama-cli = { path = "crates/cli", version = "^0.1" }
 kotama-contract = { path = "crates/contract", version = "^0.1" }
 kotama-scan = { path = "crates/scan", version = "^0.1" }
 kotama-decomp = { path = "crates/decomp", version = "^0.1" }

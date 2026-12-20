@@ -52,20 +52,24 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
     .find(|candidate| candidate.is_file())
 }
 
-/// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败）。
+/// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败），
+/// 外加装载过程中产生的诊断行。
 ///
-/// 伴生 PDB 的发现会往 stderr 打一行诊断——这是 CLI 的既有行为，桌面壳复用同一函数
-/// 时同样会出现；它不是契约的一部分。
-pub fn load_module(path: &str) -> Result<LoadedModule, String> {
+/// 诊断随返回值走、不写 stderr：CLI 把它们原样打到 stderr，桌面壳自己决定
+/// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
+pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
     let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
+    let mut diagnostics = Vec::new();
     if let Some(pdb) = companion_pdb(path) {
         match module.load_pdb(&pdb) {
-            Ok(added) => eprintln!("# pdb: {} (+{added} procedures)", pdb.display()),
-            Err(err) => eprintln!("# pdb: {pdb:?} ignored: {err}"),
+            Ok(added) => {
+                diagnostics.push(format!("# pdb: {} (+{added} procedures)", pdb.display()))
+            }
+            Err(err) => diagnostics.push(format!("# pdb: {pdb:?} ignored: {err}")),
         }
     }
-    Ok(module)
+    Ok((module, diagnostics))
 }
 
 use std::collections::BTreeMap;
@@ -85,7 +89,6 @@ use kotama_decomp::Table;
 
 /// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
 const SCHEMA: &str = "kotama.cfg/1";
-/// 一页默认返回多少个块。
 /// 一页默认返回多少个块；桌面壳与 CLI 共用。
 pub const DEFAULT_PAGE_SIZE: usize = 256;
 
@@ -105,7 +108,6 @@ struct Options {
     cursor: Option<u64>,
 }
 
-/// 入口。
 /// 一页请求：看哪个函数、从哪一页起、一页多少块。
 ///
 /// CLI 从 argv 填它，桌面壳从 `invoke` 参数填它；[`cfg_document`] 只认这个。
@@ -180,14 +182,17 @@ impl std::fmt::Display for CfgError {
 
 impl std::error::Error for CfgError {}
 
+/// 入口。
+///
 /// 装载 → 发现 → 建 CFG → 投影成 `kotama.cfg/1` 文档。
 ///
 /// CLI 把结果打印出来；桌面壳把它经 `invoke` 交回前端。同一函数，同一输出。
 ///
 /// # Errors
-/// 三种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
-pub fn cfg_document(path: &str, request: &PageRequest) -> Result<CfgJson, CfgError> {
-    let module = crate::load_module(path).map_err(CfgError::Load)?;
+/// 三种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。装载诊断随成功值一起返回，
+/// 由调用方决定打到哪。
+pub fn cfg_document(path: &str, request: &PageRequest) -> Result<(CfgJson, Vec<String>), CfgError> {
+    let (module, diagnostics) = load_module(path).map_err(CfgError::Load)?;
     let functions = kotama_scan::discover(&module);
     let Some(function) = pick_function(&functions, request.function) else {
         return Err(CfgError::NoFunction {
@@ -223,7 +228,7 @@ pub fn cfg_document(path: &str, request: &PageRequest) -> Result<CfgJson, CfgErr
     .ok_or_else(|| CfgError::NoGraph {
         arch: module.arch.short().to_string(),
     })?;
-    Ok(project(&module, &cfg, function, request))
+    Ok((project(&module, &cfg, function, request), diagnostics))
 }
 
 /// 入口。
@@ -243,13 +248,16 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(2);
     };
-    let document = match cfg_document(&options.path, &options.request()) {
+    let (document, diagnostics) = match cfg_document(&options.path, &options.request()) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
         }
     };
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
     match serde_json::to_string_pretty(&document) {
         Ok(json) => {
             println!("{json}");

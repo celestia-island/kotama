@@ -142,7 +142,12 @@ fn oracle(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     let module = match load_module(path) {
-        Ok(module) => module,
+        Ok((module, diagnostics)) => {
+            for line in &diagnostics {
+                eprintln!("{line}");
+            }
+            module
+        }
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
@@ -1453,7 +1458,12 @@ fn export(args: &[String]) -> ExitCode {
     };
 
     let module = match load_module(&path) {
-        Ok(module) => module,
+        Ok((module, diagnostics)) => {
+            for line in &diagnostics {
+                eprintln!("{line}");
+            }
+            module
+        }
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
@@ -1608,7 +1618,12 @@ fn analyze(args: &[String]) -> ExitCode {
     };
 
     let module = match load_module(&path) {
-        Ok(module) => module,
+        Ok((module, diagnostics)) => {
+            for line in &diagnostics {
+                eprintln!("{line}");
+            }
+            module
+        }
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
