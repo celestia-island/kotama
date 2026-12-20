@@ -1,0 +1,212 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "pointer"
+  ],
+  "files": {
+    "p": "crates/host/src/pointer.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the static anchor is no longer recognised",
+      "file": "p",
+      "find": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.\n        .map(|(_, _, base, path)| (*base, path))\n}",
+      "repl": "fn module_of(_modules: &[(u64, u64, u64, String)], _slot: u64) -> Option<(u64, &String)> {\n    None\n}\n\n#[allow(dead_code)]\nfn module_of_original(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        .map(|(_, _, base, path)| (*base, path))\n}"
+    },
+    {
+      "name": "M2 the offsets are built inside-out",
+      "file": "p",
+      "find": "                    let mut offsets = Vec::with_capacity(tail.len() + 1);\n                    offsets.push(offset);\n                    offsets.extend_from_slice(tail);",
+      "repl": "                    let mut offsets = tail.clone();\n                    offsets.push(offset);"
+    },
+    {
+      "name": "M3 any slot may be a chain root",
+      "file": "p",
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot || slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it."
+    },
+    {
+      "name": "M4 the depth bound is inclusive",
+      "file": "p",
+      "find": "    for _depth in 0..depth_cap {",
+      "repl": "    for _depth in 0..=depth_cap {"
+    },
+    {
+      "name": "M5 the offset window is ignored",
+      "file": "p",
+      "find": "            let low = address.saturating_sub(options.max_offset);",
+      "repl": "            let low = 0;"
+    },
+    {
+      "name": "M7 the final sort is skipped",
+      "file": "p",
+      "find": "    sort_chains(&mut chains);\n    (chains, visits, false)",
+      "repl": "    (chains, visits, false)"
+    },
+    {
+      "name": "M8 the truncation flag is never set",
+      "file": "p",
+      "find": "                    scan.truncated = true;\n                    return index;",
+      "repl": "                    return index;"
+    },
+    {
+      "name": "M9 every 8-byte word is indexed",
+      "file": "p",
+      "find": "            if in_regions(regions, value, 1) {",
+      "repl": "            if true {"
+    },
+    {
+      "name": "M6 the ancestor set is not consulted",
+      "file": "p",
+      "find": "                    if ancestors.contains(&slot) {\n                        continue;\n                    }",
+      "repl": "                    let _ = &ancestors;"
+    },
+    {
+      "name": "M13 the region width is added to the containment check",
+      "file": "p",
+      "find": "            if in_regions(regions, value, 1) {",
+      "repl": "            if in_regions(regions, value, 8) {"
+    },
+    {
+      "name": "M14 the module end is treated as inside",
+      "file": "p",
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The bucket's bias is the image's load base: anchors are relative to it.",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot && slot <= *end)\n        // The bucket's bias is the image's load base: anchors are relative to it."
+    },
+    {
+      "name": "M15 the slot budget is off by one",
+      "file": "p",
+      "find": "            if scan.slots_scanned >= options.max_slots {",
+      "repl": "            if scan.slots_scanned > options.max_slots {"
+    },
+    {
+      "name": "M16 the chain cap is off by one",
+      "file": "p",
+      "find": "                            if chains.len() >= options.max_chains {",
+      "repl": "                            if chains.len() > options.max_chains {"
+    },
+    {
+      "name": "M21 the slot width is ignored",
+      "file": "p",
+      "find": "    let width = if options.slot_width == 4 { 4 } else { 8 };",
+      "repl": "    let width = 8;"
+    },
+    {
+      "name": "M22 only the first chunk of a region is read",
+      "file": "p",
+      "find": "                inner += width;\n            }\n            offset += take;",
+      "repl": "                inner += width;\n            }\n            offset = size;"
+    },
+    {
+      "name": "M29 an unreadable chunk is not reported",
+      "file": "p",
+      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
+      "repl": "                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;"
+    },
+    {
+      "name": "M30 an unreadable chunk does not truncate",
+      "file": "p",
+      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
+      "repl": "                scan.unreadable_chunks += 1;"
+    },
+    {
+      "name": "M26 the PT_LOAD check is skipped",
+      "file": "p",
+      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
+      "repl": "                    let _ = (loads, members, vaddr_bias);\n                    has_exec"
+    },
+    {
+      "name": "M31 a non-image bucket still becomes a module",
+      "file": "p",
+      "find": "            if !is_image {\n                continue;\n            }",
+      "repl": "            let _ = is_image;"
+    },
+    {
+      "name": "M32 PT_LOAD parsing accepts every header type",
+      "file": "p",
+      "find": "        if u32_at(header)? != 1 {\n            continue; // PT_LOAD\n        }",
+      "repl": "        let _ = u32_at(header)?;"
+    },
+    {
+      "name": "M33 segments are read with p_memsz",
+      "file": "p",
+      "find": "        let (vaddr, offset, filesz, memsz, flags) = if class == 1 {\n            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x4)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x8)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };",
+      "repl": "        let (vaddr, offset, filesz, memsz, flags) = if class == 1 {\n            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x4)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x8)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };"
+    },
+    {
+      "name": "M34 the visit budget is off by one",
+      "file": "p",
+      "find": "                    if visits >= options.max_visits {",
+      "repl": "                    if visits > options.max_visits {"
+    },
+    {
+      "name": "M35 visits are not counted",
+      "file": "p",
+      "find": "                    visits += 1;\n                    if ancestors.contains(&slot) {",
+      "repl": "                    if ancestors.contains(&slot) {"
+    },
+    {
+      "name": "M36 hitting the budget does not truncate",
+      "file": "p",
+      "find": "    if budget_hit {\n        scan.truncated = true;\n    }",
+      "repl": "    let _ = budget_hit;"
+    },
+    {
+      "name": "M39 the base subtracts the first segment's vaddr",
+      "file": "p",
+      "find": "                base: start,\n                path: path.to_string(),",
+      "repl": "                base: start\n                    - match &loads {\n                        Some(loads) => loads.segments.first().map_or(0, |(vaddr, _, _, _, _)| *vaddr),\n                        None => 0,\n                    },\n                path: path.to_string(),"
+    },
+    {
+      "name": "M40 the anchor range stops at the file-backed end",
+      "file": "p",
+      "find": "                        .map(|(vaddr, _, _, memsz, _)| vaddr_bias + vaddr + memsz)",
+      "repl": "                        .map(|(vaddr, _, _, _memsz, _)| vaddr_bias + vaddr)"
+    },
+    {
+      "name": "M43 the phdr table cap is dropped",
+      "file": "p",
+      "find": "    if table_len == 0 || table_len > MAX_PHDR_BYTES || phoff > MAX_PHDR_BYTES {",
+      "repl": "    if table_len == 0 {"
+    },
+    {
+      "name": "M44 one mapping may cross protection boundaries",
+      "file": "p",
+      "find": "                Some(previous) if previous != flags => return false,",
+      "repl": "                Some(_previous) => {}"
+    },
+    {
+      "name": "M45 the ELF branch accepts a read-only image",
+      "file": "p",
+      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
+      "repl": "                    matches_elf_loads(loads, &members, vaddr_bias)"
+    },
+    {
+      "name": "M46 the non-ELF fallback rejects executables",
+      "file": "p",
+      "find": "                None => has_exec,",
+      "repl": "                None => false,"
+    },
+    {
+      "name": "M47 mapping file offsets are not checked",
+      "file": "p",
+      "find": "            if actual != expected {\n                return false;\n            }",
+      "repl": "            let _ = (actual, expected);"
+    },
+    {
+      "name": "M48 the executable bit is not matched against p_flags",
+      "file": "p",
+      "find": "        if entry.executable != (flags & 1 != 0) {\n            return false;\n        }",
+      "repl": "        let _ = flags;"
+    },
+    {
+      "name": "M49 only the mapping first page is checked",
+      "file": "p",
+      "find": "            page += 0x1000;",
+      "repl": "            break;"
+    }
+  ]
+}

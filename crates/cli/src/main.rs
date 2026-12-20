@@ -54,6 +54,12 @@ Commands:
                              --unknown records every aligned slot first (Cheat
                              Engine's unknown-initial-value entry), then narrows;
                              candidates stop at 200000 and `truncated` says so
+  live ptrscan <pid> <target> [--max-depth N] [--max-offset N] [--max-slots N] [--limit N]
+                             [--max-visits N] [--width 4|8]
+                             Pointer scan: walk back from the target address to static
+                             module anchors, one offset per level (Cheat Engine's
+                             pointer scan). Target is 0x… or decimal; --width
+                             defaults to the target's own pointer width.
   live write <pid> <addr> u32:N|... --write   Write memory (requires --write)
   live trace <pid> <addr-hex> [--seconds N]  INT3 breakpoint hit counting (Linux)
   live launch --preload <so> -- <cmd...>    Own-launch with the payload agent (Linux)
@@ -437,6 +443,10 @@ fn live(args: &[String]) -> ExitCode {
         "scan" => {
             let args: Vec<String> = iter.cloned().collect();
             live_scan(open_process(), &args)
+        }
+        "ptrscan" => {
+            let args: Vec<String> = iter.cloned().collect();
+            live_pointer_scan(open_process(), &args)
         }
         "write" => {
             let args: Vec<String> = iter.cloned().collect();
@@ -1185,6 +1195,125 @@ fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
     }
 }
 
+/// `live ptrscan`：把目标地址反推到静态模块锚，输出链 JSON。
+fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
+    use kotama_host::pointer;
+    let mut target: Option<u64> = None;
+    let mut options = pointer::PointerScanOptions::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--max-depth" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value) => options.max_depth = value,
+                None => {
+                    eprintln!("kotama: --max-depth wants a number");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-offset" => match iter.next().and_then(|v| cfg::parse_address(v)) {
+                Some(value) => options.max_offset = value,
+                None => {
+                    eprintln!("kotama: --max-offset wants a byte distance (0x1000 or 4096)");
+                    return ExitCode::from(2);
+                }
+            },
+            "--width" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value @ (4 | 8)) => options.slot_width = value,
+                Some(_) | None => {
+                    eprintln!("kotama: --width wants 4 or 8");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-slots" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value) => options.max_slots = value,
+                None => {
+                    eprintln!("kotama: --max-slots wants a number");
+                    return ExitCode::from(2);
+                }
+            },
+            "--max-visits" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value) => options.max_visits = value,
+                None => {
+                    eprintln!("kotama: --max-visits wants a number");
+                    return ExitCode::from(2);
+                }
+            },
+            "--limit" => match iter.next().and_then(|v| v.parse().ok()) {
+                Some(value) => options.max_chains = value,
+                None => {
+                    eprintln!("kotama: --limit wants a number");
+                    return ExitCode::from(2);
+                }
+            },
+            other => match cfg::parse_address(other) {
+                Some(address) if target.is_none() => target = Some(address),
+                _ => {
+                    eprintln!("kotama: unexpected argument `{other}`");
+                    return ExitCode::from(2);
+                }
+            },
+        }
+    }
+    let Some(target) = target else {
+        eprintln!("kotama: ptrscan wants a target address");
+        return ExitCode::from(2);
+    };
+    let scan = match pointer::pointer_scan(&process, target, &options) {
+        Ok(scan) => scan,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    #[derive(Serialize)]
+    struct ChainJson {
+        module: String,
+        module_base: String,
+        module_offset: String,
+        offsets: Vec<String>,
+    }
+    #[derive(Serialize)]
+    struct PtrScanJson {
+        target: String,
+        chains: Vec<ChainJson>,
+        count: usize,
+        slots_scanned: usize,
+        slots_indexed: usize,
+        truncated: bool,
+        unreadable_chunks: usize,
+        visits: usize,
+    }
+    let chains: Vec<ChainJson> = scan
+        .chains
+        .iter()
+        .map(|chain| ChainJson {
+            module: chain.anchor.module_path.clone(),
+            module_base: format!("0x{:x}", chain.anchor.module_base),
+            module_offset: format!("0x{:x}", chain.anchor.module_offset),
+            offsets: chain.offsets.iter().map(|o| format!("0x{o:x}")).collect(),
+        })
+        .collect();
+    let count = chains.len();
+    match serde_json::to_string_pretty(&PtrScanJson {
+        target: format!("0x{target:x}"),
+        chains,
+        count,
+        slots_scanned: scan.slots_scanned,
+        slots_indexed: scan.slots_indexed,
+        truncated: scan.truncated,
+        unreadable_chunks: scan.unreadable_chunks,
+        visits: scan.visits,
+    }) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
 /// `live scan`：首扫 + 可选续扫链，输出命中 JSON。
 fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     use kotama_host::scanner;

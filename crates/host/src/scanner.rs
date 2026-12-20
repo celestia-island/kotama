@@ -76,6 +76,42 @@ pub fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
     }
 }
 
+/// 枚举目标进程的可读区域（指针扫描用；只读代码/常量也可能藏指针）。
+///
+/// # Errors
+/// Linux maps 读取失败；Windows 区域枚举遇到不前进的异常布局时失败。
+pub fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows::readable_regions(process)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
+            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        // No size filter here: the pointer scan reads in chunks, so a large heap
+        // must stay in the list (the scanner's snapshot fuse is the caller's call).
+        let mut out: Vec<Region> = crate::parse_maps(&maps)
+            .iter()
+            .filter(|entry: &&MapEntry| entry.readable)
+            .map(|entry| Region {
+                start: entry.start,
+                end: entry.end,
+            })
+            .collect();
+        out.sort_by_key(|region| region.start);
+        let mut merged: Vec<Region> = Vec::with_capacity(out.len());
+        for region in out {
+            match merged.last_mut() {
+                Some(last) if last.end == region.start => last.end = region.end,
+                _ => merged.push(region),
+            }
+        }
+        Ok(merged)
+    }
+}
+
 /// 一次区域快照（区域起始地址 → 字节）。
 pub struct Snapshot {
     /// 地址 → 区域字节。

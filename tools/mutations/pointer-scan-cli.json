@@ -1,0 +1,75 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "pointer_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs",
+    "t": "crates/cli/tests/pointer_cli.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M11 a missing target defaults to zero",
+      "file": "m",
+      "find": "    let Some(target) = target else {\n        eprintln!(\"kotama: ptrscan wants a target address\");\n        return ExitCode::from(2);\n    };",
+      "repl": "    let target = target.unwrap_or(0);"
+    },
+    {
+      "name": "M12 decimal targets are refused",
+      "file": "m",
+      "find": "            other => match cfg::parse_address(other) {",
+      "repl": "            other => match other.strip_prefix(\"0x\").and_then(|hex| u64::from_str_radix(hex, 16).ok()) {"
+    },
+    {
+      "name": "M10 only the first chain is emitted",
+      "file": "m",
+      "find": "    let chains: Vec<ChainJson> = scan\n        .chains\n        .iter()\n        .map(|chain| ChainJson {",
+      "repl": "    let chains: Vec<ChainJson> = scan\n        .chains\n        .iter()\n        .take(1)\n        .map(|chain| ChainJson {"
+    },
+    {
+      "name": "M17 hex amounts are refused",
+      "file": "m",
+      "find": "            \"--max-offset\" => match iter.next().and_then(|v| cfg::parse_address(v)) {",
+      "repl": "            \"--max-offset\" => match iter.next().and_then(|v| v.parse().ok()) {"
+    },
+    {
+      "name": "M18 the chain limit is not applied",
+      "file": "m",
+      "find": "                Some(value) => options.max_chains = value,",
+      "repl": "                Some(_value) => {\n                    let _keep: usize = _value;\n                }"
+    },
+    {
+      "name": "M13 any width is accepted",
+      "file": "m",
+      "find": "                Some(value @ (4 | 8)) => options.slot_width = value,",
+      "repl": "                Some(value) => options.slot_width = value,"
+    },
+    {
+      "name": "M19 an empty result is reported as a failure",
+      "file": "m",
+      "find": "    let count = chains.len();\n    match serde_json::to_string_pretty(&PtrScanJson {",
+      "repl": "    let count = chains.len();\n    if count == 0 {\n        eprintln!(\"kotama: no chains\");\n        return ExitCode::FAILURE;\n    }\n    match serde_json::to_string_pretty(&PtrScanJson {"
+    },
+    {
+      "name": "M25 the cap is off by one",
+      "file": "m",
+      "find": "                Some(value) => options.max_chains = value,",
+      "repl": "                Some(value) => {\n                    let value: usize = value;\n                    options.max_chains = value + 1;\n                }"
+    },
+    {
+      "name": "M37 the max-visits flag is ignored",
+      "file": "m",
+      "find": "                Some(value) => options.max_visits = value,",
+      "repl": "                Some(_value) => {\n                    let _keep: usize = _value;\n                }"
+    },
+    {
+      "name": "M38 visits are not reported",
+      "file": "m",
+      "find": "        visits: scan.visits,",
+      "repl": "        visits: 0,"
+    }
+  ]
+}
