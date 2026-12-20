@@ -209,58 +209,77 @@ pub fn wire_tools(all: &[Tool], default_only: bool) -> Result<Vec<u8>, serde_jso
 ///   points elsewhere makes every ceiling here a ceiling on the shell only;
 ///   the client resolves the rest. This catalog has no need of them.
 ///
-/// This is a walker over JSON Schema's shape, not a string search: it knows
-/// which positions hold subschemas (`properties` values, `items`, combinator
-/// arrays) and which hold plain data (`enum`, `const`, `default`).
+/// The walker has two states and keeps them apart. In [`Where::Schema`] the
+/// keys are keywords. In [`Where::NameToSchemaMap`] — under `properties`,
+/// `$defs`, `definitions`, `patternProperties` — the keys are *names* and are
+/// never read as keywords, and **every value is walked as a schema whatever
+/// its name is**. That last clause is the point: a property called `properties`
+/// is a property, not a map, and its value is a schema that must be checked.
 pub(crate) fn has_pattern(value: &serde_json::Value) -> bool {
-    walks_regex_or_reference(value, false)
+    walk(value, Where::Schema)
 }
 
-/// `keys_are_arguments` = this object is a `properties` (or `$defs`) map, so
-/// its keys are argument names and must not be read as keywords; its values
-/// are schemas and are walked as such.
-fn walks_regex_or_reference(value: &serde_json::Value, keys_are_arguments: bool) -> bool {
-    let Some(object) = value.as_object() else {
-        return match value {
-            // mutate: M10 (shallow pattern search: arrays are not walked)
-            serde_json::Value::Array(items) => items
-                .iter()
-                .any(|item| walks_regex_or_reference(item, false)),
-            _ => false,
-        };
-    };
+/// Where in a schema the walker is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Where {
+    /// Keys are keywords.
+    Schema,
+    /// Keys are names (a `properties` / `$defs` / `definitions` /
+    /// `patternProperties` map); values are schemas, whatever the names say.
+    NameToSchemaMap,
+}
 
-    if !keys_are_arguments {
-        // mutate: M12 (references allowed)
-        const REFUSES: [&str; 6] = [
-            "pattern",
-            "patternProperties",
-            "$ref",
-            "$dynamicRef",
-            "$recursiveRef",
-            "additionalProperties", // a schema here is a subschema; `false` is the closed-world guard
-        ];
-        for key in REFUSES {
-            if let Some(child) = object.get(key) {
-                if key == "additionalProperties" && child == &serde_json::Value::Bool(false) {
-                    continue;
+// mutate: M12 (references allowed)
+const REFUSES: [&str; 5] = [
+    "pattern",
+    "patternProperties",
+    "$ref",
+    "$dynamicRef",
+    "$recursiveRef",
+];
+
+fn walk(value: &serde_json::Value, where_: Where) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            if where_ == Where::Schema {
+                for key in REFUSES {
+                    if let Some(child) = object.get(key) {
+                        if key == "additionalProperties" && child == &serde_json::Value::Bool(false)
+                        {
+                            continue;
+                        }
+                        return true;
+                    }
                 }
-                return true;
             }
+            object
+                .iter()
+                .any(|(key, child)| walk_child(key, child, where_))
         }
+        // mutate: M10 (shallow pattern search: arrays are not walked)
+        serde_json::Value::Array(items) => items.iter().any(|item| walk(item, Where::Schema)),
+        _ => false,
     }
+}
 
-    object.iter().any(|(key, child)| {
-        // `enum`, `const`, `default`, `examples` hold data, not schemas.
-        if matches!(key.as_str(), "enum" | "const" | "default" | "examples") {
-            return false;
-        }
-        // The next object's keys are arguments if this key opens a name→schema map.
-        // mutate: M11 (argument names read as keywords)
-        let child_keys_are_arguments = matches!(
-            key.as_str(),
-            "properties" | "$defs" | "definitions" | "patternProperties"
-        );
-        walks_regex_or_reference(child, child_keys_are_arguments)
-    })
+/// How to walk `key: child` found at `where_`.
+fn walk_child(key: &str, child: &serde_json::Value, where_: Where) -> bool {
+    // In a map, the keys are names. Every value is a schema — even under a
+    // name that happens to spell a keyword. That is the escape this closes: a
+    // property called `properties` is a property, and its value is a schema.
+    if where_ == Where::NameToSchemaMap {
+        // mutate: M16 (a map's values walked as maps again)
+        return walk(child, Where::Schema);
+    }
+    // In a schema, these keys hold data, not subschemas.
+    // mutate: M11 (data positions walked as schemas)
+    if matches!(key, "enum" | "const" | "default" | "examples") {
+        return false;
+    }
+    // And these open a name → schema map.
+    let child_where = match key {
+        "properties" | "$defs" | "definitions" | "patternProperties" => Where::NameToSchemaMap,
+        _ => Where::Schema,
+    };
+    walk(child, child_where)
 }

@@ -65,24 +65,6 @@
       "repl": "    let total_bytes = 0;"
     },
     {
-      "name": "M10 shallow pattern search: arrays are not walked",
-      "file": "b",
-      "find": "            serde_json::Value::Array(items) => items\n                .iter()\n                .any(|item| walks_regex_or_reference(item, false)),",
-      "repl": "            serde_json::Value::Array(_) => false,"
-    },
-    {
-      "name": "M11 walker reads argument names as keywords",
-      "file": "b",
-      "find": "        let child_keys_are_arguments = matches!(\n            key.as_str(),\n            \"properties\" | \"$defs\" | \"definitions\" | \"patternProperties\"\n        );",
-      "repl": "        let child_keys_are_arguments = false;"
-    },
-    {
-      "name": "M12 references allowed",
-      "file": "b",
-      "find": "            \"$ref\",\n            \"$dynamicRef\",\n            \"$recursiveRef\",",
-      "repl": ""
-    },
-    {
       "name": "M13 registered_for ignores the grant",
       "file": "l",
       "find": "        self.capability\n            .is_none_or(|capability| grant.has(capability))",
@@ -99,6 +81,30 @@
       "file": "b",
       "find": "    if total_bytes > MAX_TOTAL_BYTES {",
       "repl": "    if false {"
+    },
+    {
+      "name": "M16 a map's values walked as maps again",
+      "file": "b",
+      "find": "        return walk(child, Where::Schema);",
+      "repl": "        return walk(child, Where::NameToSchemaMap);"
+    },
+    {
+      "name": "M10 shallow pattern search: arrays are not walked",
+      "file": "b",
+      "find": "        serde_json::Value::Array(items) => items.iter().any(|item| walk(item, Where::Schema)),",
+      "repl": "        serde_json::Value::Array(_) => false,"
+    },
+    {
+      "name": "M11 data positions walked as schemas",
+      "file": "b",
+      "find": "    if matches!(key, \"enum\" | \"const\" | \"default\" | \"examples\") {\n        return false;\n    }",
+      "repl": ""
+    },
+    {
+      "name": "M12 references allowed",
+      "file": "b",
+      "find": "const REFUSES: [&str; 5] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n];",
+      "repl": "const REFUSES: [&str; 2] = [\"pattern\", \"patternProperties\"];"
     }
   ]
 }

@@ -571,3 +571,77 @@ fn the_byte_ceilings_bite_on_their_own() {
         Err(BudgetError::TooManyBytes { .. })
     ));
 }
+
+/// A property whose *name* spells a map keyword is still a property, and its
+/// value is still a schema. The first walker conflated "a name → schema map"
+/// with "a schema" in one boolean, so a property called `properties` — natural
+/// for a contract-shaped tool — had its value read as a map and never checked.
+/// Four shapes escaped through that; each is pinned here.
+///
+/// mutate: name-read-as-map (walking a map's values as maps again lets a
+/// property called `properties` hide a regex or a reference behind its name).
+#[test]
+fn a_name_that_spells_a_keyword_is_still_a_name() {
+    for (name, schema) in [
+        (
+            "prop_named_properties_pattern",
+            serde_json::json!({"properties": {"properties": {"pattern": "^a"}}}),
+        ),
+        (
+            "prop_named_properties_ref",
+            serde_json::json!({"properties": {"properties": {"$ref": "https://example.invalid/x"}}}),
+        ),
+        (
+            "defs_named_definitions_pattern",
+            serde_json::json!({"$defs": {"definitions": {"pattern": "^a"}}}),
+        ),
+        (
+            "prop_named_patternProperties",
+            serde_json::json!({"properties": {"patternProperties": {"patternProperties": {"^a": {"type": "string"}}}}}),
+        ),
+    ] {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name,
+            group: Group::Contract,
+            capability: None,
+            description: "A tool whose argument is named like a keyword.",
+            schema,
+        });
+        assert!(
+            matches!(check_catalog(catalog), Err(BudgetError::PatternRegex { tool }) if tool == name),
+            "{name}: a property named like a keyword must still have its schema walked"
+        );
+    }
+}
+
+/// `additionalProperties` is not a regex and not a reference. `true` is the
+/// explicit open world, `false` the closed one every tool uses, and a schema
+/// is a subschema — only what is *inside* that subschema can be refused.
+///
+/// mutate: additional-refused (treating `additionalProperties` itself as a
+/// refusal rejects every open-world schema and lies about why).
+#[test]
+fn additional_properties_is_not_a_refusal() {
+    let fine = |schema: serde_json::Value| {
+        let mut catalog = tools();
+        catalog.pop();
+        catalog.push(Tool {
+            name: "probe",
+            group: Group::Contract,
+            capability: None,
+            description: "A probe.",
+            schema,
+        });
+        check_catalog(catalog).is_ok()
+    };
+    assert!(fine(serde_json::json!({"additionalProperties": true})));
+    assert!(fine(serde_json::json!({"additionalProperties": false})));
+    assert!(fine(
+        serde_json::json!({"additionalProperties": {"type": "string"}})
+    ));
+    assert!(!fine(
+        serde_json::json!({"additionalProperties": {"pattern": "^x"}})
+    ));
+}
