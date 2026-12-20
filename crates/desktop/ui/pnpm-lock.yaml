@@ -22,13 +22,13 @@ importers:
         specifier: ^6
         version: 6.1.2(vite@7.3.8(@types/node@20.19.43)(sass@1.109.0))(vue@3.5.48(typescript@5.9.3))
       '@vitejs/plugin-vue-jsx':
-        specifier: ^5.1.8
+        specifier: ^5
         version: 5.1.8(vite@7.3.8(@types/node@20.19.43)(sass@1.109.0))(vue@3.5.48(typescript@5.9.3))
       '@vue/test-utils':
-        specifier: ^2.6.0
+        specifier: ^2
         version: 2.6.0(@vue/compiler-dom@3.5.48)(@vue/server-renderer@3.5.48)(vue@3.5.48(typescript@5.9.3))
       happy-dom:
-        specifier: ^18.0.1
+        specifier: ^18
         version: 18.0.1
       sass:
         specifier: ^1

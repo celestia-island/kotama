@@ -47,7 +47,11 @@ export function parseAddress(text: string): string | null {
   // `0x`/`0X` hex, else decimal as an exact u64. BigInt, not Number — an
   // address past 2^53 would otherwise lose bits on the way to hex.
   const trimmed = text.trim().replace(/^\+/, "");
-  if (/^(0x|0X)[0-9a-fA-F]+$/.test(trimmed)) return `0x${BigInt(trimmed).toString(16)}`;
-  if (/^\d+$/.test(trimmed)) return `0x${BigInt(trimmed).toString(16)}`;
-  return null;
+  const hex = /^(0x|0X)[0-9a-fA-F]+$/.test(trimmed);
+  const decimal = /^\d+$/.test(trimmed);
+  if (!hex && !decimal) return null;
+  const value = BigInt(trimmed);
+  // Rust parses into u64; past that it is not an address on this target.
+  if (value > 0xffff_ffff_ffff_ffffn) return null;
+  return `0x${value.toString(16)}`;
 }

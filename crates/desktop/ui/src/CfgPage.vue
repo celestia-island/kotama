@@ -48,7 +48,7 @@ usePagePrimaryAction({
 
 // The function's name (or address) rides the cluster's centre slot — the
 // channel hikari gives a page for its current subject.
-bar.center.value = () => (summary.value ? [h("span", { class: "kotama-subject" }, summary.value.title)] : []);
+bar.setCenter(() => (summary.value ? [h("span", { class: "kotama-subject" }, summary.value.title)] : []));
 </script>
 
 <template>

@@ -15,7 +15,6 @@ export interface CfgArgs {
   readonly path: string;
   readonly function?: string;
   readonly cursor?: string;
-  readonly page_size?: number;
 }
 
 /** Project one function's control-flow graph. Rejects with the shell's text —

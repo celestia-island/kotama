@@ -9,6 +9,12 @@ import type { CfgJson } from "../../../contract/bindings/CfgJson";
 const good = { schema: CFG_SCHEMA } as CfgJson;
 
 describe("cfg", () => {
+  it("names the contract the shell answers", () => {
+    // Pinned, not read from the constant: if the Rust side bumps the schema
+    // and this string follows it silently, every document would be refused at
+    // run time while the tests stay green.
+    expect(CFG_SCHEMA).toBe("kotama.cfg/1");
+  });
   it("returns the document untouched when the schema is ours", async () => {
     invoke.mockResolvedValueOnce(good);
     await expect(cfg({ path: "/bin/ls" })).resolves.toBe(good);

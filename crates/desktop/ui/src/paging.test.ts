@@ -90,7 +90,9 @@ describe("parseAddress", () => {
     expect(parseAddress("bc50")).toBeNull();
     expect(parseAddress("-1")).toBeNull();
   });
-  it("keeps every bit of a large address", () => {
+  it("keeps every bit of a large address and stops at u64", () => {
     expect(parseAddress("18446744073709551615")).toBe("0xffffffffffffffff");
+    expect(parseAddress("18446744073709551616")).toBeNull();
+    expect(parseAddress("0x10000000000000000")).toBeNull();
   });
 });

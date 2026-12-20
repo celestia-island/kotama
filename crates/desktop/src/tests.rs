@@ -233,12 +233,13 @@ fn a_missing_function_keeps_the_cli_text() {
 /// The window's capability is a list someone can trim without any compile
 /// error — `cargo build` is green with `allow-minimize` deleted. This pins
 /// it: the file must grant the main window exactly what the view drives — the
-/// read-only `core:window:default` set, the four title-bar controls (minimize,
-/// toggle-maximize, close, drag; `internal-toggle-maximize` is what a
-/// double-click on the drag region invokes), and the two event permissions
-/// hikari's `watchMaximizedState` needs to hear resizes. No `core:default`:
-/// that one grant would pull in nine plugins' defaults (path, app, image,
-/// menu, tray, webview, …) the view never touches.
+/// read-only `core:window:default` set (which already includes
+/// `internal-toggle-maximize`, what a double-click on the drag region invokes,
+/// and the queries hikari's resize poll asks) plus the three title-bar controls
+/// the view calls by name. No `core:default`: that one grant would pull in nine
+/// plugins' defaults (path, app, image, menu, tray, webview, …). No event
+/// grants: with `withGlobalTauri` off, hikari reads the window through the IPC
+/// fallback and polls rather than subscribing.
 ///
 /// mutate: cap-trimmed (a permission removed) / cap-widened (one added).
 #[test]
@@ -254,10 +255,7 @@ fn the_capability_grants_exactly_what_the_view_drives() {
         .collect();
     granted.sort_unstable();
     let mut expected = [
-        "core:event:allow-listen",
-        "core:event:allow-unlisten",
         "core:window:allow-close",
-        "core:window:allow-internal-toggle-maximize",
         "core:window:allow-minimize",
         "core:window:allow-start-dragging",
         "core:window:allow-toggle-maximize",

@@ -65,7 +65,9 @@ body,
   min-height: 100%;
 }
 #app {
-  padding-top: var(--hk-tb-height, 32px);
+  /* 32px is hikari's title-bar band; its own `--hk-tb-height` is declared on
+   * the bar, not on an ancestor, so it never inherits down to here. */
+  padding-top: 32px;
   box-sizing: border-box;
 }
 .kotama-bar {
