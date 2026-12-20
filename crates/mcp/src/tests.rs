@@ -645,3 +645,37 @@ fn additional_properties_is_not_a_refusal() {
         serde_json::json!({"additionalProperties": {"pattern": "^x"}})
     ));
 }
+
+/// The refusal comes from the key that carries it, not from the schema being
+/// non-empty: a schema with siblings — `type`, `properties` with a clean
+/// argument, and one argument whose subschema hides a regex — is refused for
+/// that argument alone. A walker that demands *every* key refuse (`.all`)
+/// passes this; one that checks *any* (`.any`) catches it.
+///
+/// mutate: all-keys-must-refuse (an `.all` over keys lets every real schema
+/// through, since `type` and `description` never carry a regex).
+#[test]
+fn a_refusal_among_siblings_is_still_a_refusal() {
+    let schema = serde_json::json!({
+        "type": "object",
+        "description": "Looks clean.",
+        "properties": {
+            "clean": {"type": "string"},
+            "guilty": {"type": "string", "pattern": "^x"}
+        },
+        "required": ["clean"]
+    });
+    let mut catalog = tools();
+    catalog.pop();
+    catalog.push(Tool {
+        name: "siblings",
+        group: Group::Contract,
+        capability: None,
+        description: "A tool with one guilty argument among clean siblings.",
+        schema,
+    });
+    assert!(matches!(
+        check_catalog(catalog),
+        Err(BudgetError::PatternRegex { tool }) if tool == "siblings"
+    ));
+}

@@ -242,14 +242,9 @@ fn walk(value: &serde_json::Value, where_: Where) -> bool {
     match value {
         serde_json::Value::Object(object) => {
             if where_ == Where::Schema {
-                for key in REFUSES {
-                    if let Some(child) = object.get(key) {
-                        if key == "additionalProperties" && child == &serde_json::Value::Bool(false)
-                        {
-                            continue;
-                        }
-                        return true;
-                    }
+                // mutate: M17 (all keys must refuse)
+                if object.keys().any(|key| REFUSES.contains(&key.as_str())) {
+                    return true;
                 }
             }
             object
