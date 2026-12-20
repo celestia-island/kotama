@@ -47,7 +47,7 @@ Commands:
                            Run Ghidra headless and diff its function list against ours;
                            --dump keeps the raw Ghidra manifest for local analysis
   live attach <pid>        List modules of a running process (ELF + wine/native PE)
-  live analyze <pid>       Parse the first wine/native PE module live and discover functions
+  live analyze <pid> [--module N]  Parse a live image (PE first, else main ELF) and discover functions
   live scan <pid> (--exact u32:N|f32:F|bytes:HEX | --unknown u32|i32|u64|f32)
                              [--then unchanged|changed|increased|decreased --times N]
                              Scan live memory (writable regions) and narrow;
@@ -526,6 +526,12 @@ fn live(args: &[String]) -> ExitCode {
         },
         "analyze" => {
             let process = open_process();
+            // --module <name> chooses the image; without it a PE image (wine or
+            // native) is tried first, then the process's main ELF image.
+            let module = flag_value(args, "--module");
+            if module.is_some() || process.pe_image(None).is_err() {
+                return live_analyze_elf(&process, pid, module.as_deref());
+            }
             let Ok(image) = process.pe_image(None) else {
                 eprintln!("kotama: no PE module in pid {pid}");
                 return ExitCode::from(2);
@@ -1196,6 +1202,107 @@ fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
 }
 
 /// `live ptrscan`：把目标地址反推到静态模块锚，输出链 JSON。
+/// `--flag value` 扫描：取一个可选参数的值。
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    let index = args.iter().position(|arg| arg == flag)?;
+    args.get(index + 1).cloned()
+}
+
+/// `live analyze` 的活体 ELF 分支：`module` 给出模块名，缺省取进程主映像。
+#[cfg(target_os = "linux")]
+fn live_analyze_elf(
+    process: &kotama_host::TargetProcess,
+    pid: i32,
+    module: Option<&str>,
+) -> ExitCode {
+    let image = match module {
+        Some(name) => kotama_host::live_elf::live_elf(process, name),
+        None => kotama_host::live_elf::live_main_elf(process),
+    };
+    let image = match image {
+        Ok(image) => image,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let functions = kotama_scan::discover_with(
+        kotama_scan::ScanView {
+            container: image.container,
+            arch: image.arch,
+            image_base: image.base,
+            entry_rva: image.entry_rva,
+            sections: image.sections(),
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        },
+        &image,
+    );
+    #[derive(Serialize)]
+    struct LiveElfJson {
+        pid: i32,
+        path: String,
+        image_base: String,
+        container: &'static str,
+        arch: &'static str,
+        entry: Option<String>,
+        module_id: String,
+        sections: Vec<SectionJson>,
+        function_count: usize,
+        functions: Vec<FunctionJson>,
+    }
+    let report = LiveElfJson {
+        pid,
+        path: image.path.clone(),
+        image_base: format!("0x{:x}", image.base),
+        container: image.container.short(),
+        arch: image.arch.short(),
+        entry: image.entry_rva.map(|rva| format!("0x{rva:x}")),
+        module_id: image.module_id().to_hex(),
+        sections: image
+            .sections()
+            .iter()
+            .map(|section| SectionJson {
+                rva: format!("0x{:x}", section.rva),
+                size: section.size,
+                name: section.name.clone(),
+                executable: section.executable,
+            })
+            .collect(),
+        function_count: functions.len(),
+        functions: functions
+            .iter()
+            .map(|function| FunctionJson {
+                rva: format!("0x{:x}", function.rva),
+                size: function.size,
+                size_inferred: function.size_inferred,
+                name: function.name.clone(),
+                evidence: function.evidence.iter().map(|e| e.short()).collect(),
+            })
+            .collect(),
+    };
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// 非 Linux 宿主没有活体 ELF 视图：明确报缺能力，而不是假装没有模块。
+#[cfg(not(target_os = "linux"))]
+fn live_analyze_elf(
+    _process: &kotama_host::TargetProcess,
+    pid: i32,
+    _module: Option<&str>,
+) -> ExitCode {
+    eprintln!("kotama: no PE module in pid {pid} (live ELF analysis is Linux-only)");
+    ExitCode::from(2)
+}
 fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     use kotama_host::pointer;
     let mut target: Option<u64> = None;

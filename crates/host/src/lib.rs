@@ -21,6 +21,8 @@ pub mod exports;
 pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod launch;
+#[cfg(target_os = "linux")]
+pub mod live_elf;
 #[cfg(target_os = "windows")]
 pub mod pipe;
 pub mod pointer;

@@ -1,0 +1,56 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "live_elf"
+  ],
+  "files": {
+    "l": "crates/host/src/live_elf.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the RVA is not rebased on the lowest p_vaddr",
+      "file": "l",
+      "find": "    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];",
+      "repl": "    let lowest = 0u64;\n    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];"
+    },
+    {
+      "name": "M2 a read may cross a hole between segments",
+      "file": "l",
+      "find": "        if len > 0\n            && !self\n                .segments\n                .iter()\n                .any(|segment| segment.contains(rva, len))\n        {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 a missing module is silently accepted",
+      "file": "l",
+      "find": "        .find(|image| crate::exports::same_module_name(&image.path, module))",
+      "repl": "        .find(|_image| true)"
+    },
+    {
+      "name": "M4 the file-backed bytes are not read",
+      "file": "l",
+      "find": "            buffer[start..end].copy_from_slice(&bytes);",
+      "repl": "            let _ = &bytes;"
+    },
+    {
+      "name": "M5 the segment bound is not enforced",
+      "file": "l",
+      "find": "        let start = usize::try_from(rva).ok()?;\n        self.image.get(start..start.checked_add(len)?)",
+      "repl": "        let _ = rva;\n        self.image.get(0..len)"
+    },
+    {
+      "name": "M6 the entry RVA keeps the link address",
+      "file": "l",
+      "find": "    let entry_rva = (entry >= lowest).then(|| entry - lowest);",
+      "repl": "    let entry_rva = (entry > 0).then_some(entry);"
+    },
+    {
+      "name": "M7 the main module is taken from the first module",
+      "file": "l",
+      "find": "    live_elf(process, name)",
+      "repl": "    let _ = name;\n    live_elf(process, \"libc.so.6\")"
+    }
+  ]
+}
