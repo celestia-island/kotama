@@ -401,6 +401,15 @@ name = "kotama-lift-riscv"
 version = "0.1.0"
 
 [[package]]
+name = "kotama-mcp"
+version = "0.1.0"
+dependencies = [
+ "kotama-proto",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kotama-overlay"
 version = "0.1.0"
 dependencies = [

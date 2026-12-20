@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-mcp",
+    "--lib"
+  ],
+  "files": {
+    "b": "crates/mcp/src/budget.rs",
+    "l": "crates/mcp/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 check skips the shipped catalog",
+      "file": "b",
+      "find": "    check_catalog(tools())",
+      "repl": "    Ok(BudgetReport {\n        tools: 0,\n        registered_by_default: 0,\n        default_bytes: 0,\n        total_bytes: 0,\n    })"
+    },
+    {
+      "name": "M2 tool ceiling removed",
+      "file": "b",
+      "find": "    if all.len() > MAX_TOOLS {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M3 duplicate names allowed",
+      "file": "b",
+      "find": "        if !names.insert(tool.name) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M4 description ceiling removed",
+      "file": "b",
+      "find": "        if tool.description.chars().count() > MAX_DESCRIPTION_CHARS {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M5 pattern regex allowed",
+      "file": "b",
+      "find": "        if has_pattern(&tool.schema) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M6 every tool registered by default",
+      "file": "l",
+      "find": "        self.capability\n            .is_none_or(|capability| kotama_proto::READ_ONLY_CAPABILITIES.contains(&capability))",
+      "repl": "        true"
+    }
+  ]
+}
