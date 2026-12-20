@@ -46,7 +46,9 @@ pub enum BudgetError {
         /// The ceiling.
         max: usize,
     },
-    /// A `pattern` regex somewhere in a schema. The incident's exact cause.
+    /// A regex keyword or a reference somewhere in a schema. The incident's
+    /// exact cause, and a reference is refused for the same reason: both end
+    /// with the client validating against something this crate never checked.
     PatternRegex {
         /// The tool.
         tool: String,
@@ -78,7 +80,9 @@ impl fmt::Display for BudgetError {
             Self::DescriptionTooLong { tool, chars, max } => {
                 write!(f, "{tool}'s description is {chars} chars, ceiling is {max}")
             }
-            Self::PatternRegex { tool } => write!(f, "{tool}'s schema carries a `pattern` regex"),
+            Self::PatternRegex { tool } => {
+                write!(f, "{tool}'s schema carries a regex keyword or a reference")
+            }
             Self::DuplicateName { name } => write!(f, "two tools named {name}"),
             Self::EmptyField { tool } => write!(f, "{tool} has an empty name or description"),
         }
@@ -268,12 +272,18 @@ fn walk_child(key: &str, child: &serde_json::Value, where_: Where) -> bool {
     }
     // In a schema, these keys hold data, not subschemas.
     // mutate: M11 (data positions walked as schemas)
-    if matches!(key, "enum" | "const" | "default" | "examples") {
+    // mutate: M11 (data positions walked as schemas)
+    if matches!(
+        key,
+        "enum" | "const" | "default" | "examples" | "dependentRequired"
+    ) {
         return false;
     }
     // And these open a name → schema map.
     let child_where = match key {
-        "properties" | "$defs" | "definitions" | "patternProperties" => Where::NameToSchemaMap,
+        // mutate: M19 (map keywords narrowed to the first four)
+        "properties" | "$defs" | "definitions" | "patternProperties" | "dependentSchemas"
+        | "dependencies" => Where::NameToSchemaMap,
         _ => Where::Schema,
     };
     walk(child, child_where)
