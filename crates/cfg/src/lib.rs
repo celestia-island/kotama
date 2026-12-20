@@ -110,7 +110,7 @@ struct Options {
 
 /// 一页请求：看哪个函数、从哪一页起、一页多少块。
 ///
-/// CLI 从 argv 填它，桌面壳从 `invoke` 参数填它；[`cfg_document`] 只认这个。
+/// CLI 从 argv 填它，桌面壳从 `invoke` 参数填它；[`project`] 只认这个。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageRequest {
     /// 函数入口 RVA；`None` = 入口点。
@@ -184,16 +184,17 @@ impl std::error::Error for CfgError {}
 
 /// 入口。
 ///
-/// 装载 → 发现 → 建 CFG → 投影成 `kotama.cfg/1` 文档。
+/// 发现 → 建 CFG → 投影成 `kotama.cfg/1` 文档。
 ///
-/// CLI 把结果打印出来；桌面壳把它经 `invoke` 交回前端。同一函数，同一输出。
+/// The second half of the CLI's `cfg` command, after [`load_module`]. Split
+/// there on purpose: the loader's diagnostics belong to the caller at load
+/// time — before any projection failure — so the CLI prints them in the same
+/// order it always did, on every path, and the shell can drop them.
 ///
 /// # Errors
-/// 三种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。装载诊断随成功值一起返回，
-/// 由调用方决定打到哪。
-pub fn cfg_document(path: &str, request: &PageRequest) -> Result<(CfgJson, Vec<String>), CfgError> {
-    let (module, diagnostics) = load_module(path).map_err(CfgError::Load)?;
-    let functions = kotama_scan::discover(&module);
+/// 两种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
+pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, CfgError> {
+    let functions = kotama_scan::discover(module);
     let Some(function) = pick_function(&functions, request.function) else {
         return Err(CfgError::NoFunction {
             requested: request.function,
@@ -215,7 +216,7 @@ pub fn cfg_document(path: &str, request: &PageRequest) -> Result<(CfgJson, Vec<S
                         .map(|section| section.rva + section.size)
                 })
         });
-    let exceptions = kotama_scan::exception_functions(&module);
+    let exceptions = kotama_scan::exception_functions(module);
     let space = module.address_space();
     let cfg = build_cfg(
         &space,
@@ -228,7 +229,7 @@ pub fn cfg_document(path: &str, request: &PageRequest) -> Result<(CfgJson, Vec<S
     .ok_or_else(|| CfgError::NoGraph {
         arch: module.arch.short().to_string(),
     })?;
-    Ok((project(&module, &cfg, function, request), diagnostics))
+    Ok(self::project_json(module, &cfg, function, request))
 }
 
 /// 入口。
@@ -248,7 +249,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(2);
     };
-    let (document, diagnostics) = match cfg_document(&options.path, &options.request()) {
+    let (module, diagnostics) = match load_module(&options.path) {
         Ok(document) => document,
         Err(err) => {
             eprintln!("kotama: {err}");
@@ -258,6 +259,13 @@ pub fn run(args: &[String]) -> ExitCode {
     for line in &diagnostics {
         eprintln!("{line}");
     }
+    let document = match project(&module, &options.request()) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
     match serde_json::to_string_pretty(&document) {
         Ok(json) => {
             println!("{json}");
@@ -370,7 +378,7 @@ fn pick_function(
 }
 
 /// 把结构投影成 JSON 文档（分页只切输出切片，不改语义）。
-fn project(
+fn project_json(
     module: &LoadedModule,
     cfg: &FunctionCfg,
     function: &kotama::FunctionEntry,

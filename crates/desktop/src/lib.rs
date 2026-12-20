@@ -2,7 +2,7 @@
 //!
 //! One Tauri command per thing the view needs, each a thin wrapper over
 //! `kotama-cfg` so the shell and `kotama cfg` cannot drift: [`cfg_for`] calls
-//! [`kotama_cfg::cfg_document`] and returns the `kotama.cfg/1` document
+//! [`kotama_cfg::project`] and returns the `kotama.cfg/1` document
 //! as-is — the same DTOs the TypeScript bindings are generated from.
 //!
 //! Nothing here touches a live process. The shell reads files; sessions,
@@ -18,7 +18,7 @@ pub mod params;
 #[cfg(test)]
 mod tests;
 
-use kotama_cfg::{cfg_document, PageRequest};
+use kotama_cfg::{load_module, project, PageRequest};
 use kotama_contract::CfgJson;
 use params::request_from;
 
@@ -38,11 +38,10 @@ use params::request_from;
 pub fn cfg_for(args: &params::CfgArgs) -> Result<CfgJson, String> {
     // mutate: M8 (argument errors defaulted)
     let request: PageRequest = request_from(args).map_err(|err| err.to_string())?;
-    // Load diagnostics (companion PDB notes) are dropped here: the shell has no
+    // Load diagnostics (companion PDB notes) are dropped: the shell has no
     // stderr anyone reads, and the document is the contract.
-    cfg_document(&args.path, &request)
-        .map(|(document, _diagnostics)| document)
-        .map_err(|err| err.to_string())
+    let (module, _diagnostics) = load_module(&args.path).map_err(|err| err.to_string())?;
+    project(&module, &request).map_err(|err| err.to_string())
 }
 
 /// The Tauri command: [`cfg_for`] behind `invoke("cfg", …)`.

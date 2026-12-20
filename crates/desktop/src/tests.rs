@@ -3,7 +3,7 @@
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
 use crate::params::{request_from, ArgError, CfgArgs};
-use kotama_cfg::{cfg_document, PageRequest, DEFAULT_PAGE_SIZE};
+use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
 /// A real binary the pipeline can read; `None` where the bench has none, so
 /// the test skips instead of panicking (the `cfg_cli` lane does the same via
@@ -102,7 +102,8 @@ fn the_shell_projects_what_the_cli_projects() {
         return;
     };
     let request = request_from(&args(sample)).unwrap();
-    let (direct, _diagnostics) = cfg_document(sample, &request).unwrap();
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let direct = project(&module, &request).unwrap();
     assert_eq!(direct.schema, "kotama.cfg/1");
     assert!(!direct.nodes.is_empty());
     let through = crate::cfg_for(&args(sample)).unwrap();
@@ -183,7 +184,7 @@ fn invoke_reaches_the_cfg_command() {
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
         url: "tauri://localhost".parse().unwrap(),
         headers: Default::default(),
-        body: InvokeBody::Json(serde_json::json!({ "path": sample, "page_size": 2 })),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample, "page_size": 1 })),
     };
     let body = get_ipc_response(&webview, request).expect("cfg should resolve");
     let tauri::ipc::InvokeResponseBody::Json(text) = body else {
@@ -205,9 +206,12 @@ fn invoke_reaches_the_cfg_command() {
 /// the shell too.
 #[test]
 fn a_missing_function_keeps_the_cli_text() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
     let err = match crate::cfg_for(&CfgArgs {
         function: Some("0xdeadbeef".into()),
-        ..args("/bin/ls")
+        ..args(sample)
     }) {
         Err(err) => err,
         Ok(_) => panic!("a missing function must not project"),
