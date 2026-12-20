@@ -116,6 +116,7 @@ fn inject_ranks_after_install_hook_in_a_grant() {
         "read-only base first, then InstallHook, then Inject — in declaration order"
     );
 }
+
 /// A session reference survives msgpack: what comes back is what went,
 /// target and grant included. This is what lets a UI or an MCP peer hold a
 /// session without holding the process.
