@@ -447,8 +447,17 @@ pub struct LoadedModule {
     pub sections: Vec<SectionInfo>,
     /// ELF symtab 里的已定义函数符号（非 strip 二进制有）。
     pub symbols: Vec<SymbolInfo>,
-    /// ELF dynsym 里导出的函数符号。
+    /// ELF dynsym 里导出的函数符号（`STT_FUNC`）。
     pub dynamic_symbols: Vec<SymbolInfo>,
+    /// ELF dynsym 里的 `STT_GNU_IFUNC`：`rva` 是 **resolver** 的地址，不是会被
+    /// 调用的那个实现——glibc 的 `memcpy`/`strlen`/`time`/`gettimeofday` 都是。
+    /// 单独一张表，免得消费者把 resolver 当成实现去钩。
+    ///
+    /// 判定不靠 `object`：它的 `is_definition` 对 IFUNC 返回 false（match 里漏了
+    /// `STT_GNU_IFUNC`），而 `any::Symbol` 又不暴露 `st_type`。这里用「Text、非
+    /// definition、有真实节号、地址非零」收——在本机 libc 上恰好 58 条，与
+    /// `readelf --dyn-syms` 的 IFUNC 行数一致；UND 的节号是 None，不会混进来。
+    pub dynamic_ifuncs: Vec<SymbolInfo>,
     /// 导入表。
     pub imports: Vec<ImportInfo>,
     /// DWARF `DW_TAG_subprogram` 的子程序（名字 + 精确边界；`-g` 编译的 ELF 有）。
@@ -1537,15 +1546,23 @@ impl LoadedModule {
         symbols.dedup_by(|a, b| a.sort_key() == b.sort_key());
 
         let mut dynamic_symbols = Vec::new();
+        let mut dynamic_ifuncs = Vec::new();
         for symbol in file.dynamic_symbols() {
-            if symbol.kind() != object::SymbolKind::Text || !symbol.is_definition() {
+            if symbol.kind() != object::SymbolKind::Text {
                 continue;
             }
-            dynamic_symbols.push(SymbolInfo {
+            let info = SymbolInfo {
                 rva: to_rva(symbol.address()),
                 size: symbol.size(),
                 name: symbol.name().unwrap_or("").to_string(),
-            });
+            };
+            if symbol.is_definition() {
+                dynamic_symbols.push(info);
+            } else if symbol.section_index().is_some() && symbol.address() != 0 {
+                // Text with a real section index but not a "definition": that is
+                // an IFUNC by `object`'s lights (see the field doc).
+                dynamic_ifuncs.push(info);
+            }
         }
         // PE: read the export directory directly. `object::File::exports` drops
         // exports whose address is not in an executable section, which discards
@@ -1560,6 +1577,8 @@ impl LoadedModule {
         }
         dynamic_symbols.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         dynamic_symbols.dedup_by(|a, b| a.sort_key() == b.sort_key());
+        dynamic_ifuncs.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        dynamic_ifuncs.dedup_by(|a, b| a.sort_key() == b.sort_key());
 
         let mut imports = Vec::new();
         if let Ok(iterator) = file.imports() {
@@ -1614,6 +1633,7 @@ impl LoadedModule {
             sections,
             symbols,
             dynamic_symbols,
+            dynamic_ifuncs,
             imports,
             debug_functions,
             eh_frame_functions,

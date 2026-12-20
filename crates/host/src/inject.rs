@@ -329,7 +329,7 @@ fn module_machine(process: &TargetProcess) -> Result<u16, HostError> {
 /// kernel32 是另一份二进制，导出 RVA 与本机不同，改为读目标进程内存里的导出表。
 fn remote_load_library(process: &TargetProcess, target_machine: u16) -> Result<u64, HostError> {
     if target_machine != HOST_MACHINE {
-        return remote_export(process, "kernel32.dll", "LoadLibraryW", 0);
+        return remote_export(process, "kernel32.dll", "LoadLibraryW");
     }
     remote_load_library_same_bitness(process)
 }
@@ -338,13 +338,7 @@ fn remote_load_library(process: &TargetProcess, target_machine: u16) -> Result<u
 ///
 /// 解析器本体在 [`crate::exports`]（PE 与 ELF 同一入口、转发导出递归）；这里只要
 /// 第一个候选——LoadLibraryW 没有同名兄弟。
-fn remote_export(
-    process: &TargetProcess,
-    dll: &str,
-    proc_name: &str,
-    depth: usize,
-) -> Result<u64, HostError> {
-    let _ = depth;
+fn remote_export(process: &TargetProcess, dll: &str, proc_name: &str) -> Result<u64, HostError> {
     crate::exports::remote_symbol_in(process, dll, proc_name)?
         .into_iter()
         .next()
@@ -388,7 +382,7 @@ fn remote_load_library_same_bitness(process: &TargetProcess) -> Result<u64, Host
     let target_modules = process.modules()?;
     let target_module = target_modules
         .iter()
-        .find(|module| same_module_name(&module.path, &host_module.path))
+        .find(|module| crate::exports::same_module_name(&module.path, &host_module.path))
         .ok_or_else(|| {
             HostError::Inject(format!(
                 "target pid {} lacks module {} needed to resolve LoadLibraryW RVA {rva:#x}",
@@ -397,17 +391,6 @@ fn remote_load_library_same_bitness(process: &TargetProcess) -> Result<u64, Host
             ))
         })?;
     Ok(target_module.base + rva)
-}
-
-/// 两个模块路径是否是同一 DLL（按文件名比较，路径前缀/大小写不敏感）。
-fn same_module_name(left: &str, right: &str) -> bool {
-    fn file_name(path: &str) -> Option<String> {
-        Path::new(path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| name.to_ascii_lowercase())
-    }
-    file_name(left) == file_name(right) && file_name(left).is_some()
 }
 
 /// 等模块出现在目标模块表里（Toolhelp 快照的极短滞后用重试吸收）。
@@ -425,7 +408,7 @@ fn wait_for_module(
         let modules = process.modules()?;
         if let Some(module) = modules
             .iter()
-            .find(|module| same_module_name(&module.path, name))
+            .find(|module| crate::exports::same_module_name(&module.path, name))
         {
             return Ok(module.base);
         }
@@ -495,11 +478,11 @@ mod tests {
             .expect("GetProcAddress(kernel32!LoadLibraryW)");
         assert_eq!(resolved[0].address, expected);
         assert!(
-            remote_export(&process, "kernel32.dll", "KotamaNoSuchExport", 0).is_err(),
+            remote_export(&process, "kernel32.dll", "KotamaNoSuchExport").is_err(),
             "unknown export must be an error"
         );
         assert!(
-            remote_export(&process, "kotama-no-such-module.dll", "LoadLibraryW", 0).is_err(),
+            remote_export(&process, "kotama-no-such-module.dll", "LoadLibraryW").is_err(),
             "unknown module must be an error"
         );
     }

@@ -22,8 +22,14 @@ pub struct ResolvedSymbol {
     pub module_base: u64,
     /// 所在模块的路径（目标进程视角）。
     pub module_path: String,
-    /// 实际命中的符号名。PE 是导出名；ELF 带版本后缀（`clock_gettime@@GLIBC_2.17`）。
+    /// 实际命中的符号名。PE 是导出名；ELF 是 dynsym 里的裸名——`object` 去掉了
+    /// 版本后缀（`clock_gettime@GLIBC_2.2.5` 与 `@@GLIBC_2.17` 都以 `clock_gettime` 出现）。
     pub symbol: String,
+    /// 这是不是一个 IFUNC 的 **resolver**。为真时 `address` 指向 glibc 用来挑选实现
+    /// 的那段代码，不是会被调用的实现本身——要钩实现，得在目标进程里读 GOT 槽
+    /// （loader 已把 resolver 的返回值写进去了）。glibc 的 `memcpy`/`strlen`/`time`/
+    /// `gettimeofday` 都是这种。
+    pub is_ifunc_resolver: bool,
 }
 
 /// 解析一个符号描述：`module!name`，`module` 是文件名（不含路径、大小写不敏感）。
@@ -81,15 +87,35 @@ fn resolve_in(
     // its lowest executable mapping. So a PE resolves through `modules()`, and an
     // ELF through the pointer scan's image table, which settles the load bias
     // from the file's own PT_LOAD layout.
-    let pe = process
+    // Every module of that name, not the first one: a process may hold two
+    // copies of one DLL (the same file `dlopen`ed from two paths, a second
+    // namespace), and each is its own image with its own exports. A `find()` here
+    // silently answered for whichever sorted first.
+    let mut found: Vec<ResolvedSymbol> = Vec::new();
+    let mut any_pe = false;
+    let mut pe_errors: Vec<HostError> = Vec::new();
+    for info in process
         .modules()?
         .into_iter()
-        .find(|candidate| same_module_name(&candidate.path, module));
-    if let Some(info) = pe {
+        .filter(|candidate| same_module_name(&candidate.path, module))
+    {
         let headers = process.read_absolute(info.base, 4)?;
         if is_pe_header(&headers) {
-            return pe_symbols(process, &info.path, info.base, name, depth);
+            any_pe = true;
+            match pe_symbols(process, &info.path, info.base, name, depth) {
+                Ok(rows) => found.extend(rows),
+                Err(error) => pe_errors.push(error),
+            }
         }
+    }
+    if any_pe {
+        return if found.is_empty() {
+            Err(pe_errors.into_iter().next().unwrap_or_else(|| {
+                HostError::Inject(format!("{module}!{name} resolved to nothing"))
+            }))
+        } else {
+            Ok(found)
+        };
     }
     #[cfg(target_os = "linux")]
     {
@@ -113,7 +139,7 @@ fn is_pe_header(headers: &[u8]) -> bool {
 
 /// 两个模块路径是否同一文件（按文件名比较，大小写不敏感——Windows 的 `KERNELBASE` 与
 /// `kernelbase.dll` 是同一个）。
-fn same_module_name(left: &str, right: &str) -> bool {
+pub(crate) fn same_module_name(left: &str, right: &str) -> bool {
     // Both separators: a wine target's module path carries `\` while the host
     // path parser on Linux only knows `/`.
     fn file_name(path: &str) -> Option<String> {
@@ -154,6 +180,14 @@ fn pe_symbols(
             process.pid()
         )));
     }
+    // A real export directory is a few KiB; the cap keeps a corrupt header from
+    // asking for a multi-gigabyte read out of the target.
+    const MAX_EXPORT_DIRECTORY: u32 = 16 * 1024 * 1024;
+    if dir_size > MAX_EXPORT_DIRECTORY {
+        return Err(HostError::PeParse(format!(
+            "export directory size {dir_size:#x} in module {module_path} exceeds {MAX_EXPORT_DIRECTORY:#x}"
+        )));
+    }
     let size = usize::try_from(dir_size).map_err(|_| {
         HostError::PeParse(format!(
             "export directory size {dir_size:#x} overflows usize"
@@ -166,6 +200,7 @@ fn pe_symbols(
             module_base: base,
             module_path: module_path.to_string(),
             symbol: name.to_string(),
+            is_ifunc_resolver: false,
         }]),
         Ok(ExportEntry::Forwarder(target)) => {
             let (forwarded_dll, forwarded_proc) = target.split_once('.').ok_or_else(|| {
@@ -182,11 +217,10 @@ fn pe_symbols(
     }
 }
 
-///
-/// 只在 Linux 宿主上有意义：目标是 Linux ELF 而宿主是 Windows 时，目标进程映射的就是这个文件，RVA 即 `st_value`，
-/// 绝对地址 = bias + st_value。读文件而不是读进程内存：dynsym 的字符串表散在
-/// `.dynstr`，从内存里一张张读要十几次往返，而文件是同一份字节。同址的别名
-/// 合并成一行（dynsym 的名字不带版本，分不出也无需分）。
+/// ELF：读模块文件的 dynsym。只在 Linux 宿主上有意义（目标是 Linux ELF 而宿主是
+/// Windows 时，本函数不编译）。绝对地址 = `image.base + rva`——`LoadedModule` 已把 RVA
+/// 归一到映像基址。读文件而不是读进程内存：dynsym 的字符串表散在 `.dynstr`，从内存里
+/// 一张张读要十几次往返，而文件是同一份字节。
 #[cfg(target_os = "linux")]
 fn elf_symbols(
     process: &TargetProcess,
@@ -199,72 +233,84 @@ fn elf_symbols(
     // file's own PT_LOAD layout (`base` = load bias + first segment's vaddr).
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
         .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
-    let image = crate::pointer::module_mappings_from_maps(&maps)
-        .into_iter()
-        .find(|image| same_module_name(&image.path, module))
-        .ok_or_else(|| {
-            HostError::Inject(format!(
-                "target pid {} has no image for {module} needed to resolve {name}",
-                process.pid()
-            ))
-        })?;
-    let loads = crate::pointer::elf_loads_from_path(&image.path).ok_or_else(|| {
-        HostError::Inject(format!(
-            "module {} of pid {} does not parse as ELF",
-            image.path,
+    let images: Vec<crate::pointer::ModuleMapping> =
+        crate::pointer::module_mappings_from_maps(&maps)
+            .into_iter()
+            .filter(|image| same_module_name(&image.path, module))
+            .collect();
+    if images.is_empty() {
+        return Err(HostError::Inject(format!(
+            "target pid {} has no image for {module} needed to resolve {name}",
             process.pid()
-        ))
-    })?;
-    // st_value is relative to the load bias for a PIE and already absolute for
-    // ET_EXEC; `bias = base - first segment's vaddr` makes both `bias + st_value`.
-    // Every shared library on a modern distro is a PIE (first vaddr 0, so this is
-    // `base` itself); the non-zero branch was written for the ET_EXEC case and has
-    // no real library left to exercise it — it is reasoned, not observed.
-    // `LoadedModule` normalises every RVA to the image's own base (its lowest
-    // LOAD vaddr), so the runtime address is `image.base + rva` for a PIE and an
-    // ET_EXEC alike — `image.base` is the lowest mapped address in both. Adding
-    // the first segment's vaddr on top (or subtracting it) double-counts the
-    // link address for ET_EXEC and sends the resolver 0x400000 low.
-    let bias = image.base;
-    let _ = &loads;
-    let bytes = std::fs::read(&image.path).map_err(|error| {
-        HostError::Inject(format!(
-            "cannot read module {} of pid {}: {error}",
-            image.path,
-            process.pid()
-        ))
-    })?;
-    let loaded = kotama_image::LoadedModule::parse(&bytes).map_err(|error| {
-        HostError::Inject(format!(
-            "module {} of pid {} does not parse: {error}",
-            image.path,
-            process.pid()
-        ))
-    })?;
-    let mut found: Vec<ResolvedSymbol> = loaded
-        .dynamic_symbols
-        .iter()
-        .filter(|symbol| elf_name_matches(&symbol.name, name))
-        .map(|symbol| ResolvedSymbol {
-            address: bias + symbol.rva,
-            module_base: image.base,
-            symbol: symbol.name.clone(),
-            module_path: image.path.clone(),
-        })
-        .collect();
+        )));
+    }
+    // Every image of that name, not the first one: two `dlopen`s of one file name
+    // from different paths (or a second namespace) are two images with two export
+    // sets, and the caller asked for the lot. Each distinct file is read and
+    // parsed once, however many times it is mapped.
+    let mut parsed: std::collections::BTreeMap<String, kotama_image::LoadedModule> =
+        std::collections::BTreeMap::new();
+    let mut found: Vec<ResolvedSymbol> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for image in &images {
+        if !parsed.contains_key(&image.path) {
+            match std::fs::read(&image.path) {
+                Ok(bytes) => match kotama_image::LoadedModule::parse(&bytes) {
+                    Ok(loaded) => {
+                        parsed.insert(image.path.clone(), loaded);
+                    }
+                    Err(error) => errors.push(format!(
+                        "module {} of pid {} does not parse: {error}",
+                        image.path,
+                        process.pid()
+                    )),
+                },
+                Err(error) => errors.push(format!(
+                    "cannot read module {} of pid {}: {error}",
+                    image.path,
+                    process.pid()
+                )),
+            }
+        }
+        let Some(loaded) = parsed.get(&image.path) else {
+            continue;
+        };
+        // `LoadedModule` normalises every RVA to the image's own base, so the
+        // runtime address is `image.base + rva` for a PIE and an ET_EXEC alike.
+        // Subtracting the first segment's vaddr on top double-counts the link
+        // address for ET_EXEC and answers 0x400000 low.
+        let bias = image.base;
+        found.extend(
+            loaded
+                .dynamic_symbols
+                .iter()
+                .map(|symbol| (symbol, false))
+                .chain(loaded.dynamic_ifuncs.iter().map(|symbol| (symbol, true)))
+                .filter(|(symbol, _)| elf_name_matches(&symbol.name, name))
+                .map(|(symbol, is_ifunc_resolver)| ResolvedSymbol {
+                    address: bias + symbol.rva,
+                    module_base: image.base,
+                    symbol: symbol.name.clone(),
+                    module_path: image.path.clone(),
+                    is_ifunc_resolver,
+                }),
+        );
+    }
     found.sort_by_key(|found| (found.module_base, found.address, found.symbol.clone()));
-    // Defensive: two symbol rows at one address would be one hook target. No
-    // real library produces that today (glibc's version twins are not rows),
-    // so this line is reasoned, not observed.
     found.dedup_by(|a, b| {
         (a.module_base, a.address, &a.symbol) == (b.module_base, b.address, &b.symbol)
     });
     if found.is_empty() {
-        return Err(HostError::Inject(format!(
+        let mut message = format!(
             "module {} of pid {} does not export {name}",
-            image.path,
+            images[0].path,
             process.pid()
-        )));
+        );
+        for error in &errors {
+            message.push_str("; ");
+            message.push_str(error);
+        }
+        return Err(HostError::Inject(message));
     }
     Ok(found)
 }
@@ -336,6 +382,12 @@ fn find_export(
         let name_offset =
             at(read_u32(export, names + index * 4).ok_or_else(malformed)?).ok_or_else(malformed)?;
         let ordinal = usize::from(read_u16(export, ordinals + index * 2).ok_or_else(malformed)?);
+        // An ordinal past NumberOfFunctions would index zero padding inside the
+        // directory image and hand back a plausible-looking address.
+        let function_count = read_u32(export, 0x14).ok_or_else(malformed)? as usize;
+        if ordinal >= function_count {
+            return Err(malformed());
+        }
         let function_rva = read_u32(export, functions + ordinal * 4).ok_or_else(malformed)?;
         if c_str_at(export, name_offset) != Some(proc_name) {
             continue;
@@ -363,6 +415,74 @@ fn c_str_at(bytes: &[u8], offset: usize) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// 一个会一直跑的子进程， Drop 时杀掉并回收——断言早失败也不留孤儿。
+    /// stdio 全部接到 null：它不继承测试进程的管道，免得 capture 驱动等到天荒地老。
+    #[cfg(target_os = "linux")]
+    struct Spawned(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Spawned {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Spawned {
+        fn spawn(binary: &std::path::Path) -> Self {
+            let child = std::process::Command::new(binary)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the probe");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Self(child)
+        }
+
+        fn pid(&self) -> i32 {
+            self.0.id() as i32
+        }
+    }
+
+    /// 一个临时目录， Drop 时删掉。
+    #[cfg(target_os = "linux")]
+    struct Scratch(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("kotama-exports-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    /// 用 cc 编一个靶子；没有 cc 就返回 false（测试按名跳过）。
+    #[cfg(target_os = "linux")]
+    fn compile(args: &[&str]) -> bool {
+        std::process::Command::new("cc")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success())
+    }
     fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
     }
@@ -406,6 +526,7 @@ mod tests {
     fn find_export_resolves_functions_forwarders_and_rejects_damage() {
         let dir_rva = 0x1000u32;
         let mut image = vec![0u8; 0x80];
+        write_u32(&mut image, 0x14, 2); // NumberOfFunctions — an ordinal must stay under it
         write_u32(&mut image, 0x18, 2);
         write_u32(&mut image, 0x1C, dir_rva + 0x28);
         write_u32(&mut image, 0x20, dir_rva + 0x30);
@@ -440,6 +561,16 @@ mod tests {
         let mut dangling = image.clone();
         write_u32(&mut dangling, 0x30, 0x7FFF_FFF0);
         assert!(find_export(&dangling, dir_rva, 0x80, "Alpha").is_err());
+        // An ordinal past NumberOfFunctions indexes zero padding inside the
+        // directory image; it must be refused, not resolved to 0.
+        //
+        // mutate: M8 (the ordinal bound is not checked).
+        let mut runaway = image.clone();
+        write_u16(&mut runaway, 0x38, 9);
+        assert!(
+            find_export(&runaway, dir_rva, 0x80, "Alpha").is_err(),
+            "an ordinal past NumberOfFunctions must be refused"
+        );
     }
 
     /// The spec parser refuses what it cannot name, by name.
@@ -550,12 +681,10 @@ mod tests {
         assert!(remote_symbol(&process, "kotama-no-such.so!clock_gettime").is_err());
     }
 
-    /// An ET_EXEC image resolves too: `/bin/sleep` exports nothing itself, but
-    /// its dynamic symbols (imports resolved through the PLT) still carry absolute
-    /// link-time values, and `bias = base - first vaddr` is 0 for it. Resolving a
-    /// symbol that the main image *does* export proves the ET_EXEC branch: this
-    /// test binary is a PIE, so a non-PIE target is spawned and asked for a libc
-    /// symbol through its own maps instead — same table, same arithmetic.
+    /// Another process's libc resolves through *its* maps, not this one's: a
+    /// spawned `/bin/sleep` (itself a PIE, like its libc) is asked for `nanosleep`,
+    /// and the entry is read back while the child lives. The ET_EXEC arithmetic has
+    /// its own test with a real non-PIE target; this one pins the "not my maps" half.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_spawned_process_resolves_libc_through_its_own_maps() {
@@ -600,7 +729,7 @@ mod tests {
     /// (e_cblp = 0x90), `4d 5a 78 00` what lld-linked ones do; a four-byte compare
     /// against `MZ\0\0` matched neither and made the whole PE leg dead code.
     ///
-    /// mutate: M7 (the magic is compared as four bytes).
+    /// mutate: M6 (the magic is compared as four bytes).
     #[test]
     fn the_dos_magic_is_two_bytes_whatever_e_cblp_says() {
         for header in [
@@ -619,28 +748,30 @@ mod tests {
     /// must not add the image base a second time. Built here with `gcc -no-pie`
     /// when a compiler is available; skipped (by name) otherwise.
     ///
-    /// mutate: M8 (the bias subtracts the first segment vaddr).
+    /// mutate: M7 (the bias subtracts the first segment vaddr).
     #[cfg(target_os = "linux")]
     #[test]
     fn an_et_exec_target_resolves_to_its_link_time_address() {
-        let dir =
-            std::env::temp_dir().join(format!("kotama-exports-etexec-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("probe.c");
-        let binary = dir.join("probe");
-        std::fs::write(&source, b"__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;){}return 0;}\n").unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-no-pie", "-O0", "-rdynamic", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .output()
-            .ok()
-            .filter(|out| out.status.success());
-        let Some(_built) = built else {
+        let scratch = Scratch::new("etexec");
+        let source = scratch.path().join("probe.c");
+        let binary = scratch.path().join("probe");
+        std::fs::write(
+            &source,
+            b"__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let built = compile(&[
+            "-no-pie",
+            "-O0",
+            "-rdynamic",
+            "-o",
+            binary.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ]);
+        if !built {
             eprintln!("skipping: no cc to build an ET_EXEC probe");
-            let _ = std::fs::remove_dir_all(&dir);
             return;
-        };
+        }
         // Ground truth from the file's own symbol table, in the file's terms.
         let expected = kotama_image::LoadedModule::parse(&std::fs::read(&binary).unwrap())
             .unwrap()
@@ -657,14 +788,10 @@ mod tests {
             .segments
             .first()
             .map_or(0, |segment| segment.0);
-        let mut child = std::process::Command::new(&binary).spawn().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let process = TargetProcess::open(child.id() as i32).unwrap();
+        let child = Spawned::spawn(&binary);
+        let process = TargetProcess::open(child.pid()).unwrap();
         let found = remote_symbol(&process, "probe!kotama_probe_export").expect("resolve");
         let code = process.read_absolute(found[0].address, 4);
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             found[0].address,
             link_base + expected,
@@ -673,6 +800,110 @@ mod tests {
         assert!(
             code.is_ok(),
             "the entry must be readable while the child lives: {code:?}"
+        );
+    }
+
+    /// Two live copies of one library name are two images with two export sets.
+    /// A process that `dlopen`s the same file from two paths gets one row per copy —
+    /// a `find()` answered for whichever sorted first and reported the other's
+    /// exports as missing.
+    ///
+    /// mutate: M9 (only the first image of a name is resolved).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_live_copy_of_a_library_is_resolved() {
+        let scratch = Scratch::new("dup");
+        let a = scratch.path().join("a");
+        let z = scratch.path().join("z");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&z).unwrap();
+        let source = scratch.path().join("dup.c");
+        std::fs::write(
+            &source,
+            b"__attribute__((visibility(\"default\"))) int dup_shared(int x){return x;}\n",
+        )
+        .unwrap();
+        let extra = scratch.path().join("dup_z.c");
+        std::fs::write(
+            &extra,
+            b"__attribute__((visibility(\"default\"))) int dup_z_extra(void){return 7;}\n",
+        )
+        .unwrap();
+        let (sa, sx) = (source.to_str().unwrap(), extra.to_str().unwrap());
+        let lib_a = a.join("libdup.so");
+        let lib_z = z.join("libdup.so");
+        let built = compile(&["-shared", "-fPIC", "-O0", "-o", lib_a.to_str().unwrap(), sa])
+            && compile(&[
+                "-shared",
+                "-fPIC",
+                "-O0",
+                "-o",
+                lib_z.to_str().unwrap(),
+                sa,
+                sx,
+            ]);
+        if !built {
+            eprintln!("skipping: no cc to build the duplicate libraries");
+            return;
+        }
+        let main_c = scratch.path().join("main.c");
+        std::fs::write(
+            &main_c,
+            b"#include <dlfcn.h>\n#include <unistd.h>\nint main(void){dlopen(\"LIB_A\", RTLD_NOW);dlopen(\"LIB_Z\", RTLD_NOW);for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let main_src = std::fs::read_to_string(&main_c)
+            .unwrap()
+            .replace("LIB_A", &lib_a.to_string_lossy())
+            .replace("LIB_Z", &lib_z.to_string_lossy());
+        std::fs::write(&main_c, main_src).unwrap();
+        let binary = scratch.path().join("main");
+        if !compile(&[
+            "-O0",
+            "-o",
+            binary.to_str().unwrap(),
+            main_c.to_str().unwrap(),
+            "-ldl",
+        ]) {
+            eprintln!("skipping: no cc to link the loader");
+            return;
+        }
+        let child = Spawned::spawn(&binary);
+        let process = TargetProcess::open(child.pid()).unwrap();
+        let shared = remote_symbol(&process, "libdup.so!dup_shared");
+        let extra = remote_symbol(&process, "libdup.so!dup_z_extra");
+        let shared = shared.expect("both copies export dup_shared");
+        assert_eq!(shared.len(), 2, "one row per live copy: {shared:?}");
+        assert_ne!(
+            shared[0].module_base, shared[1].module_base,
+            "the two copies are two images: {shared:?}"
+        );
+        let extra = extra.expect("the z copy exports dup_z_extra");
+        assert_eq!(extra.len(), 1);
+        assert!(extra[0].module_path.contains("/z/"), "{extra:?}");
+    }
+
+    /// An IFUNC resolves, and says so: `time`/`strlen` are `STT_GNU_IFUNC` in glibc,
+    /// whose `st_value` is the resolver, not the implementation. Before this the
+    /// resolver was dropped by `is_definition()` (which refuses IFUNC) and the name
+    /// was reported as not exported — the very time APIs a speed hack hooks.
+    ///
+    /// mutate: M10 (IFUNC rows are left out).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ifunc_resolves_and_is_marked_as_a_resolver() {
+        let process = TargetProcess::open(std::process::id() as i32).expect("open self");
+        let time = remote_symbol(&process, "libc.so.6!time").expect("glibc exports time");
+        assert!(
+            time.iter().any(|row| row.is_ifunc_resolver),
+            "time is an IFUNC: {time:?}"
+        );
+        let strlen = remote_symbol(&process, "libc.so.6!strlen").expect("glibc exports strlen");
+        assert!(strlen.iter().all(|row| row.is_ifunc_resolver), "{strlen:?}");
+        let clock = remote_symbol(&process, "libc.so.6!clock_gettime").expect("clock_gettime");
+        assert!(
+            clock.iter().all(|row| !row.is_ifunc_resolver),
+            "clock_gettime is a plain function: {clock:?}"
         );
     }
 }

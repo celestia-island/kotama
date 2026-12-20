@@ -41,16 +41,34 @@
       "repl": "        if false {"
     },
     {
-      "name": "M7 the magic is compared as four bytes",
+      "name": "M6 the magic is compared as four bytes",
       "file": "e",
       "find": "    headers.get(..2) == Some(b\"MZ\")",
       "repl": "    headers.get(..4) == Some(b\"MZ\\0\\0\")"
     },
     {
-      "name": "M8 the bias subtracts the first segment vaddr",
+      "name": "M7 the bias subtracts the first segment vaddr",
       "file": "e",
-      "find": "    let bias = image.base;",
-      "repl": "    let bias = image.base.saturating_sub(loads.segments.first().map_or(0, |segment| segment.0));"
+      "find": "        let bias = image.base;",
+      "repl": "        let bias = image.base.saturating_sub(1);"
+    },
+    {
+      "name": "M8 the ordinal bound is not checked",
+      "file": "e",
+      "find": "        if ordinal >= function_count {\n            return Err(malformed());\n        }",
+      "repl": "        let _ = function_count;"
+    },
+    {
+      "name": "M9 only the first image of a name is resolved",
+      "file": "e",
+      "find": "            .filter(|image| same_module_name(&image.path, module))\n            .collect();",
+      "repl": "            .filter(|image| same_module_name(&image.path, module))\n            .take(1)\n            .collect();"
+    },
+    {
+      "name": "M10 IFUNC rows are left out",
+      "file": "e",
+      "find": "                .chain(loaded.dynamic_ifuncs.iter().map(|symbol| (symbol, true)))",
+      "repl": "                .chain(std::iter::empty())"
     }
   ]
 }
