@@ -53,10 +53,6 @@ fn write_tools_are_not_registered_by_default() {
     );
 }
 
-/// Every tool's schema has no `pattern` key at any depth — the incident's
-/// exact trigger.
-///
-/// mutate: pattern-allowed (a `has_pattern` that returns false lets a regex
 /// Every tool's schema carries no regex and no reference, at any depth — the
 /// incident's exact trigger, and the thing the gate refuses. This asks the
 /// gate itself rather than searching the text: a property *named* `pattern`
