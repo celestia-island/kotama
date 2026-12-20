@@ -244,7 +244,29 @@ fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
                 .iter()
                 .any(|entry| entry.executable && entry.start <= start && entry.end >= end)
         });
-    backed_ok && exec_ok
+    // A whole-file `PROT_READ|PROT_EXEC` copy makes its data segment executable and
+    // leaves it unwritable, while a loaded image honours each segment's protection:
+    // a `PF_W` segment has some writable mapping (RELRO only splits it, the tail
+    // stays writable) and a non-executable segment never sits in an executable
+    // mapping.
+    let perm_ok = image.segments.iter().all(|segment| {
+        let start = image.base + segment.rva;
+        let end = start.saturating_add(segment.size.max(1));
+        let overlapping: Vec<&&crate::MapEntry> = members
+            .iter()
+            .filter(|entry| entry.start < end && entry.end > start)
+            .collect();
+        if overlapping.is_empty() {
+            return false;
+        }
+        // A non-executable segment must never sit in an executable mapping: the
+        // loader maps code r-x and data rw- (RELRO only splits the data segment),
+        // whereas a whole-file PROT_READ|PROT_EXEC copy makes data executable too.
+        overlapping
+            .iter()
+            .all(|entry| !entry.executable || segment.perms.execute)
+    });
+    backed_ok && exec_ok && perm_ok
 }
 
 /// 区间 `[start, end)` 是否被若干映射的**并集**覆盖（输入需已按起点排序）。
@@ -892,11 +914,11 @@ mod tests {
         assert!(bytes.iter().any(|byte| *byte != 0), "{bytes:?}");
     }
 
-    /// 同一路径的私有 mmap 副本不能冒充真实映像：探针把自己的文件整份私有映射到
-    /// 低地址，解析必须仍选 loader 装载的那个簇（覆盖守卫要求文件背书区间被同路径
-    /// 映射的并集盖满，副本的尾部不在任何映射里）。
+    /// 同一路径的只读私有 mmap 副本不能冒充真实映像：探针把自己的文件整份私有映射到
+    /// 高于 loader 基址的固定地址，解析必须仍选 loader 那个基址（只读副本的代码段没有
+    /// 可执行映射，可执行覆盖守卫因此拒掉它）。
     ///
-    /// mutate: M17 (the coverage guard accepts a partial copy).
+    /// mutate: M20 (the executable-coverage half is skipped).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_private_copy_of_the_same_path_does_not_impersonate_the_image() {
@@ -1073,10 +1095,12 @@ mod tests {
             .any(|segment| segment.perms.execute));
     }
 
-    /// 覆盖守卫的合成用例：文件背书区间必须被并集盖满，且可执行段必须落在**可执行**
-    /// 映射里（整份文件 `r--p` 私有副本因此被拒）。
+    /// 覆盖守卫的合成用例：文件背书区间必须被并集盖满、可执行段必须落在**可执行**
+    /// 映射里（整份文件 `r--p` 私有副本因此被拒）、且非可执行段不得落在可执行映射里
+    /// （整份文件 `r-xp` 副本因此被拒）。
     ///
-    /// mutate: M20 (the executable-coverage half is skipped).
+    /// mutate: M20 (the executable-coverage half is skipped) /
+    /// M21 (a non-executable segment may sit in an executable mapping).
     #[test]
     fn the_coverage_guard_requires_executable_code_mappings() {
         let image = LiveElf {
@@ -1151,5 +1175,31 @@ mod tests {
             path: "/image".to_string(),
         };
         assert!(!image_is_covered(&image, &[&executable, &short]));
+        // A whole-file PROT_READ|PROT_EXEC copy: the data segment is covered by an
+        // executable, non-writable mapping of the same shape. Rejected.
+        let exec_data = crate::MapEntry {
+            start: 0x1200,
+            end: 0x1300,
+            readable: true,
+            writable: false,
+            executable: true,
+            offset: 0x200,
+            path: "/image".to_string(),
+        };
+        assert!(!image_is_covered(&image, &[&executable, &exec_data]));
+        // The same, with the data mapping writable as well: a loaded image's shape.
+        let exec_data_writable = crate::MapEntry {
+            start: 0x1200,
+            end: 0x1300,
+            readable: true,
+            writable: true,
+            executable: true,
+            offset: 0x200,
+            path: "/image".to_string(),
+        };
+        assert!(!image_is_covered(
+            &image,
+            &[&executable, &exec_data_writable]
+        ));
     }
 }

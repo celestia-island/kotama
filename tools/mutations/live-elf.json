@@ -99,6 +99,12 @@
       "file": "l",
       "find": "    backed_ok && exec_ok",
       "repl": "    let _ = exec_ok;\n    backed_ok"
+    },
+    {
+      "name": "M21 a non-executable segment may sit in an executable mapping",
+      "file": "l",
+      "find": "    backed_ok && exec_ok && perm_ok",
+      "repl": "    let _ = perm_ok;\n    backed_ok && exec_ok"
     }
   ]
 }
