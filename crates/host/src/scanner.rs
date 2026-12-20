@@ -260,37 +260,76 @@ pub struct ScanSession {
 /// # Errors
 /// 区域枚举失败。
 pub fn first_scan(process: &TargetProcess, value: &Value) -> Result<ScanSession, HostError> {
-    let width = value.width();
-    let alignment = value.alignment();
+    scan_regions(process, value, &|found| found == value)
+}
+
+/// 首扫（**未知初值**）：不看槽里是什么，把每个对齐槽的当前值都记下来。
+///
+/// Cheat Engine 的 `Unknown initial value`：先收全量候选，再靠续扫的
+/// `unchanged` / `changed` / `increased` / `decreased` 收窄——这是「不知道
+/// 要找什么数」时唯一能用的入口。`kind` 在这里只提供宽度与对齐（它的取值
+/// 被忽略）；命中上限与精确首扫共用同一根保险丝。
+///
+/// # Errors
+/// 区域枚举失败。
+pub fn first_scan_unknown(process: &TargetProcess, kind: &Value) -> Result<ScanSession, HostError> {
+    scan_regions(process, kind, &keep_unknown)
+}
+
+/// 未知初值的保留策略：**全收**——零值与非零一样是候选，
+/// 因为「不知道要找什么」时任何槽都可能是那个数。
+fn keep_unknown(_found: &Value) -> bool {
+    true
+}
+
+fn scan_regions(
+    process: &TargetProcess,
+    kind: &Value,
+    keep: &dyn Fn(&Value) -> bool,
+) -> Result<ScanSession, HostError> {
     let mut hits = Vec::new();
     for region in writable_regions(process)? {
         let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
         let Ok(bytes) = process.read_absolute(region.start, size) else {
             continue;
         };
-        let mut offset = 0usize;
-        while let Some(window) = bytes.get(offset..offset.saturating_add(width)) {
-            if let Some(found) = value.from_bytes(window) {
-                if found == *value {
-                    hits.push(ScanHit {
-                        address: region.start + offset as u64,
-                        value: found,
-                    });
-                    if hits.len() >= MAX_HITS {
-                        return Ok(ScanSession {
-                            kind: value.clone(),
-                            hits,
-                        });
-                    }
-                }
-            }
-            offset += alignment as usize;
+        collect_region(region.start, &bytes, kind, keep, &mut hits, MAX_HITS);
+        if hits.len() >= MAX_HITS {
+            break;
         }
     }
     Ok(ScanSession {
-        kind: value.clone(),
+        kind: kind.clone(),
         hits,
     })
+}
+
+/// 在一段字节里按 `kind` 的宽度与对齐收集命中——纯函数，对齐与上限语义由它钉住。
+fn collect_region(
+    region_start: u64,
+    bytes: &[u8],
+    kind: &Value,
+    keep: &dyn Fn(&Value) -> bool,
+    hits: &mut Vec<ScanHit>,
+    cap: usize,
+) {
+    let width = kind.width();
+    let alignment = kind.alignment();
+    let mut offset = 0usize;
+    while let Some(window) = bytes.get(offset..offset.saturating_add(width)) {
+        if let Some(found) = kind.from_bytes(window) {
+            if keep(&found) {
+                hits.push(ScanHit {
+                    address: region_start + offset as u64,
+                    value: found,
+                });
+                if hits.len() >= cap {
+                    return;
+                }
+            }
+        }
+        offset += alignment as usize;
+    }
 }
 
 /// 续扫：对命中集重读，按谓词过滤并**刷新历史值**（下一轮增/减判断的依据）。
@@ -415,5 +454,82 @@ mod tests {
                 )
             }
         }
+    }
+
+    /// 未知初值的保留策略对零与非零一视同仁（`first_scan_unknown` 用的就是它）。
+    ///
+    /// mutate: M1 (the unknown policy starts filtering).
+    #[test]
+    fn keep_unknown_accepts_zero_and_nonzero_alike() {
+        for value in [
+            Value::U32(0),
+            Value::I32(0),
+            Value::U64(0),
+            Value::F32(0.0),
+            Value::U32(7),
+            Value::Bytes(vec![0, 0]),
+        ] {
+            assert!(keep_unknown(&value), "{value:?} must stay a candidate");
+        }
+    }
+
+    /// 未知初值：每个对齐槽都进候选，零值也不例外——这正是它与精确首扫的分野。
+    ///
+    /// mutate: M1 (the unknown scan filters, i.e. quietly becomes an exact scan).
+    #[test]
+    fn unknown_initial_value_collects_every_aligned_slot_including_zeros() {
+        let bytes = vec![0u8; 16];
+        let mut hits = Vec::new();
+        collect_region(
+            0x1000,
+            &bytes,
+            &Value::U32(0),
+            &|_found| true,
+            &mut hits,
+            100,
+        );
+        let addresses: Vec<u64> = hits.iter().map(|h| h.address).collect();
+        assert_eq!(addresses, vec![0x1000, 0x1004, 0x1008, 0x100c]);
+        assert!(hits.iter().all(|h| h.value == Value::U32(0)));
+    }
+
+    /// 上限是硬闸：候选攒到 `cap` 就停，不再往下走（保险丝，不是截断）。
+    ///
+    /// mutate: M2 (the candidate cap is dropped).
+    #[test]
+    fn collect_region_stops_at_the_cap() {
+        let bytes = vec![0u8; 4096];
+        let mut hits = Vec::new();
+        collect_region(0x2000, &bytes, &Value::U64(0), &|_found| true, &mut hits, 3);
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[2].address, 0x2010);
+    }
+
+    /// 对齐由 kind 决定：AOB（`Bytes`）按 1 字节步进，`u64` 按 8。
+    ///
+    /// mutate: M5 (every slot is stepped one byte at a time).
+    #[test]
+    fn collect_region_aligns_by_kind() {
+        let bytes = vec![0xAAu8; 16];
+        let mut bytes_hits = Vec::new();
+        collect_region(
+            0x3000,
+            &bytes,
+            &Value::Bytes(vec![0xAA; 2]),
+            &|_found| true,
+            &mut bytes_hits,
+            100,
+        );
+        assert_eq!(bytes_hits.len(), 15); // 宽度 2 在 16 字节里起 15 处
+        let mut u64_hits = Vec::new();
+        collect_region(
+            0x3000,
+            &bytes,
+            &Value::U64(0),
+            &|_found| true,
+            &mut u64_hits,
+            100,
+        );
+        assert_eq!(u64_hits.len(), 2); // 对齐 8：0x3000 与 0x3008
     }
 }

@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "live_scan_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs",
+    "t": "crates/cli/tests/live_scan_cli.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M3 the CLI refuses unknown",
+      "file": "m",
+      "find": "        (None, Some(kind)) => scanner::first_scan_unknown(&process, &kind),",
+      "repl": "        (None, Some(_kind)) => {\n            eprintln!(\"kotama: --unknown is unavailable\");\n            return ExitCode::from(2);\n        }"
+    },
+    {
+      "name": "M4 both first-scan selectors are accepted",
+      "file": "m",
+      "find": "        (Some(_), Some(_)) => {\n            eprintln!(\"kotama: --exact and --unknown are mutually exclusive\");\n            return ExitCode::from(2);\n        }",
+      "repl": "        (Some(value), Some(_)) => scanner::first_scan(&process, &value),"
+    }
+  ]
+}

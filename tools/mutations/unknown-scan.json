@@ -1,0 +1,35 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "scanner",
+    "--",
+    "collect_region",
+    "keep_unknown"
+  ],
+  "files": {
+    "s": "crates/host/src/scanner.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the unknown policy starts filtering",
+      "file": "s",
+      "find": "fn keep_unknown(_found: &Value) -> bool {\n    true\n}",
+      "repl": "fn keep_unknown(_found: &Value) -> bool {\n    false\n}"
+    },
+    {
+      "name": "M2 the candidate cap is dropped",
+      "file": "s",
+      "find": "                if hits.len() >= cap {\n                    return;\n                }",
+      "repl": "                if false {\n                    return;\n                }"
+    },
+    {
+      "name": "M5 every slot is stepped one byte at a time",
+      "file": "s",
+      "find": "        offset += alignment as usize;",
+      "repl": "        offset += 1;"
+    }
+  ]
+}
