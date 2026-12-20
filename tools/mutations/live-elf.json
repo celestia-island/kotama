@@ -93,6 +93,12 @@
       "file": "l",
       "find": "    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);",
       "repl": "    let entry_rva = (entry >= lowest).then(|| entry - lowest);"
+    },
+    {
+      "name": "M20 the executable-coverage half is skipped",
+      "file": "l",
+      "find": "    backed_ok && exec_ok",
+      "repl": "    let _ = exec_ok;\n    backed_ok"
     }
   ]
 }

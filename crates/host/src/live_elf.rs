@@ -144,47 +144,49 @@ fn live_elf_preferring(
     // Group by (path, load bias): a private re-map of the same file shares the path
     // but not the bias, and merging the two would take the copy's low address as
     // the image base. `start - offset` is the bias for a file mapping.
-    let mut groups: Vec<(String, u64, u64)> = Vec::new();
+    // Candidates are the mapping starts that carry an ELF header, not clusters of
+    // `start - offset`: a segment's `p_vaddr` and `p_offset` may differ by far more
+    // than a page (max-page-size builds put them megabytes apart), so that
+    // arithmetic cannot identify an image. The magic can.
+    let mut candidates: Vec<(String, u64)> = Vec::new();
     for entry in &entries {
-        if entry.path.is_empty() || entry.path.starts_with('[') {
+        if entry.path.is_empty() || entry.path.starts_with('[') || !entry.readable {
             continue;
         }
         if !module_name_matches(&entry.path, module) {
             continue;
         }
-        let bias = entry.start.saturating_sub(entry.offset);
-        match groups.iter_mut().find(|(path, kept_bias, _)| {
-            path == &entry.path && bias.abs_diff(*kept_bias) <= 8 * 0x1000
-        }) {
-            Some((_, _, lowest)) => *lowest = (*lowest).min(entry.start),
-            None => groups.push((entry.path.clone(), bias, entry.start)),
+        if candidates
+            .iter()
+            .any(|(path, start)| path == &entry.path && *start == entry.start)
+        {
+            continue;
+        }
+        let magic = process.read_absolute(entry.start, 4).unwrap_or_default();
+        if magic == b"\x7fELF" {
+            candidates.push((entry.path.clone(), entry.start));
         }
     }
-    if groups.is_empty() {
+    if candidates.is_empty() {
         return Err(HostError::Inject(format!(
             "target pid {} has no image named {module}",
             process.pid()
         )));
     }
-    // Try the lowest cluster first. A same-named private copy parses as an ELF
-    // too, so the candidate must also be the one the loader's own mappings
-    // cover; that keeps a copy from answering for the real image.
-    // The preferred path first, then the rest by lowest start.
-    groups.sort_by_key(|(path, _bias, lowest)| {
+    // The preferred path first, then the widest coverage, then the highest base:
+    // a copy made with a read-only mapping has no executable mapping for the
+    // image's code, which the coverage check below rejects.
+    candidates.sort_by_key(|(path, start)| {
         let preferred = prefer.is_some_and(|prefer| prefer == path);
-        (!preferred, *lowest)
+        (!preferred, std::cmp::Reverse(*start))
     });
     let mut last_error = None;
-    for (path, bias, lowest) in groups {
-        // Members are this cluster only (same path and load bias): a private re-map
-        // of the same file must not lend its mappings to the real image's coverage.
-        let members: Vec<&crate::MapEntry> = entries
-            .iter()
-            .filter(|entry| {
-                entry.path == path
-                    && entry.start.saturating_sub(entry.offset).abs_diff(bias) <= 8 * 0x1000
-            })
-            .collect();
+    for (path, lowest) in candidates {
+        // Members are every mapping of that path: a segment's file offset may sit
+        // arbitrarily far from its vaddr, so filtering by bias would drop real
+        // segments.
+        let members: Vec<&crate::MapEntry> =
+            entries.iter().filter(|entry| entry.path == path).collect();
         match parse_live(process, &path, lowest) {
             Ok(image) if image_is_covered(&image, &members) => return Ok(image),
             Ok(image) => {
@@ -223,11 +225,26 @@ fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
         .map(|entry| (entry.start, entry.end))
         .collect();
     ranges.sort_unstable();
-    image.backed.iter().all(|(rva, filesz)| {
+    let backed_ok = image.backed.iter().all(|(rva, filesz)| {
         let start = image.base + rva;
         let end = start.saturating_add((*filesz).max(1));
         covers(&ranges, start, end)
-    })
+    });
+    // A loaded image maps its code executable. A whole-file private copy made with
+    // PROT_READ parses as an ELF and covers every file-backed byte, but its code
+    // segment has no executable mapping — that is what tells the two apart.
+    let exec_ok = image
+        .segments
+        .iter()
+        .filter(|segment| segment.perms.execute)
+        .all(|segment| {
+            let start = image.base + segment.rva;
+            let end = start.saturating_add(segment.size.max(1));
+            members
+                .iter()
+                .any(|entry| entry.executable && entry.start <= start && entry.end >= end)
+        });
+    backed_ok && exec_ok
 }
 
 /// 区间 `[start, end)` 是否被若干映射的**并集**覆盖（输入需已按起点排序）。
@@ -889,7 +906,7 @@ mod tests {
         let binary = dir.join("live-copy");
         std::fs::write(
             &source,
-            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(void){int fd=open(\"/proc/self/exe\",O_RDONLY);void*p=mmap((void*)0x10000000,4096,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
+            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\nint main(void){int fd=open(\"/proc/self/exe\",O_RDONLY);struct stat st;fstat(fd,&st);void*p=mmap((void*)0x700000000000ull,(size_t)st.st_size,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
         )
         .unwrap();
         let built = std::process::Command::new("cc")
@@ -912,15 +929,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let process = TargetProcess::open(child.pid()).expect("open probe");
         let image = live_main_elf(&process).expect("the real image resolves");
-        assert!(
-            image.base >= 0x400000,
-            "the low private copy must not win: base {:#x}",
-            image.base
-        );
         let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid())).unwrap();
+        // The copy is a whole-file read-only mapping ABOVE the loader base, so
+        // "highest candidate" alone would pick it; only the executable-coverage
         assert!(
-            maps.contains("10000000-"),
-            "the probe is expected to hold the low copy: {maps}"
+            maps.contains("700000000000-"),
+            "the probe is expected to hold the high copy: {maps}"
+        );
+        assert_ne!(
+            image.base, 0x7000_0000_0000,
+            "the read-only whole-file copy must not be taken as the image"
+        );
+        let real_line = maps
+            .lines()
+            .find(|line| line.contains("r-xp") && line.contains(&image.path))
+            .expect("the real image has an executable mapping");
+        let real_code = u64::from_str_radix(real_line[..12].trim(), 16).expect("hex address");
+        assert!(
+            image.base <= real_code && real_code < image.base + 0x100_0000,
+            "base {:#x} must be the loader's, whose code sits at {real_code:#x}",
+            image.base
         );
     }
 
@@ -1001,5 +1029,127 @@ mod tests {
         // Ending exactly at the boundary is covered; one byte short is not.
         assert!(covers(&[(0, 20)], 0, 20));
         assert!(!covers(&[(0, 19)], 0, 20));
+    }
+
+    /// 大页对齐（`-Wl,-z,max-page-size=0x200000`）的 ET_DYN：各段 `p_vaddr - p_offset` 相差
+    /// 数兆字节，任何按 bias 分组的解析都会把它们拆散。按 ELF 魔数枚举候选后应正常解析。
+    ///
+    /// 没有变异钉魔数检查：去掉它只是多试几个读不通的候选，结果不变（等价变异）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_max_page_size_image_is_still_found_by_its_elf_header() {
+        let dir = std::env::temp_dir().join(format!("kotama-live-bigpage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("live-bigpage");
+        std::fs::write(
+            &source,
+            b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-O0", "-Wl,-z,max-page-size=0x200000", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc with max-page-size support");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let child = Spawned::new(&binary, &[]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let process = TargetProcess::open(child.pid()).expect("open probe");
+        let image = live_main_elf(&process).expect("a large-page image is still a live image");
+        assert!(image.entry_rva.is_some(), "an executable has an entry");
+        assert!(image
+            .segments_table()
+            .iter()
+            .any(|segment| segment.perms.execute));
+    }
+
+    /// 覆盖守卫的合成用例：文件背书区间必须被并集盖满，且可执行段必须落在**可执行**
+    /// 映射里（整份文件 `r--p` 私有副本因此被拒）。
+    ///
+    /// mutate: M20 (the executable-coverage half is skipped).
+    #[test]
+    fn the_coverage_guard_requires_executable_code_mappings() {
+        let image = LiveElf {
+            path: "/image".to_string(),
+            base: 0x1000,
+            container: Container::Elf64,
+            arch: Arch::X86_64,
+            entry_rva: Some(0),
+            segments: vec![
+                Segment {
+                    rva: 0,
+                    size: 0x100,
+                    perms: Perms {
+                        read: true,
+                        write: false,
+                        execute: true,
+                    },
+                },
+                Segment {
+                    rva: 0x200,
+                    size: 0x100,
+                    perms: Perms {
+                        read: true,
+                        write: true,
+                        execute: false,
+                    },
+                },
+            ],
+            sections: Vec::new(),
+            backed: vec![(0, 0x100), (0x200, 0x100)],
+            image: Vec::new(),
+        };
+        let executable = crate::MapEntry {
+            start: 0x1000,
+            end: 0x1100,
+            readable: true,
+            writable: false,
+            executable: true,
+            offset: 0,
+            path: "/image".to_string(),
+        };
+        let data = crate::MapEntry {
+            start: 0x1200,
+            end: 0x1300,
+            readable: true,
+            writable: true,
+            executable: false,
+            offset: 0x200,
+            path: "/image".to_string(),
+        };
+        // Both mappings, code executable: covered.
+        assert!(image_is_covered(&image, &[&executable, &data]));
+        // The same shape mapped read-only (a whole-file PROT_READ copy): rejected.
+        let read_only = crate::MapEntry {
+            start: 0x1000,
+            end: 0x1100,
+            readable: true,
+            writable: false,
+            executable: false,
+            offset: 0,
+            path: "/image".to_string(),
+        };
+        assert!(!image_is_covered(&image, &[&read_only, &data]));
+        // A hole in the data segment: rejected even though the code is executable.
+        let short = crate::MapEntry {
+            start: 0x1200,
+            end: 0x1250,
+            readable: true,
+            writable: true,
+            executable: false,
+            offset: 0x200,
+            path: "/image".to_string(),
+        };
+        assert!(!image_is_covered(&image, &[&executable, &short]));
     }
 }
