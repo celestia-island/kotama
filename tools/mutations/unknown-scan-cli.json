@@ -1,0 +1,94 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "live_scan_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs",
+    "t": "crates/cli/tests/live_scan_cli.rs",
+    "n": "crates/host/src/scanner.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M3 the CLI refuses unknown",
+      "file": "m",
+      "find": "        (None, Some(kind)) => scanner::first_scan_unknown(&process, &kind),",
+      "repl": "        (None, Some(_kind)) => {\n            eprintln!(\"kotama: --unknown is unavailable\");\n            return ExitCode::from(2);\n        }"
+    },
+    {
+      "name": "M4 both first-scan selectors are accepted",
+      "file": "m",
+      "find": "        (Some(_), Some(_)) => {\n            eprintln!(\"kotama: --exact and --unknown are mutually exclusive\");\n            return ExitCode::from(2);\n        }",
+      "repl": "        (Some(value), Some(_)) => scanner::first_scan(&process, &value),"
+    },
+    {
+      "name": "M8 the round cap is dropped",
+      "file": "m",
+      "find": "                Some(value) if value <= MAX_SCAN_ROUNDS => times = value,",
+      "repl": "                Some(value) => times = value,"
+    },
+    {
+      "name": "M10 the truncated marker is always false",
+      "file": "m",
+      "find": "        truncated: session.truncated,",
+      "repl": "        truncated: false,"
+    },
+    {
+      "name": "M11 the truncated marker is always true",
+      "file": "m",
+      "find": "        truncated: session.truncated,",
+      "repl": "        truncated: true,"
+    },
+    {
+      "name": "M12 the unknown scan is routed to the exact zero scan",
+      "file": "m",
+      "find": "        (None, Some(kind)) => scanner::first_scan_unknown(&process, &kind),",
+      "repl": "        (None, Some(kind)) => scanner::first_scan(&process, &kind),"
+    },
+    {
+      "name": "M13 the session kind is replaced",
+      "file": "m",
+      "find": "    let mut session = match first {",
+      "repl": "    let mut first = first;\n    if let Ok(session) = &mut first {\n        session.kind = kotama_host::scanner::Value::U32(0);\n    }\n    let mut session = match first {"
+    },
+    {
+      "name": "M14 the round count is clamped",
+      "file": "m",
+      "find": "            std::thread::sleep(std::time::Duration::from_millis(400));\n            session = scanner::next_scan(&process, &session, &predicate);",
+      "repl": "            std::thread::sleep(std::time::Duration::from_millis(400));\n            session = scanner::next_scan(&process, &session, &predicate);\n            break;"
+    },
+    {
+      "name": "M15 unchanged accepts everything",
+      "file": "n",
+      "find": "            Predicate::Unchanged => current == hit.value,",
+      "repl": "            Predicate::Unchanged => true,"
+    },
+    {
+      "name": "M16 changed rejects everything",
+      "file": "n",
+      "find": "            Predicate::Changed => current != hit.value,",
+      "repl": "            Predicate::Changed => false,"
+    },
+    {
+      "name": "M17 increased accepts everything",
+      "file": "n",
+      "find": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                        | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };",
+      "repl": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, _) | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };"
+    },
+    {
+      "name": "M18 decreased rejects everything",
+      "file": "n",
+      "find": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                        | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };",
+      "repl": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                )\n            }\n        };"
+    },
+    {
+      "name": "M19 the truncation flag is dropped when narrowing",
+      "file": "n",
+      "find": "        kind: session.kind.clone(),\n        hits,\n        truncated: session.truncated,",
+      "repl": "        kind: session.kind.clone(),\n        hits,\n        truncated: false,"
+    }
+  ]
+}

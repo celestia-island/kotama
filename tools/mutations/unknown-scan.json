@@ -1,0 +1,55 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "scanner",
+    "--",
+    "collect_region",
+    "keep_unknown",
+    "float_keys",
+    "integer_keys"
+  ],
+  "files": {
+    "s": "crates/host/src/scanner.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the unknown policy starts filtering",
+      "file": "s",
+      "find": "fn keep_unknown(_found: &Value) -> bool {\n    true\n}",
+      "repl": "fn keep_unknown(_found: &Value) -> bool {\n    false\n}"
+    },
+    {
+      "name": "M2 the candidate cap is dropped",
+      "file": "s",
+      "find": "                if hits.len() >= cap {\n                    return true;\n                }",
+      "repl": "                if false {\n                    return true;\n                }"
+    },
+    {
+      "name": "M5 every slot is stepped one byte at a time",
+      "file": "s",
+      "find": "        offset += alignment;",
+      "repl": "        offset += 1;"
+    },
+    {
+      "name": "M6 alignment counted from the region start",
+      "file": "s",
+      "find": "    let mut offset = (alignment - region_start as usize % alignment) % alignment;",
+      "repl": "    let mut offset = 0usize;"
+    },
+    {
+      "name": "M7 the float key falls back to the raw bit pattern",
+      "file": "s",
+      "find": "                let bits = value.to_bits();\n                u64::from(if bits & 0x8000_0000 != 0 {\n                    !bits\n                } else {\n                    bits | 0x8000_0000\n                })",
+      "repl": "                u64::from(value.to_bits())"
+    },
+    {
+      "name": "M9 the i32 key casts instead of flipping the sign bit",
+      "file": "s",
+      "find": "            Self::I32(value) => u64::from((*value as u32) ^ 0x8000_0000),",
+      "repl": "            Self::I32(value) => (i64::from(*value)) as u64,"
+    }
+  ]
+}

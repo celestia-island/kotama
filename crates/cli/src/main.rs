@@ -48,8 +48,12 @@ Commands:
                            --dump keeps the raw Ghidra manifest for local analysis
   live attach <pid>        List modules of a running process (ELF + wine/native PE)
   live analyze <pid>       Parse the first wine/native PE module live and discover functions
-  live scan <pid> --exact u32:N|f32:F|bytes:HEX [--then unchanged|changed|increased|decreased --times N]
-                             Scan live memory (writable regions) and narrow
+  live scan <pid> (--exact u32:N|f32:F|bytes:HEX | --unknown u32|i32|u64|f32)
+                             [--then unchanged|changed|increased|decreased --times N]
+                             Scan live memory (writable regions) and narrow;
+                             --unknown records every aligned slot first (Cheat
+                             Engine's unknown-initial-value entry), then narrows;
+                             candidates stop at 200000 and `truncated` says so
   live write <pid> <addr> u32:N|... --write   Write memory (requires --write)
   live trace <pid> <addr-hex> [--seconds N]  INT3 breakpoint hit counting (Linux)
   live launch --preload <so> -- <cmd...>    Own-launch with the payload agent (Linux)
@@ -1166,10 +1170,26 @@ fn parse_value_spec(spec: &str) -> Result<kotama_host::scanner::Value, String> {
     }
 }
 
+/// 续扫轮数上限：每轮之间要等 400ms（给目标时间改值），不设上限就是让一个
+/// 参数把命令挂上几小时。
+const MAX_SCAN_ROUNDS: usize = 100;
+
+/// `--unknown` 的宽度模板：只要宽度与对齐，取值本身被忽略。
+fn parse_value_kind(kind: &str) -> Option<kotama_host::scanner::Value> {
+    match kind {
+        "u32" => Some(kotama_host::scanner::Value::U32(0)),
+        "i32" => Some(kotama_host::scanner::Value::I32(0)),
+        "u64" => Some(kotama_host::scanner::Value::U64(0)),
+        "f32" => Some(kotama_host::scanner::Value::F32(0.0)),
+        _ => None,
+    }
+}
+
 /// `live scan`：首扫 + 可选续扫链，输出命中 JSON。
 fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     use kotama_host::scanner;
     let mut exact: Option<kotama_host::scanner::Value> = None;
+    let mut unknown: Option<kotama_host::scanner::Value> = None;
     let mut then: Option<String> = None;
     let mut times = 1usize;
     let mut iter = args.iter();
@@ -1182,6 +1202,13 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
+            "--unknown" => match iter.next().and_then(|v| parse_value_kind(v.as_str())) {
+                Some(kind) => unknown = Some(kind),
+                None => {
+                    eprintln!("kotama: --unknown wants u32|i32|u64|f32");
+                    return ExitCode::from(2);
+                }
+            },
             "--then" => match iter.next() {
                 Some(value) => then = Some(value.clone()),
                 None => {
@@ -1189,8 +1216,12 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
                     return ExitCode::from(2);
                 }
             },
-            "--times" => match iter.next().and_then(|v| v.parse().ok()) {
-                Some(value) => times = value,
+            "--times" => match iter.next().and_then(|v| v.parse::<usize>().ok()) {
+                Some(value) if value <= MAX_SCAN_ROUNDS => times = value,
+                Some(_) => {
+                    eprintln!("kotama: --times wants at most {MAX_SCAN_ROUNDS} rounds");
+                    return ExitCode::from(2);
+                }
                 None => {
                     eprintln!("kotama: --times wants a number");
                     return ExitCode::from(2);
@@ -1202,11 +1233,19 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
             }
         }
     }
-    let Some(exact) = exact else {
-        eprintln!("kotama: scan wants --exact");
-        return ExitCode::from(2);
+    let first = match (exact, unknown) {
+        (Some(_), Some(_)) => {
+            eprintln!("kotama: --exact and --unknown are mutually exclusive");
+            return ExitCode::from(2);
+        }
+        (Some(value), None) => scanner::first_scan(&process, &value),
+        (None, Some(kind)) => scanner::first_scan_unknown(&process, &kind),
+        (None, None) => {
+            eprintln!("kotama: scan wants --exact or --unknown");
+            return ExitCode::from(2);
+        }
     };
-    let mut session = match scanner::first_scan(&process, &exact) {
+    let mut session = match first {
         Ok(session) => session,
         Err(err) => {
             eprintln!("kotama: {err}");
@@ -1238,10 +1277,13 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     struct ScanJson {
         hits: Vec<String>,
         count: usize,
+        /// 候选集是否撞过保险丝（`MAX_HITS`）；true 时 `hits` 只是前缀。
+        truncated: bool,
     }
     match serde_json::to_string_pretty(&ScanJson {
         hits,
         count: session.hits.len(),
+        truncated: session.truncated,
     }) {
         Ok(json) => {
             println!("{json}");
