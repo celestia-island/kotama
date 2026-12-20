@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--lib",
+    "--",
+    "import_stub_at_segment_start"
+  ],
+  "files": {
+    "s": "crates/scan/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the offset guard dropped",
+      "file": "s",
+      "find": "                let after_ret_or_int3 = offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC);",
+      "repl": "                let after_ret_or_int3 = matches!(bytes[offset - 1], 0xC3 | 0xCC);"
+    }
+  ]
+}
