@@ -1,0 +1,104 @@
+{
+  "test": [
+    "-p",
+    "kotama-mcp",
+    "--lib"
+  ],
+  "files": {
+    "b": "crates/mcp/src/budget.rs",
+    "l": "crates/mcp/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 check skips the shipped catalog",
+      "file": "b",
+      "find": "    check_catalog(tools())",
+      "repl": "    Ok(BudgetReport {\n        tools: 0,\n        registered_by_default: 0,\n        default_bytes: 0,\n        total_bytes: 0,\n    })"
+    },
+    {
+      "name": "M2 tool ceiling removed",
+      "file": "b",
+      "find": "    if all.len() >= MAX_TOOLS {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M3 duplicate names allowed",
+      "file": "b",
+      "find": "        if !names.insert(tool.name) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M4 description ceiling removed",
+      "file": "b",
+      "find": "        if tool.description.chars().count() > MAX_DESCRIPTION_CHARS {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M5 pattern regex allowed",
+      "file": "b",
+      "find": "        if has_pattern(&tool.schema) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M6 every tool registered by default",
+      "file": "l",
+      "find": "        self.capability\n            .is_none_or(|capability| kotama_proto::READ_ONLY_CAPABILITIES.contains(&capability))",
+      "repl": "        true"
+    },
+    {
+      "name": "M7 record on the wire: the schema field is named `schema`, not `inputSchema`",
+      "file": "l",
+      "find": "    #[serde(rename = \"inputSchema\")]\n    pub input_schema: serde_json::Value,",
+      "repl": "    pub input_schema: serde_json::Value,"
+    },
+    {
+      "name": "M8 total weighs only the default list",
+      "file": "b",
+      "find": "    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());",
+      "repl": "    let total_bytes = wire_tools(&all, true).map_or(0, |v| v.len());"
+    },
+    {
+      "name": "M9 report hard-codes its byte counts",
+      "file": "b",
+      "find": "    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());",
+      "repl": "    let total_bytes = 0;"
+    },
+    {
+      "name": "M10 shallow pattern search: arrays are not walked",
+      "file": "b",
+      "find": "            serde_json::Value::Array(items) => items\n                .iter()\n                .any(|item| walks_regex_or_reference(item, false)),",
+      "repl": "            serde_json::Value::Array(_) => false,"
+    },
+    {
+      "name": "M11 walker reads argument names as keywords",
+      "file": "b",
+      "find": "        let child_keys_are_arguments = matches!(\n            key.as_str(),\n            \"properties\" | \"$defs\" | \"definitions\" | \"patternProperties\"\n        );",
+      "repl": "        let child_keys_are_arguments = false;"
+    },
+    {
+      "name": "M12 references allowed",
+      "file": "b",
+      "find": "            \"$ref\",\n            \"$dynamicRef\",\n            \"$recursiveRef\",",
+      "repl": ""
+    },
+    {
+      "name": "M13 registered_for ignores the grant",
+      "file": "l",
+      "find": "        self.capability\n            .is_none_or(|capability| grant.has(capability))",
+      "repl": "        self.registered_by_default()"
+    },
+    {
+      "name": "M14 per-schema byte ceiling removed",
+      "file": "b",
+      "find": "        if schema_bytes > MAX_SCHEMA_BYTES {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M15 total byte ceiling removed",
+      "file": "b",
+      "find": "    if total_bytes > MAX_TOTAL_BYTES {",
+      "repl": "    if false {"
+    }
+  ]
+}

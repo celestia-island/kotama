@@ -1,0 +1,259 @@
+use super::{Group, Tool};
+use kotama_proto::Capability::{Freeze, ListModules, ReadMemory, WriteMemory};
+use serde_json::json;
+
+/// Every tool the face declares, read-only first within each group.
+#[must_use]
+pub fn tools() -> Vec<Tool> {
+    vec![
+        // 3.1 session
+        Tool::new(
+            "session_open",
+            Group::Session,
+            Some(ListModules),
+            "Open a target and get a session id. kind: file (a path on disk) | pid (a live process) | snapshot (a saved image). The id is all an agent holds; the pid and base are diagnostic only. Read-only unless a capability is granted.",
+            json!({
+                "kind": {"type": "string", "enum": ["file", "pid", "snapshot"]},
+                "target": {"type": "string"}
+            }),
+            &["kind", "target"],
+        ),
+        Tool::new(
+            "session_status",
+            Group::Session,
+            Some(ListModules),
+            "Read a session's state and capability account: what it was granted, what was refused, which handles exist, how many freezes and hooks are live.",
+            json!({"session_id": {"type": "string"}}),
+            &["session_id"],
+        ),
+        Tool::new(
+            "session_close",
+            Group::Session,
+            None,
+            "Close a session: detach, release handles. History stays in the audit.",
+            json!({"session_id": {"type": "string"}}),
+            &["session_id"],
+        ),
+        // 3.2 static facts
+        Tool::new(
+            "module_overview",
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "Container, architecture, entry, sections, imports and version of one module.",
+            json!({"module_id": {"type": "string", "description": "64 lowercase hex characters"}}),
+            &["module_id"],
+        ),
+        Tool::new(
+            "func_list",
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "List functions with a cursor. filter: name_contains | evidence | addr_range, each optional; page with next.",
+            json!({
+                "module_id": {"type": "string"},
+                "name_contains": {"type": "string"},
+                "evidence": {"type": "string", "description": "an Evidence kind"},
+                "addr_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+                "next": {"type": "string"}
+            }),
+            &["module_id"],
+        ),
+        Tool::new(
+            "func_detail",
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "One function: the first page of its CFG, pseudo-C, evidence, and how far the boundaries are trusted. Takes a kotama:// uri, never an address.",
+            json!({"uri": {"type": "string", "description": "kotama://<module>/<rva>"}}),
+            &["uri"],
+        ),
+        Tool::new(
+            "xref_query",
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "Cross-references. kind: calls (edges) | strings (string refs) | fields (field access) | vtables. Input is a uri or a module; output is edges, not addresses.",
+            json!({
+                "kind": {"type": "string", "enum": ["calls", "strings", "fields", "vtables"]},
+                "uri": {"type": "string"},
+                "module_id": {"type": "string"}
+            }),
+            &["kind"],
+        ),
+        Tool::new(
+            "data_query",
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "Bytes, strings or a resource inside a section, addressed by an RVA range. kind: bytes | strings | resource.",
+            json!({
+                "kind": {"type": "string", "enum": ["bytes", "strings", "resource"]},
+                "module_id": {"type": "string"},
+                "rva": {"type": "integer"},
+                "len": {"type": "integer", "minimum": 1}
+            }),
+            &["kind", "module_id", "rva", "len"],
+        ),
+        // 3.3 live read-only
+        Tool::new(
+            "live_modules",
+            Group::LiveReadOnly,
+            Some(ListModules),
+            "Live module table; each entry carries its content fingerprint and uri prefix.",
+            json!({"session_id": {"type": "string"}}),
+            &["session_id"],
+        ),
+        Tool::new(
+            "live_read",
+            Group::LiveReadOnly,
+            Some(ReadMemory),
+            "Read target memory by session, module and RVA. The server adds the base: an agent never computes base + rva. Returns bytes, their sha256, and the module.",
+            json!({
+                "session_id": {"type": "string"},
+                "module_id": {"type": "string"},
+                "rva": {"type": "integer"},
+                "len": {"type": "integer", "minimum": 1, "maximum": 65536}
+            }),
+            &["session_id", "module_id", "rva", "len"],
+        ),
+        Tool::new(
+            "live_stacks",
+            Group::LiveReadOnly,
+            Some(ReadMemory),
+            "Thread stacks; frames carry module and RVA, so a frame can be followed up without an address.",
+            json!({"session_id": {"type": "string"}}),
+            &["session_id"],
+        ),
+        Tool::new(
+            "live_trace",
+            Group::LiveReadOnly,
+            Some(ReadMemory),
+            "Count INT3 breakpoint hits for a bounded time, then detach. Invasive but read-only. Addresses are given as uris.",
+            json!({
+                "session_id": {"type": "string"},
+                "uri": {"type": "string"},
+                "duration_ms": {"type": "integer", "minimum": 1, "maximum": 60000}
+            }),
+            &["session_id", "uri", "duration_ms"],
+        ),
+        // 3.4 scan
+        Tool::new(
+            "scan_start",
+            Group::Scan,
+            Some(ReadMemory),
+            "First scan of writable regions. kind: u32 | i32 | u64 | f32 | bytes.",
+            json!({
+                "session_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["u32", "i32", "u64", "f32", "bytes"]},
+                "value": {}
+            }),
+            &["session_id", "kind", "value"],
+        ),
+        Tool::new(
+            "scan_next",
+            Group::Scan,
+            Some(ReadMemory),
+            "Narrow a scan. kind: unchanged | changed | increased | decreased; times repeats it. Returns the count trajectory.",
+            json!({
+                "scan_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["unchanged", "changed", "increased", "decreased"]},
+                "times": {"type": "integer", "minimum": 1, "maximum": 16}
+            }),
+            &["scan_id", "kind"],
+        ),
+        Tool::new(
+            "snapshot_diff",
+            Group::Scan,
+            Some(ReadMemory),
+            "Diff two writable-region snapshots as 8-byte words. capped says whether the change list was cut at the limit.",
+            json!({
+                "session_id": {"type": "string"},
+                "before": {"type": "string"},
+                "after": {"type": "string"}
+            }),
+            &["session_id", "before", "after"],
+        ),
+        Tool::new(
+            "ptr_scan",
+            Group::Scan,
+            Some(ReadMemory),
+            "From a hit, find what points at it, as stable identity chains (uri + offset), not raw pointers, so the result survives a restart.",
+            json!({
+                "session_id": {"type": "string"},
+                "address_ref": {"type": "string", "description": "a prior hit's reference"},
+                "depth": {"type": "integer", "minimum": 1, "maximum": 7}
+            }),
+            &["session_id", "address_ref"],
+        ),
+        // 3.5 mutation: declared, not registered by default
+        Tool::new(
+            "write_plan",
+            Group::Mutation,
+            Some(ReadMemory),
+            "Compute a write plan (addresses, old bytes, new bytes, risks) without executing it. A plan is a return value an agent can diff before applying.",
+            json!({
+                "session_id": {"type": "string"},
+                "uri": {"type": "string"},
+                "bytes_hex": {"type": "string"}
+            }),
+            &["session_id", "uri", "bytes_hex"],
+        ),
+        Tool::new(
+            "write_apply",
+            Group::Mutation,
+            Some(WriteMemory),
+            "Apply a plan: requires write-memory, the plan to be unexpired, and the old bytes still to match. Reads back and verifies.",
+            json!({"plan_id": {"type": "string"}}),
+            &["plan_id"],
+        ),
+        Tool::new(
+            "freeze_ctl",
+            Group::Mutation,
+            Some(Freeze),
+            "Start or stop freezing a value. kind: start | stop.",
+            json!({
+                "session_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["start", "stop"]},
+                "freeze_id": {"type": "string"}
+            }),
+            &["session_id", "kind"],
+        ),
+        Tool::new(
+            "hook_plan",
+            Group::Mutation,
+            Some(ReadMemory),
+            "Whether a hook can be placed: the trampoline, the overwrite, and why not if not. Read-only; the point is to know before touching the process.",
+            json!({
+                "session_id": {"type": "string"},
+                "entry_uri": {"type": "string"},
+                "hook_uri": {"type": "string"}
+            }),
+            &["session_id", "entry_uri", "hook_uri"],
+        ),
+        Tool::new(
+            "hook_ctl",
+            Group::Mutation,
+            Some(WriteMemory),
+            "Install or remove a hook. kind: install | remove. Needs write-memory, which is what the host checks when it writes the trampoline and the jump; whether the payload has a hook body is the handshake's question, asked separately. Returns the original bytes' sha256.",
+            json!({
+                "session_id": {"type": "string"},
+                "kind": {"type": "string", "enum": ["install", "remove"]},
+                "hook_id": {"type": "string"}
+            }),
+            &["session_id", "kind"],
+        ),
+        // 3.6 contract
+        Tool::new(
+            "schema_get",
+            Group::Contract,
+            None,
+            "Fetch one data contract by name (kotama.cfg/1, analyze/1, ...) so schemas need not be inlined into every tool.",
+            json!({"name": {"type": "string", "description": "contract name, e.g. kotama.cfg/1"}}),
+            &["name"],
+        ),
+        Tool::new(
+            "evidence_get",
+            Group::Contract,
+            None,
+            "Where one piece of evidence came from: the rule, the byte range, the table entry, so a conclusion can be checked rather than trusted.",
+            json!({"evidence_id": {"type": "string"}}),
+            &["evidence_id"],
+        ),
+    ]
+}

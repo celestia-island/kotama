@@ -7,3 +7,6 @@ __pycache__/
 /fixtures/generated/
 # mimosa security-scan state
 .mimosa/
+# A failed snapshot test writes the fresh body here so the diff is one command.
+# It is a failure dump, never a source of truth.
+crates/mcp/snapshots/tools-list.fresh.json
