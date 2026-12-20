@@ -88,11 +88,9 @@ fn export_bindings_is_deterministic() {
     assert_eq!(left, right);
 }
 
-/// The twelve DTOs are named from the crate root (a dropped re-export fails to
-/// compile), and they live in the `cfg` module so nothing is a hand-written alias
-/// of another type.
-///
-/// mutate: M5 (a re-export dropped).
+/// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
+/// fails the build (mutate M5 names them). They are the closure of `CfgJson`;
+/// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
 fn the_crate_root_names_all_twelve_types() {
     let names = [
@@ -109,7 +107,6 @@ fn the_crate_root_names_all_twelve_types() {
         std::any::type_name::<LayoutJson>(),
         std::any::type_name::<HoleJson>(),
     ];
-    assert_eq!(names.len(), 12);
     for name in names {
         assert!(
             name.starts_with("kotama_contract::cfg::"),
@@ -261,4 +258,140 @@ fn the_committed_dir_is_the_default_out_dir() {
     let dir = default_out_dir();
     assert!(dir.ends_with("bindings"), "{}", dir.display());
     assert!(dir.is_dir());
+}
+/// Every field of every DTO has the TypeScript type `docs/kotama.cfg.md` gives it.
+///
+/// The table is the doc's field table in TypeScript; a field that changes type
+/// (an address becoming `number`, a byte count becoming `bigint`, an open enum
+/// closing into a union) fails by name. The drift test catches an unregenerated
+/// binding; this catches a regenerated one that is wrong.
+///
+/// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
+#[test]
+fn every_field_has_the_documented_type() {
+    let expected: [(&str, &[&str]); 12] = [
+        (
+            "CfgJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "function: FunctionMetaJson,",
+                "page: PageJson,",
+                "nodes: Array<NodeJson>,",
+                "edges: Array<EdgeJson>,",
+                "symbols: Array<SymbolJson>,",
+                "layout: LayoutJson,",
+                "incomplete: Array<HoleJson>,",
+            ],
+        ),
+        (
+            "ModuleJson.ts",
+            &[
+                "id: string,",
+                "container: string,",
+                "arch: string,",
+                "bitness: number,",
+                "base: string,",
+            ],
+        ),
+        (
+            "FunctionMetaJson.ts",
+            &[
+                "uri: string,",
+                "rva: string,",
+                "name: string | null,",
+                "size: number,",
+                "covered: number,",
+                "size_inferred: boolean,",
+                "truncated: boolean,",
+                "evidence: Array<string>,",
+                "bounds: BoundsJson,",
+            ],
+        ),
+        ("BoundsJson.ts", &["trust: string,", "limit: string,"]),
+        (
+            "PageJson.ts",
+            &[
+                "cursor: string,",
+                "blocks_total: number,",
+                "blocks_returned: number,",
+                "complete: boolean,",
+                "next: string | null,",
+            ],
+        ),
+        (
+            "NodeJson.ts",
+            &[
+                "id: string,",
+                "start: string,",
+                "end: string,",
+                "insn_count: number,",
+                "terminator: TerminatorJson,",
+                "branch_cond?: string,",
+            ],
+        ),
+        (
+            "TerminatorJson.ts",
+            &[
+                "kind: string,",
+                "insn: string,",
+                "mnemonic?: string,",
+                "target?: string,",
+            ],
+        ),
+        (
+            "EdgeJson.ts",
+            &[
+                "from: string,",
+                "to: string,",
+                "kind: string,",
+                "insn: string,",
+                "via: string,",
+                "external?: boolean,",
+                "table?: TableSlotJson,",
+                "confidence?: number,",
+            ],
+        ),
+        (
+            "TableSlotJson.ts",
+            &["base: string,", "index: number,", "arms_dropped: number,"],
+        ),
+        (
+            "SymbolJson.ts",
+            &[
+                "addr: string,",
+                "name: string,",
+                "kind: string,",
+                "source: string,",
+            ],
+        ),
+        (
+            "LayoutJson.ts",
+            &[
+                "rank: { [key in string]: number },",
+                "order: Array<string>,",
+            ],
+        ),
+        (
+            "HoleJson.ts",
+            &["at: string,", "reason: string,", "insn?: string,"],
+        ),
+    ];
+    let files = committed();
+    assert_eq!(
+        files.len(),
+        expected.len(),
+        "a DTO file appeared or vanished"
+    );
+    for (file, declarations) in expected {
+        let text = files
+            .get(file)
+            .unwrap_or_else(|| panic!("missing binding {file}"));
+        for declaration in declarations {
+            assert!(
+                text.contains(declaration),
+                "{file} is missing `{declaration}`"
+            );
+        }
+    }
 }
