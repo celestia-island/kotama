@@ -133,8 +133,8 @@
     {
       "name": "M33 segments are read with p_memsz",
       "file": "p",
-      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };",
-      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };"
+      "find": "        let (vaddr, offset, filesz, memsz, flags) = if class == 1 {\n            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x4)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x8)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };",
+      "repl": "        let (vaddr, offset, filesz, memsz, flags) = if class == 1 {\n            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x4)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x8)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };"
     },
     {
       "name": "M34 the visit budget is off by one",
@@ -158,13 +158,13 @@
       "name": "M39 the base subtracts the first segment's vaddr",
       "file": "p",
       "find": "                base: start,\n                path: path.to_string(),",
-      "repl": "                base: start\n                    - match &loads {\n                        Some(loads) => loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr),\n                        None => 0,\n                    },\n                path: path.to_string(),"
+      "repl": "                base: start\n                    - match &loads {\n                        Some(loads) => loads.segments.first().map_or(0, |(vaddr, _, _, _, _)| *vaddr),\n                        None => 0,\n                    },\n                path: path.to_string(),"
     },
     {
       "name": "M40 the anchor range stops at the file-backed end",
       "file": "p",
-      "find": "                        .map(|(vaddr, _, memsz, _)| vaddr_bias + vaddr + memsz)",
-      "repl": "                        .map(|(vaddr, _, _memsz, _)| vaddr_bias + vaddr)"
+      "find": "                        .map(|(vaddr, _, _, memsz, _)| vaddr_bias + vaddr + memsz)",
+      "repl": "                        .map(|(vaddr, _, _, _memsz, _)| vaddr_bias + vaddr)"
     },
     {
       "name": "M42 coverage replaces exact equality",
@@ -195,6 +195,18 @@
       "file": "p",
       "find": "                None => has_exec,",
       "repl": "                None => false,"
+    },
+    {
+      "name": "M47 mapping file offsets are not checked",
+      "file": "p",
+      "find": "        if (entry.offset & !0xfff) != expected_offset {\n            return false;\n        }",
+      "repl": "        let _ = expected_offset;"
+    },
+    {
+      "name": "M48 the executable bit is not matched against p_flags",
+      "file": "p",
+      "find": "        if entry.executable != (flags & 1 != 0) {\n            return false;\n        }",
+      "repl": "        let _ = flags;"
     }
   ]
 }
