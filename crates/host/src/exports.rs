@@ -109,6 +109,9 @@ fn resolve_in(
         }
     }
     if any_pe {
+        // Same order the doc promises for the ELF leg: by module base, then
+        // address, then name — deterministic across `modules()` ordering.
+        found.sort_by_key(|found| (found.module_base, found.address, found.symbol.clone()));
         return if found.is_empty() {
             Err(pe_errors.into_iter().next().unwrap_or_else(|| {
                 HostError::Inject(format!("{module}!{name} resolved to nothing"))
@@ -769,7 +772,7 @@ mod tests {
             source.to_str().unwrap(),
         ]);
         if !built {
-            eprintln!("skipping: no cc to build an ET_EXEC probe");
+            eprintln!("skip: no cc to build an ET_EXEC probe");
             return;
         }
         // Ground truth from the file's own symbol table, in the file's terms.
@@ -843,7 +846,7 @@ mod tests {
                 sx,
             ]);
         if !built {
-            eprintln!("skipping: no cc to build the duplicate libraries");
+            eprintln!("skip: no cc to build the duplicate libraries");
             return;
         }
         let main_c = scratch.path().join("main.c");
@@ -865,7 +868,7 @@ mod tests {
             main_c.to_str().unwrap(),
             "-ldl",
         ]) {
-            eprintln!("skipping: no cc to link the loader");
+            eprintln!("skip: no cc to link the loader");
             return;
         }
         let child = Spawned::spawn(&binary);
