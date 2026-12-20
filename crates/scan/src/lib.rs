@@ -2188,9 +2188,13 @@ fn thunk_targets(
                     .is_some_and(|slot| !in_exec_range(exec_ranges, slot));
                 let after_stub =
                     offset >= 6 && bytes[offset - 6] == 0xFF && bytes[offset - 5] == 0x25;
-                // mutate: M1 (the offset guard dropped) / M2 (one byte is not enough) / M3 (int3 is not a boundary)
-                let after_ret_or_int3 = offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC);
-                if in_data && (after_ret_or_int3 || after_stub) {
+                // mutate: M1 (the offset guard dropped) / M2 (one byte is not enough) /
+                // M3 (int3 is not a boundary) / M4 (a segment start is not a boundary)
+                // 段首本身就是边界（与 `has_structural_boundary` 同一条规则）：`.plt.got`
+                // 的首项就是一个 `jmp [iat]`，IDA / Ghidra 都把它列为函数。
+                let at_boundary =
+                    offset == 0 || (offset >= 1 && matches!(bytes[offset - 1], 0xC3 | 0xCC));
+                if in_data && (at_boundary || after_stub) {
                     starts.insert(rva);
                 }
                 continue;
@@ -2892,8 +2896,8 @@ mod tests {
         let exec_ranges = vec![(0x1000u64, 0x1000u64), (0x3000u64, 0x1000u64)];
         let (starts, _jumps) = thunk_targets(&adapter, &exec_ranges);
         assert!(
-            !starts.contains(&0x1000),
-            "offset 0 has no preceding byte, so it is not a boundary: {starts:?}"
+            starts.contains(&0x1000),
+            "a segment's first byte is a boundary: {starts:?}"
         );
         assert!(
             starts.contains(&0x1011),
