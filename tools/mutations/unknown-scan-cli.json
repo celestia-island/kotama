@@ -83,6 +83,12 @@
       "file": "n",
       "find": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                        | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };",
       "repl": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                )\n            }\n        };"
+    },
+    {
+      "name": "M19 the truncation flag is dropped when narrowing",
+      "file": "n",
+      "find": "        kind: session.kind.clone(),\n        hits,\n        truncated: session.truncated,",
+      "repl": "        kind: session.kind.clone(),\n        hits,\n        truncated: false,"
     }
   ]
 }

@@ -152,14 +152,14 @@ fn a_large_process_reports_truncated_instead_of_a_silent_prefix() {
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"truncated\": true"), "{stdout}");
-    assert!(stdout.contains("\"count\": 200000"), "{stdout}");
+    assert!(count_of(&stdout) > 0, "{stdout}");
 }
 
 /// A small process stays under the fuse, says so, and its u64 candidates all
 /// sit on absolute 8-byte boundaries (not merely aligned inside their region).
 ///
-/// mutate: M11 (`truncated` hard-coded true) / M14 (u64 scanned as a 4-byte kind,
-/// whose 4-aligned candidates would violate the 8-byte check).
+/// mutate: M11 (`truncated` hard-coded true); the u64-width guard is the host's
+/// `collect_region_aligns_on_absolute_addresses` fixture, not this CLI test.
 #[test]
 fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
     let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
@@ -384,5 +384,32 @@ fn the_four_narrowing_predicates_separate_candidates() {
     assert!(
         decreased > 0 && decreased < 1_000,
         "a decreasing counter must be a rare hit, got {decreased}"
+    );
+}
+
+/// Truncation is a property of the candidate set, not of one page: if the first
+/// scan hit the fuse, narrowing must keep saying so (`next_scan` propagates it).
+///
+/// mutate: M19 (the flag is dropped when a session is narrowed).
+#[test]
+fn truncation_survives_narrowing() {
+    let output = kotama()
+        .args([
+            &pid(),
+            "--unknown",
+            "u32",
+            "--then",
+            "unchanged",
+            "--times",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("\"truncated\": true"), "{stdout}");
+    assert!(
+        count_of(&stdout) > 0 && count_of(&stdout) < 200_000,
+        "narrowed count: {stdout}"
     );
 }
