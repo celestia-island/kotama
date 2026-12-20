@@ -13,7 +13,7 @@
     {
       "name": "M1 the static anchor is no longer recognised",
       "file": "p",
-      "find": "    modules\n        .iter()\n        .find(|(base, end, _)| *base <= slot && slot < *end)\n        .map(|(base, _, path)| (*base, path))",
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)\n        // The anchor's base is the module's load base, not the mapping's start.\n        .map(|(_, _, base, path)| (*base, path))",
       "repl": "    let _ = (modules, slot);\n    None"
     },
     {
@@ -25,8 +25,8 @@
     {
       "name": "M3 any slot may be a chain root",
       "file": "p",
-      "find": "        .find(|(base, end, _)| *base <= slot && slot < *end)",
-      "repl": "        .find(|(base, end, _)| *base <= slot || slot < *end)"
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot || slot < *end)"
     },
     {
       "name": "M4 the depth bound is inclusive",
@@ -73,8 +73,8 @@
     {
       "name": "M14 the module end is treated as inside",
       "file": "p",
-      "find": "        .find(|(base, end, _)| *base <= slot && slot < *end)",
-      "repl": "        .find(|(base, end, _)| *base <= slot && slot <= *end)"
+      "find": "        .find(|(start, end, _, _)| *start <= slot && slot < *end)",
+      "repl": "        .find(|(start, end, _, _)| *start <= slot && slot <= *end)"
     },
     {
       "name": "M15 the slot budget is off by one",
@@ -89,12 +89,6 @@
       "repl": "                if chains.len() <= max_chains {"
     },
     {
-      "name": "M20 same-path mappings are merged into one envelope",
-      "file": "p",
-      "find": "            Some(last) if last.2 == path && last.1 == entry.start => last.1 = entry.end,",
-      "repl": "            Some(last) if last.2 == path => last.1 = entry.end,"
-    },
-    {
       "name": "M21 the slot width is ignored",
       "file": "p",
       "find": "    let width = if options.slot_width == 4 { 4 } else { 8 };",
@@ -107,10 +101,16 @@
       "repl": "                inner += width;\n            }\n            offset = size;"
     },
     {
-      "name": "M24 any mapping of a real file counts",
+      "name": "M24 the cluster starts from any mapping",
       "file": "p",
-      "find": "        if path.is_empty() || path.starts_with('[') || !executable_paths.contains(path) {",
-      "repl": "        if path.is_empty() || path.starts_with('[') {"
+      "find": "        if entry.executable && !entry.path.is_empty() {\n            spans\n                .entry(entry.path.as_str())\n                .or_insert((entry.start, entry.end));\n        }",
+      "repl": "        if !entry.path.is_empty() {\n            spans\n                .entry(entry.path.as_str())\n                .or_insert((entry.start, entry.end));\n        }"
+    },
+    {
+      "name": "M27 the anchor base is the mapping start",
+      "file": "p",
+      "find": "        .map(|(_, _, base, path)| (*base, path))",
+      "repl": "        .map(|(start, _, _, path)| (*start, path))"
     }
   ]
 }

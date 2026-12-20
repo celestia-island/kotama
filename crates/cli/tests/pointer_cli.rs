@@ -185,20 +185,47 @@ fn the_target_accepts_hex_and_decimal() {
     assert!(stdout_of(&hex).contains("\"target\": \"0x1000\""));
 }
 
-/// `--limit 0` asks for zero chains and always gets zero — the cap is checked
-/// before a chain is recorded.
+/// `--limit` is the chain cap and it always holds on a target that really has
+/// chains: 0 gives 0, 1 gives 1, and a larger cap gives more than 1. (A target
+/// with no chains cannot tell a broken cap from a working one.)
 ///
-/// mutate: M18 (the chain limit is not applied).
+/// mutate: M18 (the chain limit is not applied) / M25 (the cap is off by one).
 #[test]
-fn limit_zero_returns_no_chains() {
-    let output = kotama()
-        .args([&std::process::id().to_string(), "0x1", "--limit", "0"])
-        .output()
-        .unwrap();
-    let stdout = stdout_of(&output);
-    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(report["count"].as_u64().unwrap(), 0);
-    assert!(report["chains"].as_array().unwrap().is_empty());
+fn limit_caps_a_target_that_has_chains() {
+    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+    let target = maps
+        .lines()
+        .find(|line| line.contains("rw-p"))
+        .and_then(|line| line.split('-').next())
+        .unwrap()
+        .to_string();
+    let count = |limit: &str| -> u64 {
+        let out = stdout_of(
+            &kotama()
+                .args([
+                    &child.id().to_string(),
+                    &format!("0x{target}"),
+                    "--limit",
+                    limit,
+                ])
+                .output()
+                .unwrap(),
+        );
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            report["count"].as_u64().unwrap(),
+            report["chains"].as_array().unwrap().len() as u64,
+            "count never disagrees with the list"
+        );
+        report["count"].as_u64().unwrap()
+    };
+    assert_eq!(count("0"), 0);
+    assert_eq!(count("1"), 1);
+    assert!(count("100000") > 1);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// `--max-offset` and the target share one parser: hex `0x…` and decimal both

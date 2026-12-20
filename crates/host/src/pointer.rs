@@ -1,7 +1,7 @@
 //! 指针扫描（host 侧）：从目标地址反推「谁指向它」，一路走到静态模块锚。
 //!
 //! 设计口径（设计案 §5.3 的 pointer 能力、CE 的 Pointer Scan）：
-//! - 指针槽一律按 **8 字节绝对地址对齐**读；只看落在**可读区间**里的值——那才可能是指针；
+//! - 指针槽按目标自身宽度（64 位 = 8 字节、32 位 = 4 字节）步进读；只看落在**可读区间**里的值——那才可能是指针；
 //! - **静态锚 = 模块内的槽位**（含 .data / .rodata 这似的数据映射，按路径归组）；
 //!   链根不在模块里就不返回——CE 的扫描也是「静态基址 + 偏移」这一条形态；
 //! - `offsets` 语义：`p = 模块基址 + module_offset`；然后对每段偏移
@@ -72,7 +72,7 @@ pub struct PointerChain {
 pub struct PointerScan {
     /// 找到的链（已排序）。
     pub chains: Vec<PointerChain>,
-    /// 索引过的 8 字节槽数。
+    /// 索引过的槽数（宽度见 `PointerScanOptions::slot_width`）。
     pub slots_scanned: usize,
     /// 索引过的「像指针的值」条数。
     pub slots_indexed: usize,
@@ -107,7 +107,7 @@ pub fn pointer_scan(
 pub fn scan_in(
     regions: &[Region],
     read: Reader<'_>,
-    modules: &[(u64, u64, String)],
+    modules: &[(u64, u64, u64, String)],
     target: u64,
     options: &PointerScanOptions,
 ) -> PointerScan {
@@ -172,7 +172,8 @@ pub fn build_index(
     index
 }
 
-/// 在索引上反推链：从 `target` 出发，逐层找「指向它（±max_offset）」的槽。
+/// 在索引上反推链：从 `target` 出发，逐层找「值落在 `[address - max_offset, address]` 里」
+/// 的槽（单侧窗口：指针值 ≤ 当前地址；CE 允许的负偏移这里不搜）。
 ///
 /// 深度优先，**只带当前路径的祖先集**：环被祖先挡住，汇合路径（同一槽经两条不同
 /// 路线到达）各自成链。层数到 `max_depth` 即收（上限 64，防递归过深）。
@@ -181,7 +182,7 @@ pub fn build_index(
 #[must_use]
 pub fn find_chains(
     index: &BTreeMap<u64, Vec<u64>>,
-    modules: &[(u64, u64, String)],
+    modules: &[(u64, u64, u64, String)],
     target: u64,
     options: &PointerScanOptions,
 ) -> Vec<PointerChain> {
@@ -209,7 +210,7 @@ pub fn find_chains(
 #[allow(clippy::too_many_arguments)]
 fn walk(
     index: &BTreeMap<u64, Vec<u64>>,
-    modules: &[(u64, u64, String)],
+    modules: &[(u64, u64, u64, String)],
     address: u64,
     depth: usize,
     depth_cap: usize,
@@ -270,33 +271,79 @@ fn walk(
 /// 说成模块锚（一个进程的 [heap] 就落在主映像两次映射之间）。memfd / deleted /
 /// anon_inode / socket / 设备这类没有稳定身份或不是普通文件的映射也不算模块。
 #[cfg(target_os = "linux")]
-fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, String)> {
+fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, u64, String)> {
     let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", process.pid())) else {
         return Vec::new();
     };
-    module_ranges_from_maps(&maps)
+    module_mappings_from_maps(&maps)
+        .into_iter()
+        .map(|m| (m.start, m.end, m.base, m.path))
+        .collect()
 }
 
-/// 从 maps 文本算模块区间（纯函数，便于用合成 maps 钉住「按映射而非包络」）。
+/// 一个模块映射：区间 + 该模块的 **load base**（`start - offset`，对所有映射一致）。
 ///
-/// 一个路径只有在**有一段可执行映射**时才算模块：否则 mmap 出来的数据文件
-/// （locale-archive、gconv-modules.cache 这类）会被当成静态锚的家。
+/// `base` 与区间起点不同：一个模块的 .data 映射起点比 load base 高，
+/// 链的 `module_offset` 永远相对 load base 算。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ModuleMapping {
+    /// 映射起点。
+    pub start: u64,
+    /// 映射结束（不含）。
+    pub end: u64,
+    /// 模块 load base（`start - file_offset`）。
+    pub base: u64,
+    /// 文件路径。
+    pub path: String,
+}
+
+/// 从 maps 文本算模块映射（纯函数，便于用合成 maps 钉住「按映射 + 连续簇」）。
+///
+/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② 该路径**有一条
+/// 可执行映射**（否则 locale-archive 一类数据 mmap 会混进来）；③ 这条映射与同路径的
+/// 可执行映射**连续相邻**（`end == next.start`）——把自身映像用 `MAP_PRIVATE` 再映射
+/// 到远地址的副本中间隔着别的映射，不连着可执行段，不是模块的一部分。
+///
+/// 不用 `start - offset` 恒等判 bias：ELF 的段之间常有 `p_vaddr`/`p_offset` 不等差
+/// （`.bss` 对齐填充就会差一页），恒等会把合法的数据段踢出去。
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn module_ranges_from_maps(maps_text: &str) -> Vec<(u64, u64, String)> {
+pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
     let entries = crate::parse_maps(maps_text);
-    let executable_paths: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter(|entry| entry.executable && !entry.path.is_empty())
-        .map(|entry| entry.path.as_str())
-        .collect();
-    let mut out: Vec<(u64, u64, String)> = Vec::new();
+    // Per path: the span over mappings contiguous with an executable mapping of it.
+    let mut spans: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
     for entry in &entries {
-        let path = entry.path.as_str();
-        // [vdso] / [stack] / [heap] are pseudo-mappings with no stable identity.
-        if path.is_empty() || path.starts_with('[') || !executable_paths.contains(path) {
-            continue;
+        if entry.executable && !entry.path.is_empty() {
+            spans
+                .entry(entry.path.as_str())
+                .or_insert((entry.start, entry.end));
         }
+    }
+    // Grow each span while a same-path mapping is adjacent to (or inside) it.
+    loop {
+        let mut grew = false;
+        for entry in &entries {
+            if entry.path.is_empty() {
+                continue;
+            }
+            let Some(span) = spans.get_mut(entry.path.as_str()) else {
+                continue;
+            };
+            if entry.start > span.1 || entry.end < span.0 {
+                continue;
+            }
+            let new = (span.0.min(entry.start), span.1.max(entry.end));
+            if new != *span {
+                *span = new;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out: Vec<ModuleMapping> = Vec::new();
+    for (path, (start, end)) in spans {
         // Only a real file is a module: memfd:, anon_inode:, socket:, deleted
         // files and devices all fail this check.
         let Ok(meta) = std::fs::metadata(path) else {
@@ -305,14 +352,16 @@ pub fn module_ranges_from_maps(maps_text: &str) -> Vec<(u64, u64, String)> {
         if !meta.is_file() {
             continue;
         }
-        match out.last_mut() {
-            Some(last) if last.2 == path && last.1 == entry.start => last.1 = entry.end,
-            _ => out.push((entry.start, entry.end, path.to_string())),
-        }
+        out.push(ModuleMapping {
+            start,
+            end,
+            // Load base = the image's lowest mapped address (the offset-0 page).
+            base: start,
+            path: path.to_string(),
+        });
     }
     out
 }
-
 /// 目标进程的指针宽度：Linux 读主映像的 ELF class（1 = 32 位，2 = 64 位）；
 /// 读不到或者 Windows 一律 8。
 #[cfg(target_os = "linux")]
@@ -338,13 +387,13 @@ fn detect_slot_width(_process: &TargetProcess) -> usize {
 }
 
 #[cfg(target_os = "windows")]
-fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, String)> {
+fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, u64, String)> {
     process
         .modules()
         .map(|modules| {
             modules
                 .into_iter()
-                .map(|m| (m.base, m.base.saturating_add(m.size), m.path))
+                .map(|m| (m.base, m.base.saturating_add(m.size), m.base, m.path))
                 .collect()
         })
         .unwrap_or_default()
@@ -358,11 +407,12 @@ fn in_regions(regions: &[Region], address: u64, width: u64) -> bool {
 }
 
 /// 槽落在哪个模块里（返回模块基址与路径）。
-fn module_of(modules: &[(u64, u64, String)], slot: u64) -> Option<(u64, &String)> {
+fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {
     modules
         .iter()
-        .find(|(base, end, _)| *base <= slot && slot < *end)
-        .map(|(base, _, path)| (*base, path))
+        .find(|(start, end, _, _)| *start <= slot && slot < *end)
+        // The anchor's base is the module's load base, not the mapping's start.
+        .map(|(_, _, base, path)| (*base, path))
 }
 
 fn sort_chains(chains: &mut [PointerChain]) {
@@ -397,7 +447,7 @@ mod tests {
 
     fn scan_mem(
         memory: &[(u64, Vec<u8>)],
-        modules: &[(u64, u64, String)],
+        modules: &[(u64, u64, u64, String)],
         target: u64,
         options: &PointerScanOptions,
     ) -> PointerScan {
@@ -423,8 +473,8 @@ mod tests {
         scan_in(&regions, &read, modules, target, options)
     }
 
-    fn module() -> Vec<(u64, u64, String)> {
-        vec![(0x400000, 0x401000, "/bin/x".to_string())]
+    fn module() -> Vec<(u64, u64, u64, String)> {
+        vec![(0x400000, 0x401000, 0x400000, "/bin/x".to_string())]
     }
 
     /// 静态槽直接存目标地址：一层链、偏移 0。
@@ -549,8 +599,8 @@ mod tests {
             (0x200000, block(0x200000, 0x40, &[])),
         ];
         let modules = vec![
-            (0x400000, 0x401000, "/b/x".to_string()),
-            (0x600000, 0x601000, "/a/x".to_string()),
+            (0x400000, 0x401000, 0x400000, "/b/x".to_string()),
+            (0x600000, 0x601000, 0x600000, "/a/x".to_string()),
         ];
         let scan = scan_mem(&memory, &modules, 0x200000, &PointerScanOptions::default());
         let paths: Vec<&str> = scan
@@ -664,41 +714,59 @@ mod tests {
         assert!(scan.chains.is_empty());
     }
 
-    /// 模块区间是**每条映射**，不是同路径的 min..max 包络：夹在两次映射之间的堆
-    /// 不是模块。
+    /// 模块映射是**与可执行段连续相邻的同路径簇**，不是同路径的 min..max 包络：
+    /// 夹在中间的匿名页把簇截断（簇外的那段不是模块），远地址的私有重映射副本
+    /// 不是模块，没有执行映射的数据 mmap 不是模块。
     ///
-    /// mutate: M20 (same-path mappings are merged into one envelope) / M24 (any
-    /// mapping of a real file counts, executable or not).
+    /// mutate: M20 (same-path mappings are merged into one envelope) / M24 (the
+    /// cluster starts from any mapping, not only an executable one).
     #[cfg(target_os = "linux")]
     #[test]
-    fn module_ranges_are_per_mapping_not_per_path_envelope() {
-        // 主映像两段（可执行 + 数据），中间是一条匿名映射（堆），再来一段远端映射。
-        let maps = "00400000-00400800 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    00400800-00401000 r--p 00001000 08:01 1 /proc/self/exe\n\
-                    00401000-00402000 rw-p 00000000 00:00 0\n\
-                    00402000-00403000 r--p 00002000 08:01 1 /proc/self/exe\n\
-                    00500000-00501000 r--p 00000000 08:01 2 /proc/self/cmdline\n";
-        let ranges = module_ranges_from_maps(maps);
+    fn module_mappings_follow_the_load_bias() {
+        // 主映像四段连续（bash 形态：r-- r-x r-- rw-，.bss 紧贴数据段）；中间一条匿名
+        // 映射把它隔开；远地址一条同路径私有映射（隔得更远）；一条无执行映射的数据文件。
+        let maps = "00400000-00400800 r--p 00000000 08:01 1 /proc/self/exe\n\
+                    00400800-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
+                    00401000-00401800 r--p 00000800 08:01 1 /proc/self/exe\n\
+                    00401800-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
+                    00402000-00403000 rw-p 00000000 00:00 0\n\
+                    00403000-00404000 r--p 00002000 08:01 1 /proc/self/exe\n\
+                    7f0000000000-7f0000001000 r--p 00000000 08:01 1 /proc/self/exe\n\
+                    7f1000000000-7f1000010000 r--p 00000000 08:01 2 /etc/ld.so.cache\n";
+        let mappings = module_mappings_from_maps(maps);
         let covered = |address: u64| {
-            ranges
+            mappings
                 .iter()
-                .any(|(start, end, _)| *start <= address && address < *end)
+                .any(|m| m.start <= address && address < m.end)
         };
         assert!(
             covered(0x400010),
-            "the image mapping is a module: {ranges:?}"
+            "the text mapping is a module: {mappings:?}"
         );
         assert!(
-            !covered(0x401000),
-            "the anonymous gap must not be: {ranges:?}"
+            covered(0x401c10),
+            "the data/.bss mapping is contiguous and is a module: {mappings:?}"
         );
         assert!(
-            covered(0x402010),
-            "the far mapping is still that module: {ranges:?}"
+            !covered(0x402010),
+            "the anonymous gap cuts the cluster: {mappings:?}"
         );
         assert!(
-            !covered(0x500000),
-            "a non-executable data mmap is not a module: {ranges:?}"
+            !covered(0x403010),
+            "a same-path mapping beyond an anonymous gap is not the module: {mappings:?}"
+        );
+        assert!(
+            !covered(0x7f0000000000),
+            "a private re-map of the same file at a far address is not the module: {mappings:?}"
+        );
+        assert!(
+            !covered(0x7f1000000000),
+            "a data mmap without an executable mapping is not a module: {mappings:?}"
+        );
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(
+            mappings[0].base, 0x400000,
+            "load base is the image's lowest page"
         );
     }
 
@@ -771,6 +839,23 @@ mod tests {
             offsets.contains(&vec![0, 0x20]) && offsets.contains(&vec![8, 0x10]),
             "both convergent chains must be returned, got {offsets:?}"
         );
+    }
+
+    /// 锚的 `module_offset` 相对模块 **load base**，不是所在映射的起点：
+    /// 数据段映射从 load base + 0x1000 起，里面的槽偏移要算上这 0x1000。
+    ///
+    /// mutate: M27 (the anchor base is the mapping start instead of the load base).
+    #[test]
+    fn anchor_offsets_are_relative_to_the_load_base() {
+        let modules = vec![(0x401000, 0x402000, 0x400000, "/bin/x".to_string())];
+        let memory = vec![
+            (0x401000, block(0x401000, 0x1000, &[(0x401100, 0x200000)])),
+            (0x200000, block(0x200000, 0x40, &[])),
+        ];
+        let scan = scan_mem(&memory, &modules, 0x200000, &PointerScanOptions::default());
+        assert_eq!(scan.chains.len(), 1, "{:?}", scan);
+        assert_eq!(scan.chains[0].anchor.module_base, 0x400000);
+        assert_eq!(scan.chains[0].anchor.module_offset, 0x1100);
     }
 
     /// 索引只收「值落在可读区间里」的槽——普通数据（0xdeadbeef）不进索引。

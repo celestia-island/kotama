@@ -39,7 +39,7 @@
       "name": "M18 the chain limit is not applied",
       "file": "m",
       "find": "                Some(value) => options.max_chains = value,",
-      "repl": "                Some(_value) => {}"
+      "repl": "                Some(_value) => {\n                    let _keep: usize = _value;\n                }"
     },
     {
       "name": "M13 any width is accepted",
@@ -52,6 +52,12 @@
       "file": "m",
       "find": "    let count = chains.len();\n    match serde_json::to_string_pretty(&PtrScanJson {",
       "repl": "    let count = chains.len();\n    if count == 0 {\n        eprintln!(\"kotama: no chains\");\n        return ExitCode::FAILURE;\n    }\n    match serde_json::to_string_pretty(&PtrScanJson {"
+    },
+    {
+      "name": "M25 the cap is off by one",
+      "file": "m",
+      "find": "                Some(value) => options.max_chains = value,",
+      "repl": "                Some(value) => options.max_chains = value + 1,"
     }
   ]
 }
