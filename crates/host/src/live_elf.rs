@@ -188,7 +188,7 @@ fn live_elf_preferring(
         let members: Vec<&crate::MapEntry> =
             entries.iter().filter(|entry| entry.path == path).collect();
         match parse_live(process, &path, lowest) {
-            Ok(image) if image_is_covered(&image, &members) => return Ok(image),
+            Ok(image) if image_is_covered(&image, &members, &entries) => return Ok(image),
             Ok(image) => {
                 last_error = Some(HostError::Inject(format!(
                     "the mappings for {path} in pid {} do not cover its PT_LOADs",
@@ -219,7 +219,11 @@ fn module_name_matches(path: &str, module: &str) -> bool {
 ///
 /// 逐段求并集而不是只查起点：一条段可能横跨多个 mapping（代码段被拆着映射，
 /// 或数据段与相邻匿名页相接），只看起点会让「只覆盖了头一页」的副本通过。
-fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
+fn image_is_covered(
+    image: &LiveElf,
+    members: &[&crate::MapEntry],
+    maps: &[crate::MapEntry],
+) -> bool {
     let mut ranges: Vec<(u64, u64)> = members
         .iter()
         .map(|entry| (entry.start, entry.end))
@@ -262,11 +266,19 @@ fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
         // A non-executable segment must never sit in an executable mapping: the
         // loader maps code r-x and data rw- (RELRO only splits the data segment),
         // whereas a whole-file PROT_READ|PROT_EXEC copy makes data executable too.
-        overlapping
+        let no_wrong_exec = overlapping
             .iter()
-            .all(|entry| !entry.executable || segment.perms.execute)
+            .all(|entry| !entry.executable || segment.perms.execute);
+        no_wrong_exec
     });
-    backed_ok && exec_ok && perm_ok
+    // RELRO splits a PF_W segment into r-- and a writable part that may sit
+    // outside the segment range, and the .bss tail is anonymous — so the
+    // writable requirement is checked once for the whole image: a loaded image
+    // with any writable segment has a writable mapping somewhere, a private
+    // copy that maps its data read-only has none.
+    let wants_write = image.segments.iter().any(|segment| segment.perms.write);
+    let write_honoured = !wants_write || maps.iter().any(|entry| entry.writable);
+    backed_ok && exec_ok && perm_ok && write_honoured
 }
 
 /// 区间 `[start, end)` 是否被若干映射的**并集**覆盖（输入需已按起点排序）。
@@ -1100,7 +1112,8 @@ mod tests {
     /// （整份文件 `r-xp` 副本因此被拒）。
     ///
     /// mutate: M20 (the executable-coverage half is skipped) /
-    /// M21 (a non-executable segment may sit in an executable mapping).
+    /// M21 (a non-executable segment may sit in an executable mapping) /
+    /// M22 (a read-only data copy is accepted).
     #[test]
     fn the_coverage_guard_requires_executable_code_mappings() {
         let image = LiveElf {
@@ -1151,8 +1164,23 @@ mod tests {
             offset: 0x200,
             path: "/image".to_string(),
         };
-        // Both mappings, code executable: covered.
-        assert!(image_is_covered(&image, &[&executable, &data]));
+        // Both mappings, code executable, data writable: a loaded image shape.
+        let loaded = [executable.clone(), data.clone()];
+        let loaded_refs: Vec<&crate::MapEntry> = loaded.iter().collect();
+        assert!(image_is_covered(&image, &loaded_refs, &loaded));
+        // Read-only data (a private split copy with the data segment r--): the PF_W
+        // segment has no writable mapping. Rejected.
+        let ro_data = crate::MapEntry {
+            writable: false,
+            ..data.clone()
+        };
+        let split = [executable.clone(), ro_data];
+        let split_refs: Vec<&crate::MapEntry> = split.iter().collect();
+        assert!(!image_is_covered(&image, &split_refs, &split));
+        // A faithful copy (data mapped writable) is accepted: the disclosed boundary.
+        let faithful = [executable.clone(), data.clone()];
+        let faithful_refs: Vec<&crate::MapEntry> = faithful.iter().collect();
+        assert!(image_is_covered(&image, &faithful_refs, &faithful));
         // The same shape mapped read-only (a whole-file PROT_READ copy): rejected.
         let read_only = crate::MapEntry {
             start: 0x1000,
@@ -1163,7 +1191,9 @@ mod tests {
             offset: 0,
             path: "/image".to_string(),
         };
-        assert!(!image_is_covered(&image, &[&read_only, &data]));
+        let ro_copy = [read_only.clone(), data.clone()];
+        let ro_copy_refs: Vec<&crate::MapEntry> = ro_copy.iter().collect();
+        assert!(!image_is_covered(&image, &ro_copy_refs, &ro_copy));
         // A hole in the data segment: rejected even though the code is executable.
         let short = crate::MapEntry {
             start: 0x1200,
@@ -1174,9 +1204,10 @@ mod tests {
             offset: 0x200,
             path: "/image".to_string(),
         };
-        assert!(!image_is_covered(&image, &[&executable, &short]));
-        // A whole-file PROT_READ|PROT_EXEC copy: the data segment is covered by an
-        // executable, non-writable mapping of the same shape. Rejected.
+        let holed = [executable.clone(), short];
+        let holed_refs: Vec<&crate::MapEntry> = holed.iter().collect();
+        assert!(!image_is_covered(&image, &holed_refs, &holed));
+        // A whole-file PROT_READ|PROT_EXEC copy: data sits in an executable mapping.
         let exec_data = crate::MapEntry {
             start: 0x1200,
             end: 0x1300,
@@ -1186,20 +1217,8 @@ mod tests {
             offset: 0x200,
             path: "/image".to_string(),
         };
-        assert!(!image_is_covered(&image, &[&executable, &exec_data]));
-        // The same, with the data mapping writable as well: a loaded image's shape.
-        let exec_data_writable = crate::MapEntry {
-            start: 0x1200,
-            end: 0x1300,
-            readable: true,
-            writable: true,
-            executable: true,
-            offset: 0x200,
-            path: "/image".to_string(),
-        };
-        assert!(!image_is_covered(
-            &image,
-            &[&executable, &exec_data_writable]
-        ));
+        let exec_copy = [executable.clone(), exec_data];
+        let exec_copy_refs: Vec<&crate::MapEntry> = exec_copy.iter().collect();
+        assert!(!image_is_covered(&image, &exec_copy_refs, &exec_copy));
     }
 }

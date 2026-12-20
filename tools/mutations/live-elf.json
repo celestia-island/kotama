@@ -103,8 +103,14 @@
     {
       "name": "M21 a non-executable segment may sit in an executable mapping",
       "file": "l",
-      "find": "    backed_ok && exec_ok && perm_ok",
-      "repl": "    let _ = perm_ok;\n    backed_ok && exec_ok"
+      "find": "    backed_ok && exec_ok && perm_ok && write_honoured",
+      "repl": "    let _ = (perm_ok, write_honoured);\n    backed_ok && exec_ok"
+    },
+    {
+      "name": "M22 a readonly data copy is accepted",
+      "file": "l",
+      "find": "    let write_honoured = !wants_write || maps.iter().any(|entry| entry.writable);",
+      "repl": "    let write_honoured = true;\n    let _ = (wants_write, maps);"
     }
   ]
 }
