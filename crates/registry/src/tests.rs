@@ -1,0 +1,426 @@
+//! The registry is the one place that says who may do what. These pin that
+//! the decision comes from the grant registered here — never from a reference
+//! the caller hands back — and that every decision leaves a trace.
+
+use super::*;
+
+fn live_session() -> Session {
+    // Opening the test's own process: readable, and it is a real target.
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    Session::read_only(process)
+}
+
+/// A registered session is allowed exactly what it was granted, and a fresh
+/// one is read-only: writing, freezing and injecting are all refused.
+///
+/// mutate: grant-from-reference (answering from the caller's `SessionRef`
+/// instead of the registered grant lets a hand-edited reference write).
+#[test]
+fn a_fresh_session_is_refused_every_write() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+
+    assert_eq!(
+        registry.authorize("s1", Capability::ListModules),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize("s1", Capability::ReadMemory),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize("s1", Capability::WriteMemory),
+        Verdict::Refused
+    );
+    assert_eq!(
+        registry.authorize("s1", Capability::Freeze),
+        Verdict::Refused
+    );
+    assert_eq!(
+        registry.authorize("s1", Capability::Inject),
+        Verdict::Refused
+    );
+}
+
+/// The grant is what was registered, not what a caller says it is. A
+/// `SessionRef` edited to claim `Inject` changes nothing.
+///
+/// mutate: grant-from-reference (reading the capability off the reference the
+/// caller presents makes this test's forged reference inject).
+#[test]
+fn a_forged_reference_does_not_grant_anything() {
+    let registry = Registry::new();
+    let issued = registry
+        .register("s2", live_session(), Grant::read_only())
+        .unwrap();
+    assert_eq!(
+        registry.authorize("s2", Capability::Inject),
+        Verdict::Refused
+    );
+
+    // A caller hands back a reference that claims more than it was given.
+    let forged = issued.with_grant(Grant::read_only().with(Capability::Inject));
+    assert!(
+        forged.grant.has(Capability::Inject),
+        "the forgery is well-formed"
+    );
+
+    // The registry answers from its own record; the forgery is not consulted.
+    assert_eq!(
+        registry.authorize("s2", Capability::Inject),
+        Verdict::Refused
+    );
+}
+
+/// A capability granted at registration is allowed, and nothing else is.
+#[test]
+fn a_granted_capability_is_allowed() {
+    let registry = Registry::new();
+    registry
+        .register(
+            "s3",
+            live_session(),
+            Grant::read_only().with(Capability::Freeze),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.authorize("s3", Capability::Freeze),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize("s3", Capability::WriteMemory),
+        Verdict::Refused
+    );
+}
+
+/// An unknown id is neither allowed nor refused — it is unknown, and that is
+/// a third verdict so the audit can tell "not registered" from "not allowed".
+#[test]
+fn an_unknown_session_is_unknown() {
+    let registry = Registry::new();
+    assert_eq!(
+        registry.authorize("nope", Capability::ListModules),
+        Verdict::Unknown
+    );
+}
+
+/// Every decision is audited, refusals included, in order, with what was asked.
+///
+/// mutate: audit-skips-refusals (recording only allowed decisions leaves the
+/// audit unable to show that a session tried to inject).
+#[test]
+fn every_decision_is_audited_in_order() {
+    let registry = Registry::new();
+    registry
+        .register("s4", live_session(), Grant::read_only())
+        .unwrap();
+    registry.authorize("s4", Capability::ListModules);
+    registry.authorize("s4", Capability::Inject);
+    registry.authorize("ghost", Capability::ListModules);
+
+    let audit = registry.audit();
+    assert_eq!(
+        audit,
+        vec![
+            Decision {
+                session: "s4".into(),
+                capability: Capability::ListModules,
+                verdict: Verdict::Allowed
+            },
+            Decision {
+                session: "s4".into(),
+                capability: Capability::Inject,
+                verdict: Verdict::Refused
+            },
+            Decision {
+                session: "ghost".into(),
+                capability: Capability::ListModules,
+                verdict: Verdict::Unknown
+            },
+        ]
+    );
+}
+
+/// Registering the same id twice is refused rather than replacing: a silent
+/// replace would orphan the first handle.
+#[test]
+fn a_duplicate_id_is_refused() {
+    let registry = Registry::new();
+    registry
+        .register("s5", live_session(), Grant::read_only())
+        .unwrap();
+    assert_eq!(
+        registry.register("s5", live_session(), Grant::read_only()),
+        Err(RegisterError::DuplicateId("s5".into()))
+    );
+    assert_eq!(registry.len(), 1);
+}
+
+/// The reference the registry issues is built from the handle's own target —
+/// its pid and boot token — not from anything the caller described.
+#[test]
+fn the_issued_reference_carries_the_handle_s_own_target() {
+    let registry = Registry::new();
+    let issued = registry
+        .register("s6", live_session(), Grant::read_only())
+        .unwrap();
+    let handle = registry
+        .authorize_handle("s6", Capability::ListModules)
+        .1
+        .expect("allowed yields a handle");
+    assert_eq!(issued.target.pid(), handle.process().pid());
+    assert_eq!(issued.target.boot_token(), handle.process().boot_token());
+    assert_eq!(issued.id, "s6");
+}
+
+/// Closing a session drops its handle but keeps its history: the audit says
+/// what it did while it existed.
+#[test]
+fn closing_drops_the_handle_and_keeps_the_history() {
+    let registry = Registry::new();
+    registry
+        .register("s7", live_session(), Grant::read_only())
+        .unwrap();
+    registry.authorize("s7", Capability::ListModules);
+    assert!(registry.close("s7"));
+    assert!(!registry.close("s7"), "a second close finds nothing");
+    assert!(registry
+        .authorize_handle("s7", Capability::ListModules)
+        .1
+        .is_none());
+    assert_eq!(
+        registry.authorize("s7", Capability::ListModules),
+        Verdict::Unknown
+    );
+    assert_eq!(
+        registry.audit().len(),
+        3,
+        "the earlier decisions are still there: allowed, then unknown after close, then the handle lookup"
+    );
+}
+
+/// The registry is `Send + Sync`: a server face shares one across tasks.
+#[test]
+fn the_registry_is_shareable_across_threads() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Registry>();
+}
+/// `reference()` returns what was issued, `None` for an unknown id, and
+/// `None` once the session is closed.
+///
+/// mutate: reference-always-none (a `reference()` that forgets its sessions
+/// leaves callers unable to show what a session is).
+#[test]
+fn reference_tracks_the_registry() {
+    let registry = Registry::new();
+    assert!(registry.reference("s8").is_none());
+    let issued = registry
+        .register("s8", live_session(), Grant::read_only())
+        .unwrap();
+    assert_eq!(registry.reference("s8"), Some(issued));
+    registry.close("s8");
+    assert!(registry.reference("s8").is_none());
+}
+
+/// `is_empty()` follows the registry, including after the last close.
+///
+/// mutate: never-empty (an `is_empty` that is always false makes an empty
+/// registry look occupied).
+#[test]
+fn empty_follows_the_last_close() {
+    let registry = Registry::new();
+    assert!(registry.is_empty());
+    registry
+        .register("s9", live_session(), Grant::read_only())
+        .unwrap();
+    assert!(!registry.is_empty());
+    assert_eq!(registry.len(), 1);
+    registry.close("s9");
+    assert!(registry.is_empty());
+    assert_eq!(registry.len(), 0);
+}
+
+/// The handle is handed out only next to an allowed decision. A refused or
+/// unknown id yields no handle at all — there is no `authorize` then `session`
+/// gap for a close or a re-registration to slip into.
+///
+/// mutate: handle-without-decision (handing back the handle for a refused
+/// request is the bypass the single critical section exists to close).
+#[test]
+fn a_handle_comes_only_with_an_allowed_decision() {
+    let registry = Registry::new();
+    registry
+        .register("s10", live_session(), Grant::read_only())
+        .unwrap();
+
+    let (verdict, handle) = registry.authorize_handle("s10", Capability::ListModules);
+    let handle = handle.expect("allowed yields a handle");
+    assert_eq!(verdict, Verdict::Allowed);
+    assert_eq!(handle.process().pid(), std::process::id() as i32);
+
+    assert!(registry
+        .authorize_handle("s10", Capability::WriteMemory)
+        .1
+        .is_none());
+    assert!(registry
+        .authorize_handle("ghost", Capability::ListModules)
+        .1
+        .is_none());
+}
+
+/// A `Session` built with write access but registered with a read-only grant
+/// is refused by the registry — and the registry never hands out its handle.
+/// The host layer would let that handle write; the registry's answer is about
+/// the grant, and it does not leak the means to bypass it.
+///
+/// mutate: grant-from-handle (answering from the handle's own `write_allowed()`
+/// instead of the registered grant lets a mis-registered session write).
+#[test]
+fn a_writable_session_registered_read_only_is_still_refused() {
+    let registry = Registry::new();
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    let writable = Session::with_write(process).expect("open self writable");
+    assert!(writable.write_allowed(), "the handle itself can write");
+
+    registry
+        .register("s11", writable, Grant::read_only())
+        .unwrap();
+    assert_eq!(
+        registry.authorize("s11", Capability::WriteMemory),
+        Verdict::Refused
+    );
+    assert!(registry
+        .authorize_handle("s11", Capability::WriteMemory)
+        .1
+        .is_none());
+}
+
+/// Under concurrency the audit's order is the order decisions happened in.
+///
+/// A round registers `probe` read-only, refuses a write, closes, re-registers
+/// with write, allows. The refusal strictly precedes the allowance — it can
+/// only happen before the re-registration, the allowance only after — so any
+/// audit where the allowance lands first is out of order.
+///
+/// The refusal's `join` here pins the cause: it has finished, record and all,
+/// before the re-registration. That is what makes the order a fact rather
+/// than a likelihood — and also why a two-lock mutant passes this test (the
+/// join, not the lock, holds the order). The one-lock shape is by construction;
+/// the S0 below is what a wrong lookup looks like from the outside.
+#[test]
+fn the_audit_keeps_decision_order_under_concurrency() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let rounds = 200u32;
+
+    let writer = {
+        let registry = std::sync::Arc::clone(&registry);
+        std::thread::spawn(move || {
+            for i in 0..rounds {
+                let id = format!("probe-{i}");
+                registry
+                    .register(&id, live_session(), Grant::read_only())
+                    .unwrap();
+                let (registry2, id2) = (std::sync::Arc::clone(&registry), id.clone());
+                let refuser =
+                    std::thread::spawn(move || registry2.authorize(&id2, Capability::WriteMemory));
+                let refused = refuser.join().unwrap();
+                assert_eq!(refused, Verdict::Refused);
+                registry.close(&id);
+                registry
+                    .register(
+                        &id,
+                        live_session(),
+                        Grant::read_only().with(Capability::WriteMemory),
+                    )
+                    .unwrap();
+                let allowed = registry.authorize(&id, Capability::WriteMemory);
+                assert_eq!(allowed, Verdict::Allowed);
+            }
+        })
+    };
+
+    // Contention on the audit lock from the side, to widen any gap.
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let registry = std::sync::Arc::clone(&registry);
+            std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    std::hint::black_box(registry.audit().len());
+                }
+            })
+        })
+        .collect();
+
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    let audit = registry.audit();
+    for i in 0..rounds {
+        let id = format!("probe-{i}");
+        let refused_at = audit
+            .iter()
+            .position(|d| d.session == id && d.verdict == Verdict::Refused)
+            .expect("the refusal was recorded");
+        let allowed_at = audit
+            .iter()
+            .position(|d| d.session == id && d.verdict == Verdict::Allowed)
+            .expect("the allowance was recorded");
+        assert!(
+            refused_at < allowed_at,
+            "probe-{i}: the refusal happened first but the allowance was recorded first"
+        );
+    }
+}
+/// `authorize` returns this call's own verdict — never another caller's.
+///
+/// A refused write and an allowed read race on the same id from eight threads.
+/// An implementation that looks the verdict up afterwards, by id, would hand
+/// one thread's `Allowed` to a thread that asked to write.
+///
+/// mutate: verdict-looked-up-afterwards (recovering the verdict from the
+/// shared audit by id reports the other call's decision).
+#[test]
+fn authorize_returns_its_own_verdict_under_concurrency() {
+    let registry = Registry::new();
+    registry
+        .register("x", live_session(), Grant::read_only())
+        .unwrap();
+    let registry = std::sync::Arc::new(registry);
+    let mut wrong_threads = 0usize;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let registry = std::sync::Arc::clone(&registry);
+            handles.push(scope.spawn(move || {
+                let mut wrong = 0;
+                for _ in 0..20_000 {
+                    if registry.authorize("x", Capability::WriteMemory) != Verdict::Refused {
+                        wrong += 1;
+                    }
+                }
+                wrong
+            }));
+        }
+        for _ in 0..4 {
+            let registry = std::sync::Arc::clone(&registry);
+            handles.push(scope.spawn(move || {
+                for _ in 0..20_000 {
+                    std::hint::black_box(registry.authorize("x", Capability::ListModules));
+                }
+                0
+            }));
+        }
+        for handle in handles {
+            if handle.join().unwrap() > 0 {
+                wrong_threads += 1;
+            }
+        }
+    });
+    assert_eq!(wrong_threads, 0, "a refused write was reported as allowed");
+}

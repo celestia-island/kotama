@@ -1,0 +1,55 @@
+{
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib"
+  ],
+  "files": {
+    "r": "crates/registry/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 authorize answers from anything but the registered grant",
+      "file": "r",
+      "find": "            Some(registered) if registered.reference.grant.has(capability) => Verdict::Allowed,",
+      "repl": "            Some(registered) if registered.reference.grant.has(capability) || true => Verdict::Allowed,"
+    },
+    {
+      "name": "M2 audit skips refusals",
+      "file": "r",
+      "find": "        state.audit.push(Decision {\n            session: id.to_string(),\n            capability,\n            verdict,\n        });",
+      "repl": "        if verdict == Verdict::Allowed {\n            state.audit.push(Decision {\n                session: id.to_string(),\n                capability,\n                verdict,\n            });\n        }"
+    },
+    {
+      "name": "M3 a duplicate id replaces the first session",
+      "file": "r",
+      "find": "        if state.sessions.contains_key(&id) {\n            return Err(RegisterError::DuplicateId(id));\n        }",
+      "repl": "        let _ = &id;"
+    },
+    {
+      "name": "M4 unknown session reported as refused",
+      "file": "r",
+      "find": "            None => Verdict::Unknown,",
+      "repl": "            None => Verdict::Refused,"
+    },
+    {
+      "name": "M5 reference built from the caller's description",
+      "file": "r",
+      "find": "        let target = TargetRef::new(\n            session.process().pid(),\n            session.process().boot_token().to_string(),\n        )",
+      "repl": "        let target = TargetRef::new(0, \"caller-said\".to_string())"
+    },
+    {
+      "name": "M6 close keeps the handle",
+      "file": "r",
+      "find": "        self.lock().sessions.remove(id).is_some()",
+      "repl": "        self.lock().sessions.contains_key(id)"
+    },
+    {
+      "name": "M7 handle handed out without an allowed decision",
+      "file": "r",
+      "find": "            // mutate: M7 (handle handed out without an allowed decision)\n            None",
+      "repl": "            state.sessions.get(id).map(|registered| Arc::clone(&registered.session))"
+    }
+  ]
+}
