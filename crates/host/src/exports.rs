@@ -926,15 +926,25 @@ mod tests {
             "clock_gettime is a plain function: {clock:?}"
         );
         // The IFUNC table must not have swallowed an UND row (section index None,
-        // rva 0): every row is a real resolver address inside libc.
-        let loaded = kotama_image::LoadedModule::parse(
-            &std::fs::read("/usr/lib/x86_64-linux-gnu/libc.so.6").unwrap(),
-        )
-        .unwrap();
+        // rva 0): every row is a real resolver address. The libc path comes from
+        // the process's own module table — this test must not assume a distro's
+        // layout — and the count is "some", not a pinned number, since it belongs
+        // to whichever glibc is installed.
+        let libc = process
+            .modules()
+            .expect("module table")
+            .into_iter()
+            .find(|module| same_module_name(&module.path, "libc.so.6"))
+            .expect("this process maps libc");
+        let loaded =
+            kotama_image::LoadedModule::parse(&std::fs::read(&libc.path).unwrap()).unwrap();
+        assert!(
+            !loaded.dynamic_ifuncs.is_empty(),
+            "glibc exports IFUNCs (time, strlen, memcpy among them)"
+        );
         assert!(
             loaded.dynamic_ifuncs.iter().all(|row| row.rva != 0),
             "an UND row leaked into the IFUNC table"
         );
-        assert_eq!(loaded.dynamic_ifuncs.len(), 58, "glibc's IFUNC count");
     }
 }
