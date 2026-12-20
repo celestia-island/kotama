@@ -523,25 +523,40 @@ pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u
     // the same file at the maps level — the scan does not claim to tell those
     // apart; it claims only that the *shape* matches the ELF's own layout.
     for entry in entries {
+        // ②+③ Per page: the page must belong to a PT_LOAD segment of the same
+        // `p_flags` as every other page of this mapping, and its file offset must
+        // be the one that segment prescribes: `A - bias - p_vaddr + p_offset`.
+        // The loader only merges areas with the same protection and continuous
+        // file offsets; a copy that splits the file per segment but invents an
+        // offset for a later page is not the loader's mapping of that image.
         let mut seen_flags: Option<u32> = None;
-        let mut segment_offset: Option<u64> = None;
-        let image_addr = entry.start.checked_sub(bias);
-        for (vaddr, offset, filesz, _memsz, flags) in &loads.segments {
-            let seg_start = (bias + vaddr) & !0xfff;
-            let seg_end = (bias + vaddr + filesz + 0xfff) & !0xfff;
-            if entry.start < seg_end && seg_start < entry.end {
-                match seen_flags {
-                    Some(previous) if previous != *flags => return false,
-                    _ => seen_flags = Some(*flags),
-                }
-                if segment_offset.is_none() {
-                    if let Some(image_addr) = image_addr {
-                        if image_addr >= *vaddr {
-                            segment_offset = Some((image_addr - *vaddr + *offset) & !0xfff);
-                        }
-                    }
+        let mut page = entry.start & !0xfff;
+        while page < entry.end {
+            let Some(image_addr) = page.checked_sub(bias) else {
+                return false;
+            };
+            let mut matched: Option<(u64, u64, u32)> = None;
+            for (vaddr, offset, filesz, _memsz, flags) in &loads.segments {
+                let seg_start = (bias + vaddr) & !0xfff;
+                let seg_end = (bias + vaddr + filesz + 0xfff) & !0xfff;
+                if page >= seg_start && page < seg_end {
+                    matched = Some((*vaddr, *offset, *flags));
+                    break;
                 }
             }
+            let Some((vaddr, offset, flags)) = matched else {
+                return false;
+            };
+            match seen_flags {
+                Some(previous) if previous != flags => return false,
+                _ => seen_flags = Some(flags),
+            }
+            let expected = image_addr.wrapping_sub(vaddr).wrapping_add(offset) & !0xfff;
+            let actual = entry.offset.wrapping_add(page.wrapping_sub(entry.start)) & !0xfff;
+            if actual != expected {
+                return false;
+            }
+            page += 0x1000;
         }
         let Some(flags) = seen_flags else {
             return false;
@@ -549,31 +564,8 @@ pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u
         if entry.executable != (flags & 1 != 0) {
             return false;
         }
-        // If the mapping starts before its segment's vaddr (the page holding the
-        // segment head), the expected file offset is the segment's page-aligned
-        // p_offset.
-        let expected_offset = match segment_offset {
-            Some(offset) => offset,
-            None => {
-                let mut found: Option<u64> = None;
-                for (vaddr, offset, filesz, _memsz, _flags) in &loads.segments {
-                    let seg_start = (bias + vaddr) & !0xfff;
-                    let seg_end = (bias + vaddr + filesz + 0xfff) & !0xfff;
-                    if entry.start < seg_end && seg_start < entry.end {
-                        found = Some(*offset & !0xfff);
-                        break;
-                    }
-                }
-                match found {
-                    Some(offset) => offset,
-                    None => return false,
-                }
-            }
-        };
-        if (entry.offset & !0xfff) != expected_offset {
-            return false;
-        }
     }
+
     true
 }
 /// 目标进程（真实文件）的模块映射：每条模块一条，见 [`module_mappings_with`]。
@@ -1074,7 +1066,9 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, (vaddr, offset, filesz, _memsz, flags))| {
-                let start = bias + vaddr;
+                // Real maps entries are page-aligned, both ends and the offset.
+                let raw_start = bias + vaddr;
+                let start = raw_start & !0xfff;
                 let _ = index;
                 // The loader sets the executable bit from PF_X; a data segment is
                 // writable. The entry's permission is part of the image check.
@@ -1088,8 +1082,9 @@ mod tests {
                 // p_offset == p_vaddr (mod page) for a normal ELF; the loader maps
                 // with that offset, so `start - offset` is the bias for every segment.
                 format!(
-                    "{start:08x}-{:08x} {perm} {offset:08x} 08:01 1 {path}\n",
-                    start + filesz
+                    "{start:08x}-{:08x} {perm} {:08x} 08:01 1 {path}\n",
+                    (raw_start + filesz + 0xfff) & !0xfff,
+                    offset & !0xfff
                 )
             })
             .collect()
@@ -1649,6 +1644,33 @@ mod tests {
         assert!(
             mappings.is_empty(),
             "an executable mapping over data segments is a copy: {mappings:?}"
+        );
+    }
+
+    /// 单条映射覆盖两个 `p_flags` 相同的段、第二段的文件偏移不对：逐页校验必须
+    /// 拒掉它（只查首段会放行）。
+    ///
+    /// mutate: M49 (only the mapping's first page is checked).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_mapping_across_a_second_segment_with_wrong_offset_is_refused() {
+        let maps = "7f0000000000-7f0000002000 r-xp 00000000 08:01 1 /two\n";
+        let loads = ElfLoads {
+            segments: vec![
+                (0x400000, 0, 0x1000, 0x1000, 5),      // R|X at offset 0
+                (0x401000, 0x2000, 0x1000, 0x1000, 5), // R|X, but offset 0x2000 (wrong)
+            ],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/two" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert!(
+            mappings.is_empty(),
+            "the second segment's offset must be checked too: {mappings:?}"
         );
     }
 

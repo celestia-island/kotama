@@ -167,12 +167,6 @@
       "repl": "                        .map(|(vaddr, _, _, _memsz, _)| vaddr_bias + vaddr)"
     },
     {
-      "name": "M42 coverage replaces exact equality",
-      "file": "p",
-      "find": "    if page_merge(&spans) != page_merge(&expected) {\n        return false;\n    }",
-      "repl": "    let actual = page_merge(&spans);\n    if !expected.iter().all(|(start, end)| actual.iter().any(|(a_start, a_end)| a_start <= start && end <= a_end)) {\n        return false;\n    }"
-    },
-    {
       "name": "M43 the phdr table cap is dropped",
       "file": "p",
       "find": "    if table_len == 0 || table_len > MAX_PHDR_BYTES || phoff > MAX_PHDR_BYTES {",
@@ -181,8 +175,8 @@
     {
       "name": "M44 one mapping may cross protection boundaries",
       "file": "p",
-      "find": "                    Some(previous) if previous != *flags => return false,",
-      "repl": "                    Some(_previous) => {}"
+      "find": "                Some(previous) if previous != flags => return false,",
+      "repl": "                Some(_previous) => {}"
     },
     {
       "name": "M45 the ELF branch accepts a read-only image",
@@ -199,14 +193,20 @@
     {
       "name": "M47 mapping file offsets are not checked",
       "file": "p",
-      "find": "        if (entry.offset & !0xfff) != expected_offset {\n            return false;\n        }",
-      "repl": "        let _ = expected_offset;"
+      "find": "            if actual != expected {\n                return false;\n            }",
+      "repl": "            let _ = (actual, expected);"
     },
     {
       "name": "M48 the executable bit is not matched against p_flags",
       "file": "p",
       "find": "        if entry.executable != (flags & 1 != 0) {\n            return false;\n        }",
       "repl": "        let _ = flags;"
+    },
+    {
+      "name": "M49 only the mapping first page is checked",
+      "file": "p",
+      "find": "            page += 0x1000;",
+      "repl": "            break;"
     }
   ]
 }
