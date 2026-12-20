@@ -7,7 +7,8 @@
     "session::tests"
   ],
   "files": {
-    "s": "crates/proto/src/session.rs"
+    "s": "crates/proto/src/session.rs",
+    "s2": "crates/proto/src/session.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -58,6 +59,12 @@
       "file": "s",
       "find": "        let raw = Raw::deserialize(deserializer)?;\n        TargetRef::new(raw.pid, raw.boot_token).map_err(serde::de::Error::custom)",
       "repl": "        Ok(Self { pid: 0, boot_token: String::new() })"
+    },
+    {
+      "name": "M9 inject ranked with install-hook (the two collapse in a grant's order)",
+      "file": "s2",
+      "find": "            Capability::Inject => 6,",
+      "repl": "            Capability::Inject => 5,"
     }
   ]
 }

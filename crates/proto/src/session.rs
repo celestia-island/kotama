@@ -181,6 +181,8 @@ impl CapabilityIndex {
             Capability::Freeze => 3,
             Capability::StackSnapshot => 4,
             Capability::InstallHook => 5,
+            // mutate: M9 (inject ranked with install-hook)
+            Capability::Inject => 6,
         }
     }
 }

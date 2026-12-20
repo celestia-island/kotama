@@ -38,6 +38,12 @@ pub enum Capability {
     /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
     /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
     InstallHook,
+    /// 把载荷注入目标进程（宿主端能力；默认不授）。与 [`Capability::InstallHook`]
+    /// 不是一件事：`InstallHook` 是**载荷**声明「我有一个钩子体入口」，`Inject` 是
+    /// **会话**被授权「可以把载荷送进目标」。前者是给什么，后者是准做什么。
+    /// 宿主侧唯一的授权入口是 `kotama-host` 的 `with_injection`；缺了这一项，
+    /// 注入就是一门账外能力——只看 `Grant` 判授权的服务面会把它漏掉。
+    Inject,
 }
 
 impl Capability {
@@ -51,11 +57,14 @@ impl Capability {
             Self::Freeze => "freeze",
             Self::StackSnapshot => "stack-snapshot",
             Self::InstallHook => "install-hook",
+            // mutate: M2 (inject named as install-hook)
+            Self::Inject => "inject",
         }
     }
 }
 
 /// 当前载荷与 manifest 共同声明的只读能力集；写/冻结必须走显式门禁，不在此列。
+// mutate: M1 (inject in read-only)
 pub const READ_ONLY_CAPABILITIES: &[Capability] =
     &[Capability::ListModules, Capability::ReadMemory];
 
@@ -287,9 +296,46 @@ mod tests {
         assert_eq!(Capability::WriteMemory.as_str(), "write-memory");
         assert_eq!(Capability::Freeze.as_str(), "freeze");
         assert_eq!(Capability::StackSnapshot.as_str(), "stack-snapshot");
+        assert_eq!(Capability::Inject.as_str(), "inject");
         // The wire name a C agent or a host may be asked for by string; it is not in the
         // read-only set, but it is on the wire and must not drift.
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
+    }
+
+    /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。
+    /// 此前的测试只断言只读集里**有什么**，没断言写类**不在**——`Inject` 加入前，
+    /// 注入在 `Capability` 里根本没有名字，服务面只看 `Grant` 判授权就会把它漏成账外能力。
+    ///
+    /// mutate: inject-in-read-only (putting `Inject` into `READ_ONLY_CAPABILITIES`
+    /// hands every fresh session the right to inject).
+    #[test]
+    fn write_capabilities_stay_out_of_the_read_only_set() {
+        for capability in [
+            Capability::WriteMemory,
+            Capability::Freeze,
+            Capability::Inject,
+        ] {
+            assert!(
+                !READ_ONLY_CAPABILITIES.contains(&capability),
+                "{} must not be granted by default",
+                capability.as_str()
+            );
+        }
+    }
+
+    /// `Inject` 与 `InstallHook` 是两件事：前者是会话被准做什么，后者是载荷能给出什么。
+    /// 两个名字不能互相替代——把 `Inject` 的短名写成 `install-hook` 会让握手把「可注入」
+    /// 读成「有钩子体」，门禁就错了位。
+    ///
+    /// mutate: inject-named-as-install-hook (`Inject` borrowing `InstallHook`'s name
+    /// collapses the two and makes the red line unreadable on the wire).
+    #[test]
+    fn inject_and_install_hook_are_two_different_names() {
+        assert_ne!(
+            Capability::Inject.as_str(),
+            Capability::InstallHook.as_str()
+        );
+        assert_ne!(Capability::Inject, Capability::InstallHook);
     }
 
     #[test]
