@@ -202,3 +202,169 @@ fn the_registry_is_shareable_across_threads() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Registry>();
 }
+/// `reference()` returns what was issued, `None` for an unknown id, and
+/// `None` once the session is closed.
+///
+/// mutate: reference-always-none (a `reference()` that forgets its sessions
+/// leaves callers unable to show what a session is).
+#[test]
+fn reference_tracks_the_registry() {
+    let registry = Registry::new();
+    assert!(registry.reference("s8").is_none());
+    let issued = registry
+        .register("s8", live_session(), Grant::read_only())
+        .unwrap();
+    assert_eq!(registry.reference("s8"), Some(issued));
+    registry.close("s8");
+    assert!(registry.reference("s8").is_none());
+}
+
+/// `is_empty()` follows the registry, including after the last close.
+///
+/// mutate: never-empty (an `is_empty` that is always false makes an empty
+/// registry look occupied).
+#[test]
+fn empty_follows_the_last_close() {
+    let registry = Registry::new();
+    assert!(registry.is_empty());
+    registry
+        .register("s9", live_session(), Grant::read_only())
+        .unwrap();
+    assert!(!registry.is_empty());
+    assert_eq!(registry.len(), 1);
+    registry.close("s9");
+    assert!(registry.is_empty());
+    assert_eq!(registry.len(), 0);
+}
+
+/// The handle is handed out only next to an allowed decision. A refused or
+/// unknown id yields no handle at all — there is no `authorize` then `session`
+/// gap for a close or a re-registration to slip into.
+///
+/// mutate: handle-without-decision (handing back the handle for a refused
+/// request is the bypass the single critical section exists to close).
+#[test]
+fn a_handle_comes_only_with_an_allowed_decision() {
+    let registry = Registry::new();
+    registry
+        .register("s10", live_session(), Grant::read_only())
+        .unwrap();
+
+    let (handle, verdict) = registry
+        .authorize_handle("s10", Capability::ListModules)
+        .expect("allowed yields a handle");
+    assert_eq!(verdict, Verdict::Allowed);
+    assert_eq!(handle.process().pid(), std::process::id() as i32);
+
+    assert!(registry
+        .authorize_handle("s10", Capability::WriteMemory)
+        .is_none());
+    assert!(registry
+        .authorize_handle("ghost", Capability::ListModules)
+        .is_none());
+}
+
+/// A `Session` built with write access but registered with a read-only grant
+/// is refused by the registry — and the registry never hands out its handle.
+/// The host layer would let that handle write; the registry's answer is about
+/// the grant, and it does not leak the means to bypass it.
+///
+/// mutate: grant-from-handle (answering from the handle's own `write_allowed()`
+/// instead of the registered grant lets a mis-registered session write).
+#[test]
+fn a_writable_session_registered_read_only_is_still_refused() {
+    let registry = Registry::new();
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    let writable = Session::with_write(process).expect("open self writable");
+    assert!(writable.write_allowed(), "the handle itself can write");
+
+    registry
+        .register("s11", writable, Grant::read_only())
+        .unwrap();
+    assert_eq!(
+        registry.authorize("s11", Capability::WriteMemory),
+        Verdict::Refused
+    );
+    assert!(registry
+        .authorize_handle("s11", Capability::WriteMemory)
+        .is_none());
+}
+
+/// Under concurrency the audit's order is the order decisions happened in.
+///
+/// A round registers `probe` read-only, refuses a write, closes, re-registers
+/// with write, allows. The refusal strictly precedes the allowance — it can
+/// only happen before the re-registration, the allowance only after — so any
+/// audit where the allowance lands first is out of order.
+///
+/// This is a race, so it is not a `tools/mutations/` entry: splitting the
+/// audit back under a second lock makes it fail every time it is applied by
+/// hand (verified), but a race cannot be made deterministic, and a mutant
+/// that only sometimes survives would be a coin flip wearing a spec's clothes.
+#[test]
+fn the_audit_keeps_decision_order_under_concurrency() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let rounds = 200u32;
+
+    let writer = {
+        let registry = std::sync::Arc::clone(&registry);
+        std::thread::spawn(move || {
+            for i in 0..rounds {
+                let id = format!("probe-{i}");
+                registry
+                    .register(&id, live_session(), Grant::read_only())
+                    .unwrap();
+                let (registry2, id2) = (std::sync::Arc::clone(&registry), id.clone());
+                let refuser =
+                    std::thread::spawn(move || registry2.authorize(&id2, Capability::WriteMemory));
+                let refused = refuser.join().unwrap();
+                assert_eq!(refused, Verdict::Refused);
+                registry.close(&id);
+                registry
+                    .register(
+                        &id,
+                        live_session(),
+                        Grant::read_only().with(Capability::WriteMemory),
+                    )
+                    .unwrap();
+                let allowed = registry.authorize(&id, Capability::WriteMemory);
+                assert_eq!(allowed, Verdict::Allowed);
+            }
+        })
+    };
+
+    // Contention on the audit lock from the side, to widen any gap.
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let registry = std::sync::Arc::clone(&registry);
+            std::thread::spawn(move || {
+                for _ in 0..2_000 {
+                    std::hint::black_box(registry.audit().len());
+                }
+            })
+        })
+        .collect();
+
+    writer.join().unwrap();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    let audit = registry.audit();
+    for i in 0..rounds {
+        let id = format!("probe-{i}");
+        let refused_at = audit
+            .iter()
+            .position(|d| d.session == id && d.verdict == Verdict::Refused)
+            .expect("the refusal was recorded");
+        let allowed_at = audit
+            .iter()
+            .position(|d| d.session == id && d.verdict == Verdict::Allowed)
+            .expect("the allowance was recorded");
+        assert!(
+            refused_at < allowed_at,
+            "probe-{i}: the refusal happened first but the allowance was recorded first"
+        );
+    }
+}

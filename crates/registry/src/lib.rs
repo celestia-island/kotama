@@ -80,9 +80,18 @@ impl std::fmt::Display for RegisterError {
 impl std::error::Error for RegisterError {}
 
 /// The registry.
+///
+/// One lock for sessions and audit together: a decision is made and recorded
+/// in the same critical section, so the audit's order is the order decisions
+/// happened in. Two locks had no ordering between them — a thread could have
+/// its decision recorded after a later one's.
 pub struct Registry {
-    sessions: Mutex<HashMap<String, Registered>>,
-    audit: Mutex<Vec<Decision>>,
+    state: Mutex<State>,
+}
+
+struct State {
+    sessions: HashMap<String, Registered>,
+    audit: Vec<Decision>,
 }
 
 impl Default for Registry {
@@ -96,8 +105,10 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            sessions: Mutex::new(HashMap::new()),
-            audit: Mutex::new(Vec::new()),
+            state: Mutex::new(State {
+                sessions: HashMap::new(),
+                audit: Vec::new(),
+            }),
         }
     }
 
@@ -127,12 +138,12 @@ impl Registry {
             target,
             grant,
         };
-        let mut sessions = self.lock(&self.sessions);
+        let mut state = self.lock();
         // mutate: M3 (a duplicate id replaces)
-        if sessions.contains_key(&id) {
+        if state.sessions.contains_key(&id) {
             return Err(RegisterError::DuplicateId(id));
         }
-        sessions.insert(
+        state.sessions.insert(
             id,
             Registered {
                 session,
@@ -145,47 +156,77 @@ impl Registry {
     /// Is this session allowed that capability?
     ///
     /// Every call is audited, allowed or not — a refused request is exactly
-    /// what an audit is for.
+    /// what an audit is for. To act on an allowed answer, use
+    /// [`Registry::authorize_handle`], which hands back the handle in the same
+    /// critical section as the decision; this method is for asking alone.
     pub fn authorize(&self, id: &str, capability: Capability) -> Verdict {
-        let verdict = {
-            let sessions = self.lock(&self.sessions);
-            match sessions.get(id) {
-                // mutate: M1 (authorize answers from anything but the registered grant)
-                Some(registered) if registered.reference.grant.has(capability) => Verdict::Allowed,
-                Some(_) => Verdict::Refused,
-                // mutate: M4 (unknown reported as refused)
-                None => Verdict::Unknown,
-            }
+        self.authorize_handle(id, capability)
+            .map_or_else(|| self.verdict_of_last(id), |(_, verdict)| verdict)
+    }
+
+    /// Decide, record, and — if allowed — hand back the handle to act with,
+    /// all in one critical section.
+    ///
+    /// The handle is only ever handed out next to the decision that permits
+    /// it. There is no gap between "allowed" and "act" in which the session
+    /// could be closed or re-registered, and no way to get a handle from this
+    /// registry without a grant that names the capability.
+    pub fn authorize_handle(
+        &self,
+        id: &str,
+        capability: Capability,
+    ) -> Option<(Arc<Session>, Verdict)> {
+        let mut state = self.lock();
+        let verdict = match state.sessions.get(id) {
+            // mutate: M1 (authorize answers from anything but the registered grant)
+            Some(registered) if registered.reference.grant.has(capability) => Verdict::Allowed,
+            Some(_) => Verdict::Refused,
+            // mutate: M4 (unknown reported as refused)
+            None => Verdict::Unknown,
         };
         // mutate: M2 (audit skips refusals)
-        self.lock(&self.audit).push(Decision {
+        state.audit.push(Decision {
             session: id.to_string(),
             capability,
             verdict,
         });
-        verdict
+        // mutate: M7 (handle handed out without an allowed decision)
+        if verdict != Verdict::Allowed {
+            return None;
+        }
+        state
+            .sessions
+            .get(id)
+            .map(|registered| (Arc::clone(&registered.session), verdict))
     }
 
-    /// The handle for a session, if it is registered.
+    fn verdict_of_last(&self, id: &str) -> Verdict {
+        self.lock()
+            .audit
+            .iter()
+            .rev()
+            .find(|decision| decision.session == id)
+            .map_or(Verdict::Unknown, |decision| decision.verdict)
+    }
+
+    /// The handle for a session, if it is registered — **without** a capability
+    /// check. For acting on a session use [`Registry::authorize_handle`], which
+    /// decides and hands out together; this is for callers that already hold a
+    /// decision, or for read-only inspection.
     #[must_use]
     pub fn session(&self, id: &str) -> Option<Arc<Session>> {
-        self.lock(&self.sessions)
-            .get(id)
-            .map(|r| Arc::clone(&r.session))
+        self.lock().sessions.get(id).map(|r| Arc::clone(&r.session))
     }
-
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {
-        self.lock(&self.sessions)
-            .get(id)
-            .map(|r| r.reference.clone())
+        self.lock().sessions.get(id).map(|r| r.reference.clone())
     }
 
     /// How many sessions are registered.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock(&self.sessions).len()
+        self.lock().sessions.len()
     }
 
     /// True when nothing is registered.
@@ -197,18 +238,18 @@ impl Registry {
     /// The audit, in the order decisions were made.
     #[must_use]
     pub fn audit(&self) -> Vec<Decision> {
-        self.lock(&self.audit).clone()
+        self.lock().audit.clone()
     }
 
     /// Drop a session. Its handle goes with it; the audit stays — a closed
     /// session's history is still history.
     pub fn close(&self, id: &str) -> bool {
         // mutate: M6 (close keeps the handle)
-        self.lock(&self.sessions).remove(id).is_some()
+        self.lock().sessions.remove(id).is_some()
     }
 
-    fn lock<'a, T>(&'a self, mutex: &'a Mutex<T>) -> std::sync::MutexGuard<'a, T> {
-        mutex
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
