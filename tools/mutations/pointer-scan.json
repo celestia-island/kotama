@@ -1,0 +1,62 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "pointer"
+  ],
+  "files": {
+    "p": "crates/host/src/pointer.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the static anchor is no longer recognised",
+      "file": "p",
+      "find": "    modules\n        .iter()\n        .find(|(base, end, _)| *base <= slot && slot < *end)\n        .map(|(base, _, path)| (*base, path))",
+      "repl": "    let _ = (modules, slot);\n    None"
+    },
+    {
+      "name": "M2 the offsets are built inside-out",
+      "file": "p",
+      "find": "                    let mut offsets = Vec::with_capacity(tail.len() + 1);\n                    offsets.push(offset);\n                    offsets.extend_from_slice(&tail);",
+      "repl": "                    let mut offsets = tail.clone();\n                    offsets.push(offset);"
+    },
+    {
+      "name": "M3 any slot may be a chain root",
+      "file": "p",
+      "find": "        .find(|(base, end, _)| *base <= slot && slot < *end)",
+      "repl": "        .find(|(base, end, _)| *base <= slot || slot < *end)"
+    },
+    {
+      "name": "M4 the depth bound is inclusive",
+      "file": "p",
+      "find": "    while !frontier.is_empty() && depth < options.max_depth {",
+      "repl": "    while !frontier.is_empty() && depth <= options.max_depth {"
+    },
+    {
+      "name": "M5 the offset window is ignored",
+      "file": "p",
+      "find": "            let low = address.saturating_sub(options.max_offset);",
+      "repl": "            let low = 0;"
+    },
+    {
+      "name": "M7 the final sort is skipped",
+      "file": "p",
+      "find": "    sort_chains(&mut chains);\n    chains\n}",
+      "repl": "    chains\n}"
+    },
+    {
+      "name": "M8 the truncation flag is never set",
+      "file": "p",
+      "find": "                scan.truncated = true;\n                return index;",
+      "repl": "                return index;"
+    },
+    {
+      "name": "M9 every 8-byte word is indexed",
+      "file": "p",
+      "find": "            if in_regions(regions, value, 1) {",
+      "repl": "            if true {"
+    }
+  ]
+}

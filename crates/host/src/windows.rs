@@ -37,6 +37,7 @@ use windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE;
 use windows_sys::Win32::System::Memory::PAGE_EXECUTE_WRITECOPY;
 use windows_sys::Win32::System::Memory::PAGE_GUARD;
 use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+use windows_sys::Win32::System::Memory::PAGE_READONLY;
 use windows_sys::Win32::System::Memory::PAGE_READWRITE;
 use windows_sys::Win32::System::Memory::PAGE_WRITECOPY;
 use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
@@ -321,6 +322,15 @@ fn module_snapshot(pid: i32) -> Result<OwnedHandle, HostError> {
 
 /// 用 VirtualQueryEx 枚举已提交的可写区域，保持与 Linux scanner 相同的合并语义。
 pub(crate) fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
+    regions_where(process, is_writable)
+}
+
+/// 用 VirtualQueryEx 枚举已提交的可读区域（指针扫描的指针槽可能落在只读页里）。
+pub(crate) fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
+    regions_where(process, is_readable)
+}
+
+fn regions_where(process: &TargetProcess, keep: fn(u32) -> bool) -> Result<Vec<Region>, HostError> {
     let mut system = SYSTEM_INFO::default();
     // SAFETY: system 是有效的可写 SYSTEM_INFO；GetSystemInfo 不保留指针。
     unsafe { GetSystemInfo(&mut system) };
@@ -351,7 +361,7 @@ pub(crate) fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, H
                 "VirtualQueryEx made no progress at {address:#x}"
             )));
         }
-        if info.State == MEM_COMMIT && size <= MAX_REGION_SNAPSHOT && is_writable(info.Protect) {
+        if info.State == MEM_COMMIT && size <= MAX_REGION_SNAPSHOT && keep(info.Protect) {
             regions.push(Region {
                 start: base,
                 end: next,
@@ -563,6 +573,20 @@ fn is_writable(protection: u32) -> bool {
         && matches!(
             protection & 0xff,
             PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
+        )
+}
+
+fn is_readable(protection: u32) -> bool {
+    protection & PAGE_GUARD == 0
+        && protection & 0xff != PAGE_NOACCESS
+        && matches!(
+            protection & 0xff,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
         )
 }
 

@@ -22,6 +22,7 @@ pub mod inject;
 pub mod launch;
 #[cfg(target_os = "windows")]
 pub mod pipe;
+pub mod pointer;
 pub mod scanner;
 #[cfg(target_os = "windows")]
 pub mod stack;

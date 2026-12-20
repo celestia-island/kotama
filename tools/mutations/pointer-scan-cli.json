@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "pointer_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs",
+    "t": "crates/cli/tests/pointer_cli.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M11 a missing target defaults to zero",
+      "file": "m",
+      "find": "    let Some(target) = target else {\n        eprintln!(\"kotama: ptrscan wants a target address\");\n        return ExitCode::from(2);\n    };",
+      "repl": "    let target = target.unwrap_or(0);"
+    },
+    {
+      "name": "M12 decimal targets are refused",
+      "file": "m",
+      "find": "        None => raw.parse().ok(),",
+      "repl": "        None => None,"
+    }
+  ]
+}
