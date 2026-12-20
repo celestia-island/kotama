@@ -97,7 +97,7 @@
     {
       "name": "M11 data positions walked as schemas",
       "file": "b",
-      "find": "    if matches!(key, \"enum\" | \"const\" | \"default\" | \"examples\") {\n        return false;\n    }",
+      "find": "    if matches!(\n        key,\n        \"enum\" | \"const\" | \"default\" | \"examples\" | \"dependentRequired\"\n    ) {\n        return false;\n    }",
       "repl": ""
     },
     {
@@ -117,6 +117,18 @@
       "file": "b",
       "find": "const REFUSES: [&str; 5] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n];",
       "repl": "const REFUSES: [&str; 6] = [\n    \"pattern\",\n    \"patternProperties\",\n    \"$ref\",\n    \"$dynamicRef\",\n    \"$recursiveRef\",\n    \"additionalProperties\",\n];"
+    },
+    {
+      "name": "M19 map keywords narrowed to the first four",
+      "file": "b",
+      "find": "        \"properties\" | \"$defs\" | \"definitions\" | \"patternProperties\" | \"dependentSchemas\"\n        | \"dependencies\" => Where::NameToSchemaMap,",
+      "repl": "        \"properties\" | \"$defs\" | \"definitions\" | \"patternProperties\" => Where::NameToSchemaMap,"
+    },
+    {
+      "name": "M20 additionalProperties subschema not walked",
+      "file": "b",
+      "find": "    if matches!(\n        key,\n        \"enum\" | \"const\" | \"default\" | \"examples\" | \"dependentRequired\"\n    ) {",
+      "repl": "    if matches!(\n        key,\n        \"enum\" | \"const\" | \"default\" | \"examples\" | \"dependentRequired\" | \"additionalProperties\"\n    ) {"
     }
   ]
 }
