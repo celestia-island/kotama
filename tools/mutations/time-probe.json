@@ -1,0 +1,38 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "time_probe"
+  ],
+  "files": {
+    "t": "crates/host/src/time_probe.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M2 the GOT slot is not read",
+      "file": "t",
+      "find": "        let value = u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]));",
+      "repl": "        let value = 0u64;\n        let _ = raw;"
+    },
+    {
+      "name": "M3 unimported APIs are listed",
+      "file": "t",
+      "find": "        else {\n            continue;\n        };\n        let slot = image.base + rva;",
+      "repl": "        else {\n            found.push(TimeApi { name: (*name).to_string(), got_slot: 0, value: 0, where_: \"unmapped\", region: String::new(), is_ifunc: false });\n            continue;\n        };\n        let slot = image.base + rva;"
+    },
+    {
+      "name": "M4 IFUNC is never reported",
+      "file": "t",
+      "find": "            is_ifunc: ifunc_names.contains(*name),",
+      "repl": "            is_ifunc: false,"
+    },
+    {
+      "name": "M5 vdso is never reported",
+      "file": "t",
+      "find": "    if entry.path == \"[vdso]\" {\n        return (\"vdso\", \"[vdso]\".to_string());\n    }",
+      "repl": "    let _ = &entry.path;"
+    }
+  ]
+}

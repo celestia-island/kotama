@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--lib",
+    "symbol_relocations"
+  ],
+  "files": {
+    "i": "crates/image/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 relocation names are taken by iteration position",
+      "file": "i",
+      "find": "                let Ok(named) = table.symbol_by_index(index) else {\n                    continue;\n                };",
+      "repl": "                let Ok(named) = table.symbol_by_index(object::SymbolIndex(index.0.saturating_sub(1))) else {\n                    continue;\n                };"
+    }
+  ]
+}

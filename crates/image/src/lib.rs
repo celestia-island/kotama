@@ -28,6 +28,7 @@ use object::read::Object;
 use object::read::ObjectSection;
 use object::read::ObjectSegment;
 use object::read::ObjectSymbol;
+use object::read::ObjectSymbolTable;
 use object::FileKind;
 use object::NameOrOrdinal;
 
@@ -488,6 +489,11 @@ pub struct LoadedModule {
     /// 归一基址（ELF = 最小 LOAD 段 vaddr；PE = ImageBase）。解码文件里的原始指针时
     /// 用它换回 RVA（PE 的 vtable 槽就是原始绝对地址）。
     pub image_base: u64,
+    /// 动态符号重定位（ELF 的 `GLOB_DAT` / `JUMP_SLOT` 一类）：`(符号名, 写入位置 RVA)`。
+    ///
+    /// 写入位置就是 GOT 槽——动态链接器把该导入的最终地址填在这里。活体进程里读这个
+    /// 槽，得到的是「此刻真正会被调用的地址」（懒绑定下首次调用前仍是 PLT 桩）。
+    pub symbol_relocations: Vec<(String, u64)>,
     /// R_X86_64_RELATIVE 一类自相对重定位：`(写入位置 RVA, 目标 RVA)`。
     /// PIE 的 vtable / GOT 在文件里是 0，真实指针只存在于重定位的 addend——
     /// vtable 扫描靠它，不靠读文件字节。
@@ -1621,6 +1627,44 @@ impl LoadedModule {
             }
         }
         relative_relocations.sort_unstable();
+        // Named symbol relocations: the write site is a GOT slot the dynamic
+        // linker resolves. Taken by shape, not by relocation kind — `object`'s
+        // kind mapping differs per architecture, while "names a defined symbol and
+        // is not relative" is the same on all of them. A relocation may name a
+        // symbol by index; the name is what a consumer looks the slot up by.
+        let mut symbol_relocations = Vec::new();
+        // `object` is explicit that a dynamic relocation's symbol index refers to
+        // the *dynamic* symbol table, not the symbol table `symbol_by_index` reads:
+        // asking the latter gives "Invalid ELF symbol index" for every one of them.
+        // Enumerate dynsym in order so index == position.
+        let dynamic_table = file.dynamic_symbol_table();
+        if let Some(iterator) = file.dynamic_relocations() {
+            for (offset, relocation) in iterator {
+                if relocation.kind() == object::RelocationKind::Relative {
+                    continue;
+                }
+                let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                    continue;
+                };
+                // Index into the dynamic symbol *table*: the iterator form
+                // (`dynamic_symbols`) skips the null entry at index 0, which
+                // shifts every name by one against the relocation's index.
+                let Some(table) = &dynamic_table else {
+                    continue;
+                };
+                let Ok(named) = table.symbol_by_index(index) else {
+                    continue;
+                };
+                match named.name() {
+                    Ok(name) if !name.is_empty() => {
+                        symbol_relocations.push((name.to_string(), to_rva(offset)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        symbol_relocations.sort();
+        symbol_relocations.dedup();
         let debug_functions = dwarf_functions(file, base);
         let eh_frame_functions = frame_functions(file, base);
         let macho_function_starts = macho_function_starts::function_start_symbols(data, base);
@@ -1648,6 +1692,7 @@ impl LoadedModule {
             pdb_identity,
             image_base: base,
             relative_relocations,
+            symbol_relocations,
             data: data.to_vec(),
             backing,
         })
@@ -1792,6 +1837,27 @@ mod tests {
         assert!(module.imports.iter().any(|i| i.name.contains("printf")));
     }
 
+    /// 动态重定位的符号索引指向 **dynsym 表**，而 `dynamic_symbols()` 迭代器会跳过
+    /// 索引 0 的空符号——按迭代位置取名会让每个名字错位一条（`nanosleep` 落在
+    /// `0xa090` 而不是 `0xa098`）。按表索引取才与 `readelf -r` 逐条一致。
+    ///
+    /// mutate: M1 (relocation names are taken by iteration position).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symbol_relocations_match_readelf() {
+        let module = LoadedModule::parse(&std::fs::read("/bin/sleep").unwrap()).unwrap();
+        let slot = |name: &str| {
+            module
+                .symbol_relocations
+                .iter()
+                .find(|(reloc, _)| reloc == name)
+                .map(|(_, rva)| *rva)
+        };
+        // Values from `readelf -rW /bin/sleep` on this image.
+        assert_eq!(slot("nanosleep"), Some(0xa098));
+        assert_eq!(slot("free"), Some(0xa000));
+        assert_eq!(slot("__libc_start_main"), Some(0x9fb8));
+    }
     #[test]
     fn pe_exports_are_loaded_as_dynamic_symbols() {
         let Some(path) = fixture("x86-windows-gnu/-O2/exports.exe") else {
