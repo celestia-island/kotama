@@ -308,12 +308,13 @@ pub struct ModuleMapping {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElfLoads {
-    /// PT_LOAD 段的 `(p_vaddr, p_filesz, p_memsz)`，按 vaddr 升序。
+    /// PT_LOAD 段的 `(p_vaddr, p_filesz, p_memsz, p_flags)`，按 vaddr 升序。
     ///
     /// 覆盖校验看 `p_filesz`：`.bss` 在 `p_memsz` 里但不在任何文件映射里（它是紧随
     /// 其后的匿名页），拿 memsz 去对 maps 会永远多出一截。`p_memsz` 用来把锚区间
-    /// 延伸到 `.bss` 尾——那里的静态变量也是锚。
-    pub segments: Vec<(u64, u64, u64)>,
+    /// 延伸到 `.bss` 尾——那里的静态变量也是锚。`p_flags`（PF_X = 1）用来确认一条
+    /// 映射不跨过保护不同的段。
+    pub segments: Vec<(u64, u64, u64, u32)>,
 }
 
 /// 程序头表读取上限：真实 ELF 的 phdr 表只有几百字节；上限只防畸形头部
@@ -420,7 +421,7 @@ fn parse_segments(
     table: &[u8],
     phentsize: u16,
     phnum: u16,
-) -> Option<Vec<(u64, u64, u64)>> {
+) -> Option<Vec<(u64, u64, u64, u32)>> {
     let u32_at = |offset: usize| -> Option<u32> {
         let raw = table.get(offset..offset + 4)?;
         Some(if little {
@@ -446,22 +447,24 @@ fn parse_segments(
             continue; // PT_LOAD
         }
         // p_filesz, never p_memsz: the .bss tail is anonymous (no file mapping).
-        let (vaddr, filesz, memsz) = if class == 1 {
+        let (vaddr, filesz, memsz, flags) = if class == 1 {
             (
                 u64::from(u32_at(header + 0x8)?),
                 u64::from(u32_at(header + 0x10)?),
                 u64::from(u32_at(header + 0x14)?),
+                u32_at(header + 0x18)?,
             )
         } else {
             (
                 u64_at(header + 0x10)?,
                 u64_at(header + 0x20)?,
                 u64_at(header + 0x28)?,
+                u32_at(header + 0x4)?,
             )
         };
-        segments.push((vaddr, filesz, memsz));
+        segments.push((vaddr, filesz, memsz, flags));
     }
-    segments.sort_by_key(|(vaddr, _, _)| *vaddr);
+    segments.sort_by_key(|(vaddr, _, _, _)| *vaddr);
     Some(segments)
 }
 /// 把区间按页对齐、相邻合并——maps 的样子。
@@ -488,13 +491,42 @@ fn page_merge(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// PT_LOAD 一条区间，段之间有 loader 的对齐空隙，整块副本没有这些空隙。
 #[cfg(target_os = "linux")]
 #[must_use]
-pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> bool {
+pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u64) -> bool {
+    // ① Exact page-merged equality: a real image has one span per PT_LOAD file
+    // range with the loader's alignment gaps.
     let expected: Vec<(u64, u64)> = loads
         .segments
         .iter()
-        .map(|(vaddr, filesz, _memsz)| (bias + vaddr, bias + vaddr + filesz))
+        .map(|(vaddr, filesz, _memsz, _flags)| (bias + vaddr, bias + vaddr + filesz))
         .collect();
-    page_merge(spans) == page_merge(&expected)
+    let spans: Vec<(u64, u64)> = entries.iter().map(|e| (e.start, e.end)).collect();
+    if page_merge(&spans) != page_merge(&expected) {
+        return false;
+    }
+    // ② A single mapping must not cross segments with different p_flags, and its
+    // executable bit must match the segments it covers. The loader only ever
+    // merges areas that share protection; a whole-file private copy (even of a
+    // page-contiguous image) is one mapping over the whole flag mix.
+    for entry in entries {
+        let mut seen_flags: Option<u32> = None;
+        for (vaddr, filesz, _memsz, flags) in &loads.segments {
+            let seg_start = (bias + vaddr) & !0xfff;
+            let seg_end = (bias + vaddr + filesz + 0xfff) & !0xfff;
+            if entry.start < seg_end && seg_start < entry.end {
+                match seen_flags {
+                    Some(previous) if previous != *flags => return false,
+                    _ => seen_flags = Some(*flags),
+                }
+            }
+        }
+        let Some(flags) = seen_flags else {
+            return false;
+        };
+        if entry.executable != (flags & 1 != 0) {
+            return false;
+        }
+    }
+    true
 }
 /// 目标进程（真实文件）的模块映射：每条模块一条，见 [`module_mappings_with`]。
 ///
@@ -563,13 +595,9 @@ pub fn module_mappings_with(
             // and fall back to having an executable mapping.
             let is_image = match &loads {
                 Some(loads) => {
-                    let spans: Vec<(u64, u64)> = members
-                        .iter()
-                        .map(|entry| (entry.start, entry.end))
-                        .collect();
                     let vaddr_bias =
-                        start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
-                    has_exec && matches_elf_loads(loads, &spans, vaddr_bias)
+                        start - loads.segments.first().map_or(0, |(vaddr, _, _, _)| *vaddr);
+                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)
                 }
                 None => has_exec,
             };
@@ -582,11 +610,11 @@ pub fn module_mappings_with(
             let end = match &loads {
                 Some(loads) => {
                     let vaddr_bias =
-                        start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
+                        start - loads.segments.first().map_or(0, |(vaddr, _, _, _)| *vaddr);
                     loads
                         .segments
                         .iter()
-                        .map(|(vaddr, _, memsz)| vaddr_bias + vaddr + memsz)
+                        .map(|(vaddr, _, memsz, _)| vaddr_bias + vaddr + memsz)
                         .max()
                         .unwrap_or(path_end)
                         .max(path_end)
@@ -991,9 +1019,18 @@ mod tests {
             .segments
             .iter()
             .enumerate()
-            .map(|(index, (vaddr, filesz, _memsz))| {
+            .map(|(index, (vaddr, filesz, _memsz, flags))| {
                 let start = bias + vaddr;
-                let perm = if index == 1 { "r-xp" } else { "rw-p" };
+                let _ = index;
+                // The loader sets the executable bit from PF_X; a data segment is
+                // writable. The entry's permission is part of the image check.
+                let perm = if flags & 1 != 0 {
+                    "r-xp"
+                } else if flags & 2 != 0 {
+                    "rw-p"
+                } else {
+                    "r--p"
+                };
                 // p_offset == p_vaddr (mod page) for a normal ELF; the loader maps
                 // with that offset, so `start - offset` is the bias for every segment.
                 format!(
@@ -1149,7 +1186,16 @@ mod tests {
             let filesz =
                 u64::from_le_bytes(bytes_raw[header + 0x20..header + 0x28].try_into().unwrap());
             let start = bias + vaddr;
-            let perm = if first_load { "r-xp" } else { "r--p" };
+            let flags =
+                u32::from_le_bytes(bytes_raw[header + 0x4..header + 0x8].try_into().unwrap());
+            let perm = if flags & 1 != 0 {
+                "r-xp"
+            } else if flags & 2 != 0 {
+                "rw-p"
+            } else {
+                "r--p"
+            };
+            let _ = first_load;
             first_load = false;
             maps.push_str(&format!(
                 "{start:08x}-{:08x} {perm} {vaddr:08x} 08:01 1 /proc/self/exe\n",
@@ -1177,7 +1223,7 @@ mod tests {
                     00401000-00402000 rw-p 00001000 08:01 1 /exe\n\
                     7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /exe\n";
         let loads = ElfLoads {
-            segments: vec![(0x400000, 0x1000, 0x1000), (0x401000, 0x1000, 0x1000)],
+            segments: vec![(0x400000, 0x1000, 0x1000, 5), (0x401000, 0x1000, 0x1000, 6)],
         };
         let mappings = module_mappings_with(maps, &|path| {
             if path == "/exe" {
@@ -1210,8 +1256,8 @@ mod tests {
                     00402000-00404000 rw-p 00000000 00:00 0\n";
         let loads = ElfLoads {
             segments: vec![
-                (0x400000, 0x1000, 0x1000),
-                (0x401000, 0x1000, 0x3000), // .bss tail reaches 0x404000
+                (0x400000, 0x1000, 0x1000, 5),
+                (0x401000, 0x1000, 0x3000, 6), // .bss tail reaches 0x404000
             ],
         };
         let mappings = module_mappings_with(maps, &|path| {
@@ -1283,8 +1329,8 @@ mod tests {
         let maps = "7f0000000000-7f0000005000 r-xp 00000000 08:01 1 /copy\n";
         let loads = ElfLoads {
             segments: vec![
-                (0x400000, 0x1000, 0x1000),
-                (0x402000, 0x1000, 0x1000), // a 4 KiB gap at 0x401000
+                (0x400000, 0x1000, 0x1000, 5),
+                (0x402000, 0x1000, 0x1000, 5), // a 4 KiB gap at 0x401000
             ],
         };
         let mappings = module_mappings_with(maps, &|path| {
@@ -1370,6 +1416,95 @@ mod tests {
         assert!(parsed.is_none(), "a >1 MiB phdr table is refused");
     }
 
+    /// 页连续的小 ELF：段区间拼成连续页（page-merge 相等），但段的保护不同——
+    /// 一条 `r-xp` 映射盖住它们仍是整文件私有副本。加载器只会合并同保护的相邻区。
+    ///
+    /// mutate: M44 (one mapping may cross protection boundaries).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_contiguous_page_copy_is_not_the_image() {
+        // Two PT_LOAD segments, contiguous pages, different p_flags.
+        let maps = "7f0000000000-7f0000002000 r-xp 00000000 08:01 1 /contig\n";
+        let loads = ElfLoads {
+            segments: vec![
+                (0x400000, 0x1000, 0x1000, 5), // R|X
+                (0x401000, 0x1000, 0x1000, 6), // RW
+            ],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/contig" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert!(
+            mappings.is_empty(),
+            "one mapping over mixed-protection segments is a copy: {mappings:?}"
+        );
+    }
+
+    /// 段标志与映射权限一致的真映像通过（sleep 的段有 R/X 与 RW）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_image_permissions_follow_the_segment_flags() {
+        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
+        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let mappings = module_mappings_with(&maps, &|path| {
+            if path == "/bin/sleep" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+    }
+
+    /// 只有可读权限的整文件映射不是映像：段都可读，但没有任何映射带执行位——
+    /// ELF 分支的 `has_exec` 必须咬住这一点。
+    ///
+    /// mutate: M45 (the ELF branch accepts a read-only image).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_only_copy_is_not_an_image() {
+        let maps = "7f0000000000-7f0000002000 r--p 00000000 08:01 1 /ro\n";
+        let loads = ElfLoads {
+            segments: vec![
+                (0x400000, 0x1000, 0x1000, 4), // R only
+                (0x401000, 0x1000, 0x1000, 4), // R only, contiguous pages
+            ],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/ro" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert!(
+            mappings.is_empty(),
+            "a read-only copy is not a loaded image: {mappings:?}"
+        );
+    }
+
+    /// mutate: M46 (the non-ELF fallback rejects executables).
+    /// 非 ELF 的可执行映射（wine 下的 PE、脚本）按旧口径算模块：probe 返回
+    /// `Some(None)` 且映射可执行。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_elf_executable_mapping_is_a_module() {
+        let maps = "7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /pe\n";
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/pe" {
+                Some(None)
+            } else {
+                None
+            }
+        });
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        assert_eq!(mappings[0].base, 0x7f0000000000);
+    }
+
     /// 锚偏移相对映像 load base（bias），不是相对槽所在段。在 PT_LOAD 校验下
     /// `start == bias + p_vaddr[0]`，而正常 ELF 的首段 vaddr 为 0，所以 base 与
     /// 桶起点恒等——「相对段起点」是等价变异，不另设。
@@ -1445,7 +1580,7 @@ mod tests {
         let sleep = std::fs::read("/usr/bin/sleep").unwrap();
         let sleep_loads = elf_loads(&sleep).unwrap();
         assert_eq!(sleep_loads.segments.len(), 4, "{sleep_loads:?}");
-        let (_last_vaddr, last_size, _last_memsz) = *sleep_loads.segments.last().unwrap();
+        let (_last_vaddr, last_size, _last_memsz, _flags) = *sleep_loads.segments.last().unwrap();
         assert_eq!(
             last_size, 0x4f0,
             "the last segment is read by p_filesz, not p_memsz (0x6b0)"

@@ -115,8 +115,8 @@
     {
       "name": "M26 the PT_LOAD check is skipped",
       "file": "p",
-      "find": "                    has_exec && matches_elf_loads(loads, &spans, vaddr_bias)",
-      "repl": "                    let _ = (loads, spans, vaddr_bias);\n                    has_exec"
+      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
+      "repl": "                    let _ = (loads, members, vaddr_bias);\n                    has_exec"
     },
     {
       "name": "M31 a non-image bucket still becomes a module",
@@ -133,8 +133,8 @@
     {
       "name": "M33 segments are read with p_memsz",
       "file": "p",
-      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n            )\n        };",
-      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n            )\n        };"
+      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };",
+      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n                u32_at(header + 0x18)?,\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n                u32_at(header + 0x4)?,\n            )\n        };"
     },
     {
       "name": "M34 the visit budget is off by one",
@@ -163,20 +163,38 @@
     {
       "name": "M40 the anchor range stops at the file-backed end",
       "file": "p",
-      "find": "                        .map(|(vaddr, _, memsz)| vaddr_bias + vaddr + memsz)",
-      "repl": "                        .map(|(vaddr, _, _memsz)| vaddr_bias + vaddr)"
+      "find": "                        .map(|(vaddr, _, memsz, _)| vaddr_bias + vaddr + memsz)",
+      "repl": "                        .map(|(vaddr, _, _memsz, _)| vaddr_bias + vaddr)"
     },
     {
       "name": "M42 coverage replaces exact equality",
       "file": "p",
-      "find": "    page_merge(spans) == page_merge(&expected)",
-      "repl": "    let actual = page_merge(spans);\n    expected\n        .iter()\n        .all(|(start, end)| actual.iter().any(|(a_start, a_end)| a_start <= start && end <= a_end))"
+      "find": "    if page_merge(&spans) != page_merge(&expected) {\n        return false;\n    }",
+      "repl": "    let actual = page_merge(&spans);\n    if !expected.iter().all(|(start, end)| actual.iter().any(|(a_start, a_end)| a_start <= start && end <= a_end)) {\n        return false;\n    }"
     },
     {
       "name": "M43 the phdr table cap is dropped",
       "file": "p",
       "find": "    if table_len == 0 || table_len > MAX_PHDR_BYTES || phoff > MAX_PHDR_BYTES {",
       "repl": "    if table_len == 0 {"
+    },
+    {
+      "name": "M44 one mapping may cross protection boundaries",
+      "file": "p",
+      "find": "                    Some(previous) if previous != *flags => return false,",
+      "repl": "                    Some(_previous) => {}"
+    },
+    {
+      "name": "M45 the ELF branch accepts a read-only image",
+      "file": "p",
+      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
+      "repl": "                    matches_elf_loads(loads, &members, vaddr_bias)"
+    },
+    {
+      "name": "M46 the non-ELF fallback rejects executables",
+      "file": "p",
+      "find": "                None => has_exec,",
+      "repl": "                None => false,"
     }
   ]
 }
