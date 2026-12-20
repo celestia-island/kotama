@@ -46,6 +46,12 @@
       "file": "m",
       "find": "                Some(value @ (4 | 8)) => options.slot_width = value,",
       "repl": "                Some(value) => options.slot_width = value,"
+    },
+    {
+      "name": "M19 an empty result is reported as a failure",
+      "file": "m",
+      "find": "    let count = chains.len();\n    match serde_json::to_string_pretty(&PtrScanJson {",
+      "repl": "    let count = chains.len();\n    if count == 0 {\n        eprintln!(\"kotama: no chains\");\n        return ExitCode::FAILURE;\n    }\n    match serde_json::to_string_pretty(&PtrScanJson {"
     }
   ]
 }

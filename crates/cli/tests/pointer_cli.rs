@@ -150,6 +150,8 @@ fn a_real_process_yields_static_anchored_chains() {
 /// not scan".
 ///
 /// An empty result is always a success with count 0, never an error.
+///
+/// mutate: M19 (an empty result is reported as a failure).
 #[test]
 fn an_unreachable_target_reports_zero_chains() {
     let output = kotama()
