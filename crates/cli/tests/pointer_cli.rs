@@ -140,6 +140,8 @@ fn a_real_process_yields_static_anchored_chains() {
     // A live process always carries [vvar] (EIO on read): that chunk is skipped,
     // reported in `unreadable_chunks`, and it always turns `truncated` on — the
     // candidate set is incomplete and the JSON never hides it.
+    //
+    // mutate: M29 (an unreadable chunk is not counted) / M30 (it does not truncate).
     assert!(report["truncated"].as_bool().unwrap(), "{stdout}");
     assert!(
         report["unreadable_chunks"].as_u64().unwrap() > 0,
