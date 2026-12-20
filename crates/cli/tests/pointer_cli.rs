@@ -28,7 +28,7 @@ fn stdout_of(output: &std::process::Output) -> String {
 /// Builds `ROOT -> mid -> leaf` (two heap boxes) and scans for a chain ending at
 /// the leaf address. `--max-offset 0` keeps the candidate set to exact pointers.
 ///
-/// The test asserts the found chain's static site is the address of `ROOT` and
+/// The test verifies the found chain's static site is the address of `ROOT` and
 /// that its offsets ([0, 0]) evaluate back to the leaf — the semantics the
 /// module promises, not just a non-empty list.
 ///
@@ -111,6 +111,9 @@ fn a_chain_from_a_static_root_to_a_heap_leaf_is_found() {
 /// On a real, unmodified process the scan finds static-anchored chains and
 /// shapes them: one module path, a base, and at least one offset per chain.
 ///
+/// A `.take(1)` on the chain list never passes: the test checks `count > 1`
+/// and `count == chains.len()`.
+///
 /// mutate: M10 (only the first chain is emitted).
 #[test]
 fn a_real_process_yields_static_anchored_chains() {
@@ -146,7 +149,7 @@ fn a_real_process_yields_static_anchored_chains() {
 /// and still reports the scan size, so the caller can tell "nothing" from "did
 /// not scan".
 ///
-/// An empty result is a success with count 0, not an error.
+/// An empty result is always a success with count 0, never an error.
 #[test]
 fn an_unreachable_target_reports_zero_chains() {
     let output = kotama()
@@ -159,7 +162,8 @@ fn an_unreachable_target_reports_zero_chains() {
     assert!(report["slots_scanned"].as_u64().unwrap() > 0);
 }
 
-/// Both address spellings are accepted: `0x…` hex and plain decimal.
+/// Both address spellings are accepted: `0x…` hex and plain decimal. A parser
+/// that catches only one of them fails the equality below.
 ///
 /// mutate: M12 (decimal targets are refused).
 #[test]
@@ -179,8 +183,8 @@ fn the_target_accepts_hex_and_decimal() {
     assert!(stdout_of(&hex).contains("\"target\": \"0x1000\""));
 }
 
-/// `--limit 0` asks for zero chains and gets zero — the cap is checked before a
-/// chain is recorded.
+/// `--limit 0` asks for zero chains and always gets zero — the cap is checked
+/// before a chain is recorded.
 ///
 /// mutate: M18 (the chain limit is not applied).
 #[test]
@@ -196,7 +200,7 @@ fn limit_zero_returns_no_chains() {
 }
 
 /// `--max-offset` and the target share one parser: hex `0x…` and decimal both
-/// work, and garbage is a usage error instead of a silent zero.
+/// work, and garbage never becomes a silent zero — it exits 2.
 ///
 /// mutate: M17 (hex amounts are refused).
 #[test]
@@ -234,7 +238,7 @@ fn max_offset_accepts_hex_and_refuses_garbage() {
     assert!(String::from_utf8_lossy(&garbage.stderr).contains("--max-offset wants a byte distance"));
 }
 
-/// A missing target and unknown flags are usage errors.
+/// A missing target and an unknown flag always exit 2.
 ///
 /// mutate: M11 (a missing target defaults to zero).
 #[test]
@@ -253,7 +257,7 @@ fn usage_errors_are_refused() {
     assert!(String::from_utf8_lossy(&flag.stderr).contains("unexpected argument"));
 }
 
-/// `--width` names the target's pointer width; anything else is a usage error
+/// `--width` names the target's pointer width; anything else always exits 2
 /// (silently treating 3 as 8 would scan the wrong slots).
 ///
 /// mutate: M13 (any width is accepted).
