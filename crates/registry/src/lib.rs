@@ -34,6 +34,12 @@ use serde::{Deserialize, Serialize};
 pub struct Registered {
     /// The live session. Every operation on it takes `&self`, so it is shared
     /// rather than split; no caller needs `&mut` to write or freeze.
+    ///
+    /// **The registry does not serialise writes to the target.** `Session`'s
+    /// write path is not re-entrant (on Windows it flips page protection,
+    /// writes, and restores — two writers on one page can leave it RWX). A
+    /// caller that shares this handle across tasks serialises those calls
+    /// itself; the registry's lock covers its own bookkeeping only.
     pub session: Arc<Session>,
     /// What may be said about it outside the registry — no handle inside.
     pub reference: SessionRef,

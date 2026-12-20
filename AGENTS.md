@@ -61,9 +61,9 @@
   Linux 用裸 `pthread_create` 起线程（loader lock 里不碰 std 锁）；后续 hook 回调内**禁止**
   分配、加锁、I/O 与阻塞（lock-free ring 车道随 hook 原语引入）；写方法与宿主 capability
   门禁成对开放。
-- `kotama-host`：会话与注入。**唯一**持有目标进程句柄的地方。
+- `kotama-host`：会话与注入。**唯一**打开目标进程句柄的地方（`TargetProcess` / `Session`）；别的 crate 只能经 `Arc<Session>` 共享它已打开的句柄，不能自己再开。⚠️ `Session` 的写路径**不串行化**（Windows 上是改页保护→写→恢复的不可重入 RMW），跨任务共享时由调用方串行化写调用。
 - `kotama-knowledge`：按 `FuncKey` 键的标注持久化。**唯一**持有持久化数据库的库 crate（redb 单文件，只经 `KvExecutor` 接缝做存储 I/O、`lacrymira-redb` 为今日唯一驱动）；**不**持目标进程句柄、不碰 `/proc` / 目标内存；依赖方向 `knowledge → kotama`（只读根包的 `FuncKey`），根包仍无 I/O。（文件 I/O 本身不是它的专利——`pack` / `backend-ghidra` / `proxy` / `host` 的库代码也读写文件。）
-- `kotama-registry`：会话注册表——**唯一**回答「这个 id 能不能做这件事」的地方。持 `Arc<Session>`（句柄）、发 `SessionRef`（不含句柄）、记审计（每次判定含拒绝）。**授权判据只来自注册时的 `Grant`**，从不来自调用方递回的 `SessionRef`（线上的引用是声明不是授权，#224/#226）。零网络：JSON-RPC / HTTP 面建在它之上。
+- `kotama-registry`：会话注册表——**唯一**回答「这个 id 能不能做这件事」的地方。持 host 打开的 `Arc<Session>`、发 `SessionRef`（不含句柄）、记审计（每次判定含拒绝）。**授权判据只来自注册时的 `Grant`**，从不来自调用方递回的 `SessionRef`（线上的引用是声明不是授权，#224/#226）；句柄只随「允许」的判定一起交出（`authorize_handle`）。**不串行化目标写**——那是调用方的责任。零网络：JSON-RPC / HTTP 面建在它之上。
 - `kotama-server`：面（REST / WS / MCP），不直接碰目标进程；所有写能力经 capability 校验。
 - 跨语言契约只从 Rust 声明；TS/前端类型是生成物，禁止先写 TS 再回填。
 
