@@ -1,5 +1,5 @@
 use super::{Group, Tool};
-use kotama_proto::Capability::{Freeze, InstallHook, ListModules, ReadMemory, WriteMemory};
+use kotama_proto::Capability::{Freeze, ListModules, ReadMemory, WriteMemory};
 use serde_json::json;
 
 /// Every tool the face declares, read-only first within each group.
@@ -229,8 +229,8 @@ pub fn tools() -> Vec<Tool> {
         Tool::new(
             "hook_ctl",
             Group::Mutation,
-            Some(InstallHook),
-            "Install or remove a hook. kind: install | remove. Needs install-hook and write-memory; returns the original bytes' sha256.",
+            Some(WriteMemory),
+            "Install or remove a hook. kind: install | remove. Needs write-memory, which is what the host checks when it writes the trampoline and the jump; whether the payload has a hook body is the handshake's question, asked separately. Returns the original bytes' sha256.",
             json!({
                 "session_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["install", "remove"]},

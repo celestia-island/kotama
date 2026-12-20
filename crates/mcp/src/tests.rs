@@ -346,7 +346,7 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 8258, "all 23 tools on the wire");
+    assert_eq!(report.total_bytes, 8398, "all 23 tools on the wire");
     assert_eq!(report.default_bytes, 7281, "the 20 a fresh session sees");
 }
 
@@ -394,17 +394,26 @@ fn the_grant_decides_which_tools_a_session_sees() {
         .unwrap();
     assert!(!write_apply.registered_for(&read_only));
     assert!(write_apply.registered_for(&writer));
-    // Freeze and hook need their own capability, not write-memory.
+    // Freeze needs its own capability, not write-memory.
     assert!(!tools()
         .iter()
         .find(|t| t.name == "freeze_ctl")
         .unwrap()
         .registered_for(&writer));
-    assert!(!tools()
+    // A hook is written through the host's writer, so write-memory is what the
+    // gate asks. Install-hook alone is what the handshake asks the payload; it
+    // does not let a session reach hook_ctl.
+    assert!(tools()
         .iter()
         .find(|t| t.name == "hook_ctl")
         .unwrap()
         .registered_for(&writer));
+    let hook_only = Grant::read_only().with(Capability::InstallHook);
+    assert!(!tools()
+        .iter()
+        .find(|t| t.name == "hook_ctl")
+        .unwrap()
+        .registered_for(&hook_only));
 }
 
 /// Injection is not on this face at all — the ruling keeps it behind the
