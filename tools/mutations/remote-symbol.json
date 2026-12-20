@@ -1,0 +1,74 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "exports"
+  ],
+  "files": {
+    "e": "crates/host/src/exports.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an empty side is accepted",
+      "file": "e",
+      "find": "    if module.is_empty() || name.is_empty() {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M2 a spec without ! is accepted",
+      "file": "e",
+      "find": "    let (module, name) = spec.split_once('!').ok_or_else(|| {\n        HostError::Inject(format!(\n            \"symbol spec {spec:?} has no '!': expected module!name\"\n        ))\n    })?;",
+      "repl": "    let (module, name) = spec.split_once('!').unwrap_or((spec, spec));"
+    },
+    {
+      "name": "M3 the compare is case-sensitive",
+      "file": "e",
+      "find": "            .map(|name| name.to_ascii_lowercase())",
+      "repl": "            .map(|name| name.to_string())"
+    },
+    {
+      "name": "M4 only / separates a file name",
+      "file": "e",
+      "find": "        path.rsplit(['/', '\\\\'])",
+      "repl": "        path.rsplit('/')"
+    },
+    {
+      "name": "M5 a forwarder is returned as its own RVA",
+      "file": "e",
+      "find": "        if dir_rva <= function_rva && function_rva < dir_rva.saturating_add(dir_size) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M6 the magic is compared as four bytes",
+      "file": "e",
+      "find": "    headers.get(..2) == Some(b\"MZ\")",
+      "repl": "    headers.get(..4) == Some(b\"MZ\\0\\0\")"
+    },
+    {
+      "name": "M7 the bias subtracts the first segment vaddr",
+      "file": "e",
+      "find": "        let bias = image.base;",
+      "repl": "        let bias = image.base.saturating_sub(1);"
+    },
+    {
+      "name": "M8 the ordinal bound is not checked",
+      "file": "e",
+      "find": "        if ordinal >= function_count {\n            return Err(malformed());\n        }",
+      "repl": "        let _ = function_count;"
+    },
+    {
+      "name": "M9 only the first image of a name is resolved",
+      "file": "e",
+      "find": "            .filter(|image| same_module_name(&image.path, module))\n            .collect();",
+      "repl": "            .filter(|image| same_module_name(&image.path, module))\n            .take(1)\n            .collect();"
+    },
+    {
+      "name": "M10 IFUNC rows are left out",
+      "file": "e",
+      "find": "                .chain(loaded.dynamic_ifuncs.iter().map(|symbol| (symbol, true)))",
+      "repl": "                .chain(std::iter::empty())"
+    }
+  ]
+}
