@@ -1,0 +1,484 @@
+//! The committed `.ts` is a build artefact of the `kotama.cfg/1` DTOs in [`crate::cfg`].
+//! These pin that it is current, that the wire shape matches `docs/kotama.cfg.md`
+//! (addresses as `0x%x` strings, short-name open enums), and that the optional
+//! fields are optional on both sides of the line.
+
+// Imported from the crate root on purpose: these `pub use`s are the public
+// surface, and a dropped re-export has to fail the build (mutate M5).
+use crate::{
+    default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
+    LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+fn fresh_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "kotama-contract-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn read_dir(dir: &Path) -> BTreeMap<String, String> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.ends_with(".ts") {
+            files.insert(name, std::fs::read_to_string(&path).unwrap());
+        }
+    }
+    files
+}
+
+fn committed() -> BTreeMap<String, String> {
+    read_dir(&default_out_dir())
+}
+
+fn binding(name: &str) -> String {
+    committed()
+        .remove(name)
+        .unwrap_or_else(|| panic!("missing binding {name}"))
+}
+
+/// The committed bindings are what `export_bindings` writes today, byte for byte.
+/// A DTO that moved and left its `.ts` behind — or a `.ts` edited by hand — fails
+/// here, and `cargo run -p kotama-contract --example regen` is the fix.
+///
+/// A drift test that skipped the comparison would let the frontend compile
+/// against a contract that no longer exists.
+#[test]
+fn the_bindings_are_current() {
+    let tmp = fresh_dir("drift");
+    export_bindings(&tmp).unwrap();
+    let fresh = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
+    let committed = committed();
+    assert_eq!(
+        fresh.keys().collect::<Vec<_>>(),
+        committed.keys().collect::<Vec<_>>(),
+        "the set of exported types moved; run the regen example"
+    );
+    for (name, fresh_text) in &fresh {
+        assert_eq!(
+            fresh_text, &committed[name],
+            "{name} drifted from the DTOs; run the regen example"
+        );
+    }
+}
+
+/// Two exports in a row are identical, so `regen` is idempotent and the drift
+/// test has a stable baseline.
+#[test]
+fn export_bindings_is_deterministic() {
+    let a = fresh_dir("det-a");
+    let b = fresh_dir("det-b");
+    export_bindings(&a).unwrap();
+    export_bindings(&b).unwrap();
+    let left = read_dir(&a);
+    let right = read_dir(&b);
+    std::fs::remove_dir_all(&a).ok();
+    std::fs::remove_dir_all(&b).ok();
+    assert_eq!(left, right);
+}
+
+/// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
+/// fails the build (mutate M5 names them). They are the closure of `CfgJson`;
+/// `every_field_has_the_documented_type` is what pins their field types.
+#[test]
+fn the_crate_root_names_all_twelve_types() {
+    let names = [
+        std::any::type_name::<CfgJson>(),
+        std::any::type_name::<ModuleJson>(),
+        std::any::type_name::<FunctionMetaJson>(),
+        std::any::type_name::<BoundsJson>(),
+        std::any::type_name::<PageJson>(),
+        std::any::type_name::<NodeJson>(),
+        std::any::type_name::<TerminatorJson>(),
+        std::any::type_name::<EdgeJson>(),
+        std::any::type_name::<TableSlotJson>(),
+        std::any::type_name::<SymbolJson>(),
+        std::any::type_name::<LayoutJson>(),
+        std::any::type_name::<HoleJson>(),
+    ];
+    for name in names {
+        assert!(
+            name.starts_with("kotama_contract::cfg::"),
+            "{name}: the DTOs live in this crate's cfg module"
+        );
+    }
+}
+
+/// `docs/kotama.cfg.md` says addresses are lower-case `0x%x` **strings** — a
+/// 64-bit address does not fit a JavaScript number, and `JSON.parse` never
+/// yields a `bigint`. No binding may promise `bigint` or a numeric address.
+///
+/// mutate: M1 (an address typed as a number) / M2 (a bounds limit as a number).
+#[test]
+fn addresses_are_strings_and_never_bigint() {
+    let node = binding("NodeJson.ts");
+    assert!(
+        node.contains("start: string,"),
+        "node start is an address string"
+    );
+    assert!(
+        node.contains("end: string,"),
+        "node end is an address string"
+    );
+    assert!(node.contains("id: string,"), "node id is an address string");
+    let edge = binding("EdgeJson.ts");
+    assert!(edge.contains("from: string,"));
+    assert!(edge.contains("to: string,"));
+    assert!(edge.contains("insn: string,"));
+    let bounds = binding("BoundsJson.ts");
+    assert!(
+        bounds.contains("limit: string,"),
+        "bounds limit is an address string"
+    );
+    for (name, text) in committed() {
+        assert!(
+            !text.contains("bigint"),
+            "{name}: JSON never carries a bigint"
+        );
+    }
+}
+
+/// The top-level shape is the `kotama.cfg/1` document from the doc, not the
+/// in-memory CFG: `nodes[]` not `blocks[]`, `symbols`/`layout`/`incomplete` at
+/// the top, `bounds{trust, limit}`, and a nested `table` on the edge.
+///
+/// mutate: M4 (the top-level `nodes` renamed).
+#[test]
+fn the_wire_shape_is_the_cfg_document() {
+    let cfg = binding("CfgJson.ts");
+    for field in [
+        "schema: string,",
+        "module: ModuleJson,",
+        "function: FunctionMetaJson,",
+        "page: PageJson,",
+        "nodes: Array<NodeJson>,",
+        "edges: Array<EdgeJson>,",
+        "symbols: Array<SymbolJson>,",
+        "layout: LayoutJson,",
+        "incomplete: Array<HoleJson>,",
+    ] {
+        assert!(cfg.contains(field), "CfgJson.ts is missing {field}");
+    }
+    assert!(!cfg.contains("blocks:"), "the wire calls them nodes");
+    let bounds = binding("BoundsJson.ts");
+    assert!(bounds.contains("trust: string,"));
+    assert!(bounds.contains("limit: string,"));
+    let edge = binding("EdgeJson.ts");
+    assert!(
+        edge.contains("table?: TableSlotJson,"),
+        "table is nested and optional"
+    );
+    assert!(
+        edge.contains("external?: boolean,"),
+        "external is omitted when false"
+    );
+    assert!(
+        edge.contains("confidence?: number,"),
+        "confidence is optional"
+    );
+}
+
+/// The enums on the wire are open: `docs/kotama.cfg.md` says a consumer must
+/// render an unknown short name rather than reject the document, so the TS type
+/// is `string` and not a closed union.
+#[test]
+fn enums_are_open_strings_not_closed_unions() {
+    let edge = binding("EdgeJson.ts");
+    assert!(
+        edge.contains("kind: string,"),
+        "edge.kind is an open short name"
+    );
+    assert!(
+        edge.contains("via: string,"),
+        "edge.via is an open short name"
+    );
+    let terminator = binding("TerminatorJson.ts");
+    assert!(terminator.contains("kind: string,"));
+    let hole = binding("HoleJson.ts");
+    assert!(hole.contains("reason: string,"));
+    let symbol = binding("SymbolJson.ts");
+    assert!(symbol.contains("kind: string,"));
+    for (name, text) in committed() {
+        assert!(
+            !text.contains("\"fallthrough\"") && !text.contains("\"cond-true\""),
+            "{name}: an enum was closed into a union"
+        );
+    }
+}
+
+/// Fields that serde omits (`skip_serializing_if`) are optional (`?:`) in TS,
+/// not `T | null`: an absent property is `undefined` at runtime.
+///
+/// mutate: M3 (an omitted field rendered as required).
+#[test]
+fn omitted_fields_are_optional_properties() {
+    assert!(binding("NodeJson.ts").contains("branch_cond?: string,"));
+    assert!(binding("TerminatorJson.ts").contains("mnemonic?: string,"));
+    assert!(binding("TerminatorJson.ts").contains("target?: string,"));
+    assert!(binding("HoleJson.ts").contains("insn?: string,"));
+    // Fields that are always present but nullable stay `T | null`: `name` and `next`.
+    assert!(binding("FunctionMetaJson.ts").contains("name: string | null,"));
+    assert!(binding("PageJson.ts").contains("next: string | null,"));
+    for (name, text) in committed() {
+        let nullable = text.matches("| null").count();
+        assert!(
+            nullable <= 2,
+            "{name}: only name/next may be nullable, found {nullable} nullable fields"
+        );
+    }
+}
+
+/// Every binding carries the generator header, so a reader can see it is
+/// generated and not hand-written.
+#[test]
+fn every_binding_says_it_is_generated() {
+    for (name, text) in committed() {
+        assert!(
+            text.starts_with("// This file was generated by [ts-rs]"),
+            "{name} does not carry the generator header"
+        );
+    }
+}
+
+/// The committed directory *is* the crate's `bindings/` (so `regen` — which
+/// writes [`default_out_dir`] — is the one path that restores it).
+#[test]
+fn the_committed_dir_is_the_default_out_dir() {
+    let dir = default_out_dir();
+    assert!(dir.ends_with("bindings"), "{}", dir.display());
+    assert!(dir.is_dir());
+}
+/// Every field of every DTO has the TypeScript type `docs/kotama.cfg.md` gives it.
+///
+/// The table is a transcription of `docs/kotama.cfg.md` — change the doc and this
+/// table in the same commit. A field that changes type (an address becoming
+/// `number`, a byte count becoming `bigint`, an open enum closing into a union)
+/// fails by name, and a field that is added without a row here fails the count.
+/// The drift test catches an unregenerated binding; this catches a regenerated
+/// one that is wrong.
+///
+/// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
+#[test]
+fn every_field_has_the_documented_type() {
+    let expected: [(&str, &[&str]); 12] = [
+        (
+            "CfgJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "function: FunctionMetaJson,",
+                "page: PageJson,",
+                "nodes: Array<NodeJson>,",
+                "edges: Array<EdgeJson>,",
+                "symbols: Array<SymbolJson>,",
+                "layout: LayoutJson,",
+                "incomplete: Array<HoleJson>,",
+            ],
+        ),
+        (
+            "ModuleJson.ts",
+            &[
+                "id: string,",
+                "container: string,",
+                "arch: string,",
+                "bitness: number,",
+                "base: string,",
+            ],
+        ),
+        (
+            "FunctionMetaJson.ts",
+            &[
+                "uri: string,",
+                "rva: string,",
+                "name: string | null,",
+                "size: number,",
+                "covered: number,",
+                "size_inferred: boolean,",
+                "truncated: boolean,",
+                "evidence: Array<string>,",
+                "bounds: BoundsJson,",
+            ],
+        ),
+        ("BoundsJson.ts", &["trust: string,", "limit: string,"]),
+        (
+            "PageJson.ts",
+            &[
+                "cursor: string,",
+                "blocks_total: number,",
+                "blocks_returned: number,",
+                "complete: boolean,",
+                "next: string | null,",
+            ],
+        ),
+        (
+            "NodeJson.ts",
+            &[
+                "id: string,",
+                "start: string,",
+                "end: string,",
+                "insn_count: number,",
+                "terminator: TerminatorJson,",
+                "branch_cond?: string,",
+            ],
+        ),
+        (
+            "TerminatorJson.ts",
+            &[
+                "kind: string,",
+                "insn: string,",
+                "mnemonic?: string,",
+                "target?: string,",
+            ],
+        ),
+        (
+            "EdgeJson.ts",
+            &[
+                "from: string,",
+                "to: string,",
+                "kind: string,",
+                "insn: string,",
+                "via: string,",
+                "external?: boolean,",
+                "table?: TableSlotJson,",
+                "confidence?: number,",
+            ],
+        ),
+        (
+            "TableSlotJson.ts",
+            &["base: string,", "index: number,", "arms_dropped: number,"],
+        ),
+        (
+            "SymbolJson.ts",
+            &[
+                "addr: string,",
+                "name: string,",
+                "kind: string,",
+                "source: string,",
+            ],
+        ),
+        (
+            "LayoutJson.ts",
+            &[
+                "rank: { [key in string]: number },",
+                "order: Array<string>,",
+            ],
+        ),
+        (
+            "HoleJson.ts",
+            &["at: string,", "reason: string,", "insn?: string,"],
+        ),
+    ];
+    let files = committed();
+    assert_eq!(
+        files.len(),
+        expected.len(),
+        "a DTO file appeared or vanished"
+    );
+    for (file, declarations) in expected {
+        let text = files
+            .get(file)
+            .unwrap_or_else(|| panic!("missing binding {file}"));
+        for declaration in declarations {
+            assert!(
+                text.contains(declaration),
+                "{file} is missing `{declaration}`"
+            );
+        }
+        // `contains` catches a field that changed; counting declarations catches
+        // one that was added without a row here. ts-rs separates fields with
+        // `", "` and lets the last one share its line with ` };`, so count
+        // segments, not lines. A declaration is an identifier, an optional `?`,
+        // then `: `.
+        let declared = text
+            .lines()
+            .flat_map(|line| line.split(", "))
+            .filter(|segment| {
+                let name = segment.split(": ").next().unwrap_or("");
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c == '_' || c == '?')
+                    && name.chars().any(|c| c.is_ascii_lowercase())
+            })
+            .count();
+        assert_eq!(
+            declared,
+            declarations.len(),
+            "{file} has {declared} fields but the table lists {}",
+            declarations.len()
+        );
+    }
+}
+/// The serde side of the optional fields: what `skip_serializing_if` omits is
+/// absent from the JSON, and what is always present but nullable is `null`.
+/// The TypeScript `?:` is only true if serde really omits the key.
+///
+/// mutate: M6 (the serde attribute dropped while the TS one stayed: the
+/// bindings still say `?:`, but the JSON now carries a `null`).
+#[test]
+fn the_json_omits_what_serde_omits() {
+    let node = NodeJson {
+        id: "0x10".to_string(),
+        start: "0x10".to_string(),
+        end: "0x20".to_string(),
+        insn_count: 1,
+        terminator: TerminatorJson {
+            kind: "return",
+            insn: "0x1f".to_string(),
+            mnemonic: None,
+            target: None,
+        },
+        branch_cond: None,
+    };
+    let json = serde_json::to_string(&node).unwrap();
+    assert!(!json.contains("branch_cond"), "omitted: {json}");
+    assert!(!json.contains("mnemonic"));
+    assert!(!json.contains("target"));
+
+    let edge = EdgeJson {
+        from: "0x10".to_string(),
+        to: "0x20".to_string(),
+        kind: "jump",
+        insn: "0x1f".to_string(),
+        via: "direct",
+        external: false,
+        table: None,
+        confidence: None,
+    };
+    let json = serde_json::to_string(&edge).unwrap();
+    assert!(!json.contains("external"), "false is omitted: {json}");
+    assert!(!json.contains("table"));
+
+    // Every `skip_serializing_if` field, not only the ones a sample happened to
+    // carry: `confidence` and HoleJson's `insn` are omitted too.
+    assert!(!json.contains("confidence"));
+    let hole = HoleJson {
+        at: "0x30".to_string(),
+        reason: "decode-stop-invalid",
+        insn: None,
+    };
+    let json = serde_json::to_string(&hole).unwrap();
+    assert!(!json.contains("insn"), "{json}");
+
+    // Always present, nullable: the key is there with `null`.
+    let page = PageJson {
+        cursor: "0x10".to_string(),
+        blocks_total: 0,
+        blocks_returned: 0,
+        complete: true,
+        next: None,
+    };
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains("\"next\":null"), "{json}");
+}

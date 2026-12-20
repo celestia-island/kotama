@@ -8,6 +8,8 @@
 - 地址一律小写 `0x%x` **字符串**（64 位 RVA 装不进 JS 的 53 位安全整数）。
   **两个例外**：`uri` 里的 RVA 是无前缀小写 hex（`kotama://<32 字节 id>/14b0`）；
   `module.id` 是 64 个 hex 字符（32 字节）的字符串，不是地址。
+- **除地址外的整数都是 JSON number**：size / covered / bitness / insn_count / blocks_total /
+  blocks_returned / index / arms_dropped / confidence / layout.rank 的值 都是 number（它们不是地址——地址才用字符串）。
 - 节点按 `start` 升序；边按 `(from, kind 短名, to, insn, via 短名, 槽位)` 升序；
   `incomplete[]` 按 `(at, reason 短名)` 升序。同一输入两次输出**逐字节相同**。
 - `Hole.at` 是截断点 = 末条已解码指令的 `next_ip`；**函数第一条指令就非法**时没有

@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-contract",
+    "--lib"
+  ],
+  "files": {
+    "cfg": "crates/contract/src/cfg.rs",
+    "lib": "crates/contract/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an address typed as a number",
+      "file": "cfg",
+      "find": "    pub start: String,",
+      "repl": "    pub start: u64,"
+    },
+    {
+      "name": "M2 a bounds limit typed as a number",
+      "file": "cfg",
+      "find": "    pub limit: String,",
+      "repl": "    pub limit: u64,"
+    },
+    {
+      "name": "M3 an omitted field rendered as required",
+      "file": "cfg",
+      "find": "    #[ts(optional)]\n    pub branch_cond: Option<String>,",
+      "repl": "    pub branch_cond: Option<String>,"
+    },
+    {
+      "name": "M4 the top-level nodes renamed",
+      "file": "cfg",
+      "find": "    pub nodes: Vec<NodeJson>,",
+      "repl": "    pub blocks: Vec<NodeJson>,"
+    },
+    {
+      "name": "M5 a re-export dropped",
+      "file": "lib",
+      "find": "    PageJson, SymbolJson, TableSlotJson, TerminatorJson,\n};",
+      "repl": "    SymbolJson, TableSlotJson, TerminatorJson,\n};"
+    },
+    {
+      "name": "M6 the serde attribute dropped while the TS one stayed",
+      "file": "cfg",
+      "find": "    #[serde(skip_serializing_if = \"Option::is_none\")]\n    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,",
+      "repl": "    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,"
+    }
+  ]
+}

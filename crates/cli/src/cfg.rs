@@ -2,7 +2,8 @@
 //!
 //! **契约的唯一家 = 本仓代码与 `docs/` 里的规格（不是 PR 描述）**：PR 描述不可
 //! 版本化、不可 diff、会在合并后失去上下文，所以它只复述，不定义。字段与枚举的
-//! 权威声明在 `kotama-decomp` 的 `cfg` 模块文档与本节。
+//! 权威声明在 `docs/kotama.cfg.md`；JSON 形状由 `kotama_contract::cfg` 承载（本模块
+//! 只做投影，不再定义结构体）。
 //!
 //! 不变量：
 //!
@@ -31,6 +32,10 @@
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
+use kotama_contract::cfg::{
+    BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson, LayoutJson, ModuleJson, NodeJson,
+    PageJson, SymbolJson, TableSlotJson, TerminatorJson,
+};
 use kotama_decomp::build_cfg;
 use kotama_decomp::Block;
 use kotama_decomp::Edge;
@@ -39,7 +44,6 @@ use kotama_decomp::FunctionCfg;
 use kotama_decomp::Hole;
 use kotama_decomp::Table;
 use kotama_image::LoadedModule;
-use serde::Serialize;
 
 /// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
 const SCHEMA: &str = "kotama.cfg/1";
@@ -49,142 +53,6 @@ const DEFAULT_PAGE_SIZE: usize = 256;
 /// 一个地址 → 小写十六进制字符串。
 fn hex(address: u64) -> String {
     format!("0x{address:x}")
-}
-
-/// `kotama.cfg/1` 顶层文档。
-#[derive(Serialize)]
-struct CfgJson {
-    schema: &'static str,
-    module: ModuleJson,
-    function: FunctionMetaJson,
-    page: PageJson,
-    nodes: Vec<NodeJson>,
-    edges: Vec<EdgeJson>,
-    symbols: Vec<SymbolJson>,
-    layout: LayoutJson,
-    incomplete: Vec<HoleJson>,
-}
-
-#[derive(Serialize)]
-struct ModuleJson {
-    id: String,
-    container: &'static str,
-    arch: &'static str,
-    bitness: u32,
-    base: String,
-}
-
-#[derive(Serialize)]
-struct FunctionMetaJson {
-    uri: String,
-    rva: String,
-    name: Option<String>,
-    /// `FunctionEntry` 声称的长度（`size_inferred` 时是推断值，常常偏小）。
-    size: u64,
-    /// CFG **实际覆盖**的字节数 = `bounds.limit - rva`。
-    ///
-    /// `size_inferred` 为真时 `size` 可能与 `covered` 不一致（推断值偏小时
-    /// 调用方会传入更宽的 `bounds.limit`）。两个数都发出来，消费方不用猜
-    /// 到底哪一个是函数体。
-    covered: u64,
-    size_inferred: bool,
-    /// 函数体是否因首条非法指令而被截断（真截断，不是 UD0 一类的显式陷阱）。
-    truncated: bool,
-    evidence: Vec<&'static str>,
-    bounds: BoundsJson,
-}
-
-/// 函数体边界与它的可信度（`inferred` 时 CFG 完整性随之打折）。
-#[derive(Serialize)]
-struct BoundsJson {
-    trust: &'static str,
-    limit: String,
-}
-
-#[derive(Serialize)]
-struct PageJson {
-    cursor: String,
-    blocks_total: usize,
-    blocks_returned: usize,
-    complete: bool,
-    next: Option<String>,
-}
-
-#[derive(Serialize)]
-struct NodeJson {
-    id: String,
-    start: String,
-    end: String,
-    insn_count: u32,
-    terminator: TerminatorJson,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    branch_cond: Option<String>,
-}
-
-#[derive(Serialize)]
-struct TerminatorJson {
-    kind: &'static str,
-    insn: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mnemonic: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    target: Option<String>,
-}
-
-#[derive(Serialize)]
-struct EdgeJson {
-    from: String,
-    to: String,
-    kind: &'static str,
-    insn: String,
-    via: &'static str,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    external: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    table: Option<TableSlotJson>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    confidence: Option<u8>,
-}
-
-/// 跳转表手臂的槽位来源。
-#[derive(Serialize)]
-struct TableSlotJson {
-    /// 表在映像里的基址。
-    base: String,
-    /// 手臂序号（**去重排序后**的序号，不是源表槽位偏移）。
-    ///
-    /// 同一张表里多个槽位指向同一目标时只产生一个手臂，因此这个序号不等于
-    /// 「第几个表项」。要按源表定位请从 `base` 自行遍历。
-    index: u32,
-    /// 解析失败、因而没有成为手臂的槽位数。
-    ///
-    /// 相对表可以是**非零**（中段前探越过空洞后记下的槽位数）；绝对表恒为 0。
-    /// `jump-table-partial` 的判据是 `arms_dropped > 0 || confidence < 100`，
-    /// 后者在绝对表上可以成立。权威表述见 `docs/kotama.cfg.md`。
-    arms_dropped: u32,
-}
-
-#[derive(Serialize)]
-struct SymbolJson {
-    addr: String,
-    name: String,
-    kind: &'static str,
-    source: &'static str,
-}
-
-/// 布局**建议**：消费方可整段丢弃。只有层号与次序，没有任何坐标。
-#[derive(Serialize)]
-struct LayoutJson {
-    rank: BTreeMap<String, u32>,
-    order: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct HoleJson {
-    at: String,
-    reason: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    insn: Option<String>,
 }
 
 /// `kotama cfg` 的参数面。
