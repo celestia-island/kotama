@@ -22,6 +22,8 @@
 /// call = 调用（可能指向函数外）；exception = 异常 / SEH handler。
 ///
 /// `Return` / `Trap` **不发边**：没有可寻址目标，只体现在 terminator 里。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum EdgeKind {
     /// 顺序执行到下一条块。
@@ -57,6 +59,8 @@ impl EdgeKind {
 }
 
 /// 一条边的产生方式。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum EdgeVia {
     /// 指令里直接编码的目标。
@@ -83,6 +87,8 @@ impl EdgeVia {
 }
 
 /// 一条后继边。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Edge {
     /// 源块首地址。
@@ -117,6 +123,8 @@ pub struct Edge {
 }
 
 /// 块的终结符类别。闭合枚举，覆盖 iced `FlowControl` 的并集。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum TerminatorKind {
     /// 块尾没有控制流指令，顺序落到下一块 / 函数尾。
@@ -181,17 +189,22 @@ impl TerminatorKind {
 }
 
 /// 块内一条指令的锚（伪 C 与 JSON 共用同一份格式化文本）。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Insn {
     /// 指令地址。
     pub addr: u64,
     /// 指令字节长度（宽度可变架构下不能由地址差推）。
+    // mutate: M2 (a byte length typed as an address)
     pub size: u8,
     /// 反汇编原文（`push rbp` / `jne 0x1060`）。
     pub text: String,
 }
 
 /// 一个基本块的终结信息。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Terminator {
     /// 终结符类别。
@@ -205,6 +218,8 @@ pub struct Terminator {
 }
 
 /// 一个基本块：`[start, end)` 半开区间 + 指令条数 + 终结符。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Block {
     /// 块首地址（也是全文档唯一的块 id）。
@@ -212,6 +227,7 @@ pub struct Block {
     /// 块尾地址（不含）。
     pub end: u64,
     /// 块内指令条数（宽度可变架构下不能由长度推出）。
+    // mutate: M3 (a count typed as an address)
     pub insn_count: u32,
     /// 终结符。
     pub terminator: Terminator,
@@ -237,6 +253,8 @@ impl Block {
 }
 
 /// 函数体边界的事实与可信度。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Bounds {
     /// 函数体绝对下界（= 函数入口 RVA）。
@@ -256,6 +274,8 @@ impl Bounds {
 }
 
 /// 一个洞的原因。闭合枚举，机器可读，不靠注释。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum HoleReason {
     /// 间接跳转没能恢复出跳转表：后继未知。
@@ -306,6 +326,8 @@ impl HoleReason {
 }
 
 /// 一个洞：地址 + 原因 + 可选的相关指令锚点。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Hole {
     /// 洞所在的地址（块内未知后继的位置，或截断点）。
@@ -317,6 +339,8 @@ pub struct Hole {
 }
 
 /// 一个恢复出的跳转表（从 [`super::jump_table`] 原样透传，供调用方判读）。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Table {
     /// 发起间接跳转的指令地址。
@@ -339,6 +363,8 @@ pub struct Table {
 }
 
 /// SEH / 异常事实的结构化形态（今天只出现在伪 C 注释里）。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ExceptionFacts {
     /// 受保护的 `[begin, end)` 区间。
@@ -354,6 +380,8 @@ pub struct ExceptionFacts {
 }
 
 /// `UNWIND_INFO` 的展开事实（伪 C 的 `seh: unwind ...` 注释由它发射）。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct UnwindFacts {
     /// `UNWIND_INFO.Version`。
@@ -373,6 +401,8 @@ pub struct UnwindFacts {
 }
 
 /// `CHAININFO` 里的一条链式记录。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct ChainedFacts {
     /// 链式条目的起始地址。
@@ -414,11 +444,14 @@ impl ExceptionFacts {
 }
 
 /// 一个函数的完整控制流图（**不含**任何文本或坐标）。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FunctionCfg {
     /// 函数身份的 URI 形式（`kotama://<模块指纹>/<rva>`）。
     pub uri: String,
     /// 函数入口 RVA。
+    // mutate: M1 (an address typed as a JSON number)
     pub rva: u64,
     /// 函数名（已知时）。
     pub name: Option<String>,

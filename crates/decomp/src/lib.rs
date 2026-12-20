@@ -69,6 +69,8 @@ pub use cfg::Terminator;
 pub use cfg::TerminatorKind;
 
 /// 单个函数的发射结果。
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[cfg_attr(feature = "ts", ts(export))]
 pub struct FunctionText {
     /// 函数身份的 URI 形式（`kotama://<模块指纹>/<rva>`）。
     pub uri: String,

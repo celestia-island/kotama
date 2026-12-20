@@ -15,7 +15,7 @@ workspace = true
 [workspace]
 resolver = "2"
 exclude = ["ui"]
-members = ["crates/cli", "crates/image", "crates/knowledge", "crates/registry", "crates/mcp", "crates/scan", "crates/decomp", "crates/backend-ghidra", "crates/proto", "crates/host", "crates/payload", "crates/pack", "crates/proxy", "crates/resource", "crates/overlay", "examples/engine-formats", "crates/runtime-jni", "crates/runtime-lua", "crates/runtime-mount", "crates/lift-a64", "crates/lift-riscv", "crates/lift-arm", "crates/lift-loongarch", "crates/runtime-quickjs", "crates/runtime-resolve"]
+members = ["crates/cli", "crates/image", "crates/knowledge", "crates/registry", "crates/mcp", "crates/contract", "crates/scan", "crates/decomp", "crates/backend-ghidra", "crates/proto", "crates/host", "crates/payload", "crates/pack", "crates/proxy", "crates/resource", "crates/overlay", "examples/engine-formats", "crates/runtime-jni", "crates/runtime-lua", "crates/runtime-mount", "crates/lift-a64", "crates/lift-riscv", "crates/lift-arm", "crates/lift-loongarch", "crates/runtime-quickjs", "crates/runtime-resolve"]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +33,7 @@ kotama-image = { path = "crates/image", version = "^0.1" }
 kotama-knowledge = { path = "crates/knowledge", version = "^0.1" }
 kotama-registry = { path = "crates/registry", version = "^0.1" }
 kotama-mcp = { path = "crates/mcp", version = "^0.1" }
+kotama-contract = { path = "crates/contract", version = "^0.1" }
 kotama-scan = { path = "crates/scan", version = "^0.1" }
 kotama-decomp = { path = "crates/decomp", version = "^0.1" }
 kotama-backend-ghidra = { path = "crates/backend-ghidra", version = "^0.1" }
@@ -62,6 +63,8 @@ rmp-serde = "^1"
 lacrymira = "^0.2"
 lacrymira-redb = "^0.2"
 libc = "^0.2"
+# 跨语言契约：TS 类型从 Rust 导出（类型单向，TS 是生成物）。ts-rs = MIT。
+ts-rs = "^12"
 serde = { version = "^1", features = ["derive"] }
 serde_json = "^1"
 

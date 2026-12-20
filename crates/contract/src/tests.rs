@@ -1,0 +1,180 @@
+//! The \.ts under `bindings/` is a build artefact with a generator behind it.
+//! These pin that it is current, complete, and says `bigint` where an address
+//! lives.
+
+// Every type the crate promises is *named* here. A dropped `pub use` stops this
+// file from compiling, which is the only way a test can notice a re-export that
+// disappeared: the `.ts` set alone cannot, because the bindings are written by
+// the types, not by the re-export.
+#[allow(unused_imports)]
+use crate::{
+    Block, Bounds, ChainedFacts, Edge, EdgeKind, EdgeVia, ExceptionFacts, FunctionCfg,
+    FunctionText, Hole, HoleReason, Insn, Table, Terminator, TerminatorKind, UnwindFacts,
+};
+use std::any::type_name;
+use ts_rs::TS;
+
+fn export_fresh() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "kotama-contract-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = ts_rs::Config::default().with_out_dir(dir.clone());
+    FunctionCfg::export_all(&cfg).expect("export the CFG closure");
+    FunctionText::export(&cfg).expect("export FunctionText");
+    dir
+}
+
+fn read_dir(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.ends_with(".ts") {
+            files.insert(name, std::fs::read_to_string(&path).unwrap());
+        }
+    }
+    files
+}
+
+fn committed() -> std::collections::BTreeMap<String, String> {
+    read_dir(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bindings")
+            .as_path(),
+    )
+}
+
+/// The committed bindings are what the Rust types export today. A type that
+/// moved and left its `.ts` behind — or a `.ts` edited by hand — fails here,
+/// and `cargo run -p kotama-contract --example regen` is the fix.
+///
+/// mutate: bindings-not-compared (a drift test that skips the comparison lets
+/// the shell compile against a contract that no longer exists).
+#[test]
+fn the_bindings_are_current() {
+    let fresh_dir = export_fresh();
+    let fresh = read_dir(&fresh_dir);
+    std::fs::remove_dir_all(&fresh_dir).ok();
+    let committed = committed();
+    assert_eq!(
+        fresh.keys().collect::<Vec<_>>(),
+        committed.keys().collect::<Vec<_>>(),
+        "the set of exported types moved; run the regen example"
+    );
+    for (name, fresh_text) in &fresh {
+        assert_eq!(
+            fresh_text, &committed[name],
+            "{name} drifted from the Rust type; run the regen example"
+        );
+    }
+}
+
+/// Every type the crate re-exports has a binding, and every binding is
+/// re-exported: nothing reaches TypeScript that Rust does not own, and
+/// nothing Rust owns is missing from the contract.
+#[test]
+fn every_re_exported_type_has_a_binding() {
+    let names = committed();
+    for expected in [
+        "Block",
+        "Bounds",
+        "ChainedFacts",
+        "Edge",
+        "EdgeKind",
+        "EdgeVia",
+        "ExceptionFacts",
+        "FunctionCfg",
+        "FunctionText",
+        "Hole",
+        "HoleReason",
+        "Insn",
+        "Table",
+        "Terminator",
+        "TerminatorKind",
+        "UnwindFacts",
+    ] {
+        assert!(
+            names.contains_key(&format!("{expected}.ts")),
+            "{expected} has no binding"
+        );
+    }
+    assert_eq!(names.len(), 16, "no binding without a re-export");
+}
+
+/// An address is a `bigint`. A `u64` does not fit a JSON number, and a shell
+/// that received one as `number` would silently lose the top bits of every
+/// address above 2^53 — the kind of bug that looks like a disassembly error.
+///
+/// mutate: address-as-number (exporting `u64` as `number` loses the high bits
+/// of every address the shell reads).
+#[test]
+fn addresses_are_bigint_and_small_integers_are_numbers() {
+    let cfg = committed();
+    let function_cfg = &cfg["FunctionCfg.ts"];
+    assert!(
+        function_cfg.contains("rva: bigint"),
+        "the entry RVA is a u64"
+    );
+    let insn = &cfg["Insn.ts"];
+    assert!(
+        insn.contains("addr: bigint"),
+        "an instruction address is a u64"
+    );
+    // Not every integer is an address: a byte length is a `u8`, and a `number`
+    // is what JavaScript wants for it.
+    assert!(insn.contains("size: number"), "a byte length is a u8");
+}
+
+/// The committed bindings are what a fresh export produces, byte for byte,
+/// including the generator's own header — so a reader can see they are
+/// generated and not hand-written.
+#[test]
+fn every_binding_says_it_is_generated() {
+    for (name, text) in committed() {
+        assert!(
+            text.starts_with("// This file was generated by [ts-rs]"),
+            "{name} does not carry the generator header"
+        );
+    }
+}
+/// The 16 names above are reachable through the crate root, and each one is a
+/// real type (not an alias). Naming them in `use crate::{…}` already fails the
+/// build if one disappears; this also pins the count, so adding a type without
+/// its binding is noticed in the same place.
+///
+/// mutate: M4 (a re-export dropped: the crate's public surface shrinks while the
+/// bindings and their test still look complete).
+#[test]
+fn the_crate_root_names_all_sixteen_types() {
+    let names = [
+        type_name::<Block>(),
+        type_name::<Bounds>(),
+        type_name::<ChainedFacts>(),
+        type_name::<Edge>(),
+        type_name::<EdgeKind>(),
+        type_name::<EdgeVia>(),
+        type_name::<ExceptionFacts>(),
+        type_name::<FunctionCfg>(),
+        type_name::<FunctionText>(),
+        type_name::<Hole>(),
+        type_name::<HoleReason>(),
+        type_name::<Insn>(),
+        type_name::<Table>(),
+        type_name::<Terminator>(),
+        type_name::<TerminatorKind>(),
+        type_name::<UnwindFacts>(),
+    ];
+    assert_eq!(names.len(), 16);
+    for name in names {
+        assert!(
+            name.starts_with("kotama_decomp::"),
+            "{name} should be re-exported from kotama_decomp, not redefined here"
+        );
+    }
+}

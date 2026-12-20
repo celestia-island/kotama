@@ -1,0 +1,38 @@
+{
+  "test": [
+    "-p",
+    "kotama-contract",
+    "--lib"
+  ],
+  "files": {
+    "cfg": "crates/decomp/src/cfg.rs",
+    "lib": "crates/contract/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an address typed as a JSON number",
+      "file": "cfg",
+      "find": "    pub rva: u64,",
+      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"number\"))]\n    pub rva: u64,"
+    },
+    {
+      "name": "M2 a byte length typed as an address",
+      "file": "cfg",
+      "find": "    pub size: u8,",
+      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"bigint\"))]\n    pub size: u8,"
+    },
+    {
+      "name": "M3 a count typed as an address",
+      "file": "cfg",
+      "find": "    pub insn_count: u32,",
+      "repl": "    #[cfg_attr(feature = \"ts\", ts(type = \"bigint\"))]\n    pub insn_count: u32,"
+    },
+    {
+      "name": "M4 a re-export dropped",
+      "file": "lib",
+      "find": "    HoleReason,\n",
+      "repl": ""
+    }
+  ]
+}

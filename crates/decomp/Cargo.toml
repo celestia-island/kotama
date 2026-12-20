@@ -9,6 +9,10 @@ repository.workspace = true
 license-file.workspace = true
 publish.workspace = true
 
+[features]
+# 跨语言契约出口：kotama-contract 打开它导出 TS。默认关——分析管线要事实不要导出派生。
+ts = ["dep:ts-rs"]
+
 [dependencies]
 kotama-lift-arm.workspace = true
 kotama-lift-riscv.workspace = true
@@ -16,6 +20,7 @@ kotama-lift-a64.workspace = true
 kotama.workspace = true
 kotama-image.workspace = true
 iced-x86.workspace = true
+ts-rs = { workspace = true, optional = true }
 
 [lints]
 workspace = true
