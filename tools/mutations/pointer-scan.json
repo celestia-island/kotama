@@ -133,8 +133,8 @@
     {
       "name": "M33 segments are read with p_memsz",
       "file": "p",
-      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n            )\n        } else {\n            (u64_at(header + 0x10)?, u64_at(header + 0x20)?)",
-      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (u64_at(header + 0x10)?, u64_at(header + 0x28)?)"
+      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x20)?,\n                u64_at(header + 0x28)?,\n            )\n        };",
+      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (\n                u64_at(header + 0x10)?,\n                u64_at(header + 0x28)?,\n                u64_at(header + 0x28)?,\n            )\n        };"
     },
     {
       "name": "M34 the visit budget is off by one",
@@ -153,6 +153,18 @@
       "file": "p",
       "find": "    if budget_hit {\n        scan.truncated = true;\n    }",
       "repl": "    let _ = budget_hit;"
+    },
+    {
+      "name": "M39 the base subtracts the first segment's vaddr",
+      "file": "p",
+      "find": "                base: start,\n                path: path.to_string(),",
+      "repl": "                base: start\n                    - match &loads {\n                        Some(loads) => loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr),\n                        None => 0,\n                    },\n                path: path.to_string(),"
+    },
+    {
+      "name": "M40 the anchor range stops at the file-backed end",
+      "file": "p",
+      "find": "                        .map(|(vaddr, _, memsz)| vaddr_bias + vaddr + memsz)",
+      "repl": "                        .map(|(vaddr, _, _memsz)| vaddr_bias + vaddr)"
     }
   ]
 }

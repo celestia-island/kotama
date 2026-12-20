@@ -293,13 +293,14 @@ pub struct ModuleMapping {
     pub start: u64,
     /// 映射结束（不含）。
     pub end: u64,
-    /// 模块 load base（`start - file_offset`）。
+    /// 映像 base = 最低映射地址（PIE 与 ET_EXEC 同一条规则；不是 `start - p_vaddr`，
+    /// 那对 ET_EXEC 会减成 0）。
     pub base: u64,
     /// 文件路径。
     pub path: String,
 }
 
-/// 一个 ELF 的程序头给出的 PT_LOAD 布局：各段 `(vaddr, memsz)`。
+/// 一个 ELF 的程序头给出的 PT_LOAD 布局：各段 `(vaddr, filesz, memsz)`。
 ///
 /// 映射归属**由文件回答，不由 maps 启发式回答**：真映像的 maps 必须恰好覆盖这些段
 /// （按 bias 平移、允许相邻合并）；把同一文件再映射一遍——哪怕按段精确映射——
@@ -307,11 +308,12 @@ pub struct ModuleMapping {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ElfLoads {
-    /// PT_LOAD 段的 `(p_vaddr, p_filesz)`，按 vaddr 升序。
+    /// PT_LOAD 段的 `(p_vaddr, p_filesz, p_memsz)`，按 vaddr 升序。
     ///
-    /// 只看 `p_filesz`：`.bss` 在 `p_memsz` 里但不在任何文件映射里（它是紧随其后的
-    /// 匿名页），拿 memsz 去对 maps 会永远多出一截。
-    pub segments: Vec<(u64, u64)>,
+    /// 覆盖校验看 `p_filesz`：`.bss` 在 `p_memsz` 里但不在任何文件映射里（它是紧随
+    /// 其后的匿名页），拿 memsz 去对 maps 会永远多出一截。`p_memsz` 用来把锚区间
+    /// 延伸到 `.bss` 尾——那里的静态变量也是锚。
+    pub segments: Vec<(u64, u64, u64)>,
 }
 
 /// 从 ELF 文件字节读出 PT_LOAD 布局（ELF32/ELF64 都认；不是 ELF 返回 `None`）。
@@ -361,17 +363,22 @@ pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
             continue; // PT_LOAD
         }
         // p_filesz, never p_memsz: the .bss tail is anonymous (no file mapping).
-        let (vaddr, filesz) = if class == 1 {
+        let (vaddr, filesz, memsz) = if class == 1 {
             (
                 u64::from(u32_at(header + 0x8)?),
                 u64::from(u32_at(header + 0x10)?),
+                u64::from(u32_at(header + 0x14)?),
             )
         } else {
-            (u64_at(header + 0x10)?, u64_at(header + 0x20)?)
+            (
+                u64_at(header + 0x10)?,
+                u64_at(header + 0x20)?,
+                u64_at(header + 0x28)?,
+            )
         };
-        segments.push((vaddr, filesz));
+        segments.push((vaddr, filesz, memsz));
     }
-    segments.sort_by_key(|(vaddr, _)| *vaddr);
+    segments.sort_by_key(|(vaddr, _, _)| *vaddr);
     Some(ElfLoads { segments })
 }
 
@@ -404,9 +411,9 @@ pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> b
     let actual = page_merge(spans);
     let total_actual: u64 = actual.iter().map(|(start, end)| end - start).sum();
     let mut total_expected = 0u64;
-    for (vaddr, memsz) in &loads.segments {
+    for (vaddr, filesz, _memsz) in &loads.segments {
         let start = bias + vaddr;
-        let end = start + memsz;
+        let end = start + filesz;
         total_expected += end - start;
         let covered = actual
             .iter()
@@ -419,7 +426,83 @@ pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> b
     total_actual <= total_expected.saturating_add(slack)
 }
 
-/// 从 maps 文本算模块映射。
+/// 程序头表读取上限：真实 ELF 的 phdr 表只有几百字节；上限只防畸形头部。
+#[cfg(target_os = "linux")]
+const MAX_PHDR_BYTES: u64 = 1024 * 1024;
+
+/// 从**文件**读 PT_LOAD 布局：只读 ehdr 与程序头表，绝不整读文件。
+///
+/// 映像文件可能有数 GiB（资源包、数据库、日志），整读一次就会把工具喂成 OOM；
+/// 而 `elf_loads` 只需要 `e_phoff` 处的那张表。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn elf_loads_from_path(path: &str) -> Option<ElfLoads> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 64];
+    let read = file.read(&mut header).ok()?;
+    if read < 64 || &header[..4] != b"\x7fELF" {
+        return None;
+    }
+    let class = header[4];
+    let little = header[5] == 1;
+    let u16_at = |bytes: &[u8], offset: usize| -> Option<u16> {
+        let raw = bytes.get(offset..offset + 2)?;
+        Some(if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let u32_at = |bytes: &[u8], offset: usize| -> Option<u32> {
+        let raw = bytes.get(offset..offset + 4)?;
+        Some(if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let u64_at = |bytes: &[u8], offset: usize| -> Option<u64> {
+        let raw = bytes.get(offset..offset + 8)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Some(if little {
+            u64::from_le_bytes(array)
+        } else {
+            u64::from_be_bytes(array)
+        })
+    };
+    let (phoff, phentsize, phnum) = match class {
+        1 => (
+            u64::from(u32_at(&header, 0x1c)?),
+            u16_at(&header, 0x2a)?,
+            u16_at(&header, 0x2c)?,
+        ),
+        2 => (
+            u64_at(&header, 0x20)?,
+            u16_at(&header, 0x36)?,
+            u16_at(&header, 0x38)?,
+        ),
+        _ => return None,
+    };
+    let table_len = u64::from(phentsize) * u64::from(phnum);
+    if table_len == 0 || table_len > MAX_PHDR_BYTES {
+        return None;
+    }
+    // One buffer of exactly the header table: re-parse through `elf_loads` so the
+    // two readers cannot drift.
+    let mut buffer = vec![0u8; usize::try_from(phoff.saturating_add(table_len)).ok()?];
+    buffer.get_mut(..64)?.copy_from_slice(&header);
+    file.seek(SeekFrom::Start(phoff)).ok()?;
+    file.read_exact(
+        buffer
+            .get_mut(usize::try_from(phoff).ok()?..)
+            .unwrap_or(&mut []),
+    )
+    .ok()?;
+    elf_loads(&buffer)
+}
+/// 目标进程（真实文件）的模块映射：每条模块一条，见 [`module_mappings_with`]。
 ///
 /// 判据：路径是普通文件且能读出 ELF 头；按 bias 把同路径映射分桶，只有
 /// **maps 区间集合恰好等于该文件的 PT_LOAD 布局**的桶是模块——把同一文件再映射
@@ -428,6 +511,23 @@ pub fn matches_elf_loads(loads: &ElfLoads, spans: &[(u64, u64)], bias: u64) -> b
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
+    module_mappings_with(maps_text, &|path| {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        Some(elf_loads_from_path(path))
+    })
+}
+
+/// 纯版本（不碰真实文件）：`probe` 返回 `None` = 不是普通文件（不是模块）；`Some(None)` = 是文件但不是 ELF
+/// （wine 下的 PE、脚本——按旧口径：有一条可执行映射即算）；`Some(Some(loads))` = ELF。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn module_mappings_with(
+    maps_text: &str,
+    probe: &dyn Fn(&str) -> Option<Option<ElfLoads>>,
+) -> Vec<ModuleMapping> {
     let entries = crate::parse_maps(maps_text);
     let bias_of = |entry: &crate::MapEntry| entry.start.saturating_sub(entry.offset);
     let paths: std::collections::BTreeSet<&str> = entries
@@ -437,12 +537,9 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
         .collect();
     let mut out: Vec<ModuleMapping> = Vec::new();
     for path in paths {
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Some(loads) = probe(path) else {
             continue;
         };
-        if !meta.is_file() {
-            continue;
-        }
         let same_path: Vec<&crate::MapEntry> =
             entries.iter().filter(|entry| entry.path == path).collect();
         let mut buckets: Vec<(u64, Vec<&crate::MapEntry>)> = Vec::new();
@@ -457,13 +554,18 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
             }
         }
         buckets.sort_by_key(|(bias, _)| *bias);
-        let loads = std::fs::read(path).ok().and_then(|bytes| elf_loads(&bytes));
         // A path mapped at one bias only is its image by construction; the
         // PT_LOAD check is for telling two same-path buckets apart (a private
         // re-map next to the loaded image).
         let single_bucket = buckets.len() == 1;
         for (bias, members) in buckets {
             let has_exec = members.iter().any(|entry| entry.executable);
+            let start = members
+                .iter()
+                .map(|entry| entry.start)
+                .min()
+                .unwrap_or(bias);
+            let path_end = members.iter().map(|entry| entry.end).max().unwrap_or(start);
             let is_image = if single_bucket {
                 has_exec
             } else {
@@ -473,15 +575,8 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
                             .iter()
                             .map(|entry| (entry.start, entry.end))
                             .collect();
-                        // Loader bias = lowest mapped address - that segment's vaddr
-                        // (a PIE's first vaddr is 0, a non-PIE's is already 0x400000).
-                        let lowest = members
-                            .iter()
-                            .map(|entry| entry.start)
-                            .min()
-                            .unwrap_or(bias);
                         let vaddr_bias =
-                            lowest - loads.segments.first().map_or(0, |(vaddr, _)| *vaddr);
+                            start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
                         has_exec && matches_elf_loads(loads, &spans, vaddr_bias)
                     }
                     None => has_exec,
@@ -490,25 +585,34 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
             if !is_image {
                 continue;
             }
-            let start = members
-                .iter()
-                .map(|entry| entry.start)
-                .min()
-                .unwrap_or(bias);
-            let end = members.iter().map(|entry| entry.end).max().unwrap_or(start);
+            // The anchor range reaches to the image's .bss tail: a static in the
+            // anonymous tail is still an anchor, and its offset is relative to
+            // the image base (lowest mapped address), not to the file-backed end.
+            let end = match &loads {
+                Some(loads) => {
+                    let vaddr_bias =
+                        start - loads.segments.first().map_or(0, |(vaddr, _, _)| *vaddr);
+                    loads
+                        .segments
+                        .iter()
+                        .map(|(vaddr, _, memsz)| vaddr_bias + vaddr + memsz)
+                        .max()
+                        .unwrap_or(path_end)
+                        .max(path_end)
+                }
+                None => path_end,
+            };
             out.push(ModuleMapping {
                 start,
                 end,
-                base: match &loads {
-                    Some(loads) => start - loads.segments.first().map_or(0, |(vaddr, _)| *vaddr),
-                    None => bias,
-                },
+                base: start,
                 path: path.to_string(),
             });
         }
     }
     out
 }
+
 /// 目标进程的指针宽度：Linux 读主映像的 ELF class（1 = 32 位，2 = 64 位）；
 /// 读不到或者 Windows 一律 8。
 #[cfg(target_os = "linux")]
@@ -896,14 +1000,14 @@ mod tests {
             .segments
             .iter()
             .enumerate()
-            .map(|(index, (vaddr, memsz))| {
+            .map(|(index, (vaddr, filesz, _memsz))| {
                 let start = bias + vaddr;
                 let perm = if index == 1 { "r-xp" } else { "rw-p" };
                 // p_offset == p_vaddr (mod page) for a normal ELF; the loader maps
                 // with that offset, so `start - offset` is the bias for every segment.
                 format!(
                     "{start:08x}-{:08x} {perm} {vaddr:08x} 08:01 1 {path}\n",
-                    start + memsz
+                    start + filesz
                 )
             })
             .collect()
@@ -1071,6 +1175,111 @@ mod tests {
         assert!(!mappings.iter().any(|m| m.start == 0x7f0000000000));
     }
 
+    /// 映像 base 是**最低映射地址**，不是 `start − 首段 p_vaddr`：PIE 的首段 vaddr 是 0，
+    /// ET_EXEC 的却是 0x400000——后者减出来是 0，消费者会按错基址重定位。
+    ///
+    /// mutate: M39 (the base subtracts the first segment's vaddr).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_et_exec_image_base_is_its_lowest_mapped_address() {
+        let maps = "00400000-00401000 r-xp 00000000 08:01 1 /exe\n\
+                    00401000-00402000 rw-p 00001000 08:01 1 /exe\n\
+                    7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /exe\n";
+        let loads = ElfLoads {
+            segments: vec![(0x400000, 0x1000, 0x1000), (0x401000, 0x1000, 0x1000)],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/exe" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        let image = mappings
+            .iter()
+            .find(|m| m.start == 0x400000)
+            .expect("the image is mapped");
+        assert_eq!(
+            image.base, 0x400000,
+            "ET_EXEC base is the lowest mapped address, not start - vaddr[0]"
+        );
+        assert_eq!(image.end, 0x402000);
+    }
+
+    /// `.bss` 尾（`p_memsz > p_filesz` 的匿名页）里的静态变量也是锚：锚区间延伸到
+    /// 映像的 `.bss` 尾，偏移相对映像 base。
+    ///
+    /// mutate: M40 (the anchor range stops at the file-backed end).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_static_in_the_bss_tail_is_an_anchor() {
+        // Two file-backed segments plus an anonymous .bss tail (no path).
+        let maps = "00400000-00401000 r-xp 00000000 08:01 1 /image\n\
+                    00401000-00402000 rw-p 00001000 08:01 1 /image\n\
+                    00402000-00404000 rw-p 00000000 00:00 0\n";
+        let loads = ElfLoads {
+            segments: vec![
+                (0x400000, 0x1000, 0x1000),
+                (0x401000, 0x1000, 0x3000), // .bss tail reaches 0x404000
+            ],
+        };
+        let mappings = module_mappings_with(maps, &|path| {
+            if path == "/image" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(mappings.len(), 1, "{mappings:?}");
+        let mapping = &mappings[0];
+        assert_eq!(mapping.base, 0x400000);
+        assert_eq!(
+            mapping.end, 0x404000,
+            "the anchor range reaches the .bss tail"
+        );
+        let tuples: Vec<(u64, u64, u64, String)> = mappings
+            .iter()
+            .map(|m| (m.start, m.end, m.base, m.path.clone()))
+            .collect();
+        let (base, _path) =
+            module_of(&tuples, 0x403010).expect("a slot in the .bss tail is an anchor");
+        assert_eq!(base, 0x400000);
+    }
+
+    /// 头表读者只读 ehdr + 程序头表：它与整读解析同一份真实 ELF 的结果一致。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_header_reader_matches_the_whole_file_reader() {
+        let whole = elf_loads(&std::fs::read("/proc/self/exe").unwrap()).unwrap();
+        let by_path = elf_loads_from_path("/proc/self/exe").unwrap();
+        assert_eq!(whole, by_path);
+        assert!(!by_path.segments.is_empty());
+    }
+
+    /// 一个 1 GiB 的非 ELF 文件（稀疏）：读者只读头部就拒绝，不把整文件读进内存。
+    ///
+    /// 若实现退化成 `std::fs::read`，这里会分配 1 GiB——机器上也许不炸，但函数
+    /// 的读量从 64 字节变成文件大小是 OOM 风险（seam 实测 512 MiB 映射喂出 513 MiB
+    /// RSS）；本测试钉的是「非 ELF 快速拒绝」这一面。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_huge_non_elf_file_is_refused_from_its_header() {
+        let path = std::env::temp_dir().join(format!("kotama-ptr-huge-{}", std::process::id()));
+        let name = path.to_string_lossy().into_owned();
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(b"not an elf file\n").unwrap();
+            file.set_len(1024 * 1024 * 1024).unwrap();
+        }
+        let parsed = elf_loads_from_path(&name);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            parsed.is_none(),
+            "a non-ELF file is refused from its header"
+        );
+    }
+
     /// 锚偏移相对映像 load base（bias），不是相对槽所在段。在 PT_LOAD 校验下
     /// `start == bias + p_vaddr[0]`，而正常 ELF 的首段 vaddr 为 0，所以 base 与
     /// 桶起点恒等——「相对段起点」是等价变异，不另设。
@@ -1146,7 +1355,7 @@ mod tests {
         let sleep = std::fs::read("/usr/bin/sleep").unwrap();
         let sleep_loads = elf_loads(&sleep).unwrap();
         assert_eq!(sleep_loads.segments.len(), 4, "{sleep_loads:?}");
-        let (_last_vaddr, last_size) = *sleep_loads.segments.last().unwrap();
+        let (_last_vaddr, last_size, _last_memsz) = *sleep_loads.segments.last().unwrap();
         assert_eq!(
             last_size, 0x4f0,
             "the last segment is read by p_filesz, not p_memsz (0x6b0)"
@@ -1228,6 +1437,35 @@ mod tests {
         assert_eq!(scan.slots_scanned, 8, "the readable block is still scanned");
         assert_eq!(scan.unreadable_chunks, 1);
         assert!(scan.truncated);
+    }
+
+    /// 同一个槽经两条不同地址到达时，两条链都成立：祖先集只挡环，不剪汇合。
+    #[test]
+    fn convergent_chains_are_not_pruned() {
+        // S -> B1；B1 存 T-0x20（链 [0,0x20]），B2=B1+8 存 T-0x10（链 [8,0x10]）。
+        let memory = vec![
+            (0x400000, block(0x400000, 0x1000, &[(0x400100, 0x20_0000)])),
+            (
+                0x200000,
+                block(
+                    0x200000,
+                    0x40,
+                    &[(0x200000, 0x2f_ffe0), (0x200008, 0x2f_fff0)],
+                ),
+            ),
+            (0x2ff000, block(0x2ff000, 0x1000, &[])),
+            (0x300000, block(0x300000, 0x40, &[])),
+        ];
+        let options = PointerScanOptions {
+            max_offset: 0x20,
+            ..PointerScanOptions::default()
+        };
+        let scan = scan_mem(&memory, &module(), 0x300000, &options);
+        let offsets: Vec<Vec<u64>> = scan.chains.iter().map(|c| c.offsets.clone()).collect();
+        assert!(
+            offsets.contains(&vec![0, 0x20]) && offsets.contains(&vec![8, 0x10]),
+            "both convergent chains must be returned, got {offsets:?}"
+        );
     }
 
     /// 索引只收「值落在可读区间里」的槽——普通数据（0xdeadbeef）不进索引。
