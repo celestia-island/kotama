@@ -276,6 +276,45 @@ fn max_offset_accepts_hex_and_refuses_garbage() {
     assert!(String::from_utf8_lossy(&garbage.stderr).contains("--max-offset wants a byte distance"));
 }
 
+/// `--max-visits` is the walk's budget and always holds: the JSON reports the
+/// exact number of expansions, and a budget too small to reach any static slot
+/// never produces a chain — it produces `truncated: true` instead.
+///
+/// mutate: M37 (the flag is ignored) / M38 (visits are not reported).
+#[test]
+fn max_visits_is_honoured_and_reported() {
+    // A real target with many pointers into it: the budget is what stops the walk.
+    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+    let target = maps
+        .lines()
+        .find(|line| line.contains("rw-p"))
+        .and_then(|line| line.split('-').next())
+        .unwrap()
+        .to_string();
+    let out = stdout_of(
+        &kotama()
+            .args([
+                &child.id().to_string(),
+                &format!("0x{target}"),
+                "--max-visits",
+                "7",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        report["visits"].as_u64().unwrap(),
+        7,
+        "a hard stop at the budget"
+    );
+    assert!(report["truncated"].as_bool().unwrap(), "{out}");
+}
+
 /// A missing target and an unknown flag always exit 2.
 ///
 /// mutate: M11 (a missing target defaults to zero).

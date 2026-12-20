@@ -129,6 +129,30 @@
       "file": "p",
       "find": "        if u32_at(header)? != 1 {\n            continue; // PT_LOAD\n        }",
       "repl": "        let _ = u32_at(header)?;"
+    },
+    {
+      "name": "M33 segments are read with p_memsz",
+      "file": "p",
+      "find": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x10)?),\n            )\n        } else {\n            (u64_at(header + 0x10)?, u64_at(header + 0x20)?)",
+      "repl": "            (\n                u64::from(u32_at(header + 0x8)?),\n                u64::from(u32_at(header + 0x14)?),\n            )\n        } else {\n            (u64_at(header + 0x10)?, u64_at(header + 0x28)?)"
+    },
+    {
+      "name": "M34 the visit budget is off by one",
+      "file": "p",
+      "find": "                    if visits >= options.max_visits {",
+      "repl": "                    if visits > options.max_visits {"
+    },
+    {
+      "name": "M35 visits are not counted",
+      "file": "p",
+      "find": "                    visits += 1;\n                    if ancestors.contains(&slot) {",
+      "repl": "                    if ancestors.contains(&slot) {"
+    },
+    {
+      "name": "M36 hitting the budget does not truncate",
+      "file": "p",
+      "find": "    if budget_hit {\n        scan.truncated = true;\n    }",
+      "repl": "    let _ = budget_hit;"
     }
   ]
 }

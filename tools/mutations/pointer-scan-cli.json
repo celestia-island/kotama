@@ -58,6 +58,18 @@
       "file": "m",
       "find": "                Some(value) => options.max_chains = value,",
       "repl": "                Some(value) => {\n                    let value: usize = value;\n                    options.max_chains = value + 1;\n                }"
+    },
+    {
+      "name": "M37 the max-visits flag is ignored",
+      "file": "m",
+      "find": "                Some(value) => options.max_visits = value,",
+      "repl": "                Some(_value) => {}"
+    },
+    {
+      "name": "M38 visits are not reported",
+      "file": "m",
+      "find": "        visits: scan.visits,",
+      "repl": "        visits: 0,"
     }
   ]
 }

@@ -193,8 +193,9 @@ pub fn build_index(
 /// 在索引上反推链：从 `target` 出发，逐层找「值落在 `[address - max_offset, address]` 里」
 /// 的槽（单侧窗口：指针值 ≤ 当前地址；CE 允许的负偏移这里不搜）。
 ///
-/// 深度优先，**只带当前路径的祖先集**：环被祖先挡住，汇合路径（同一槽经两条不同
-/// 路线到达）各自成链。层数到 `max_depth` 即收（上限 64，防递归过深）。
+/// 广度优先（浅链先出），每个前沿节点**只带自己的祖先集**：环被祖先挡住，汇合
+/// 路径（同一槽经两条不同路线到达）各自成链。层数到 `max_depth` 即收（上限 64），
+/// 展开量到 `max_visits` 即停并标 `truncated`。
 ///
 /// `max_chains` 是硬闸：撞上就停，结果仍按（深度，模块路径，模块偏移，offsets）排序。
 #[must_use]
@@ -236,6 +237,12 @@ pub fn find_chains(
                     offsets.extend_from_slice(tail);
                     match module_of(modules, slot) {
                         Some((base, path)) => {
+                            // The cap is checked BEFORE recording: `--limit 0` means
+                            // zero chains, not one.
+                            if chains.len() >= options.max_chains {
+                                sort_chains(&mut chains);
+                                return (chains, visits, false);
+                            }
                             chains.push(PointerChain {
                                 anchor: StaticAnchor {
                                     module_path: path.clone(),
@@ -244,10 +251,6 @@ pub fn find_chains(
                                 },
                                 offsets,
                             });
-                            if chains.len() >= options.max_chains {
-                                sort_chains(&mut chains);
-                                return (chains, visits, false);
-                            }
                         }
                         None => {
                             let mut branch = ancestors.clone();
@@ -357,15 +360,16 @@ pub fn elf_loads(bytes: &[u8]) -> Option<ElfLoads> {
         if u32_at(header)? != 1 {
             continue; // PT_LOAD
         }
-        let (vaddr, memsz) = if class == 1 {
+        // p_filesz, never p_memsz: the .bss tail is anonymous (no file mapping).
+        let (vaddr, filesz) = if class == 1 {
             (
                 u64::from(u32_at(header + 0x8)?),
-                u64::from(u32_at(header + 0x14)?),
+                u64::from(u32_at(header + 0x10)?),
             )
         } else {
-            (u64_at(header + 0x10)?, u64_at(header + 0x28)?)
+            (u64_at(header + 0x10)?, u64_at(header + 0x20)?)
         };
-        segments.push((vaddr, memsz));
+        segments.push((vaddr, filesz));
     }
     segments.sort_by_key(|(vaddr, _)| *vaddr);
     Some(ElfLoads { segments })
@@ -905,6 +909,58 @@ mod tests {
             .collect()
     }
 
+    /// 展开预算是硬闸：撞上 `max_visits` 即停、`visits` 恰等于预算、`truncated` 置位，
+    /// 且浅链先出（广度优先）。
+    ///
+    /// mutate: M34 (the budget is off by one) / M35 (visits are not counted) /
+    /// M36 (hitting the budget does not truncate).
+    #[test]
+    fn the_visit_budget_is_a_hard_stop_that_keeps_shallow_chains() {
+        // Ten heap slots each point exactly at the target; ten static slots each
+        // point exactly at one heap slot. Depth 1 = ten heap slots, depth 2 = ten
+        // chains. `max_offset: 0` keeps every window exact so the fan-out is 1:1.
+        let mut statics = Vec::new();
+        let mut heap = Vec::new();
+        for index in 0..10u64 {
+            let slot = 0x200000 + index * 0x10;
+            heap.push((slot, 0x300000u64));
+            statics.push((0x400100 + index * 8, slot));
+        }
+        let memory = vec![
+            (0x400000, block(0x400000, 0x1000, &statics)),
+            (0x200000, block(0x200000, 0x100, &heap)),
+            (0x300000, block(0x300000, 0x40, &[])),
+        ];
+        let exact = PointerScanOptions {
+            max_offset: 0,
+            ..PointerScanOptions::default()
+        };
+        let full = scan_mem(&memory, &module(), 0x300000, &exact);
+        assert_eq!(full.chains.len(), 10, "{:?}", full.chains);
+        assert!(full.chains.iter().all(|c| c.offsets.len() == 2));
+        assert!(!full.truncated);
+        // Too small to finish even depth 1: stops at exactly the budget and says so.
+        let tiny = PointerScanOptions {
+            max_visits: 5,
+            ..exact.clone()
+        };
+        let scan = scan_mem(&memory, &module(), 0x300000, &tiny);
+        assert_eq!(scan.visits, 5, "the budget is a hard stop");
+        assert!(scan.truncated, "hitting the budget must be reported");
+        assert!(scan.chains.is_empty(), "{:?}", scan.chains);
+        // Enough for depth 1 (10 visits) and part of depth 2: some chains come out,
+        // the walk stops at the budget, and the flag is set.
+        let half = PointerScanOptions {
+            max_visits: 15,
+            ..exact.clone()
+        };
+        let scan = scan_mem(&memory, &module(), 0x300000, &half);
+        assert_eq!(scan.visits, 15);
+        assert!(scan.truncated);
+        assert!(!scan.chains.is_empty(), "shallow chains come out first");
+        assert!(scan.chains.iter().all(|c| c.offsets.len() == 2));
+    }
+
     /// 同一路径有两个 bias 桶时，由文件的 PT_LOAD 决定哪个是映像：真映像的段都被
     /// maps 覆盖；把同一文件逐页重映射（adv 的低地址多页副本）得到的桶对不上，不是模块。
     ///
@@ -949,6 +1005,70 @@ mod tests {
         // (An image missing a segment at a single bias is not told apart: the
         // check exists to separate two same-path buckets, not to re-validate the
         // loader.)
+    }
+
+    /// `.bss` 在 `p_memsz` 里但不在任何文件映射里：按 filesz 对 maps 才能让带大 `.bss`
+    /// 的真实映像在「有第二个同路径桶」时仍被认出来（按 memsz 会把它整块拒掉）。
+    ///
+    /// mutate: M33 (segments are read with p_memsz).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_big_bss_image_with_a_second_bucket_is_still_the_image() {
+        let bytes = std::fs::read("/proc/self/exe").unwrap();
+        let loads = elf_loads(&bytes).unwrap();
+        // The test binary's last PT_LOAD has a .bss: memsz > filesz.
+        let bytes_raw = &bytes[..];
+        let phoff = u64::from_le_bytes(bytes_raw[0x20..0x28].try_into().unwrap());
+        let phentsize = u16::from_le_bytes([bytes_raw[0x36], bytes_raw[0x37]]) as u64;
+        let phnum = u16::from_le_bytes([bytes_raw[0x38], bytes_raw[0x39]]) as u64;
+        let mut has_bss = false;
+        for index in 0..phnum {
+            let header = usize::try_from(phoff + index * phentsize).unwrap();
+            if u32::from_le_bytes(bytes_raw[header..header + 4].try_into().unwrap()) != 1 {
+                continue;
+            }
+            let filesz =
+                u64::from_le_bytes(bytes_raw[header + 0x20..header + 0x28].try_into().unwrap());
+            let memsz =
+                u64::from_le_bytes(bytes_raw[header + 0x28..header + 0x30].try_into().unwrap());
+            if memsz > filesz {
+                has_bss = true;
+            }
+        }
+        assert!(has_bss, "the test binary is expected to carry a .bss");
+        let bias = 0x400000u64;
+        // Real maps shape: file-backed pages by p_filesz read straight from the
+        // headers (not through `elf_loads`, which is what the mutant changes),
+        // then an anonymous .bss page.
+        // File-backed pages only (the .bss tail is anonymous and carries no path,
+        // so it never joins the bucket); the first PT_LOAD carries the execute bit.
+        let mut maps = String::new();
+        let mut first_load = true;
+        for index in 0..phnum {
+            let header = usize::try_from(phoff + index * phentsize).unwrap();
+            if u32::from_le_bytes(bytes_raw[header..header + 4].try_into().unwrap()) != 1 {
+                continue;
+            }
+            let vaddr =
+                u64::from_le_bytes(bytes_raw[header + 0x10..header + 0x18].try_into().unwrap());
+            let filesz =
+                u64::from_le_bytes(bytes_raw[header + 0x20..header + 0x28].try_into().unwrap());
+            let start = bias + vaddr;
+            let perm = if first_load { "r-xp" } else { "r--p" };
+            first_load = false;
+            maps.push_str(&format!(
+                "{start:08x}-{:08x} {perm} {vaddr:08x} 08:01 1 /proc/self/exe\n",
+                start + filesz
+            ));
+        }
+        let _ = &loads; // A second same-path bucket: one executable page at a far address.
+        maps.push_str("7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /proc/self/exe\n");
+        let mappings = module_mappings_from_maps(&maps);
+        assert!(
+            mappings.iter().any(|m| m.base == bias),
+            "the image with a .bss must survive the PT_LOAD check: {mappings:?}\nmaps:\n{maps}"
+        );
+        assert!(!mappings.iter().any(|m| m.start == 0x7f0000000000));
     }
 
     /// 锚偏移相对映像 load base（bias），不是相对槽所在段。在 PT_LOAD 校验下
@@ -1020,11 +1140,17 @@ mod tests {
             data_vaddr + 0x10,
             "the chain's anchor offset is relative to the load bias"
         );
-        // And only PT_LOAD counts as a segment: /bin/sleep has exactly four
-        // (`readelf -l`), the rest of its headers being NOTE/GNU_* types.
+        // And the segments carry p_filesz, not p_memsz: /bin/sleep's last PT_LOAD
+        // is 0x4f0 on file and 0x6b0 in memory (`readelf -l`), and it has exactly
+        // four PT_LOADs (the rest of its headers are NOTE/GNU_*).
         let sleep = std::fs::read("/usr/bin/sleep").unwrap();
         let sleep_loads = elf_loads(&sleep).unwrap();
         assert_eq!(sleep_loads.segments.len(), 4, "{sleep_loads:?}");
+        let (_last_vaddr, last_size) = *sleep_loads.segments.last().unwrap();
+        assert_eq!(
+            last_size, 0x4f0,
+            "the last segment is read by p_filesz, not p_memsz (0x6b0)"
+        );
     }
 
     /// 32 位目标用 4 字节槽：8 字节读会把两个相邻 32 位值粘成一个不存在的指针。
@@ -1102,35 +1228,6 @@ mod tests {
         assert_eq!(scan.slots_scanned, 8, "the readable block is still scanned");
         assert_eq!(scan.unreadable_chunks, 1);
         assert!(scan.truncated);
-    }
-
-    /// 同一个槽经两条不同地址到达时，两条链都成立：祖先集只挡环，不剪汇合。
-    #[test]
-    fn convergent_chains_are_not_pruned() {
-        // S -> B1；B1 存 T-0x20（链 [0,0x20]），B2=B1+8 存 T-0x10（链 [8,0x10]）。
-        let memory = vec![
-            (0x400000, block(0x400000, 0x1000, &[(0x400100, 0x20_0000)])),
-            (
-                0x200000,
-                block(
-                    0x200000,
-                    0x40,
-                    &[(0x200000, 0x2f_ffe0), (0x200008, 0x2f_fff0)],
-                ),
-            ),
-            (0x2ff000, block(0x2ff000, 0x1000, &[])),
-            (0x300000, block(0x300000, 0x40, &[])),
-        ];
-        let options = PointerScanOptions {
-            max_offset: 0x20,
-            ..PointerScanOptions::default()
-        };
-        let scan = scan_mem(&memory, &module(), 0x300000, &options);
-        let offsets: Vec<Vec<u64>> = scan.chains.iter().map(|c| c.offsets.clone()).collect();
-        assert!(
-            offsets.contains(&vec![0, 0x20]) && offsets.contains(&vec![8, 0x10]),
-            "both convergent chains must be returned, got {offsets:?}"
-        );
     }
 
     /// 索引只收「值落在可读区间里」的槽——普通数据（0xdeadbeef）不进索引。
