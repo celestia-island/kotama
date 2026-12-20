@@ -57,6 +57,11 @@ impl LiveElf {
     }
 
     /// 这个活体映像的模块指纹。
+    ///
+    /// 配方与静态侧相同（`module_id_from_sections`），但**输入不同**：活体没有节头表，
+    /// 这里喂的是 PT_LOAD 合成的 `LOAD` 条目（含 `.bss` 的零尾）；静态侧喂的是真实节
+    /// （按虚拟尺寸零填充）。所以同一 ELF 的活体 id 与静态 id **不相等**——这是视图
+    /// 粒度差异，不是身份判据失效。PE 的活体/静态一致（`ProcessImage`）不受影响。
     #[must_use]
     pub fn module_id(&self) -> ModuleId {
         let executable: Vec<(String, u64, u64, Vec<u8>)> = self
@@ -115,18 +120,75 @@ struct Load {
 pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostError> {
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
         .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
-    // 一定要经映像表（不是 `modules()`）：后者给 ELF 的基址是最低可执行映射，
-    // 既不是 ELF 头所在也不是 load bias。
-    let image = crate::pointer::module_mappings_from_maps(&maps)
-        .into_iter()
-        .find(|image| crate::exports::same_module_name(&image.path, module))
-        .ok_or_else(|| {
-            HostError::Inject(format!(
-                "target pid {} has no ELF image named {module}",
-                process.pid()
-            ))
-        })?;
-    parse_live(process, &image.path, image.base)
+    let entries = crate::parse_maps(&maps);
+    // Group the matching mappings by their path **as maps writes it** — which ends
+    // in ` (deleted)` when the file is gone — and keep each group's lowest start.
+    // That page holds the ELF header even for a deleted image (the first PT_LOAD
+    // starts there), and nothing here `stat`s the path: a module whose file was
+    // removed or replaced is still analysable, which is the whole point of reading
+    // memory instead of disk.
+    let mut groups: Vec<(String, u64)> = Vec::new();
+    for entry in &entries {
+        if entry.path.is_empty() || entry.path.starts_with('[') {
+            continue;
+        }
+        if !module_name_matches(&entry.path, module) {
+            continue;
+        }
+        match groups.iter_mut().find(|(path, _)| path == &entry.path) {
+            Some((_, lowest)) => *lowest = (*lowest).min(entry.start),
+            None => groups.push((entry.path.clone(), entry.start)),
+        }
+    }
+    if groups.is_empty() {
+        return Err(HostError::Inject(format!(
+            "target pid {} has no image named {module}",
+            process.pid()
+        )));
+    }
+    // Try the lowest cluster first. A same-named private copy parses as an ELF
+    // too, so the candidate must also be the one the loader's own mappings
+    // cover; that keeps a copy from answering for the real image.
+    groups.sort_by_key(|(_, lowest)| *lowest);
+    let mut last_error = None;
+    for (path, lowest) in groups {
+        let members: Vec<&crate::MapEntry> =
+            entries.iter().filter(|entry| entry.path == path).collect();
+        match parse_live(process, &path, lowest) {
+            Ok(image) if image_is_covered(&image, &members) => return Ok(image),
+            Ok(image) => {
+                last_error = Some(HostError::Inject(format!(
+                    "the mappings for {path} in pid {} do not cover its PT_LOADs",
+                    process.pid()
+                )));
+                let _ = image;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        HostError::Inject(format!(
+            "no ELF image named {module} in pid {}",
+            process.pid()
+        ))
+    }))
+}
+
+/// `path`（maps 的写法，可能带 ` (deleted)`）是否就是 `module`。
+fn module_name_matches(path: &str, module: &str) -> bool {
+    let path = path.strip_suffix(" (deleted)").unwrap_or(path);
+    crate::exports::same_module_name(path, module)
+}
+
+/// 每条段的页区间是否都被同路径的映射覆盖（挑真实映像用）。
+fn image_is_covered(image: &LiveElf, members: &[&crate::MapEntry]) -> bool {
+    image.segments.iter().all(|segment| {
+        let start = image.base + segment.rva;
+        let end = start.saturating_add(segment.size.max(1));
+        members.iter().any(|entry| {
+            entry.start <= start && start < entry.end && entry.end >= end.min(entry.end)
+        })
+    })
 }
 
 /// 同 [`live_elf`]，但取进程主映像（`/proc/<pid>/exe`）。
@@ -136,7 +198,12 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
 pub fn live_main_elf(process: &TargetProcess) -> Result<LiveElf, HostError> {
     let exe = std::fs::read_link(format!("/proc/{}/exe", process.pid()))
         .map_err(|error| HostError::Proc(format!("exe link: {error}")))?;
-    let name = exe
+    let raw = exe.to_string_lossy().into_owned();
+    // /proc/<pid>/exe keeps the " (deleted)" marker for an unlinked image; strip it so
+    // the name matching is the same one maps uses.
+    let raw = raw.strip_suffix(" (deleted)").unwrap_or(&raw).to_string();
+    let path = std::path::PathBuf::from(raw);
+    let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| HostError::Proc(format!("exe path has no file name: {}", exe.display())))?;
@@ -433,14 +500,14 @@ mod tests {
 
     /// 缺模块是带名字的错误。
     ///
-    /// mutate: M3 (a missing module is silently accepted).
+    /// mutate: M3 (every mapping is accepted regardless of its name).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_missing_module_is_an_error() {
         let process = TargetProcess::open(std::process::id() as i32).expect("open self");
         let error = live_elf(&process, "kotama-no-such.so").expect_err("no such module");
         assert!(
-            error.to_string().contains("no ELF image named"),
+            error.to_string().contains("no image named"),
             "the message must name the missing module: {error}"
         );
     }
@@ -675,5 +742,55 @@ mod tests {
             text.contains("above the") && text.contains("live cap"),
             "the error must name the cap: {text}"
         );
+    }
+
+    /// 被删掉的可执行文件仍可分析：maps 里它的路径带 ` (deleted)`，视图从内存读，
+    /// 全程不 `stat` 那个路径。
+    ///
+    /// mutate: M16 (a deleted image is dropped for lacking a file).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_deleted_image_is_still_analysable() {
+        let dir = std::env::temp_dir().join(format!("kotama-live-gone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("live-gone");
+        std::fs::write(
+            &source,
+            b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .arg("-O0")
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the deleted-image probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let child = Spawned::new(&binary, &[]);
+        // The file is gone now; only the mapping remains.
+        std::fs::remove_file(&binary).expect("unlink the running image");
+        let _ = std::fs::remove_dir_all(&dir);
+        let process = TargetProcess::open(child.pid()).expect("open probe");
+        let image = live_main_elf(&process).expect("a deleted image is still an image");
+        // Whether the kernel appends " (deleted)" to the maps path varies; what
+        // matters is that resolution never needed the file and that it is gone.
+        let on_disk = image.path.strip_suffix(" (deleted)").unwrap_or(&image.path);
+        assert!(
+            !std::path::Path::new(on_disk).exists(),
+            "the probe file must be gone: {on_disk}"
+        );
+        let entry = image.entry_rva.expect("an executable has an entry");
+        let bytes = image.read(entry, 4).expect("entry readable from memory");
+        assert!(bytes.iter().any(|byte| *byte != 0), "{bytes:?}");
     }
 }

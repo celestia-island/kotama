@@ -14,7 +14,8 @@ fn parse(stdout: &[u8]) -> serde_json::Value {
 
 /// A live ELF process with no PE module falls back to its main image: the JSON
 /// names the image, an ELF64 container, a matching arch, the entry inside the
-/// loadable range, and at least one discovered function.
+/// loadable range, and at least one discovered function. It is never the case
+/// that a PE-less process reports "no PE module" and stops.
 ///
 /// mutate: M8 (the main image is not used when --module is absent).
 #[test]
@@ -52,7 +53,8 @@ fn live_analyze_falls_back_to_the_main_elf_image() {
 }
 
 /// `--module libc.so.6` analyzes that library instead of the main image, and its
-/// section table comes from PT_LOAD (every entry named `LOAD`).
+/// section table comes from PT_LOAD (every entry named `LOAD`) — it does not
+/// report the main image's sections.
 ///
 /// mutate: M9 (--module is ignored) / M10 (sections are not exposed).
 #[test]
@@ -85,8 +87,8 @@ fn live_analyze_module_selects_the_named_library() {
     assert!(report["function_count"].as_u64().unwrap() > 500);
 }
 
-/// A module that is not mapped is an error with its name in the message, not a
-/// silent empty report.
+/// A module that is not mapped is an error with its name in the message; it is
+/// never a silent empty report.
 ///
 /// mutate: M11 (a missing module reports success).
 #[test]

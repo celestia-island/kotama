@@ -23,10 +23,10 @@
       "repl": "        if false {"
     },
     {
-      "name": "M3 a missing module is silently accepted",
+      "name": "M3 every mapping is accepted regardless of its name",
       "file": "l",
-      "find": "        .find(|image| crate::exports::same_module_name(&image.path, module))",
-      "repl": "        .find(|_image| true)"
+      "find": "        if !module_name_matches(&entry.path, module) {",
+      "repl": "        if false {"
     },
     {
       "name": "M4 the file-backed bytes are not read",
