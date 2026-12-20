@@ -1,0 +1,25 @@
+{
+  "test": [
+    "-p",
+    "kotama-proto",
+    "--lib"
+  ],
+  "files": {
+    "l": "crates/proto/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 inject in read-only (every fresh session may inject)",
+      "file": "l",
+      "find": "    &[Capability::ListModules, Capability::ReadMemory];",
+      "repl": "    &[Capability::ListModules, Capability::ReadMemory, Capability::Inject];"
+    },
+    {
+      "name": "M2 inject named as install-hook (two capabilities share one wire name)",
+      "file": "l",
+      "find": "            Self::Inject => \"inject\",",
+      "repl": "            Self::Inject => \"install-hook\","
+    }
+  ]
+}

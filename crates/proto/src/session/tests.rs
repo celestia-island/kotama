@@ -93,6 +93,30 @@ fn grants_keep_declaration_order_whatever_the_insertion_order() {
     );
 }
 
+/// `Inject` ranks after `InstallHook` — the two are different capabilities and
+/// must not collapse into one slot in a grant's order. The existing order test
+/// only uses the first four, so it never told them apart.
+///
+/// MUT: inject-ranked-with-install-hook (giving `Inject` `InstallHook`'s rank
+/// puts the two in the wrong order in a grant holding both; `sort_by_key` is
+/// stable, so neither is dropped — the order assertion is what catches it).
+#[test]
+fn inject_ranks_after_install_hook_in_a_grant() {
+    let grant = Grant::read_only()
+        .with(Capability::Inject)
+        .with(Capability::InstallHook);
+    assert_eq!(
+        grant.capabilities(),
+        &[
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::InstallHook,
+            Capability::Inject,
+        ],
+        "read-only base first, then InstallHook, then Inject — in declaration order"
+    );
+}
+
 /// A session reference survives msgpack: what comes back is what went,
 /// target and grant included. This is what lets a UI or an MCP peer hold a
 /// session without holding the process.
