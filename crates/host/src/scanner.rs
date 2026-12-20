@@ -543,8 +543,6 @@ mod tests {
     }
 
     /// 未知初值：每个对齐槽都进候选，零值也不例外——这正是它与精确首扫的分野。
-    ///
-    /// mutate: M1 (the unknown scan filters, i.e. quietly becomes an exact scan).
     #[test]
     fn unknown_initial_value_collects_every_aligned_slot_including_zeros() {
         let bytes = vec![0u8; 16];
