@@ -87,7 +87,7 @@ fn resolve_in(
         .find(|candidate| same_module_name(&candidate.path, module));
     if let Some(info) = pe {
         let headers = process.read_absolute(info.base, 4)?;
-        if headers.get(..4) == Some(b"MZ\0\0") {
+        if is_pe_header(&headers) {
             return pe_symbols(process, &info.path, info.base, name, depth);
         }
     }
@@ -102,6 +102,13 @@ fn resolve_in(
             "ELF symbols resolve on a Linux host only",
         ))
     }
+}
+
+/// 映像头是不是 PE：只看 DOS 魔数的**两个字节** `4d 5a`。后两个字节是 e_cblp / e_cp
+/// （MS 链接的是 `90 00`，lld 链接的是 `78 00`），按四字节比 `MZ\0\0` 对所有真实
+/// PE 都为假——那会让整条 PE 腿成为死代码。
+fn is_pe_header(headers: &[u8]) -> bool {
+    headers.get(..2) == Some(b"MZ")
 }
 
 /// 两个模块路径是否同一文件（按文件名比较，大小写不敏感——Windows 的 `KERNELBASE` 与
@@ -213,8 +220,13 @@ fn elf_symbols(
     // Every shared library on a modern distro is a PIE (first vaddr 0, so this is
     // `base` itself); the non-zero branch was written for the ET_EXEC case and has
     // no real library left to exercise it — it is reasoned, not observed.
-    let first_vaddr = loads.segments.first().map_or(0, |segment| segment.0);
-    let bias = image.base.saturating_sub(first_vaddr);
+    // `LoadedModule` normalises every RVA to the image's own base (its lowest
+    // LOAD vaddr), so the runtime address is `image.base + rva` for a PIE and an
+    // ET_EXEC alike — `image.base` is the lowest mapped address in both. Adding
+    // the first segment's vaddr on top (or subtracting it) double-counts the
+    // link address for ET_EXEC and sends the resolver 0x400000 low.
+    let bias = image.base;
+    let _ = &loads;
     let bytes = std::fs::read(&image.path).map_err(|error| {
         HostError::Inject(format!(
             "cannot read module {} of pid {}: {error}",
@@ -581,6 +593,86 @@ mod tests {
         assert!(
             found.iter().all(|symbol| symbol.symbol == "clock_gettime"),
             "dynsym names carry no version suffix: {found:?}"
+        );
+    }
+
+    /// The DOS magic is two bytes. `4d 5a 90 00` is what MS-linked images carry
+    /// (e_cblp = 0x90), `4d 5a 78 00` what lld-linked ones do; a four-byte compare
+    /// against `MZ\0\0` matched neither and made the whole PE leg dead code.
+    ///
+    /// mutate: M7 (the magic is compared as four bytes).
+    #[test]
+    fn the_dos_magic_is_two_bytes_whatever_e_cblp_says() {
+        for header in [
+            b"MZ\x90\0rest".as_slice(),
+            b"MZ\x78\0rest".as_slice(),
+            b"MZ\0\0rest".as_slice(),
+        ] {
+            assert!(is_pe_header(header), "{header:?} is a PE image");
+        }
+        assert!(!is_pe_header(b"ELF\x7f"));
+        assert!(!is_pe_header(b"M"));
+    }
+
+    /// A non-PIE (ET_EXEC) target resolves to its link-time address: `st_value`
+    /// already includes the link address and the load bias is 0, so the resolver
+    /// must not add the image base a second time. Built here with `gcc -no-pie`
+    /// when a compiler is available; skipped (by name) otherwise.
+    ///
+    /// mutate: M8 (the bias subtracts the first segment vaddr).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_et_exec_target_resolves_to_its_link_time_address() {
+        let dir =
+            std::env::temp_dir().join(format!("kotama-exports-etexec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("probe.c");
+        let binary = dir.join("probe");
+        std::fs::write(&source, b"__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;){}return 0;}\n").unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-no-pie", "-O0", "-rdynamic", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .ok()
+            .filter(|out| out.status.success());
+        let Some(_built) = built else {
+            eprintln!("skipping: no cc to build an ET_EXEC probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        // Ground truth from the file's own symbol table, in the file's terms.
+        let expected = kotama_image::LoadedModule::parse(&std::fs::read(&binary).unwrap())
+            .unwrap()
+            .dynamic_symbols
+            .into_iter()
+            .find(|symbol| symbol.name == "kotama_probe_export")
+            .expect("probe exports its symbol")
+            .rva;
+        // `LoadedModule` gives the RVA from the image's own base; the link-time
+        // (and, for ET_EXEC, runtime) address is base + rva. Read that base from
+        // the file itself rather than from the resolver under test.
+        let link_base = crate::pointer::elf_loads(&std::fs::read(&binary).unwrap())
+            .unwrap()
+            .segments
+            .first()
+            .map_or(0, |segment| segment.0);
+        let mut child = std::process::Command::new(&binary).spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let process = TargetProcess::open(child.id() as i32).unwrap();
+        let found = remote_symbol(&process, "probe!kotama_probe_export").expect("resolve");
+        let code = process.read_absolute(found[0].address, 4);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            found[0].address,
+            link_base + expected,
+            "ET_EXEC must resolve to its link-time address"
+        );
+        assert!(
+            code.is_ok(),
+            "the entry must be readable while the child lives: {code:?}"
         );
     }
 }

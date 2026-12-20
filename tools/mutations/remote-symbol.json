@@ -39,6 +39,18 @@
       "file": "e",
       "find": "        if dir_rva <= function_rva && function_rva < dir_rva.saturating_add(dir_size) {",
       "repl": "        if false {"
+    },
+    {
+      "name": "M7 the magic is compared as four bytes",
+      "file": "e",
+      "find": "    headers.get(..2) == Some(b\"MZ\")",
+      "repl": "    headers.get(..4) == Some(b\"MZ\\0\\0\")"
+    },
+    {
+      "name": "M8 the bias subtracts the first segment vaddr",
+      "file": "e",
+      "find": "    let bias = image.base;",
+      "repl": "    let bias = image.base.saturating_sub(loads.segments.first().map_or(0, |segment| segment.0));"
     }
   ]
 }
