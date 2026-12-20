@@ -162,7 +162,7 @@ pub fn check_catalog(all: Vec<Tool>) -> Result<BudgetReport, BudgetError> {
     // a budget measured on the wrong shape protects nothing.
     let wire: Vec<ToolSpec> = all.iter().map(Tool::to_wire).collect();
     let default_bytes = wire_tools(&all, true).map_or(0, |v| v.len());
-    // mutate: M8 (weigh the record, not the wire)
+    // mutate: M8 (weigh only the default list) / M9 (report hard-codes its byte counts)
     let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());
     if total_bytes > MAX_TOTAL_BYTES {
         return Err(BudgetError::TooManyBytes {
@@ -194,6 +194,7 @@ pub fn wire_tools(all: &[Tool], default_only: bool) -> Result<Vec<u8>, serde_jso
 }
 
 /// Does this JSON contain a `pattern` key anywhere, at any depth?
+// mutate: M10 (shallow pattern search: arrays are not walked)
 pub(crate) fn has_pattern(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => map

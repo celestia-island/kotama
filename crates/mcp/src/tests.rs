@@ -170,11 +170,16 @@ fn each_limit_bites() {
 /// constants, and the build refuses if they stop being true.
 const _: () = {
     assert!(MAX_TOOLS == 24);
-    assert!(MAX_TOTAL_BYTES < 100 * 1024);
+    assert!(
+        MAX_TOTAL_BYTES == 96 * 1024,
+        "the ceiling is a ruling, not a default"
+    );
     assert!(
         MAX_TOTAL_BYTES * 8 < 798 * 1024,
         "at least eight times under the incident"
     );
+    assert!(MAX_SCHEMA_BYTES == 4 * 1024);
+    assert!(MAX_DESCRIPTION_CHARS == 400);
 };
 
 /// The groups are the six the design named, and every tool is in one.
@@ -280,5 +285,85 @@ impl<'a> From<&'a Tool> for McpRecord<'a> {
             description: tool.description,
             schema: &tool.schema,
         }
+    }
+}
+
+/// A regex buried in a combinator's array, under nesting, is still found.
+/// That is the incident's shape; a `has_pattern` that stops at a depth or
+/// skips arrays lets it through.
+///
+/// mutate: shallow-pattern-search (truncating the recursion, or not walking
+/// arrays, lets the exact schema that broke a gateway pass the gate).
+#[test]
+fn a_buried_pattern_is_still_found() {
+    for (name, schema) in [
+        (
+            "deep_pattern",
+            serde_json::json!({"a": {"b": {"c": {"d": {"e": {"pattern": "^x"}}}}}}),
+        ),
+        (
+            "anyof_pattern",
+            serde_json::json!({"anyOf": [{"type": "string", "pattern": "^y"}]}),
+        ),
+        (
+            "allof_items_pattern",
+            serde_json::json!({"allOf": [{"items": [{"pattern": "^z"}]}]}),
+        ),
+        (
+            "defs_ref_pattern",
+            serde_json::json!({"$defs": {"s": {"pattern": "^w"}}, "$ref": "#/$defs/s"}),
+        ),
+    ] {
+        let mut buried = tools();
+        buried.push(Tool::new(
+            name,
+            Group::Contract,
+            None,
+            "A tool whose regex is buried in a combinator.",
+            schema,
+            &[],
+        ));
+        assert!(
+            matches!(check_catalog(buried), Err(BudgetError::PatternRegex { tool }) if tool == name),
+            "{name}: a pattern in a combinator's array must still be found"
+        );
+    }
+}
+
+/// The wire weighs what the PR says it weighs. A report that hard-codes its
+/// numbers, or a catalog that grew, moves this.
+///
+/// mutate: report-hardcoded (a `BudgetReport` with literal counts passes every
+/// shape test and tells the gateway nothing about the body it will carry).
+#[test]
+fn the_wire_weighs_what_it_says() {
+    let report = check().unwrap();
+    assert_eq!(report.tools, 23);
+    assert_eq!(report.registered_by_default, 20);
+    assert_eq!(report.total_bytes, 8258, "all 23 tools on the wire");
+    assert_eq!(report.default_bytes, 7281, "the 20 a fresh session sees");
+}
+
+/// A golden snapshot of the whole wire list. One file pins every schema: a
+/// tool that quietly loses `additionalProperties`, gains an `addr_range` bound,
+/// or has any value edited fails here, and the diff is the review.
+///
+/// mutate: schema-edited (any change to any tool's schema changes the snapshot).
+#[test]
+fn the_wire_list_matches_its_snapshot() {
+    let body = String::from_utf8(wire_tools(&tools(), false).unwrap()).unwrap();
+    let snapshot = include_str!("../snapshots/tools-list.json");
+    if body != snapshot {
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/snapshots/tools-list.fresh.json"
+            ),
+            &body,
+        )
+        .expect("write the fresh snapshot");
+        panic!(
+            "the wire list moved; diff snapshots/tools-list.fresh.json against snapshots/tools-list.json"
+        );
     }
 }

@@ -57,6 +57,18 @@
       "file": "b",
       "find": "    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());",
       "repl": "    let total_bytes = wire_tools(&all, true).map_or(0, |v| v.len());"
+    },
+    {
+      "name": "M9 report hard-codes its byte counts",
+      "file": "b",
+      "find": "    let total_bytes = serde_json::to_vec(&wire).map_or(0, |v| v.len());",
+      "repl": "    let total_bytes = 0;"
+    },
+    {
+      "name": "M10 shallow pattern search: arrays are not walked",
+      "file": "b",
+      "find": "        serde_json::Value::Array(items) => items.iter().any(has_pattern),",
+      "repl": "        serde_json::Value::Array(_) => false,"
     }
   ]
 }
