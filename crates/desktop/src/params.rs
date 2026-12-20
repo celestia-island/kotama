@@ -1,0 +1,88 @@
+//! Turning `invoke` arguments into a [`PageRequest`] — the only logic in the
+//! shell, kept free of Tauri so it can be tested without a webview.
+
+use kotama_cli::cfg::{parse_address, PageRequest, DEFAULT_PAGE_SIZE};
+
+/// The `cfg` command's arguments as the frontend sends them.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct CfgArgs {
+    /// Path of the binary to read.
+    pub path: String,
+    /// Function RVA: `0x`-prefixed hex or decimal. Absent = the entry point.
+    pub function: Option<String>,
+    /// Page cursor, same spelling as `function`. Absent = the first page.
+    pub cursor: Option<String>,
+    /// Blocks per page. Absent = the default; `0` is a typo, not a request.
+    pub page_size: Option<usize>,
+}
+
+/// Why the arguments did not make a request. The text is what `invoke` rejects
+/// with, so it says what to fix.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ArgError {
+    /// The path is empty.
+    EmptyPath,
+    /// `function` or `cursor` is neither `0x` hex nor decimal.
+    Address {
+        /// Which field.
+        field: &'static str,
+        /// What was sent.
+        value: String,
+    },
+    /// `page_size` was `0`.
+    ZeroPageSize,
+}
+
+impl std::fmt::Display for ArgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyPath => write!(f, "cfg needs a path"),
+            Self::Address { field, value } => {
+                write!(
+                    f,
+                    "{field} wants an address (0x1040 or 4160), got {value:?}"
+                )
+            }
+            Self::ZeroPageSize => write!(f, "page_size wants a positive number"),
+        }
+    }
+}
+
+impl std::error::Error for ArgError {}
+
+/// Build the request. Absent fields take the CLI's defaults, so the shell and
+/// `kotama cfg` page the same way.
+///
+/// # Errors
+/// See [`ArgError`].
+pub fn request_from(args: &CfgArgs) -> Result<PageRequest, ArgError> {
+    // mutate: M5
+    if args.path.is_empty() {
+        return Err(ArgError::EmptyPath);
+    }
+    let address = |field: &'static str, value: &Option<String>| -> Result<Option<u64>, ArgError> {
+        value.as_deref().map_or(Ok(None), |text| {
+            // mutate: M2 (addresses passed through unparsed)
+            parse_address(text)
+                .map(Some)
+                .ok_or_else(|| ArgError::Address {
+                    // mutate: M4 (a bad address is not named)
+                    field,
+                    value: text.to_string(),
+                })
+        })
+    };
+    let function = address("function", &args.function)?;
+    let cursor = address("cursor", &args.cursor)?;
+    // mutate: M1
+    let page_size = args.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    // mutate: M3
+    if page_size == 0 {
+        return Err(ArgError::ZeroPageSize);
+    }
+    Ok(PageRequest {
+        function,
+        page_size,
+        cursor,
+    })
+}

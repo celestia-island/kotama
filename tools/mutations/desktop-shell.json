@@ -1,0 +1,43 @@
+{
+  "test": [
+    "-p",
+    "kotama-desktop",
+    "--lib"
+  ],
+  "files": {
+    "p": "crates/desktop/src/params.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 defaults are not the CLI's",
+      "file": "p",
+      "find": "    let page_size = args.page_size.unwrap_or(DEFAULT_PAGE_SIZE);",
+      "repl": "    let page_size = args.page_size.unwrap_or(1);"
+    },
+    {
+      "name": "M2 addresses passed through unparsed",
+      "file": "p",
+      "find": "            parse_address(text)\n                .map(Some)\n                .ok_or_else(|| ArgError::Address {",
+      "repl": "            Some(text.len() as u64)\n                .map(Some)\n                .ok_or_else(|| ArgError::Address {"
+    },
+    {
+      "name": "M3 a zero page is allowed",
+      "file": "p",
+      "find": "    if page_size == 0 {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M4 a bad address is not named",
+      "file": "p",
+      "find": "                    field,\n                    value: text.to_string(),",
+      "repl": "                    field: \"?\",\n                    value: String::new(),"
+    },
+    {
+      "name": "M5 an empty path is allowed",
+      "file": "p",
+      "find": "    if args.path.is_empty() {",
+      "repl": "    if false {"
+    }
+  ]
+}

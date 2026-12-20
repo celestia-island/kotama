@@ -48,7 +48,8 @@ use kotama_image::LoadedModule;
 /// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
 const SCHEMA: &str = "kotama.cfg/1";
 /// 一页默认返回多少个块。
-const DEFAULT_PAGE_SIZE: usize = 256;
+/// 一页默认返回多少个块；桌面壳与 CLI 共用。
+pub const DEFAULT_PAGE_SIZE: usize = 256;
 
 /// 一个地址 → 小写十六进制字符串。
 fn hex(address: u64) -> String {
@@ -64,6 +65,127 @@ struct Options {
     /// 在 656 块的函数上只回 256 块且没有任何提示）。
     page_size: usize,
     cursor: Option<u64>,
+}
+
+/// 入口。
+/// 一页请求：看哪个函数、从哪一页起、一页多少块。
+///
+/// CLI 从 argv 填它，桌面壳从 `invoke` 参数填它；[`cfg_document`] 只认这个。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRequest {
+    /// 函数入口 RVA；`None` = 入口点。
+    pub function: Option<u64>,
+    /// 一页多少块（`--page-size` 与 `--limit` 是同一格）。
+    pub page_size: usize,
+    /// 页游标；`None` = 第一页。
+    pub cursor: Option<u64>,
+}
+
+impl Default for PageRequest {
+    fn default() -> Self {
+        Self {
+            function: None,
+            page_size: DEFAULT_PAGE_SIZE,
+            cursor: None,
+        }
+    }
+}
+
+impl Options {
+    fn request(&self) -> PageRequest {
+        PageRequest {
+            function: self.function,
+            page_size: self.page_size,
+            cursor: self.cursor,
+        }
+    }
+}
+
+/// `kotama cfg` 失败的三种方式，文案与 CLI 既有输出逐字相同。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CfgError {
+    /// 装载失败（读不到 / 不认识的容器）。
+    Load(String),
+    /// 请求的函数不存在。
+    NoFunction {
+        /// 请求的 RVA；`None` = 入口点。
+        requested: Option<u64>,
+        /// 发现了多少函数。
+        discovered: usize,
+    },
+    /// 这个架构没有反编译器。
+    NoGraph {
+        /// 架构短名。
+        arch: String,
+    },
+}
+
+impl std::fmt::Display for CfgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Load(err) => write!(f, "{err}"),
+            Self::NoFunction {
+                requested,
+                discovered,
+            } => write!(
+                f,
+                "no function at {} ({discovered} discovered)",
+                requested.map_or_else(|| "entry".to_string(), hex)
+            ),
+            Self::NoGraph { arch } => write!(
+                f,
+                "no control-flow graph for {arch} (only x86 / x86_64 are covered)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CfgError {}
+
+/// 装载 → 发现 → 建 CFG → 投影成 `kotama.cfg/1` 文档。
+///
+/// CLI 把结果打印出来；桌面壳把它经 `invoke` 交回前端。同一函数，同一输出。
+///
+/// # Errors
+/// 三种失败见 [`CfgError`]；文案与 CLI 的 stderr 逐字相同。
+pub fn cfg_document(path: &str, request: &PageRequest) -> Result<CfgJson, CfgError> {
+    let module = crate::load_module(path).map_err(CfgError::Load)?;
+    let functions = kotama_scan::discover(&module);
+    let Some(function) = pick_function(&functions, request.function) else {
+        return Err(CfgError::NoFunction {
+            requested: request.function,
+            discovered: functions.len(),
+        });
+    };
+    // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
+    let body_limit = functions
+        .iter()
+        .find(|entry| entry.rva == function.rva)
+        .and_then(|entry| {
+            functions
+                .iter()
+                .find(|next| next.rva > entry.rva)
+                .map(|next| next.rva)
+                .or_else(|| {
+                    module
+                        .section_at(entry.rva)
+                        .map(|section| section.rva + section.size)
+                })
+        });
+    let exceptions = kotama_scan::exception_functions(&module);
+    let space = module.address_space();
+    let cfg = build_cfg(
+        &space,
+        module.module_id(),
+        module.arch,
+        function,
+        body_limit,
+        &exceptions,
+    )
+    .ok_or_else(|| CfgError::NoGraph {
+        arch: module.arch.short().to_string(),
+    })?;
+    Ok(project(&module, &cfg, function, request))
 }
 
 /// 入口。
@@ -83,54 +205,13 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(2);
     };
-    let module = match crate::load_module(&options.path) {
-        Ok(module) => module,
+    let document = match cfg_document(&options.path, &options.request()) {
+        Ok(document) => document,
         Err(err) => {
             eprintln!("kotama: {err}");
             return ExitCode::from(2);
         }
     };
-    let functions = kotama_scan::discover(&module);
-    let Some(function) = pick_function(&functions, options.function) else {
-        eprintln!(
-            "kotama: no function at {} ({} discovered)",
-            options.function.map_or_else(|| "entry".to_string(), hex),
-            functions.len()
-        );
-        return ExitCode::from(2);
-    };
-    // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
-    let body_limit = functions
-        .iter()
-        .find(|entry| entry.rva == function.rva)
-        .and_then(|entry| {
-            functions
-                .iter()
-                .find(|next| next.rva > entry.rva)
-                .map(|next| next.rva)
-                .or_else(|| {
-                    module
-                        .section_at(entry.rva)
-                        .map(|section| section.rva + section.size)
-                })
-        });
-    let exceptions = kotama_scan::exception_functions(&module);
-    let space = module.address_space();
-    let Some(cfg) = build_cfg(
-        &space,
-        module.module_id(),
-        module.arch,
-        function,
-        body_limit,
-        &exceptions,
-    ) else {
-        eprintln!(
-            "kotama: no control-flow graph for {} (only x86 / x86_64 are covered)",
-            module.arch.short()
-        );
-        return ExitCode::from(2);
-    };
-    let document = project(&module, &cfg, function, &options);
     match serde_json::to_string_pretty(&document) {
         Ok(json) => {
             println!("{json}");
@@ -214,7 +295,9 @@ fn parse(args: &[String]) -> Option<Options> {
 /// 纯数字**不会**回退成十六进制读：`1040` 是十进制 1040，不是 `0x1040`。地址数据面一律
 /// 输出 `0x` 前缀，所以这个歧义只会出现在人写的命令行参数里；选十进制是因为它读起来
 /// 就是人写的那个数。要十六进制请写 `0x`。
-fn parse_address(value: &str) -> Option<u64> {
+/// `0x` 前缀是十六进制，否则十进制；认不出返回 `None`。桌面壳与 CLI 共用。
+#[must_use]
+pub fn parse_address(value: &str) -> Option<u64> {
     let trimmed = value.trim();
     if let Some(digits) = trimmed
         .strip_prefix("0x")
@@ -245,14 +328,14 @@ fn project(
     module: &LoadedModule,
     cfg: &FunctionCfg,
     function: &kotama::FunctionEntry,
-    options: &Options,
+    request: &PageRequest,
 ) -> CfgJson {
     let blocks_total = cfg.blocks.len();
     // 游标 = 本页首块地址。三种情形必须分开，不能都退化成第 0 页：
     //   1. 没有游标          → 第一页
     //   2. 游标落在某块内      → 回退到**包含**它的那块（丢掉它等于丢代码）
     //   3. 游标 >= 最后一个块尾 → 空页 + complete:true（越界不是「再来一遍第一页」）
-    let first = match options.cursor {
+    let first = match request.cursor {
         None => 0,
         Some(cursor) => {
             match cfg
@@ -270,7 +353,7 @@ fn project(
             }
         }
     };
-    let take = options.page_size;
+    let take = request.page_size;
     // `saturating_add`：`--cursor 0xfffffffffffffff0` + 极大 `--page-size` 曾在这里
     // 让 release 二进制 panic（attempt to add with overflow，EXIT=101）。参数是外部输入，
     // 越界只能退化成「到末尾」，不能崩。
@@ -318,7 +401,7 @@ fn project(
             cursor: hex(page
                 .first()
                 .map(|block| block.start)
-                .or(options.cursor)
+                .or(request.cursor)
                 .unwrap_or(cfg.rva)),
             blocks_total,
             blocks_returned: page.len(),

@@ -11,9 +11,10 @@ use std::process::ExitCode;
 use kotama::AddressSpace;
 use kotama::ABI_VERSION;
 use kotama_backend_ghidra::GhidraOracle;
+use kotama_cli::cfg;
+use kotama_cli::load_module;
 use kotama_decomp::decompile_function_bounded_with_exceptions;
 use kotama_host::TargetProcess;
-use kotama_image::LoadedModule;
 use kotama_scan::call_graph;
 use kotama_scan::discover;
 use kotama_scan::field_xrefs;
@@ -21,7 +22,6 @@ use kotama_scan::string_xrefs;
 use kotama_scan::vtables_with_rtti;
 use serde::Serialize;
 
-mod cfg;
 mod hook;
 mod proxy;
 mod resource;
@@ -1552,29 +1552,6 @@ fn sanitize_symbol(name: &str) -> String {
     } else {
         cleaned
     }
-}
-
-fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
-    let base = Path::new(path);
-    [
-        base.with_extension("pdb"),
-        std::path::PathBuf::from(format!("{path}.pdb")),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-}
-
-/// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败）。
-pub(crate) fn load_module(path: &str) -> Result<LoadedModule, String> {
-    let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
-    if let Some(pdb) = companion_pdb(path) {
-        match module.load_pdb(&pdb) {
-            Ok(added) => eprintln!("# pdb: {} (+{added} procedures)", pdb.display()),
-            Err(err) => eprintln!("# pdb: {pdb:?} ignored: {err}"),
-        }
-    }
-    Ok(module)
 }
 
 fn analyze(args: &[String]) -> ExitCode {
