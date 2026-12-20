@@ -14,7 +14,7 @@
       "name": "M1 the static anchor is no longer recognised",
       "file": "p",
       "find": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let found = modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;",
-      "repl": "fn module_of(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let _ = (modules, slot);\n    let found: Option<&(u64, u64, u64, String)> = None?;"
+      "repl": "fn module_of(_modules: &[(u64, u64, u64, String)], _slot: u64) -> Option<(u64, &String)> {\n    None\n}\n\n#[allow(dead_code)]\nfn module_of_original(modules: &[(u64, u64, u64, String)], slot: u64) -> Option<(u64, &String)> {\n    let found = modules\n        .iter()\n        .find(|(start, end, _, _)| *start <= slot && slot < *end)?;"
     },
     {
       "name": "M2 the offsets are built inside-out",
@@ -103,8 +103,8 @@
     {
       "name": "M24 the cluster starts from any mapping",
       "file": "p",
-      "find": "    let mut spans: Vec<(&str, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();",
-      "repl": "    let mut spans: Vec<(&str, u64, u64)> = entries\n        .iter()\n        .filter(|entry| !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();"
+      "find": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();",
+      "repl": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();"
     },
     {
       "name": "M27 the anchor base is the mapping start",
@@ -115,8 +115,8 @@
     {
       "name": "M28 only the first executable cluster is kept",
       "file": "p",
-      "find": "        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .collect();",
-      "repl": "        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end))\n        .take(1)\n        .collect();"
+      "find": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .collect();",
+      "repl": "    let mut spans: Vec<(&str, u64, u64, u64)> = entries\n        .iter()\n        .filter(|entry| entry.executable && !entry.path.is_empty())\n        .filter(|entry| {\n            image_bias\n                .get(entry.path.as_str())\n                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)\n        })\n        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))\n        .take(1)\n        .collect();"
     },
     {
       "name": "M29 an unreadable chunk is not reported",
@@ -129,6 +129,18 @@
       "file": "p",
       "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
       "repl": "                scan.unreadable_chunks += 1;"
+    },
+    {
+      "name": "M20 same-path mappings are merged into one envelope",
+      "file": "p",
+      "find": "                if span.0 != entry.path || entry.start > span.2 || entry.end < span.1 {\n                    continue;\n                }",
+      "repl": "                if span.0 != entry.path {\n                    continue;\n                }"
+    },
+    {
+      "name": "M26 the bias check is dropped",
+      "file": "p",
+      "find": "                if bias.abs_diff(span.3) > BIAS_SLACK {\n                    continue;\n                }",
+      "repl": "                let _ = bias;"
     }
   ]
 }

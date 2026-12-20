@@ -57,7 +57,7 @@
       "name": "M25 the cap is off by one",
       "file": "m",
       "find": "                Some(value) => options.max_chains = value,",
-      "repl": "                Some(value) => options.max_chains = value.saturating_add(1),"
+      "repl": "                Some(value) => {\n                    let value: usize = value;\n                    options.max_chains = value + 1;\n                }"
     }
   ]
 }

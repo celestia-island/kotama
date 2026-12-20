@@ -302,26 +302,50 @@ pub struct ModuleMapping {
     pub path: String,
 }
 
-/// 从 maps 文本算模块映射（纯函数，便于用合成 maps 钉住「按映射 + 连续簇」）。
+/// 从 maps 文本算模块映射（纯函数，便于用合成 maps 钉住「load bias + 连续簇」）。
 ///
-/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② **每个可执行映射**
-/// 起一个簇（一个大程序可以有多个可执行簇——Node 的 JIT 段与主映像都带执行位）；
-/// ③ 簇只向**连续相邻**的同路径映射生长，相邻簇合并；簇外的同路径映射——被匿名页
-/// 隔开的那段、把自身映像 `MAP_PRIVATE` 重映射到远地址的副本——不是模块的一部分。
-///
-/// 不用 `start - offset` 恒等判 bias：ELF 的段之间常有 `p_vaddr`/`p_offset` 不等差
-/// （`.bss` 对齐填充就会差一页），恒等会把合法的数据段踢出去。
+/// 判据：① 路径是普通文件（memfd/anon_inode/deleted/设备不算）；② 映射的 load bias
+/// `start - offset` 与该路径可执行映射的 bias **相差不超过八页**——真映像各段的 bias
+/// 只差段间对齐填充（几页）；把自身映像 `MAP_PRIVATE` 重映射
+/// （哪怕再 `mprotect` 成可执行）到远地址的副本 bias 是天文数字，不是模块的一部分。
+/// 每个可执行映射各起一簇（大程序可以有多个可执行段——Node 的主映像与它的代码段
+/// 都带执行位），簇只向连续相邻的同路径映射生长、相触的簇合并。
 #[cfg(target_os = "linux")]
 #[must_use]
 pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
+    // Segment alignment padding in a real ELF puts a segment's load bias a few
+    // pages off the image's (a cargo test binary's .bss sits three pages out);
+    // a private re-map at a far address is off by gigabytes. Eight pages of
+    // slack tell the two apart.
+    const BIAS_SLACK: u64 = 8 * 0x1000;
     let entries = crate::parse_maps(maps_text);
-    // Seed one span per executable mapping, then grow every span while a
-    // same-path mapping is adjacent to (or inside) it; neighbouring spans
-    // of one path merge.
-    let mut spans: Vec<(&str, u64, u64)> = entries
+    let bias_of = |entry: &crate::MapEntry| entry.start.saturating_sub(entry.offset);
+    // Seed one span per executable mapping; a same-path mapping joins a span
+    // when its bias is within a page of the span's executable bias and it is
+    // adjacent (or inside).
+    // The image's own bias per path: the lowest-addressed executable mapping's.
+    let mut image_bias: BTreeMap<&str, u64> = BTreeMap::new();
+    for entry in &entries {
+        if entry.executable && !entry.path.is_empty() {
+            let bias = bias_of(entry);
+            image_bias
+                .entry(entry.path.as_str())
+                .and_modify(|kept| *kept = (*kept).min(bias))
+                .or_insert(bias);
+        }
+    }
+    // Every executable mapping seeds a span, but only when its load bias is the
+    // image's (within a page): a private re-map of the image at a far address,
+    // even made executable, has a bias of its own and is not the image.
+    let mut spans: Vec<(&str, u64, u64, u64)> = entries
         .iter()
         .filter(|entry| entry.executable && !entry.path.is_empty())
-        .map(|entry| (entry.path.as_str(), entry.start, entry.end))
+        .filter(|entry| {
+            image_bias
+                .get(entry.path.as_str())
+                .is_some_and(|kept| bias_of(entry).abs_diff(*kept) <= BIAS_SLACK)
+        })
+        .map(|entry| (entry.path.as_str(), entry.start, entry.end, bias_of(entry)))
         .collect();
     loop {
         let mut grew = false;
@@ -329,8 +353,12 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
             if entry.path.is_empty() {
                 continue;
             }
+            let bias = bias_of(entry);
             for span in spans.iter_mut() {
                 if span.0 != entry.path || entry.start > span.2 || entry.end < span.1 {
+                    continue;
+                }
+                if bias.abs_diff(span.3) > BIAS_SLACK {
                     continue;
                 }
                 let new = (span.1.min(entry.start), span.2.max(entry.end));
@@ -340,13 +368,15 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
                 }
             }
         }
-        // Merge spans of one path that now touch or overlap.
-        let mut merged: Vec<(&str, u64, u64)> = Vec::with_capacity(spans.len());
+        // Merge spans of one path that now touch or overlap and share a bias.
+        let mut merged: Vec<(&str, u64, u64, u64)> = Vec::with_capacity(spans.len());
         for span in spans.iter() {
-            match merged
-                .iter_mut()
-                .find(|m| m.0 == span.0 && span.1 <= m.2 && span.2 >= m.1)
-            {
+            match merged.iter_mut().find(|m| {
+                m.0 == span.0
+                    && span.1 <= m.2
+                    && span.2 >= m.1
+                    && m.3.abs_diff(span.3) <= BIAS_SLACK
+            }) {
                 Some(m) => {
                     let new = (m.1.min(span.1), m.2.max(span.2));
                     if new != (m.1, m.2) {
@@ -362,9 +392,9 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
             break;
         }
     }
-    spans.sort_by_key(|(path, start, _)| (*path, *start));
+    spans.sort_by_key(|(path, start, _, _)| (*path, *start));
     let mut out: Vec<ModuleMapping> = Vec::new();
-    for (path, start, end) in spans {
+    for (path, start, end, _) in spans {
         // Only a real file is a module: memfd:, anon_inode:, socket:, deleted
         // files and devices all fail this check.
         let Ok(meta) = std::fs::metadata(path) else {
@@ -376,7 +406,6 @@ pub fn module_mappings_from_maps(maps_text: &str) -> Vec<ModuleMapping> {
         out.push(ModuleMapping {
             start,
             end,
-            // Load base = the cluster's lowest mapped address (the offset-0 page).
             base: start,
             path: path.to_string(),
         });
@@ -775,7 +804,8 @@ mod tests {
     /// 不是模块，没有执行映射的数据 mmap 不是模块。
     ///
     /// mutate: M20 (same-path mappings are merged into one envelope) / M24 (the
-    /// cluster starts from any mapping, not only an executable one).
+    /// cluster starts from any mapping, not only an executable one) / M26 (the
+    /// load-bias check is dropped, so a far executable re-map becomes a module).
     #[cfg(target_os = "linux")]
     #[test]
     fn module_mappings_follow_the_load_bias() {
@@ -785,9 +815,10 @@ mod tests {
                     00400800-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
                     00401000-00401800 r--p 00000800 08:01 1 /proc/self/exe\n\
                     00401800-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
-                    00402000-00403000 rw-p 00000000 00:00 0\n\
-                    00403000-00404000 r--p 00002000 08:01 1 /proc/self/exe\n\
-                    7f0000000000-7f0000001000 r--p 00000000 08:01 1 /proc/self/exe\n\
+                    00402000-00403000 rw-p 0ff00000 08:01 1 /proc/self/exe\n\
+                    00403000-00404000 rw-p 00000000 00:00 0\n\
+                    00404000-00405000 r--p 00003000 08:01 1 /proc/self/exe\n\
+                    7f0000000000-7f0000001000 r-xp 00000000 08:01 1 /proc/self/exe\n\
                     7f1000000000-7f1000010000 r--p 00000000 08:01 2 /etc/ld.so.cache\n";
         let mappings = module_mappings_from_maps(maps);
         let covered = |address: u64| {
@@ -796,24 +827,24 @@ mod tests {
                 .any(|m| m.start <= address && address < m.end)
         };
         assert!(
-            covered(0x400010),
-            "the text mapping is a module: {mappings:?}"
-        );
-        assert!(
-            covered(0x401c10),
-            "the data/.bss mapping is contiguous and is a module: {mappings:?}"
+            covered(0x400010) && covered(0x401c10),
+            "the image (text + data) is one cluster: {mappings:?}"
         );
         assert!(
             !covered(0x402010),
-            "the anonymous gap cuts the cluster: {mappings:?}"
+            "an adjacent same-path mapping with a foreign load bias is not the module: {mappings:?}"
         );
         assert!(
             !covered(0x403010),
-            "a same-path mapping beyond an anonymous gap is not the module: {mappings:?}"
+            "the anonymous gap is not the module: {mappings:?}"
+        );
+        assert!(
+            !covered(0x404010),
+            "a same-path mapping beyond the gap is not the module: {mappings:?}"
         );
         assert!(
             !covered(0x7f0000000000),
-            "a private re-map of the same file at a far address is not the module: {mappings:?}"
+            "a far private re-map made executable is not the module: {mappings:?}"
         );
         assert!(
             !covered(0x7f1000000000),
@@ -826,8 +857,9 @@ mod tests {
         );
     }
 
-    /// 大程序有**多个可执行簇**（Node 的主映像与 JIT 段都带执行位）：每个簇各带自己的
-    /// 数据段；两簇之间被匿名页隔开，互不吞并。锚的 base 是该路径所有簇里最低的。
+    /// 大程序有**多个可执行簇**（Node 的主映像、它的代码段都带执行位，且 load bias
+    /// 全部一致）：每个簇各带自己的数据段；簇之间被匿名页隔开，互不吞并。锚的 base 是
+    /// 该路径所有簇里最低的。
     ///
     /// mutate: M28 (only the first executable cluster is kept).
     #[cfg(target_os = "linux")]
@@ -838,9 +870,9 @@ mod tests {
         let maps = "00400000-00401000 r-xp 00000000 08:01 1 /proc/self/exe\n\
                     00401000-00402000 rw-p 00001000 08:01 1 /proc/self/exe\n\
                     00410000-00420000 rw-p 00000000 00:00 0\n\
-                    00600000-00680000 r-xp 00000000 08:01 1 /proc/self/exe\n\
-                    00680000-006b90000 r--p 00100000 08:01 1 /proc/self/exe\n\
-                    006b90000-006ba0000 rw-p 00680000 08:01 1 /proc/self/exe\n";
+                    00600000-00680000 r-xp 00200000 08:01 1 /proc/self/exe\n\
+                    00680000-006b90000 r--p 00280000 08:01 1 /proc/self/exe\n\
+                    006b90000-006ba0000 rw-p 006790000 08:01 1 /proc/self/exe\n";
         let mappings = module_mappings_from_maps(maps);
         let covered = |address: u64| {
             mappings
