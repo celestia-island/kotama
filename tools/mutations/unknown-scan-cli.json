@@ -7,7 +7,8 @@
   ],
   "files": {
     "m": "crates/cli/src/main.rs",
-    "t": "crates/cli/tests/live_scan_cli.rs"
+    "t": "crates/cli/tests/live_scan_cli.rs",
+    "n": "crates/host/src/scanner.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -58,6 +59,30 @@
       "file": "m",
       "find": "            std::thread::sleep(std::time::Duration::from_millis(400));\n            session = scanner::next_scan(&process, &session, &predicate);",
       "repl": "            std::thread::sleep(std::time::Duration::from_millis(400));\n            session = scanner::next_scan(&process, &session, &predicate);\n            break;"
+    },
+    {
+      "name": "M15 unchanged accepts everything",
+      "file": "n",
+      "find": "            Predicate::Unchanged => current == hit.value,",
+      "repl": "            Predicate::Unchanged => true,"
+    },
+    {
+      "name": "M16 changed rejects everything",
+      "file": "n",
+      "find": "            Predicate::Changed => current != hit.value,",
+      "repl": "            Predicate::Changed => false,"
+    },
+    {
+      "name": "M17 increased accepts everything",
+      "file": "n",
+      "find": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                        | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };",
+      "repl": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, _) | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };"
+    },
+    {
+      "name": "M18 decreased rejects everything",
+      "file": "n",
+      "find": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                        | (Predicate::Decreased, std::cmp::Ordering::Less)\n                )\n            }\n        };",
+      "repl": "        let keep = match predicate {\n            Predicate::Exact(value) => &current == value,\n            Predicate::Unchanged => current == hit.value,\n            Predicate::Changed => current != hit.value,\n            Predicate::Increased | Predicate::Decreased => {\n                let ordering = current.as_key().cmp(&hit.value.as_key());\n                matches!(\n                    (predicate, ordering),\n                    (Predicate::Increased, std::cmp::Ordering::Greater)\n                )\n            }\n        };"
     }
   ]
 }

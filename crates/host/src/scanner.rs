@@ -562,7 +562,7 @@ mod tests {
         assert!(hits.iter().all(|h| h.value == Value::U32(0)));
     }
 
-    /// 上限是硬闸：候选攒到 `cap` 就停，不再往下走（保险丝，不是截断）。
+    /// 上限是硬闸：候选攒到 `cap` 就停，并且**返回 true**（调用方据此标 `truncated`）。
     ///
     /// mutate: M2 (the candidate cap is dropped).
     #[test]

@@ -14,9 +14,8 @@ fn pid() -> String {
     std::process::id().to_string()
 }
 
-/// Unknown initial value + `--then unchanged`: every aligned slot is a
-/// candidate at first, and the unchanged filter keeps them all (a process's
-/// memory is mostly stable in the milliseconds between the two reads).
+/// Unknown initial value on this test process: every aligned slot is a candidate
+/// at first (the count stops at the 200k fuse, which the truncated test pins).
 ///
 /// mutate: M3 (the CLI refuses --unknown).
 #[test]
@@ -45,47 +44,6 @@ fn unknown_initial_value_scan_runs_on_a_live_process() {
         .unwrap();
     assert!(count > 32, "expected many candidates, got {count}");
     assert!(count <= 200_000, "the MAX_HITS fuse did not hold: {count}");
-}
-
-/// Narrowing after an unknown first scan: `--then unchanged` must not grow the
-/// candidate set.
-#[test]
-fn unknown_initial_value_then_unchanged_never_grows() {
-    let first = kotama()
-        .args([&pid(), "--unknown", "u64"])
-        .output()
-        .unwrap();
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let narrowed = kotama()
-        .args([
-            &pid(),
-            "--unknown",
-            "u64",
-            "--then",
-            "unchanged",
-            "--times",
-            "2",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        narrowed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&narrowed.stderr)
-    );
-    let count = |out: &[u8]| -> usize {
-        String::from_utf8_lossy(out)
-            .lines()
-            .find(|line| line.contains("\"count\""))
-            .and_then(|line| line.split(':').nth(1))
-            .map(|n| n.trim().trim_end_matches(',').parse().unwrap())
-            .unwrap()
-    };
-    assert!(count(&narrowed.stdout) <= count(&first.stdout));
 }
 
 /// `--exact` and `--unknown` are two different first scans; asking for both is
@@ -200,8 +158,8 @@ fn a_large_process_reports_truncated_instead_of_a_silent_prefix() {
 /// A small process stays under the fuse, says so, and its u64 candidates all
 /// sit on absolute 8-byte boundaries (not merely aligned inside their region).
 ///
-/// mutate: M11 (`truncated` hard-coded true) / M6 (alignment counted from the
-/// region start) / M5 (one query continues, one stops at the region edge).
+/// mutate: M11 (`truncated` hard-coded true) / M14 (u64 scanned as a 4-byte kind,
+/// whose 4-aligned candidates would violate the 8-byte check).
 #[test]
 fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
     let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
@@ -337,4 +295,94 @@ fn times_runs_the_requested_number_of_rounds() {
             "six rounds slept only {elapsed:?}"
         );
     });
+}
+
+/// Every narrowing predicate separates candidates in the direction it names.
+/// An increasing and a decreasing counter make `increased` and `decreased`
+/// deterministic; `changed` / `unchanged` then have wide margins.
+///
+/// mutate: M15 (unchanged accepts everything) / M16 (changed rejects everything)
+/// / M17 (increased accepts everything) / M18 (decreased rejects everything).
+#[test]
+fn the_four_narrowing_predicates_separate_candidates() {
+    let up = Command::new("/bin/sh")
+        .args(["-c", "i=0; while :; do i=$((i+1)); /bin/sleep 0.01; done"])
+        .spawn()
+        .unwrap();
+    let mut up = up;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let up_pid = up.id().to_string();
+
+    let unknown = count_of(&scan(&[&up_pid, "--unknown", "u32"]));
+    let increased = count_of(&scan(&[
+        &up_pid,
+        "--unknown",
+        "u32",
+        "--then",
+        "increased",
+        "--times",
+        "1",
+    ]));
+    let changed = count_of(&scan(&[
+        &up_pid,
+        "--unknown",
+        "u32",
+        "--then",
+        "changed",
+        "--times",
+        "1",
+    ]));
+    let unchanged = count_of(&scan(&[
+        &up_pid,
+        "--unknown",
+        "u32",
+        "--then",
+        "unchanged",
+        "--times",
+        "1",
+    ]));
+    let _ = up.kill();
+    let _ = up.wait();
+
+    assert!(
+        unknown > 90_000,
+        "expected a large candidate set, got {unknown}"
+    );
+    assert!(
+        increased > 0 && increased < 1_000,
+        "an increasing counter must be a rare hit, got {increased} of {unknown}"
+    );
+    assert!(
+        changed > 0 && changed < 1_000,
+        "only the slots that moved may pass `changed`, got {changed} of {unknown}"
+    );
+    assert!(
+        unchanged > 90_000 && unchanged < unknown,
+        "`unchanged` must keep most but not all: {unchanged} of {unknown}"
+    );
+
+    let mut down = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "i=1000000; while :; do i=$((i-1)); /bin/sleep 0.01; done",
+        ])
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let down_pid = down.id().to_string();
+    let decreased = count_of(&scan(&[
+        &down_pid,
+        "--unknown",
+        "u32",
+        "--then",
+        "decreased",
+        "--times",
+        "1",
+    ]));
+    let _ = down.kill();
+    let _ = down.wait();
+    assert!(
+        decreased > 0 && decreased < 1_000,
+        "a decreasing counter must be a rare hit, got {decreased}"
+    );
 }
