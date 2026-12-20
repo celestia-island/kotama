@@ -33,12 +33,12 @@ pub const MAX_TOOLS: usize = 24;
 
 /// How many bytes the whole `tools/list` body may take, serialised.
 ///
-/// Sixteen times under the incident's ~798 KB, and **reachable**: at 96 KiB it
-/// was dead — fewer than 24 tools at under 4 KiB each cannot exceed 92 KiB, so
-/// the per-tool and count ceilings already implied it and no catalog could
-/// ever trip it. A ceiling nothing can reach is a ceiling nothing tests.
-/// The shipped list weighs 8 KiB; this leaves room to grow and still bite.
-pub const MAX_TOTAL_BYTES: usize = 48 * 1024;
+/// About eight times under the incident's ~798 KB. It is reachable — a
+/// catalog of 23 tools with 4 KiB schemas and 400-character descriptions
+/// weighs ~102 KiB — and the shipped list weighs 8 KiB, so there is room to
+/// grow and still trip it. A catalog that does fails to build instead of
+/// failing a gateway at runtime.
+pub const MAX_TOTAL_BYTES: usize = 96 * 1024;
 
 /// How many bytes one tool's `inputSchema` may take.
 pub const MAX_SCHEMA_BYTES: usize = 4 * 1024;

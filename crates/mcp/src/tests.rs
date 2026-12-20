@@ -175,13 +175,10 @@ fn each_limit_bites() {
 /// constants, and the build refuses if they stop being true.
 const _: () = {
     assert!(MAX_TOOLS == 24, "an exclusive bound: fewer than 24");
+    assert!(MAX_TOTAL_BYTES == 96 * 1024, "the ruling's figure");
     assert!(
-        MAX_TOTAL_BYTES == 48 * 1024,
-        "reachable: under 23 × 4 KiB, or nothing can trip it"
-    );
-    assert!(
-        MAX_TOTAL_BYTES * 16 < 798 * 1024,
-        "sixteen times under the incident"
+        MAX_TOTAL_BYTES * 8 < 798 * 1024,
+        "about eight times under the incident"
     );
     assert!(MAX_SCHEMA_BYTES == 4 * 1024);
     assert!(MAX_DESCRIPTION_CHARS == 400);
@@ -504,24 +501,40 @@ fn the_byte_ceilings_bite_on_their_own() {
         Err(BudgetError::SchemaTooLarge { tool, .. }) if tool == "fat"
     ));
 
-    // The whole wire over the total: twenty tools each just under the
-    // per-tool ceiling weigh well past it. The blob is sized so the *serialised*
-    // schema stays under, not the raw string — the wrapper adds bytes.
+    // The whole wire over the total: the heaviest legal catalog — every tool
+    // at the count, schema and description ceilings at once — weighs ~102 KiB.
+    // The blob is sized so the *serialised* schema stays under, not the raw
+    // string; the wrapper adds bytes, and so do name and description.
     let mut heavy = Vec::new();
-    for i in 0..20 {
+    let heavy_description: &'static str =
+        Box::leak("d".repeat(MAX_DESCRIPTION_CHARS).into_boxed_str());
+    // Find the blob length whose *serialised* schema is exactly at the ceiling:
+    // the check is `>`, so a schema of exactly MAX_SCHEMA_BYTES is legal.
+    let blob_len = (0..MAX_SCHEMA_BYTES)
+        .find(|n| {
+            serde_json::json!({ "blob": "y".repeat(*n) })
+                .to_string()
+                .len()
+                == MAX_SCHEMA_BYTES
+        })
+        .expect("some blob lands exactly on the ceiling");
+    for i in 0..(MAX_TOOLS - 1) {
         let candidate = Tool {
             name: Box::leak(format!("heavy_{i}").into_boxed_str()),
             group: Group::Contract,
             capability: None,
-            description: "A heavy tool.",
-            schema: serde_json::json!({ "blob": "y".repeat(MAX_SCHEMA_BYTES - 400) }),
+            description: heavy_description,
+            schema: serde_json::json!({ "blob": "y".repeat(blob_len) }),
         };
-        assert!(
-            candidate.schema.to_string().len() < MAX_SCHEMA_BYTES,
-            "each heavy tool must itself be under the per-tool ceiling"
+        assert_eq!(
+            candidate.schema.to_string().len(),
+            MAX_SCHEMA_BYTES,
+            "each heavy tool sits exactly at the per-tool ceiling"
         );
         heavy.push(candidate);
     }
+    // And the whole is over the total: the heaviest legal catalog weighs ~102 KiB.
+    assert!(wire_tools(&heavy, false).unwrap().len() > MAX_TOTAL_BYTES);
     assert!(matches!(
         check_catalog(heavy),
         Err(BudgetError::TooManyBytes { .. })
