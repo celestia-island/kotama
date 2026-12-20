@@ -1,0 +1,134 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "live_elf"
+  ],
+  "files": {
+    "l": "crates/host/src/live_elf.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the RVA is not rebased on the lowest p_vaddr",
+      "file": "l",
+      "find": "    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];",
+      "repl": "    let lowest = 0u64;\n    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];"
+    },
+    {
+      "name": "M2 a read may cross a hole between segments",
+      "file": "l",
+      "find": "        if len > 0\n            && !self\n                .segments\n                .iter()\n                .any(|segment| segment.contains(rva, len))\n        {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 every mapping is accepted regardless of its name",
+      "file": "l",
+      "find": "        if !module_name_matches(&entry.path, module) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M4 the file-backed bytes are not read",
+      "file": "l",
+      "find": "            buffer[start..end].copy_from_slice(&bytes);",
+      "repl": "            let _ = &bytes;"
+    },
+    {
+      "name": "M5 the segment bound is not enforced",
+      "file": "l",
+      "find": "        let start = usize::try_from(rva).ok()?;\n        self.image.get(start..start.checked_add(len)?)",
+      "repl": "        let _ = rva;\n        self.image.get(0..len)"
+    },
+    {
+      "name": "M6 the entry RVA keeps the link address",
+      "file": "l",
+      "find": "    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);",
+      "repl": "    let entry_rva = (entry != 0 && entry >= lowest).then_some(entry);"
+    },
+    {
+      "name": "M12 the phdr table cap is dropped",
+      "file": "l",
+      "find": "    (len != 0 && len <= MAX_PHDR_BYTES).then_some(len)",
+      "repl": "    (len != 0).then_some(len)"
+    },
+    {
+      "name": "M13 the write and execute bits are swapped",
+      "file": "l",
+      "find": "                write: load.flags & 2 != 0,\n                execute: load.flags & 1 != 0,",
+      "repl": "                write: load.flags & 1 != 0,\n                execute: load.flags & 2 != 0,"
+    },
+    {
+      "name": "M14 the bss tail is filled instead of zero",
+      "file": "l",
+      "find": "    let mut buffer = vec![0u8; usize::try_from(total).unwrap()];",
+      "repl": "    let mut buffer = vec![0xa5u8; usize::try_from(total).unwrap()];"
+    },
+    {
+      "name": "M15 the live size cap is dropped",
+      "file": "l",
+      "find": "    if total > MAX_LIVE_ELF_BYTES {",
+      "repl": "    if total > u64::MAX {"
+    },
+    {
+      "name": "M7 the main image is taken from another module",
+      "file": "l",
+      "find": "    live_elf_preferring(process, &name, Some(&raw))",
+      "repl": "    let _ = (&name, &raw);\n    live_elf(process, \"libc.so.6\")"
+    },
+    {
+      "name": "M16 the deleted suffix is not stripped from /proc/pid/exe",
+      "file": "l",
+      "find": "    let raw = raw.strip_suffix(\" (deleted)\").unwrap_or(&raw).to_string();",
+      "repl": "    let raw = raw.clone();"
+    },
+    {
+      "name": "M17 the coverage guard accepts a partial copy",
+      "file": "l",
+      "find": "        covered_to = covered_to.max(*member_end);",
+      "repl": "        covered_to = *member_end;"
+    },
+    {
+      "name": "M18 an absent entry becomes RVA 0",
+      "file": "l",
+      "find": "    let entry_rva = (entry != 0 && entry >= lowest).then(|| entry - lowest);",
+      "repl": "    let entry_rva = (entry >= lowest).then(|| entry - lowest);"
+    },
+    {
+      "name": "M20 the executable-coverage half is skipped",
+      "file": "l",
+      "find": "    backed_ok && exec_ok",
+      "repl": "    let _ = exec_ok;\n    backed_ok"
+    },
+    {
+      "name": "M21 a non-executable segment may sit in an executable mapping",
+      "file": "l",
+      "find": "    backed_ok && exec_ok && perm_ok && write_honoured",
+      "repl": "    let _ = (perm_ok, write_honoured);\n    backed_ok && exec_ok"
+    },
+    {
+      "name": "M22 a readonly data copy is accepted",
+      "file": "l",
+      "find": "    let write_honoured = write_ranges.is_empty()",
+      "repl": "    let write_honoured = true;\n    let _ = &write_ranges;"
+    },
+    {
+      "name": "M23 the coverage guard is bypassed for every candidate",
+      "file": "l",
+      "find": "            Ok(image) if image_is_covered(&image, &members, &entries) => return Ok(image),",
+      "repl": "            Ok(image) if { let _ = image_is_covered(&image, &members, &entries); true } => return Ok(image),"
+    },
+    {
+      "name": "M24 the preferred path is not tried first",
+      "file": "l",
+      "find": "    (!preferred, std::cmp::Reverse(start))",
+      "repl": "    (false, std::cmp::Reverse(start))"
+    },
+    {
+      "name": "M25 candidates are tried lowest base first",
+      "file": "l",
+      "find": "    (!preferred, std::cmp::Reverse(start))",
+      "repl": "    (!preferred, std::cmp::Reverse(!0 - start))"
+    }
+  ]
+}

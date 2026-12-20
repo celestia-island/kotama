@@ -1,0 +1,38 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "live_elf_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs"
+  },
+  "anchor_comments": false,
+  "mutations": [
+    {
+      "name": "M8 the main image is not used when --module is absent",
+      "file": "m",
+      "find": "        None => kotama_host::live_elf::live_main_elf(process),",
+      "repl": "        None => kotama_host::live_elf::live_elf(process, \"libc.so.6\"),"
+    },
+    {
+      "name": "M9 --module is ignored",
+      "file": "m",
+      "find": "        Some(name) => kotama_host::live_elf::live_elf(process, name),",
+      "repl": "        Some(_name) => kotama_host::live_elf::live_main_elf(process),"
+    },
+    {
+      "name": "M10 sections are not exposed",
+      "file": "m",
+      "find": "        sections: image\n            .sections()\n            .iter()",
+      "repl": "        sections: image\n            .sections()\n            .iter()\n            .take(0)"
+    },
+    {
+      "name": "M11 a missing module reports success",
+      "file": "m",
+      "find": "        Err(err) => {\n            eprintln!(\"kotama: {err}\");\n            return ExitCode::from(2);\n        }\n    };\n    let functions = kotama_scan::discover_with(",
+      "repl": "        Err(err) => {\n            eprintln!(\"kotama: {err}\");\n            return ExitCode::SUCCESS;\n        }\n    };\n    let functions = kotama_scan::discover_with("
+    }
+  ]
+}
