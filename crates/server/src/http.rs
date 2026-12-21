@@ -584,6 +584,14 @@ mod tests {
         // not wait, the socket would be gone before the last byte mattered.
         let shutting = tokio::spawn(server.shutdown());
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Order, not just outcome: the body is still short, so a shutdown that
+        // waits cannot have returned yet. A server that stopped accepting but
+        // let the connection task run detached would answer the request below
+        // *and* have returned here - the answer alone would not tell on it.
+        assert!(
+            !shutting.is_finished(),
+            "shutdown returned while the request was still arriving"
+        );
         stream
             .write_all(&body.as_bytes()[body.len() - 1..])
             .await
