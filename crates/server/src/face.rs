@@ -68,7 +68,6 @@ impl Server {
     }
 }
 
-// mutate: M8 (dropping the server leaves the listener serving)
 // mutate: M10 (dropping the server leaves the listener serving)
 impl Drop for Server {
     fn drop(&mut self) {
