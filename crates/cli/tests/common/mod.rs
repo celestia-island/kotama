@@ -27,6 +27,11 @@ impl Target {
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
+
+    /// The probe's directory, for a test that watches it go away.
+    pub fn dir(&self) -> Option<&std::path::Path> {
+        self.dir.as_deref()
+    }
 }
 
 impl Drop for Target {
@@ -88,11 +93,17 @@ fn build_probe() -> Option<(PathBuf, PathBuf)> {
         .arg(&source)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        // `piped`, not `null`: a build that fails must say why. The
+        // host's `cc()` does the same, for the same reason.
+        .stderr(std::process::Stdio::piped())
         .output();
     match built {
         Ok(out) if out.status.success() => Some((dir, binary)),
-        Ok(out) => panic!("cc failed to build the probe: {}", out.status),
+        Ok(out) => panic!(
+            "cc failed to build the probe ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let _ = std::fs::remove_dir_all(&dir);
             None

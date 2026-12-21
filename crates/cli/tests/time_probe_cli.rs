@@ -89,3 +89,42 @@ fn time_probe_api_flag_narrows_and_refuses_garbage() {
         assert_eq!(output.status.code(), Some(2), "{bad:?}");
     }
 }
+
+/// The handle leaves nothing behind: the child is reaped and the directory it
+/// was built in is gone. Neither happens by itself - without the reap the probe
+/// loops on past the run, and without the removal a pid reused later meets a
+/// directory of its own name.
+///
+/// mutate: target-not-reaped / target-dir-kept (either one leaves the run
+/// looking clean).
+#[test]
+fn the_target_leaves_nothing_behind() {
+    let Some(target) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
+    let pid = target.pid();
+    let dir = target
+        .dir()
+        .expect("the handle owns a directory")
+        .to_path_buf();
+    assert!(
+        dir.is_dir(),
+        "{} is where the probe was built",
+        dir.display()
+    );
+    assert!(
+        std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "{pid} live"
+    );
+    drop(target);
+    assert!(!dir.exists(), "{} outlived the handle", dir.display());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{pid} still in /proc after drop"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

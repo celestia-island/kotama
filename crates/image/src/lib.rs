@@ -2164,8 +2164,14 @@ mod tests {
         // Ground truth from `readelf -rW` on the same bytes, so the test does
         // not bake any link addresses in.
         for name in ["nanosleep", "free", "__libc_start_main"] {
-            let expected = readelf_slot(path, name);
-            assert_eq!(slot(name), expected, "{name} must match readelf");
+            let expected = readelf_slot(path, name).unwrap_or_else(|| {
+                panic!("readelf reports no {name} relocation: the probe must import it")
+            });
+            // `readelf` finding it does not make the module finding it true: a
+            // `None` against a `None` would compare equal and pass while the
+            // symbol was missing from both. Both sides are asserts now.
+            let found = slot(name).unwrap_or_else(|| panic!("{name} is not in the module"));
+            assert_eq!(found, expected, "{name} must match readelf");
         }
     }
     /// 一个手搓的 ELF32 镜像：`DT_REL` 指向 `.rel.dyn`（一个 `R_386_GLOB_DAT`），
@@ -2377,11 +2383,17 @@ mod tests {
             .arg(&source)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            // `piped`, not `null`: a build that fails must say why. The
+            // host's `cc()` does the same, for the same reason.
+            .stderr(std::process::Stdio::piped())
             .output();
         match built {
             Ok(out) if out.status.success() => Some((dir, binary)),
-            Ok(out) => panic!("cc failed to build the probe: {}", out.status),
+            Ok(out) => panic!(
+                "cc failed to build the probe ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let _ = std::fs::remove_dir_all(&dir);
                 None
@@ -2402,6 +2414,30 @@ mod tests {
         }
     }
 
+    /// The guard removes the directory it owns: a test that panics half-way, or
+    /// one that asks for a probe it never uses, must not leave a directory for a
+    /// later pid to meet.
+    ///
+    /// mutate: guard-does-not-remove (the readelf tests stay green and the
+    /// directory stays behind).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_probe_guard_removes_its_directory() {
+        let Some((dir, binary)) = built_probe() else {
+            eprintln!("skip: no cc to build the probe");
+            return;
+        };
+        assert!(
+            dir.is_dir() && binary.is_file(),
+            "{} built",
+            binary.display()
+        );
+        {
+            let _guard = ProbeDir(dir.clone());
+            assert!(dir.is_dir(), "held while the guard lives");
+        }
+        assert!(!dir.exists(), "{} outlived the guard", dir.display());
+    }
     /// `readelf -rW` 给出的某符号重定位写入位置（RVA），没有该符号时 None。
     #[cfg(target_os = "linux")]
     fn readelf_slot(path: &str, name: &str) -> Option<u64> {
