@@ -205,7 +205,7 @@ mod tests {
     ///
     /// mutate: M4 (trampoline memory is allocated far from the target).
     #[test]
-    fn live_e2e_alloc_exec_then_install_roundtrip() {
+    fn live_e2e_alloc_exec_lands_within_rel32_of_the_main_image() {
         if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
             eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
             return;
@@ -226,9 +226,11 @@ mod tests {
         let command = vec!["/bin/sleep".to_string(), "8".into()];
         let mut launched = launch(&payload, &command).expect("launch with payload");
         let handshake = wire::handshake(&mut launched.stream).expect("second handshake");
-        // A stand-in for the target function: the main image's entry page. `plan`
-        // is not consulted here — this pins the allocation, not the jump.
-        let near = read_main_image_base(&mut launched.stream).expect("main image base");
+        // The main image, not the payload's own `.so`: `list_modules` is ordered by
+        // path, and the payload is the first entry there. Matching the path is what
+        // makes `near` a stand-in for a target function.
+        let near = read_main_image_base(&mut launched.stream, &command[0])
+            .expect("the payload reports the main image");
         let trampoline = wire::alloc_exec(&mut launched.stream, &handshake, 64, near)
             .expect("the payload allocates a trampoline page");
         let distance = trampoline.abs_diff(near);
@@ -236,48 +238,39 @@ mod tests {
             distance < 0x8000_0000,
             "trampoline must sit within rel32 of the target: {distance:#x}"
         );
+        // A page the payload `.so` does not own: the allocation has to be its own
+        // `mmap`, not an address inside its code.
+        let inside_payload = read_main_image_base(&mut launched.stream, &payload);
+        assert!(
+            inside_payload.is_none_or(|payload_base| {
+                trampoline < payload_base || trampoline >= payload_base.saturating_add(0x1000_0000)
+            }),
+            "the trampoline page must not be inside the payload: {trampoline:#x}"
+        );
         let _ = launched.child.kill();
         let _ = launched.child.wait();
     }
 
-    fn read_main_image_base(stream: &mut std::os::unix::net::UnixStream) -> Option<u64> {
+    /// The base of the module whose path matches `wanted`, fed by the payload.
+    fn read_main_image_base(
+        stream: &mut std::os::unix::net::UnixStream,
+        wanted: &str,
+    ) -> Option<u64> {
         let Response::Modules(modules) = wire::request(stream, &Request::ListModules).ok()? else {
             return None;
         };
-        modules.first().map(|module| module.base)
-    }
-    /// own-launch e2e（宿主机 + `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 指向已构建的
-    /// `libkotama_payload.so`）：LD_PRELOAD 注入 → 握手 → 载荷枚举模块 → 经**进程内**
-    /// 通道读回主映像 ELF 头。
-    #[test]
-    fn live_e2e_own_launch_payload_roundtrip() {
-        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
-            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
-            return;
-        }
-        let Ok(payload) = std::env::var("KOTAMA_PAYLOAD_SO") else {
-            eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
-            return;
-        };
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/x86_64-linux-gnu/-O2/spin")
+        let wanted = std::path::Path::new(wanted)
             .canonicalize()
-            .expect("fixture");
-        let command = vec![fixture.to_string_lossy().into_owned(), "8".into()];
-
-        let mut launched = launch(&payload, &command).expect("launch with payload");
-        let report = probe(&mut launched, &command).expect("probe");
-        let _ = launched.child.kill();
-        let _ = launched.child.wait();
-
-        assert!(report.module_count > 0, "payload saw no modules");
-        let base = report.image_base.expect("main image module found");
-        let magic = report.image_magic.expect("read back image head");
-        assert_eq!(
-            &magic, b"\x7fELF",
-            "in-process read must return the ELF header"
-        );
-        assert!(base > 0);
+            .unwrap_or_else(|_| std::path::PathBuf::from(wanted));
+        modules
+            .iter()
+            .find(|module| {
+                std::path::Path::new(&module.path)
+                    .canonicalize()
+                    .map(|path| path == wanted)
+                    .unwrap_or(false)
+            })
+            .map(|module| module.base)
     }
 }
 

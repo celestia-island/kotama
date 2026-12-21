@@ -186,10 +186,10 @@ pub enum Request {
         /// 最多抓取的帧数（载荷按自身实现上限夹取；0 视为默认）。
         max_frames: u32,
     },
-    /// 在目标进程里分配一块可执行内存，尽量靠近 `near`（需 `AllocExec`
-    /// 能力）。trampoline 住在目标函数的 rel32 范围内；载荷 `.so` 的段不可写，
-    /// 所以这块内存由载荷自己 `mmap`。`near` 只是提示：内核不保证照办，
-    /// 调用方用返回的地址算距离。
+    /// 在目标进程里分配一块靠近 `near` 的可执行内存（需 `AllocExec` 能力）。
+    ///
+    /// 一条 trampoline 只有几十字节：`size` 只用于把关，1 与 4096 都映射一整页；
+    /// 更小或更大是调用方的错。载荷不回收这些页——生命周期与进程同长。
     AllocExec {
         /// 字节数（向上取整到页）。
         size: u32,
@@ -300,6 +300,26 @@ mod tests {
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
 
+    /// `AllocExec` / `ExecMemory` 也要原样过线：请求的两个字段与回包的地址都不能被
+    /// `#[serde(skip)]` 吞掉，否则宿主要么按 `near=0` 分配（远离目标）、要么拿到 0
+    /// 当地址。
+    ///
+    /// mutate: alloc-exec-near-skipped-on-the-wire; mutate: alloc-exec-size-skipped-on-the-wire;
+    /// mutate: exec-memory-address-skipped-on-the-wire.
+    #[test]
+    fn the_alloc_exec_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::AllocExec {
+            size: 64,
+            near: 0x7f00_1000,
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        });
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
     /// The version is for incompatible changes, not for additive ones: `InstallHook`
     /// was added as a variant and a capability without a bump, and this pins that it
     /// stayed so. A C agent hard-codes this number, so a bump for an addition would
@@ -329,6 +349,7 @@ mod tests {
         // The wire name a C agent or a host may be asked for by string; it is not in the
         // read-only set, but it is on the wire and must not drift.
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
+        assert_eq!(Capability::AllocExec.as_str(), "alloc-exec");
     }
 
     /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。

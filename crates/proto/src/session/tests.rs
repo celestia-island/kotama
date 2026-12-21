@@ -234,3 +234,27 @@ fn an_empty_boot_token_is_refused_on_the_wire() {
         "an empty boot token must not decode: {outcome:?}"
     );
 }
+
+/// `AllocExec` 排在 `InstallHook` 与 `Inject` 之间，与枚举声明序一致。`Grant` 的
+/// 序列化、短名表都按这个次序读；两处不一致会让「先声明先出现」不再成立。
+///
+/// MUT: alloc-exec-ranked-with-inject (giving it `Inject`'s slot collapses the two
+/// in a grant holding both).
+#[test]
+fn alloc_exec_ranks_between_install_hook_and_inject() {
+    let grant = Grant::read_only()
+        .with(Capability::Inject)
+        .with(Capability::AllocExec)
+        .with(Capability::InstallHook);
+    assert_eq!(
+        grant.capabilities(),
+        &[
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::InstallHook,
+            Capability::AllocExec,
+            Capability::Inject,
+        ],
+        "declaration order: InstallHook, AllocExec, Inject"
+    );
+}

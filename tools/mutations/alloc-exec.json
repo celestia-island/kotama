@@ -8,7 +8,7 @@
   "files": {
     "p": "crates/payload/src/lib.rs"
   },
-  "anchor_comments": false,
+  "anchor_comments": true,
   "mutations": [
     {
       "name": "M13 the allocator ignores the near hint",
@@ -21,6 +21,12 @@
       "file": "p",
       "find": "    if size == 0 || size > 0x1000 {\n        return Err(format!(\"AllocExec size {size} is outside 1..=4096\"));\n    }",
       "repl": "    let _ = size;"
+    },
+    {
+      "name": "M15 only EEXIST keeps the scan going",
+      "file": "p",
+      "find": "                Some(libc::EEXIST) | Some(libc::ENOMEM) | Some(libc::EPERM) => {",
+      "repl": "                Some(libc::EEXIST) => {"
     }
   ]
 }

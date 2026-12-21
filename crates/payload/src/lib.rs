@@ -170,33 +170,34 @@ fn platform_extras() -> &'static [kotama_proto::Capability] {
     &[kotama_proto::Capability::AllocExec]
 }
 
-/// A payload's capability set as a pure function of its platform's extras and its table.
+/// `mmap` 一块 `PROT_READ | PROT_WRITE | PROT_EXEC` 内存，落在 `near` 的 rel32 范围内。
 ///
-/// There is one arm and it calls this with [`platform_extras`]; the platform difference
-/// lives in that `cfg` function and nowhere else. What a Linux host cannot observe is
-/// an edit to the *Windows* extras — that arm is not compiled here — and the Windows
-/// bench's one assertion covers it; everything else is observable from either host.
-/// `mmap` 一块 `PROT_READ | PROT_WRITE | PROT_EXEC` 内存，**必须**落在 `near` 的 rel32
-/// （±2 GiB）范围内。
+/// trampoline 要从目标函数跳过来再跳回去，超范围 `plan` 就报 `OutOfRange`。`mmap` 的
+/// `addr` 只当建议：普通 `MAP_PRIVATE` 请求下内核会完全无视它，把页放到 rel32 之外
+/// （本机实测距离随 `near` 而变，从 GiB 到 TiB 量级都有）。所以这里从 `near` 向外按页
+/// 扫描，用 `MAP_FIXED_NOREPLACE` 找第一块空位——命中已映射区域时内核回 `EEXIST`，
+/// **不覆盖任何东西**。
 ///
-/// trampoline 要从目标函数跳过来再跳回去，超范围 `plan` 就报 `OutOfRange`。内核对
-/// 不带 `MAP_FIXED` 的 `addr` 只当建议——实测它会完全无视，把内存放到几百 GiB 外——
-/// 所以这里从 `near` 向外按页扫描，用 `MAP_FIXED_NOREPLACE` 找第一块空位：命中已映射
-/// 区域时内核回 `EEXIST`，不会覆盖任何东西。
+/// 扫描窗口是 `near` 两侧各 `MAX_PROBES − 1` 页（约 ±64 MiB），**小于** rel32 上限
+/// （±2 GiB）：更远处的空位本实现不会去找。逐页探测把窗口限制在这个量级，病态布局
+/// 因此快速失败而不是扫两个 GiB。
+///
+/// 前提：4 KiB 页、64 位指针、Linux 4.17+（`MAP_FIXED_NOREPLACE`）。没有回收原语——
+/// 每次调用占一页，生命周期与进程同长。
 ///
 /// # Errors
-/// 扫完 rel32 窗口仍无空位，或 `mmap` 报其它错。
+/// `size` 不在 1..=4096，或窗口内没有空位（`mmap` 的其它 errno 原样上报）。
 #[cfg(target_os = "linux")]
 fn alloc_exec(size: u32, near: u64) -> Result<u64, String> {
     let length = page_round(size)?;
-    // Search outward from `near` in both directions, one page at a time, within
-    // the rel32 window. A real process leaves a free page within a few dozen probes;
-    // the cap makes a pathological layout fail fast instead of spinning.
+    // The hard bound is rel32; the scan itself only walks ±(MAX_PROBES − 1) pages of it.
     const WINDOW: u64 = 0x8000_0000 - 0x1000;
     const MAX_PROBES: u64 = 0x4000;
     let base = near & !0xfffu64;
+    let mut last: Option<String> = None;
     for step in 0..MAX_PROBES {
         let offset = step * 0x1000;
+        // mutate: M13 (the allocator ignores the near hint)
         for candidate in [base.wrapping_add(offset), base.wrapping_sub(offset)] {
             let distance = candidate.abs_diff(near);
             if distance > WINDOW || candidate < 0x1000 {
@@ -218,17 +219,35 @@ fn alloc_exec(size: u32, near: u64) -> Result<u64, String> {
                 return Ok(address as u64);
             }
             let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EEXIST) {
-                return Err(format!("mmap near {near:#x}: {error}"));
+            // These three mean "this page is not available, try the next one":
+            // `EEXIST` when something is already mapped there, `ENOMEM` when the
+            // candidate walked off the end of the address space (the upward branch
+            // does that when `near` sits near the top), and `EPERM` when it fell into
+            // the hole below `mmap_min_addr` (the downward branch does that near the
+            // bottom). Any of them treated as fatal stops the scan before the other
+            // direction runs.
+            match error.raw_os_error() {
+                // mutate: M15 (only EEXIST keeps the scan going)
+                Some(libc::EEXIST) | Some(libc::ENOMEM) | Some(libc::EPERM) => {
+                    last = Some(format!("{candidate:#x}: {error}"));
+                }
+                _ => return Err(format!("mmap near {near:#x}: {error}")),
             }
         }
     }
     Err(format!(
-        "no free page within rel32 of {near:#x} after {MAX_PROBES} probes"
+        "no free page within {MAX_PROBES} pages of {near:#x} (last: {})",
+        last.as_deref().unwrap_or("nothing tried")
     ))
 }
 
-/// 把字节数向上取整到页；超出一页时点名拒绝——一条 trampoline 只有几十字节。
+/// 校验并把请求归一成一页。
+///
+/// 一条 trampoline 只有几十字节，所以 `size` 只用于把关：`1` 与 `4096` 都映射一整页，
+/// 更小的页粒度在这台架上不存在，更大的请求是调用方错误（4 GiB 请求不该变成
+/// 4 GiB 映射）。
+///
+/// mutate: M14 (an oversized request is not refused).
 #[cfg(target_os = "linux")]
 fn page_round(size: u32) -> Result<usize, String> {
     if size == 0 || size > 0x1000 {
@@ -243,6 +262,12 @@ fn alloc_exec(_size: u32, _near: u64) -> Result<u64, String> {
     Err("the payload allocates executable memory on Linux only".into())
 }
 
+/// A payload's capability set as a pure function of its platform's extras and its table.
+///
+/// There is one arm and it calls this with [`platform_extras`]; the platform difference
+/// lives in that `cfg` function and nowhere else. What a Linux host cannot observe is
+/// an edit to the *Windows* extras — that arm is not compiled here — and the Windows
+/// bench's one assertion covers it; everything else is observable from either host.
 fn declared_capabilities<R>(
     platform_extras: &[kotama_proto::Capability],
     table: &[HookEntry<R>],
@@ -650,5 +675,88 @@ mod tests {
             message.contains("size"),
             "the refusal must name the size: {message}"
         );
+    }
+
+    /// `near` 贴近地址空间顶端时，向上探测会撞 `ENOMEM`（实测最顶页回 12）；那不该
+    /// 终止扫描——向下还有一整片空间。把 `ENOMEM` 当致命会让这类目标永远拿不到页。
+    ///
+    /// mutate: M15 only EEXIST keeps the scan going.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_keeps_scanning_when_the_upward_probe_leaves_the_address_space() {
+        let near = 0x7fff_ffff_f000u64;
+        let Response::ExecMemory { address } = dispatch(Request::AllocExec { size: 64, near })
+        else {
+            panic!("a target near the top of the address space must still get a page");
+        };
+        assert!(address.abs_diff(near) < 0x8000_0000, "{address:#x}");
+        assert!(
+            address < near,
+            "the page must come from below: {address:#x}"
+        );
+    }
+
+    /// `near` 落到 `mmap_min_addr` 以下（默认 64 KiB）：向下探测会撞 `EPERM`，向上
+    /// 还有空间。把 `EPERM` 当致命会让低地址目标拿不到页。
+    ///
+    /// mutate: M15 (only EEXIST keeps the scan going).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_keeps_scanning_when_the_downward_probe_hits_the_minimum_address() {
+        let near = 0x8000u64; // below mmap_min_addr: every downward probe is EPERM
+        let Response::ExecMemory { address } = dispatch(Request::AllocExec { size: 64, near })
+        else {
+            panic!("a target below mmap_min_addr must still get a page above it");
+        };
+        assert!(
+            address > near,
+            "the page must come from above: {address:#x}"
+        );
+        assert!(address.abs_diff(near) < 0x8000_0000);
+    }
+
+    /// 已经占住的页不能选：`near` 正好落在我们刚拿到的那一页上时，答案必须是**另一页**。
+    ///（向下探测本身由 `alloc_exec_keeps_scanning_when_the_upward_probe_leaves_the_address_space`
+    /// 钉住——那条要求答案落在 `near` 下方。）
+    ///
+    /// mutate: M13 (the allocator ignores the near hint).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_never_returns_a_page_it_already_took() {
+        let Response::ExecMemory { address: taken } =
+            dispatch(Request::AllocExec { size: 64, near: 0 })
+        else {
+            panic!("first allocation");
+        };
+        // Ask again *at* the page we just took: it is occupied, so the answer has to
+        // be some other page. (That the scan then walks *down* is pinned by
+        // `alloc_exec_keeps_scanning_when_the_upward_probe_leaves_the_address_space`.)
+        let Response::ExecMemory { address } = dispatch(Request::AllocExec {
+            size: 64,
+            near: taken,
+        }) else {
+            panic!("second allocation");
+        };
+        assert_ne!(address, taken, "the taken page must not come back");
+        assert!(address.abs_diff(taken) < 0x8000_0000);
+    }
+
+    /// `size` 的上下界都钉住：一整页可以，零与超过一页拒绝。
+    ///
+    /// mutate: M14 (an oversized request is not refused).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_accepts_one_page_and_refuses_zero() {
+        assert!(matches!(
+            dispatch(Request::AllocExec {
+                size: 4096,
+                near: 0
+            }),
+            Response::ExecMemory { .. }
+        ));
+        assert!(matches!(
+            dispatch(Request::AllocExec { size: 0, near: 0 }),
+            Response::Error { code: -32007, .. }
+        ));
     }
 }

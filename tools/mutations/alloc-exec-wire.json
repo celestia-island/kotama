@@ -8,19 +8,37 @@
   "files": {
     "w": "crates/host/src/wire.rs"
   },
-  "anchor_comments": false,
+  "anchor_comments": true,
   "mutations": [
     {
-      "name": "M15 the allocator answers zero whatever the payload said",
+      "name": "M16 the allocator answers zero whatever the payload said",
       "file": "w",
       "find": "        Response::ExecMemory { address } => Ok(address),",
       "repl": "        Response::ExecMemory { address: _ } => Ok(0),"
     },
     {
-      "name": "M16 the allocator sends without checking the handshake",
+      "name": "M17 sends without checking the handshake",
       "file": "w",
-      "find": "    if !handshake.supports(Capability::AllocExec) {\n        return Err(HostError::CapabilityDenied(\n            \"payload did not declare capability alloc-exec in the handshake; refusing to send a request it cannot answer\",\n        ));\n    }\n    match request(stream, &Request::AllocExec { size, near })? {",
-      "repl": "    match request(stream, &Request::AllocExec { size, near })? {"
+      "find": "    if !handshake.supports(Capability::AllocExec) {\n        return Err(HostError::CapabilityDenied(\n            \"payload did not declare capability alloc-exec in the handshake; refusing to send a request it cannot answer\",\n        ));\n    }",
+      "repl": ""
+    },
+    {
+      "name": "M18 forwards a zero near hint",
+      "file": "w",
+      "find": "    match request(stream, &Request::AllocExec { size, near })? {",
+      "repl": "    match request(stream, &Request::AllocExec { size, near: 0 })? {"
+    },
+    {
+      "name": "M19 swallows a payload error",
+      "file": "w",
+      "find": "        Response::Error { code, message } => {\n            Err(HostError::Proc(format!(\"alloc exec: {code} {message}\")))\n        }",
+      "repl": "        Response::Error { .. } => Ok(0),"
+    },
+    {
+      "name": "M20 accepts any reply",
+      "file": "w",
+      "find": "        other => Err(HostError::Proc(format!(\n            \"unexpected alloc exec reply: {other:?}\"\n        ))),",
+      "repl": "        _ => Ok(0),"
     }
   ]
 }
