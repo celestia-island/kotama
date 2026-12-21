@@ -2336,6 +2336,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "kotama-host",
+ "kotama-image",
  "kotama-mcp",
  "kotama-proto",
  "kotama-registry",
