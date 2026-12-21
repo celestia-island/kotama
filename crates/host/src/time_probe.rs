@@ -56,7 +56,6 @@ pub struct TimeProbe {
     /// 每个导入的时间 API 一行，按名字排序。
     pub apis: Vec<TimeApi>,
 }
-use kotama_image::LoadedModule;
 
 /// 对目标进程做时间 API 侦察（只读）。
 ///
@@ -84,15 +83,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     // Which mapped library is "libc" for this image: the one its DT_NEEDED names,
     // located in maps. Substring matching on a path would mistake an LD_PRELOAD
     // shim named `libcusttime.so` for it — and that shim exports nanosleep too.
-    eprintln!(
-        "  DBG needed={:?} libc_entries={:?}",
-        info.needed,
-        entries
-            .iter()
-            .filter(|e| e.path.contains("libc"))
-            .map(|e| e.path.clone())
-            .collect::<Vec<_>>()
-    );
+
     // Pick the libc dependency by name, not "first library that maps": libm is a
     // separate library with its own (different) IFUNC table.
     let libc_path: Option<String> = info
@@ -106,16 +97,17 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
                 .map(|entry| entry.path.clone())
         });
     // IFUNC is a property of the *library* that defines the symbol, not of the
-    // importing image: the main image only names the import.
+    // importing image: the main image only names the import. Read that library
+    // out of the live process too — a replaced or unlinked libc would otherwise
+    // turn every ifunc flag silently false.
     let mut ifunc_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if let Some(libc) = libc_path.as_deref() {
-        if let Ok(bytes) = std::fs::read(libc) {
-            if let Ok(libc_module) = LoadedModule::parse(&bytes) {
-                ifunc_names = libc_module
-                    .dynamic_ifuncs
-                    .iter()
-                    .map(|symbol| symbol.name.clone())
-                    .collect();
+        let module = libc.rsplit('/').next().unwrap_or(libc);
+        if let Ok(live) = crate::live_elf::live_elf(process, module) {
+            if let Ok(bytes) = live.file_image(process) {
+                if let Ok(info) = kotama_image::dynamic_info(&bytes, live.base) {
+                    ifunc_names = info.ifuncs.into_iter().collect();
+                }
             }
         }
     }
@@ -140,14 +132,9 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
         } else {
             8
         };
-        let raw = process.read_absolute(slot, width).map_err(|error| {
-            // The target exited (or revoked access) between the maps read and now: a
-            // silent empty report would look like "imports nothing".
-            HostError::Proc(format!(
-                "cannot read the GOT slot of {name} at {slot:#x} in pid {}: {error}",
-                process.pid()
-            ))
-        })?;
+        let raw = process
+            .read_absolute(slot, width)
+            .map_err(|error| slot_unreadable(error, name, slot, process.pid()))?;
         let value = decode_slot(&raw);
         let (where_, region) = classify(value, &entries, &image.path, libc_path.as_deref());
         found.push(TimeApi {
@@ -169,6 +156,16 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     })
 }
 
+/// 读槽失败的错误：点名 API、槽位、pid——目标在读 maps 之后退出或收回访问时，
+/// 一份空的报告看起来会像「没导入」。
+///
+/// mutate: M11 (an unreadable slot is skipped).
+fn slot_unreadable(error: HostError, name: &str, slot: u64, pid: i32) -> HostError {
+    HostError::Proc(format!(
+        "cannot read the GOT slot of {name} at {slot:#x} in pid {pid}: {error}"
+    ))
+}
+
 /// 把 GOT 槽的原始字节解成地址：4 字节（ELF32）按低 32 位，8 字节整体读。
 ///
 /// mutate: M9 (the slot is always read as 8 bytes).
@@ -185,7 +182,7 @@ fn decode_slot(raw: &[u8]) -> u64 {
 /// `main_path` 是主映像的路径——它的**任何**映射都算 `main`（separate-code 下 PLT 桩在
 /// 可执行段，不在载有映像基址的只读段）。`libc_path` 是主映像依赖的那份 libc 的路径，
 /// 按路径而不是子串比对：`LD_PRELOAD` 一个叫 `libcusttime.so` 的库同样导出 `nanosleep`。
-fn classify(
+pub(crate) fn classify(
     value: u64,
     entries: &[crate::MapEntry],
     main_path: &str,
@@ -504,6 +501,48 @@ mod tests {
         assert_eq!(
             decode_slot(&[0x10, 0x27, 0x00, 0x00, 0xff, 0xff, 0xff, 0x7f]),
             0x7fffffff00002710
+        );
+    }
+
+    /// `classify` 按路径归属：主映像自身的任何映射（含可执行段里的 PLT 桩）是 `main`；
+    /// libc 只认主映像依赖的那一份，`libcusttime.so` 这类同名前缀的库不算。
+    ///
+    /// mutate: M12 (main is only the mapping carrying the base) /
+    /// M13 (libc is a substring match on the path).
+    #[test]
+    fn classify_owns_the_main_image_and_names_libc_by_path() {
+        let entry = |start: u64, end: u64, path: &str| crate::MapEntry {
+            start,
+            end,
+            readable: true,
+            writable: false,
+            executable: false,
+            offset: 0,
+            path: path.to_string(),
+        };
+        let entries = vec![
+            entry(0x1000, 0x2000, "/bin/prog"),
+            entry(0x2000, 0x3000, "/bin/prog"), // executable segment
+            entry(0x9000, 0xa000, "/lib/libc.so.6"),
+            entry(0xb000, 0xc000, "/lib/libcusttime.so"),
+        ];
+        let libc = Some("/lib/libc.so.6");
+        assert_eq!(classify(0x2500, &entries, "/bin/prog", libc).0, "main");
+        assert_eq!(classify(0x9500, &entries, "/bin/prog", libc).0, "libc");
+        let (where_, region) = classify(0xb500, &entries, "/bin/prog", libc);
+        assert_eq!((where_, region.as_str()), ("other", "/lib/libcusttime.so"));
+    }
+
+    /// 读槽失败的错误点名 API 与槽位：静默跳过会让报告看起来像「没导入」。
+    ///
+    /// mutate: M11 (an unreadable slot is skipped).
+    #[test]
+    fn an_unreadable_slot_names_the_api_and_the_slot() {
+        let error = slot_unreadable(HostError::Proc("io error".into()), "nanosleep", 0x1234, 42);
+        let text = error.to_string();
+        assert!(
+            text.contains("nanosleep") && text.contains("0x1234") && text.contains("42"),
+            "{text}"
         );
     }
 }

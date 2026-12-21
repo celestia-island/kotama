@@ -20,7 +20,7 @@
       "name": "M7 unimported APIs are listed",
       "file": "m",
       "find": "    let names: Vec<&str> = owned.iter().map(String::as_str).collect();",
-      "repl": "    let names: Vec<&str> = kotama_host::time_probe::DEFAULT_TIME_APIS;"
+      "repl": "    let full: Vec<String> = kotama_host::time_probe::DEFAULT_TIME_APIS.iter().map(|n| n.to_string()).collect();\n    let names: Vec<&str> = full.iter().map(String::as_str).collect();"
     },
     {
       "name": "M8 --api is ignored",

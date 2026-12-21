@@ -13,8 +13,8 @@
     {
       "name": "M1 relocation names are taken from the wrong symbol index",
       "file": "i",
-      "find": "            let sym_index = if class == 1 {\n                r_info >> 8\n            } else {\n                r_info >> 32\n            };",
-      "repl": "            let sym_index = (if class == 1 { r_info >> 8 } else { r_info >> 32 }) / 2;"
+      "find": "            let (sym_index, kind) = if class == 1 {\n                (r_info >> 8, (r_info & 0xff) as u32)\n            } else {\n                (r_info >> 32, (r_info & 0xffff_ffff) as u32)\n            };",
+      "repl": "            let (sym_index, kind) = if class == 1 {\n                ((r_info >> 8) / 2, (r_info & 0xff) as u32)\n            } else {\n                ((r_info >> 32) / 2, (r_info & 0xffff_ffff) as u32)\n            };"
     }
   ]
 }

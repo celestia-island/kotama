@@ -138,9 +138,11 @@ impl LiveElf {
         // dynamic relocations need.
         if image.len() >= 0x40 {
             if class == 1 {
-                image[0x1e..0x20].fill(0);
-                image[0x20..0x28].fill(0);
+                // ELF32: e_shoff at 0x20 (u32), e_shentsize/e_shnum/e_shstrndx at 0x2e..0x34.
+                image[0x20..0x24].fill(0);
+                image[0x2e..0x34].fill(0);
             } else {
+                // ELF64: e_shoff at 0x28, the three counts at 0x3a..0x40.
                 image[0x28..0x30].fill(0);
                 image[0x3a..0x40].fill(0);
             }

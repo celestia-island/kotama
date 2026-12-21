@@ -662,8 +662,14 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             dynamic = Some((vaddr, filesz));
         }
     }
+    // A statically linked image has no PT_DYNAMIC: it imports nothing, which is
+    // an honest empty report, not a parse error.
     let Some((dynamic_vaddr, dynamic_size)) = dynamic else {
-        return Err(ImageError::Parse("no PT_DYNAMIC".into()));
+        return Ok(DynamicInfo {
+            needed: Vec::new(),
+            symbol_relocations: Vec::new(),
+            ifuncs: Vec::new(),
+        });
     };
     // vaddr → file offset via the PT_LOAD that carries it.
     // A pointer in PT_DYNAMIC is either the link-time vaddr (on disk) or the
@@ -708,19 +714,49 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
     };
     let strtab = tag_value(5); // DT_STRTAB
     let symtab = tag_value(6); // DT_SYMTAB
-    let rela_ent = tag_value(9); // DT_RELAENT
     let needed: Vec<u64> = tags
         .iter()
         .filter(|(tag, _)| *tag == 1) // DT_NEEDED (repeatable)
         .map(|(_, value)| *value)
         .collect();
-    // (table vaddr, byte size): DT_RELA + DT_RELASZ, DT_JMPREL + DT_PLTRELSZ.
-    let mut rela_tables: Vec<(u64, u64)> = Vec::new();
+    // Relocation tables: (vaddr, byte size, is_rela, entry size). RELA carries an
+    // explicit addend (24 bytes on ELF64, 12 on ELF32); REL does not (16 / 8).
+    // A 32-bit x86 image puts its GLOB_DAT imports in REL, so reading RELA alone
+    // leaves an i386 target's time APIs silently unreported.
+    let mut tables: Vec<(u64, u64, bool, u64)> = Vec::new();
     if let Some(table) = tag_value(7) {
-        rela_tables.push((table, tag_value(8).unwrap_or(0)));
+        // DT_RELA + DT_RELASZ + DT_RELAENT
+        tables.push((
+            table,
+            tag_value(8).unwrap_or(0),
+            true,
+            tag_value(9).unwrap_or(0),
+        ));
     }
     if let Some(table) = tag_value(23) {
-        rela_tables.push((table, tag_value(2).unwrap_or(0)));
+        // DT_JMPREL: its entry size is DT_RELAENT when PLTREL is RELA, DT_RELENT (17) otherwise
+        let is_rela = tag_value(20).is_none_or(|pltrel| pltrel == 7); // DT_PLTREL: DT_RELA = 7
+        tables.push((
+            table,
+            tag_value(2).unwrap_or(0),
+            is_rela,
+            if is_rela {
+                tag_value(9).unwrap_or(0)
+            } else {
+                tag_value(17).unwrap_or(0)
+            },
+        ));
+    }
+    if let Some(table) = tag_value(17) {
+        // DT_REL (17) + DT_RELSZ (18) + DT_RELENT (19)
+        if tag_value(20) != Some(17) || tag_value(23).is_none() {
+            tables.push((
+                table,
+                tag_value(18).unwrap_or(0),
+                false,
+                tag_value(19).unwrap_or(0),
+            ));
+        }
     }
     let strtab_off = to_offset(strtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
     let symtab_off = to_offset(symtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
@@ -736,20 +772,35 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
         let name_offset = u64::from(u32_at(at).ok()?);
         str_at(name_offset)
     };
+    // STT_GNU_IFUNC = 10. The dynamic symbol table runs up to the string table
+    // in every layout the loader produces; walk it by entry size.
+    let mut ifuncs = Vec::new();
+    let sym_size = if class == 1 { 16 } else { 24 };
+    if strtab_off > symtab_off {
+        for at in (symtab_off..strtab_off).step_by(sym_size) {
+            let info = data.get(at + 4).copied().unwrap_or(0);
+            if info & 0xf == 10 {
+                if let Some(name) = str_at(u64::from(u32_at(at).unwrap_or(0))) {
+                    if !name.is_empty() {
+                        ifuncs.push(name);
+                    }
+                }
+            }
+        }
+    }
+    ifuncs.sort();
     let mut symbol_relocations = Vec::new();
-    for (table_vaddr, size) in &rela_tables {
+    for (table_vaddr, size, is_rela, ent) in &tables {
         if *size == 0 {
             continue;
         }
-        let ent = if rela_ent.unwrap_or(0) == 0 {
-            if class == 1 {
-                8
-            } else {
-                24
-            }
-        } else {
-            rela_ent.unwrap_or(0)
+        let default_ent = match (class == 1, is_rela) {
+            (true, true) => 12,
+            (true, false) => 8,
+            (false, true) => 24,
+            (false, false) => 16,
         };
+        let ent = if *ent == 0 { default_ent } else { *ent };
         let count = size / ent;
         let table_off = to_offset(*table_vaddr).ok_or_else(malformed)?;
         for index in 0..count {
@@ -759,12 +810,19 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             } else {
                 (u64_at(at)?, u64_at(at + 8)?)
             };
-            let sym_index = if class == 1 {
-                r_info >> 8
+            let (sym_index, kind) = if class == 1 {
+                (r_info >> 8, (r_info & 0xff) as u32)
             } else {
-                r_info >> 32
+                (r_info >> 32, (r_info & 0xffff_ffff) as u32)
             };
             if sym_index == 0 {
+                continue;
+            }
+            // Only GOT-shaped relocations name a slot the loader resolves: GLOB_DAT
+            // (6) and JUMP_SLOT (7). A data relocation (a function pointer in
+            // `.data`, a COPY, a TLS offset) also carries a symbol name, and
+            // picking it would send the consumer to read the wrong address.
+            if kind != 6 && kind != 7 {
                 continue;
             }
             // r_offset is the link-time vaddr of the write site; normalise it to an
@@ -785,6 +843,7 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
     Ok(DynamicInfo {
         needed,
         symbol_relocations,
+        ifuncs,
     })
 }
 
@@ -793,8 +852,10 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
 pub struct DynamicInfo {
     /// `DT_NEEDED` 列出的库名（原样，通常是 `libc.so.6`）。
     pub needed: Vec<String>,
-    /// 具名动态重定位：`(符号名, 写入位置 RVA)`——写入位置就是 GOT 槽。
+    /// 具名的 GOT 形重定位（GLOB_DAT / JUMP_SLOT）：`(符号名, 写入位置 RVA)`——写入位置就是 GOT 槽。
     pub symbol_relocations: Vec<(String, u64)>,
+    /// dynsym 里 `STT_GNU_IFUNC` 的符号名——它们的 GOT 槽装的是 resolver 选出的实现。
+    pub ifuncs: Vec<String>,
 }
 
 /// 具名动态重定位的解析本体：`to_rva` 把绝对地址归一到映像基址。
