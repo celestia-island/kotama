@@ -2147,7 +2147,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn symbol_relocations_match_readelf() {
-        let module = LoadedModule::parse(&std::fs::read("/bin/sleep").unwrap()).unwrap();
+        let Some((dir, binary)) = built_probe() else {
+            eprintln!("skip: no cc to build the probe");
+            return;
+        };
+        let _guard = ProbeDir(dir);
+        let path = binary.to_str().unwrap();
+        let module = LoadedModule::parse(&std::fs::read(&binary).unwrap()).unwrap();
         let slot = |name: &str| {
             module
                 .symbol_relocations
@@ -2155,10 +2161,10 @@ mod tests {
                 .find(|(reloc, _)| reloc == name)
                 .map(|(_, rva)| *rva)
         };
-        // Ground truth from `readelf -rW` on this host's image, so the test does
-        // not bake one distro's link addresses in.
+        // Ground truth from `readelf -rW` on the same bytes, so the test does
+        // not bake any link addresses in.
         for name in ["nanosleep", "free", "__libc_start_main"] {
-            let expected = readelf_slot("/bin/sleep", name);
+            let expected = readelf_slot(path, name);
             assert_eq!(slot(name), expected, "{name} must match readelf");
         }
     }
@@ -2317,7 +2323,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dynamic_info_agrees_with_readelf() {
-        let bytes = std::fs::read("/bin/sleep").unwrap();
+        let Some((dir, binary)) = built_probe() else {
+            eprintln!("skip: no cc to build the probe");
+            return;
+        };
+        let _guard = ProbeDir(dir);
+        let path = binary.to_str().unwrap();
+        let bytes = std::fs::read(&binary).unwrap();
         let info = super::dynamic_info(&bytes, 0).unwrap();
         assert_eq!(info.needed, vec!["libc.so.6"]);
         for name in ["nanosleep", "free", "__libc_start_main"] {
@@ -2326,7 +2338,67 @@ mod tests {
                 .iter()
                 .find(|(reloc, _)| reloc == name)
                 .unwrap_or_else(|| panic!("{name} missing"));
-            assert_eq!(Some(*rva), readelf_slot("/bin/sleep", name), "{name}");
+            assert_eq!(Some(*rva), readelf_slot(path, name), "{name}");
+        }
+    }
+
+    /// A small ELF built here, with `nanosleep`, `free` and `__libc_start_main`
+    /// imported - the three the readelf comparisons look at.
+    ///
+    /// `/bin/sleep` was the sample: a real linker's output, which is what the
+    /// tests need, but one that made every assertion a claim about the system's
+    /// binary. Four lines of C give the same three imports, and the output is as
+    /// real a link. `None` when there is no `cc`; the test skips by name. The
+    /// directory stays for the test's life and is removed by the caller.
+    ///
+    /// Not `kotama_host`'s `test_support`: this crate is below the host in the
+    /// dependency order and cannot reach it, so the build is written out again.
+    #[cfg(target_os = "linux")]
+    fn built_probe() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-image-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the probe directory {}: {error}", dir.display()));
+        let source = dir.join("probe.c");
+        let binary = dir.join("probe");
+        std::fs::write(
+            &source,
+            b"#include <stdlib.h>\n#include <time.h>\nint main(void){void*p=malloc(8);free(p);struct timespec t={30,0};for(;;)nanosleep(&t,0);return 0;}\n",
+        )
+        .unwrap_or_else(|error| panic!("write the probe source {}: {error}", source.display()));
+        let built = std::process::Command::new("cc")
+            .arg("-O0")
+            .arg("-o")
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output();
+        match built {
+            Ok(out) if out.status.success() => Some((dir, binary)),
+            Ok(out) => panic!("cc failed to build the probe: {}", out.status),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = std::fs::remove_dir_all(&dir);
+                None
+            }
+            Err(err) => panic!("cc could not be run: {err}"),
+        }
+    }
+
+    /// A guard that removes the probe directory on drop, so a test that
+    /// panics mid-way does not leave it for a later pid to meet.
+    #[cfg(target_os = "linux")]
+    struct ProbeDir(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for ProbeDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
