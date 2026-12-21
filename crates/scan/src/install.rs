@@ -12,7 +12,11 @@
 //! three-byte `E9 rel16` there, so accepting it would produce a corrupt jump.
 //!
 //! A five-byte `E9 rel32` covers the entry; the trampoline holds the displaced
-//! instructions followed by a jump back to `entry + overwrite`. An instruction
+//! instructions followed by a jump back to `entry + overwrite`. When the hook is
+//! farther than rel32 reaches from the entry - the usual case for a payload the
+//! loader maps far from the executable - the page also ends in a relay, `jmp
+//! [rip+0]` and the hook's absolute address, and the entry's jump lands there.
+//! An instruction
 //! that addresses memory relative to RIP — `mov rax, [rip+X]`, a call through
 //! the GOT, any `lea` of a global — reads a different address once moved, so a
 //! prefix containing one is `Unsupported`, not silently mis-executed. Most
@@ -37,7 +41,8 @@ pub enum InstallError {
         /// Offset of the instruction from the entry.
         at: u64,
     },
-    /// The hook or trampoline is farther than rel32 reaches from the entry.
+    /// The trampoline is farther than rel32 reaches from the entry. (A hook that
+    /// far is routed through a relay instead; only the page itself has to be near.)
     OutOfRange,
 }
 
@@ -49,7 +54,7 @@ impl std::fmt::Display for InstallError {
                 f,
                 "RIP-relative instruction at +{at:#x} cannot be relocated"
             ),
-            Self::OutOfRange => f.write_str("hook is farther than rel32 reaches"),
+            Self::OutOfRange => f.write_str("trampoline is farther than rel32 reaches"),
         }
     }
 }
@@ -92,7 +97,8 @@ pub struct InstallWrite {
 /// trampoline rather than in a half-written jump.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Install {
-    /// The displaced instructions, then a jump back to the entry's tail.
+    /// The displaced instructions, then a jump back to the entry's tail, then -
+    /// only when the hook is out of rel32 reach - the relay the entry jumps to.
     pub trampoline: InstallWrite,
     /// The `E9 rel32` over the entry.
     pub jump: InstallWrite,
@@ -109,7 +115,8 @@ pub struct Install {
 /// # Errors
 /// [`InstallError::Prefix`] if the entry cannot take the jump;
 /// [`InstallError::RipRelative`] if a displaced instruction cannot be moved;
-/// [`InstallError::OutOfRange`] if either jump does not fit in rel32.
+/// [`InstallError::OutOfRange`] if the trampoline page does not fit in rel32 of
+/// the entry (a hook that far goes through a relay and is not an error).
 pub fn plan(
     code: &[u8],
     entries: &[u64],
@@ -180,7 +187,12 @@ pub fn plan_for(
     let jump = match jump_bytes(entry, hook) {
         Ok(jump) => jump,
         Err(InstallError::OutOfRange) => {
-            let relay = trampoline.wrapping_add(trampoline_bytes.len() as u64 + 2);
+            // `jmp [rip+0]` reads its target from the instruction *after* it, so
+            // the relay starts exactly where the next byte goes and the displacement
+            // is zero. (A first version added 2 here and landed the entry jump in
+            // the middle of the relay displacement; the unit test had pinned that
+            // landing spot as the expected value.)
+            let relay = trampoline.wrapping_add(trampoline_bytes.len() as u64);
             trampoline_bytes.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
             trampoline_bytes.extend_from_slice(&hook.to_le_bytes());
             jump_bytes(entry, relay)?
@@ -280,19 +292,34 @@ mod tests {
             "the fixture must be out of rel32 reach"
         );
         let install = plan(&code, &[], entry, hook, trampoline).expect("plans via a relay");
-        // Displaced prefix, jump back, then the relay: 6 bytes of `jmp [rip]` and
-        // the 8-byte absolute address. The relay's own address is what the entry
-        // jumps to, and it sits at prefix + back + 2 so the rip-relative zero lands
-        // on the address itself.
-        let relay_at = trampoline + 8 + JUMP_SIZE as u64 + 2;
+        // The trampoline page: displaced prefix, the way back, then the relay.
         let mut expected = code[..8].to_vec();
         expected.extend_from_slice(&jump_bytes(trampoline + 8, entry + 8).unwrap());
         expected.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
         expected.extend_from_slice(&hook.to_le_bytes());
         assert_eq!(install.trampoline.bytes, expected);
+
+        // Decode the entry jump rather than re-deriving where it should land: the
+        // landing spot is read out of the bytes the target will actually execute.
+        // A relay placed two bytes off would pass an assertion that recomputed the
+        // same wrong address, and did.
+        let jump = &install.jump.bytes;
+        assert_eq!(jump[0], 0xE9, "the entry holds E9 rel32");
+        let displacement = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        let offset = (lands_at - trampoline) as usize;
+        let page = &install.trampoline.bytes[offset..];
         assert_eq!(
-            install.jump.bytes,
-            jump_bytes(entry, relay_at).unwrap().to_vec()
+            &page[..6],
+            &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00],
+            "the jump lands on jmp [rip+0], not inside it"
+        );
+        assert_eq!(
+            &page[6..14],
+            &hook.to_le_bytes(),
+            "and rip+0 from there is the hook's address"
         );
         // The near case is untouched: no relay is appended when rel32 reaches.
         let near = plan(&code, &[], entry, entry + 0x1000, trampoline).unwrap();

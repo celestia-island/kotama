@@ -49,6 +49,10 @@ pub struct Launched {
 
 impl Drop for Launched {
     fn drop(&mut self) {
+        // The target goes with the handle: a test that panics mid-session would
+        // otherwise leave a hookme looping on the box until something reaped it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
     }
 }
@@ -472,7 +476,13 @@ mod tests {
             .read_absolute(entry, 5)
             .expect("read the entry back");
         assert_eq!(jumped, install.jump.bytes, "the entry holds the jump");
-        let relay_at = trampoline + (install.trampoline.bytes.len() - 14) as u64;
+        // Where the entry jump lands, decoded from the bytes read back out of the
+        // target - not from where the plan meant to put the relay.
+        let displacement = i32::from_le_bytes([jumped[1], jumped[2], jumped[3], jumped[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        let relay_at = lands_at;
         let relay = process
             .read_absolute(relay_at, 14)
             .expect("read the relay back");
