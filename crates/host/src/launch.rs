@@ -53,11 +53,28 @@ impl Drop for Launched {
 
 /// 以 `LD_PRELOAD=<payload>` 拉起 `command`，等载荷回连并完成握手。
 ///
+/// 一次 `launch` 用的 socket 路径：进程 id + 调用序号。
+///
+/// 序号而不是随机数，是因为失败信息要能复算出同一个路径；进程 id 单独不够——
+/// 同一测试二进制把测试跑成同进程的线程，只按 PID 命名会让两次并发 `launch`
+/// 抢同一个文件（一个 `bind` 成功、另一个 `Address already in use`，或者 `accept`
+/// 落到错的 listener 上）。
+fn socket_path_for(serial: u64) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "kotama-launch-{}-{serial}.sock",
+        std::process::id()
+    ))
+}
+
 /// # Errors
 /// socket 绑定 / 子进程拉起 / 握手超时或版本不匹配。
 pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    let socket_dir = std::env::temp_dir();
-    let socket = socket_dir.join(format!("kotama-launch-{}.sock", std::process::id()));
+    // One socket per *call*, not per process: the test binary runs its tests as
+    // threads of one process, so a PID-only name makes two concurrent launches race
+    // for the same path — one binds, the other gets `Address already in use` or an
+    // `accept` that lands on the wrong listener.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let socket = socket_path_for(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)
         .map_err(|e| HostError::Proc(format!("bind {}: {e}", socket.display())))?;
@@ -199,9 +216,38 @@ fn accept_with_timeout(
 mod tests {
     use super::*;
 
+    /// 同进程里的两次 `launch` 必须拿到两个不同路径——测试二进制把测试跑成线程，
+    /// PID 相同。只按 PID 命名会让并发 `launch` 抢同一个 socket 文件。
+    #[test]
+    fn each_launch_call_gets_its_own_socket_path() {
+        assert_ne!(socket_path_for(0), socket_path_for(1));
+        assert_eq!(
+            socket_path_for(7),
+            socket_path_for(7),
+            "deterministic per serial"
+        );
+    }
+
+    /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 `lib.rs` 的
+    /// `fixture()` 同一约定）。
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
     /// own-launch e2e（宿主机 + `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 指向已构建的
     /// `libkotama_payload.so`）：LD_PRELOAD 注入 → 握手 → 载荷枚举模块 → 经**进程内**
-    /// 通道读回主映像 ELF 头。
+    /// 通道读回主映像的 ELF 头。
     #[test]
     fn live_e2e_own_launch_payload_roundtrip() {
         if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
@@ -212,11 +258,18 @@ mod tests {
             eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
             return;
         };
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/x86_64-linux-gnu/-O2/spin")
-            .canonicalize()
-            .expect("fixture");
-        let command = vec![fixture.to_string_lossy().into_owned(), "8".into()];
+        let Some(fixture) = fixture("x86_64-linux-gnu/-O2/spin") else {
+            eprintln!("skip: fixture spin is not built (run build_fixtures.py)");
+            return;
+        };
+        let command = vec![
+            fixture
+                .canonicalize()
+                .unwrap_or(fixture)
+                .to_string_lossy()
+                .into_owned(),
+            "8".into(),
+        ];
 
         let mut launched = launch(&payload, &command).expect("launch with payload");
         let report = probe(&mut launched, &command).expect("probe");
@@ -228,9 +281,83 @@ mod tests {
         let magic = report.image_magic.expect("read back image head");
         assert_eq!(
             &magic, b"\x7fELF",
-            "in-process read must return the ELF header"
+            "in-process read must return the ELF head"
         );
         assert!(base > 0);
+    }
+    /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 在**主映像**旁边拿一页，断言它落在
+    /// rel32 内；另一条断言钉住 `near` 取的是目标映像而不是载荷自己。
+    ///
+    /// 后一条是必要的：距离断言只要求「分配页靠近 `near`」，把 `near` 退回
+    /// `modules.first()` 的载荷基址，分配页照样落在它旁边、断言照样成立——
+    /// 钉住 `near` 是目标映像的，只能是「两者相距甚远」这一条。
+    #[test]
+    fn live_e2e_alloc_exec_lands_within_rel32_of_the_main_image() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let Ok(payload) = std::env::var("KOTAMA_PAYLOAD_SO") else {
+            eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
+            return;
+        };
+        // `LD_PRELOAD` resolves a relative path against the *child's* working
+        // directory, which under `cargo test` is the crate directory — not the
+        // workspace root the caller typed the path at. Absolute it here.
+        let payload = std::fs::canonicalize(&payload)
+            .unwrap_or_else(|err| panic!("KOTAMA_PAYLOAD_SO={payload}: {err}"))
+            .to_string_lossy()
+            .into_owned();
+        // `/bin/sleep` is the target: it needs no fixture lane, and its main image
+        // is a plain PIE whose base the payload reports like any other.
+        let command = vec!["/bin/sleep".to_string(), "8".into()];
+        let mut launched = launch(&payload, &command).expect("launch with payload");
+        let handshake = wire::handshake(&mut launched.stream).expect("second handshake");
+        // The main image, not the payload's own `.so`: `list_modules` is ordered by
+        // path, and the payload is the first entry there. Matching the path is what
+        // makes `near` a stand-in for a target function.
+        let near = read_main_image_base(&mut launched.stream, &command[0])
+            .expect("the payload reports the main image");
+        let trampoline = wire::alloc_exec(&mut launched.stream, &handshake, 64, near)
+            .expect("the payload allocates a trampoline page");
+        let distance = trampoline.abs_diff(near);
+        assert!(
+            distance < 0x8000_0000,
+            "trampoline must sit within rel32 of the target: {distance:#x}"
+        );
+        // `near` must be the target's image, not the payload's `.so`: the executable
+        // loads low, the payload in the loader's high region, so the two are far
+        // apart even though each is close to its own allocation.
+        let payload_base = read_main_image_base(&mut launched.stream, &payload)
+            .expect("the payload reports its own mapping");
+        assert!(
+            near.abs_diff(payload_base) > 0x4000_0000,
+            "near must be the target image, not the payload: near={near:#x} payload={payload_base:#x}"
+        );
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+    }
+
+    /// The base of the module whose path matches `wanted`, fed by the payload.
+    fn read_main_image_base(
+        stream: &mut std::os::unix::net::UnixStream,
+        wanted: &str,
+    ) -> Option<u64> {
+        let Response::Modules(modules) = wire::request(stream, &Request::ListModules).ok()? else {
+            return None;
+        };
+        let wanted = std::path::Path::new(wanted)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(wanted));
+        modules
+            .iter()
+            .find(|module| {
+                std::path::Path::new(&module.path)
+                    .canonicalize()
+                    .map(|path| path == wanted)
+                    .unwrap_or(false)
+            })
+            .map(|module| module.base)
     }
 }
 

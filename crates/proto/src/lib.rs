@@ -5,7 +5,9 @@
 //!
 //! 版本与兼容：**加法**变更（`Request` / `Response` 加变体、`Capability` 加值）**不**递增
 //! `PROTO_VERSION`——能力表就是它的兼容机制：载荷只声明自己能应答的，宿主只发对端声明过的
-//! （[`Handshake::supports`]），旧载荷收到不认识的方法回错误而不是乱执行。
+//! （[`Handshake::supports`]）。变体在线上按**名字**编码（不是序号），所以加法与既有变体的
+//! 位置无关：旧端认不出名字就报错，不会把别的请求读成新变体。新宿主要问旧载荷时仍靠
+//! 能力表避免发错方法——真发过去，C agent 回错误、Rust 载荷会断连，两种都不算「乱执行」。
 //! `PROTO_VERSION` 只在**结构不兼容**时递增（字段改名/改型、帧格式变、语义反转），握手不匹配一律拒绝。
 //! 两者不能混：C agent 与各语言载荷各自硬编码这个数字，递增一次就拒连所有未同步的载荷。
 //!
@@ -53,6 +55,10 @@ pub enum Capability {
     /// 应答什么），宿主的 Hello 也只发只读集。所以 `handshake.supports(Inject)` 恒为
     /// false，判据只有 [`Grant::has`]。
     Inject,
+    /// 在目标进程里分配一块靠近给定地址的可执行内存（载荷内 `mmap`；
+    /// 跳转仍由宿主经 capability 门禁安装）。trampoline 需要住在目标函数
+    /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
+    AllocExec,
 }
 
 impl Capability {
@@ -66,6 +72,7 @@ impl Capability {
             Self::Freeze => "freeze",
             Self::StackSnapshot => "stack-snapshot",
             Self::InstallHook => "install-hook",
+            Self::AllocExec => "alloc-exec",
             // mutate: M2 (inject named as install-hook)
             Self::Inject => "inject",
         }
@@ -189,6 +196,16 @@ pub enum Request {
         /// 声明表里的钩子体名。
         body: String,
     },
+    /// 在目标进程里分配一块靠近 `near` 的可执行内存（需 `AllocExec` 能力）。
+    ///
+    /// 一条 trampoline 只有几十字节：`size` 只用于把关，1 与 4096 都映射一整页；
+    /// 更小或更大是调用方的错。载荷不回收这些页——生命周期与进程同长。
+    AllocExec {
+        /// 字节数。只用于把关：1..=4096 都映射一整页，更大是调用方的错。
+        size: u32,
+        /// 选址提示：想靠近的目标地址。
+        near: u64,
+    },
 }
 
 /// 目标侧 → 宿主的应答。
@@ -215,6 +232,11 @@ pub enum Response {
         code: i32,
         /// 人读消息。
         message: String,
+    },
+    /// 分配出的可执行内存（目标进程绝对地址）。分配失败走 [`Response::Error`]。
+    ExecMemory {
+        /// 基址。
+        address: u64,
     },
 }
 
@@ -280,6 +302,49 @@ mod tests {
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
 
+    /// 变体在线上是**名字**，不是序号：`Request` / `InstallHook` / `Error` 都以字符串出现。
+    /// 加法变体因此与位置无关——旧端解码时按名字找，认不出就报错，不会把别的请求
+    /// 读成新变体。这条钉住的是「加法安全」的前提，而不是某个枚举的顺序。
+    #[test]
+    fn the_wire_names_variants_rather_than_numbering_them() {
+        let bytes =
+            encode(&Frame::Request(Request::InstallHook { body: "x".into() })).expect("encodes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("Request") && text.contains("InstallHook"),
+            "a variant travels by name: {text:?}"
+        );
+        let bytes = encode(&Frame::Response(Response::Error {
+            code: -1,
+            message: "m".into(),
+        }))
+        .expect("encodes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("Response") && text.contains("Error"),
+            "a variant travels by name: {text:?}"
+        );
+    }
+    /// `AllocExec` / `ExecMemory` 也要原样过线：请求的两个字段与回包的地址都不能被
+    /// `#[serde(skip)]` 吞掉，否则宿主要么按 `near=0` 分配（远离目标）、要么拿到 0
+    /// 当地址。
+    ///
+    /// mutate: alloc-exec-near-skipped-on-the-wire; mutate: alloc-exec-size-skipped-on-the-wire;
+    /// mutate: exec-memory-address-skipped-on-the-wire.
+    #[test]
+    fn the_alloc_exec_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::AllocExec {
+            size: 64,
+            near: 0x7f00_1000,
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        });
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
     /// The version is for incompatible changes, not for additive ones: `InstallHook`
     /// was added as a variant and a capability without a bump, and this pins that it
     /// stayed so. A C agent hard-codes this number, so a bump for an addition would
@@ -309,6 +374,7 @@ mod tests {
         // The wire name a C agent or a host may be asked for by string; it is not in the
         // read-only set, but it is on the wire and must not drift.
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
+        assert_eq!(Capability::AllocExec.as_str(), "alloc-exec");
     }
 
     /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。

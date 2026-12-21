@@ -170,7 +170,8 @@ impl Grant {
 /// 按 [`Capability`] 的声明序排序用的键。
 ///
 /// `Capability` 没有派生 `Ord`（它的变体会加，派生序会随声明位置漂）；
-/// 这里把 `as_str` 的顺序显式钉死。`rank()` 的 `match` **刻意穷尽、不写 `_`**：
+/// 这里把**枚举声明序**显式钉死（`as_str` 的短名表另是一件事，两者不必同序）。
+/// `rank()` 的 `match` **刻意穷尽、不写 `_`**：
 /// 给 `Capability` 加变体时它会编译失败，逼着这里补一行——加了 `_` 反而会静默漏掉。
 #[derive(Clone, Copy)]
 struct CapabilityIndex(Capability);
@@ -186,6 +187,7 @@ impl CapabilityIndex {
             Capability::InstallHook => 5,
             // mutate: M9 (inject ranked with install-hook)
             Capability::Inject => 6,
+            Capability::AllocExec => 7,
         }
     }
 }

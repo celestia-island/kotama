@@ -233,6 +233,41 @@ where
     }
 }
 
+/// Ask the payload for a page of executable memory within rel32 of `near`,
+/// for a trampoline. The payload does the `mmap` (the host has no remote one);
+/// the jump that lands in it is still the host's to install.
+///
+/// # Errors
+/// The payload did not declare `alloc-exec`, or the allocation failed.
+pub fn alloc_exec<S>(
+    stream: &mut S,
+    handshake: &Handshake,
+    size: u32,
+    near: u64,
+) -> Result<u64, HostError>
+where
+    S: Read + Write,
+{
+    // mutate: M17 (sends without checking the handshake)
+    if !handshake.supports(Capability::AllocExec) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability alloc-exec in the handshake; refusing to send a request it cannot answer",
+        ));
+    }
+    // mutate: M18 (forwards a zero near hint)
+    match request(stream, &Request::AllocExec { size, near })? {
+        // mutate: M16 (the allocator answers zero whatever the payload said)
+        Response::ExecMemory { address } => Ok(address),
+        // mutate: M19 (swallows a payload error)
+        Response::Error { code, message } => {
+            Err(HostError::Proc(format!("alloc exec: {code} {message}")))
+        }
+        // mutate: M20 (accepts any reply)
+        other => Err(HostError::Proc(format!(
+            "unexpected alloc exec reply: {other:?}"
+        ))),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +335,127 @@ mod tests {
         }
     }
 
+    /// A stream that keeps what the helper wrote, so a test can decode the request and
+    /// see the arguments it carried.
+    struct Capturing {
+        replies: std::io::Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl std::io::Write for Capturing {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for Capturing {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.replies.read(buf)
+        }
+    }
+
+    /// The helper forwards `size` and `near` verbatim: an allocator told the wrong
+    /// address reserves a page the trampoline cannot jump from, and `plan` would then
+    /// report `OutOfRange` for a reason that has nothing to do with the target.
+    ///
+    /// mutate: alloc-forwards-zero-near.
+    #[test]
+    fn alloc_exec_forwards_the_size_and_the_near_hint() {
+        let declared = handshake_with(&[Capability::AllocExec]);
+        let reply = kotama_proto::encode(&Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        }))
+        .expect("encodes");
+        let mut length = u32::try_from(reply.len())
+            .expect("small")
+            .to_le_bytes()
+            .to_vec();
+        length.extend_from_slice(&reply);
+        let mut stream = Capturing {
+            replies: std::io::Cursor::new(length),
+            written: Vec::new(),
+        };
+        alloc_exec(&mut stream, &declared, 64, 0x7f00_1000).expect("allocates");
+        // The request frame is a 4-byte little-endian length followed by msgpack.
+        let (len, body) = stream.written.split_at(4);
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        assert_eq!(body.len(), len, "the length prefix must match the body");
+        assert_eq!(
+            kotama_proto::decode(body).expect("decodes"),
+            Frame::Request(Request::AllocExec {
+                size: 64,
+                near: 0x7f00_1000,
+            })
+        );
+    }
+
+    /// A payload that cannot allocate answers `Error`; the host must surface it, not
+    /// turn it into an address.
+    ///
+    /// mutate: alloc-swallows-a-payload-error.
+    #[test]
+    fn alloc_exec_surfaces_a_payload_error() {
+        let declared = handshake_with(&[Capability::AllocExec]);
+        let mut stream = framed(Frame::Response(Response::Error {
+            code: -32007,
+            message: "no room".into(),
+        }));
+        let error = alloc_exec(&mut stream, &declared, 64, 0x7f00_1000)
+            .expect_err("a payload refusal is an error, not an address");
+        assert!(error.to_string().contains("no room"), "{error}");
+    }
+
+    /// A reply this helper did not ask for is an error too.
+    ///
+    /// mutate: alloc-accepts-any-reply.
+    #[test]
+    fn alloc_exec_refuses_an_unexpected_reply() {
+        let declared = handshake_with(&[Capability::AllocExec]);
+        let mut stream = framed(Frame::Response(Response::Memory(vec![0; 4])));
+        let error = alloc_exec(&mut stream, &declared, 64, 0x7f00_1000)
+            .expect_err("a memory reply is not an allocation");
+        assert!(
+            error.to_string().contains("unexpected alloc exec reply"),
+            "{error}"
+        );
+    }
+    /// A payload that declared `alloc-exec` answers with an address and the host hands
+    /// it back untouched — `plan` will measure rel32 from it.
+    ///
+    /// mutate: alloc-drops-the-address (answering `0` sends the trampoline to the null page).
+    #[test]
+    fn a_declared_alloc_exec_resolves_to_the_address_the_payload_gave() {
+        let declared = handshake_with(&[Capability::AllocExec]);
+        let mut stream = framed(Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        }));
+        assert!(
+            alloc_exec(&mut stream, &declared, 64, 0x7f00_1000)
+                .is_ok_and(|address| address == 0x7f00_2000),
+            "the address must come back untouched"
+        );
+    }
+
+    /// The host does not send `AllocExec` to a payload that did not declare it: an
+    /// older payload would not know the request. Refused before any bytes are sent.
+    #[test]
+    fn alloc_exec_is_refused_without_the_capability() {
+        let silent = handshake_with(&[]);
+        let mut stream = framed(Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        }));
+        let error = alloc_exec(&mut stream, &silent, 64, 0x7f00_1000)
+            .expect_err("an undeclared capability is refused");
+        assert!(matches!(error, HostError::CapabilityDenied(_)), "{error}");
+        assert_eq!(
+            stream.sent, 0,
+            "nothing must be sent to a payload that cannot answer"
+        );
+    }
     /// A payload that declared the capability answers with an address, and the host
     /// hands that address back untouched — it is what `install_hook` will jump to.
     ///
