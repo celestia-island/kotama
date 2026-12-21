@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Tool> {
             "session_close",
             Group::Session,
             None,
-            "Close a session: detach, release handles. History stays in the audit.",
+            "Close a session: detach, release handles. History stays in the audit. Not served by the face today - refused by name until there is an authentication model.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
         ),

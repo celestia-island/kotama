@@ -64,8 +64,9 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
     match name {
         "session_open" => session_open(registry, &arguments),
         "session_status" => session_status(registry, session_id()?),
-        // `close` is the one method that changes the registry's state without a
-        // grant gate or an audit entry. #240 took it off the wire for that reason
+        // `close` changes the registry's state with no grant gate and no audit
+        // entry - and unlike `open`, it acts on any session, not only a new one.
+        // #240 took it off the wire for that reason
         // and said to wait for an authentication model; this face does not get to
         // put it back on a different route. Refused by name like the unwired.
         // Declared in the catalog but not served here yet. The protocol's answer
@@ -106,7 +107,15 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     let id = format!("s{}", pid);
     let reference = registry
         .open_read_only(&id, pid)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
+        .map_err(|error| match error {
+            // The host's own words carry the OS's: "no such file" against
+            // "permission denied" tells a caller which pids exist. The CLI folds
+            // the two into one phrase for the same reason, and so does this face.
+            kotama_registry::OpenError::Host(_) => JsonRpcError::invalid_params(
+                "session_open: cannot open pid (gone or not permitted)",
+            ),
+            other => JsonRpcError::invalid_params(&format!("session_open: {other}")),
+        })?;
     Ok(json!({
         "session_id": reference.id,
         "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
@@ -328,8 +337,13 @@ mod tests {
         .expect_err("no such pid");
         assert_eq!(dead.code, -32602, "{dead:?}");
         assert!(
-            dead.message.contains("open process") && !dead.message.contains("Host("),
-            "the host's own words, not the enum's Debug: {dead:?}"
+            dead.message.contains("gone or not permitted"),
+            "the two cases folded into one, as the CLI does: {dead:?}"
+        );
+        // And nothing that would tell a caller which pids exist.
+        assert!(
+            !dead.message.contains("os error") && !dead.message.contains("Host("),
+            "no errno on the wire: {dead:?}"
         );
         let opened = tool_json(&tools_call(
             &registry,
