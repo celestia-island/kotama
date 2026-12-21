@@ -65,9 +65,13 @@ impl LiveElf {
     /// 文件背书部分从目标内存读出、放回它的 `p_offset`，段间空洞保持零。全程不读磁盘——
     /// 运行中被 unlink 或替换的映像因此仍给出**装载时那份**重定位表，而不是替换后的垃圾。
     ///
+    /// 返回 `(镜像字节, load bias)`：loader 把 `PT_DYNAMIC` 里的指针重定位成
+    /// `load bias + vaddr`，解析器要减回去。`load bias = base − (最低 p_vaddr & !0xfff)`，
+    /// 与 `LiveElf::base` 只在最低 `p_vaddr` 落在首页时相等。
+    ///
     /// # Errors
     /// 读目标内存失败，或映像头部不可解析。
-    pub fn file_image(&self, process: &TargetProcess) -> Result<Vec<u8>, HostError> {
+    pub fn file_image(&self, process: &TargetProcess) -> Result<(Vec<u8>, u64), HostError> {
         let header = process.read_absolute(self.base, 64)?;
         let class = header[4];
         let (phoff, phentsize, phnum) = if class == 1 {
@@ -147,7 +151,7 @@ impl LiveElf {
                 image[0x3a..0x40].fill(0);
             }
         }
-        Ok(image)
+        Ok((image, bias))
     }
 
     /// 这个活体映像的模块指纹。

@@ -69,8 +69,8 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     // The relocation table is read out of the live process, not off disk: a
     // running image whose file was unlinked or replaced must still report the
     // table it was loaded with, not whatever replaced it.
-    let bytes = image.file_image(process)?;
-    let info = kotama_image::dynamic_info(&bytes, image.base)
+    let (bytes, bias) = image.file_image(process)?;
+    let info = kotama_image::dynamic_info(&bytes, bias)
         .map_err(|error| HostError::Inject(format!("{} does not parse: {error}", image.path)))?;
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
         .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
@@ -104,8 +104,8 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     if let Some(libc) = libc_path.as_deref() {
         let module = libc.rsplit('/').next().unwrap_or(libc);
         if let Ok(live) = crate::live_elf::live_elf(process, module) {
-            if let Ok(bytes) = live.file_image(process) {
-                if let Ok(info) = kotama_image::dynamic_info(&bytes, live.base) {
+            if let Ok((bytes, bias)) = live.file_image(process) {
+                if let Ok(info) = kotama_image::dynamic_info(&bytes, bias) {
                     ifunc_names = info.ifuncs.into_iter().collect();
                 }
             }
@@ -373,7 +373,7 @@ mod tests {
         let binary = dir.join("clocker32");
         std::fs::write(
             &source,
-            b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);nanosleep(&t,0);}}return 0;}\n",
+            b"#include <stdio.h>\n#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);nanosleep(&t,0);printf(\"%ld\\n\",(long)t.tv_sec);fflush(stdout);}}",
         )
         .unwrap();
         let built = std::process::Command::new(&zig)
@@ -387,10 +387,13 @@ mod tests {
             .ok()
             .is_some_and(|out| out.status.success());
         if !built {
-            eprintln!("skip: zig cannot build a 32-bit target here");
             let _ = std::fs::remove_dir_all(&dir);
+            if std::env::var_os("KOTAMA_ZIG").is_some() {
+                panic!("KOTAMA_ZIG is set but the 32-bit probe did not build");
+            }
+            eprintln!("skip: no zig to build a 32-bit target");
             return;
-        };
+        }
         let child = Spawned::new(binary.to_str().unwrap(), &[]);
         let process = TargetProcess::open(child.pid()).expect("open clocker32");
         let probe = time_probe(&process, &["clock_gettime", "nanosleep"]).expect("probe");
@@ -552,5 +555,45 @@ mod tests {
             text.contains("nanosleep") && text.contains("0x1234") && text.contains("42"),
             "{text}"
         );
+    }
+
+    /// 目标 `munmap` 掉自己 GOT 槽所在的页：`/proc/<pid>/mem` 对它读是 EIO（与
+    /// `PROT_NONE` 不同，那个照读）。读失败必须报错——静默的空报告看起来像
+    /// 「没导入」。这一页同时载着 `.dynamic` 的尾部，所以实际失败的是 `file_image`；
+    /// 两条读路径共用同一判据，任一失败都不该产出报告。
+    ///
+    /// mutate: M11 (an unreadable slot is skipped).
+    #[test]
+    fn an_unmapped_slot_page_is_an_error_not_a_skip() {
+        let dir = std::env::temp_dir().join(format!("kotama-tp-unmap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clocker.c");
+        let binary = dir.join("clocker");
+        std::fs::write(
+            &source,
+            b"#include <sys/mman.h>\n#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;munmap((void*)0x404000,0x1000);for(;;){}return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-O0", "-no-pie", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the unmap probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let child = Spawned::new(binary.to_str().unwrap(), &[]);
+        let process = TargetProcess::open(child.pid()).expect("open clocker");
+        let outcome = time_probe(&process, &["clock_gettime"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        let error = outcome.expect_err("the slot page is unmapped");
+        assert!(error.to_string().contains("Input/output error"), "{error}");
     }
 }

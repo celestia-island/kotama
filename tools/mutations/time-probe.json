@@ -43,8 +43,8 @@
     {
       "name": "M10 the relocation table is read from disk",
       "file": "t",
-      "find": "    let bytes = image.file_image(process)?;",
-      "repl": "    let bytes = std::fs::read(&image.path).map_err(|e| HostError::Proc(e.to_string()))?;"
+      "find": "    let (bytes, bias) = image.file_image(process)?;",
+      "repl": "    let bytes = std::fs::read(&image.path).map_err(|e| HostError::Proc(e.to_string()))?;\n    let bias = image.base;"
     },
     {
       "name": "M12 main is only the mapping carrying the base",

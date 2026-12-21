@@ -830,12 +830,25 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             // Only GOT-shaped relocations name a slot the loader resolves. The kind
             // numbers differ per architecture (ELF machine: header offset 18).
             let machine = u16::from_le_bytes([header[18], header[19]]);
+            // Only GOT-shaped relocations name a slot the loader resolves.
+            // Numbers from elf.h. RISC-V and LoongArch have no GLOB_DAT: their
+            // `R_*_64` fills a GOT slot *and* relocates a data pointer, so on
+            // those two the filter keeps both and the consumer must not assume
+            // every reported slot is a GOT entry.
             let (glob_dat, jump_slot) = match machine {
+                3 | 62 => (6, 7),    // i386, x86_64
                 40 => (21, 22),      // ARM
                 183 => (1025, 1026), // AArch64
-                243 => (20, 21),     // RISC-V
                 20 | 21 => (20, 21), // PowerPC / PPC64
-                _ => (6, 7),         // i386, x86_64, and the default
+                243 => (2, 5),       // RISC-V: R_RISCV_64, R_RISCV_JUMP_SLOT
+                258 => (2, 5),       // LoongArch: R_LARCH_64, R_LARCH_JUMP_SLOT
+                other => {
+                    // Refused by name: falling back to the x86 numbers would report
+                    // "imports nothing" for a whole architecture.
+                    return Err(ImageError::Parse(format!(
+                        "unsupported ELF machine {other} for GOT relocations"
+                    )));
+                }
             };
             if kind != glob_dat && kind != jump_slot {
                 continue;
@@ -2216,6 +2229,86 @@ mod tests {
         // st_info sits at +12 in Elf32_Sym; reading it at +4 (the Elf64 offset)
         // reports no IFUNC on an i386 libc.
         assert_eq!(info.ifuncs, vec!["time".to_string()]);
+    }
+    /// RISC-V 与 LoongArch 没有 GLOB_DAT：GOT 槽是 `R_*_64`(2)、PLT 是 `R_*_JUMP_SLOT`(5)。
+    /// 用上一条手搓镜像改 `e_machine` 复用：i386 的 GLOB_DAT(6) 在 RISC-V 上必须被拒。
+    ///
+    /// mutate: M5 (an unknown machine falls back to the x86 numbers).
+    #[test]
+    fn riscv_and_loongarch_use_their_own_reloc_numbers() {
+        for (machine, expected) in [(243u16, 1u32), (258, 1)] {
+            let mut image = synthetic_rel32_image();
+            image[18..20].copy_from_slice(&machine.to_le_bytes());
+            // Flip both entries to this machine's numbers: R_*_64 (2) and R_*_JUMP_SLOT (5).
+            image[0x9e..0xa2].copy_from_slice(&(2u32 | (1 << 8)).to_le_bytes());
+            image[0xa6..0xaa].copy_from_slice(&(5u32 | (1 << 8)).to_le_bytes());
+            let info = super::dynamic_info(&image, 0).unwrap();
+            let slots: Vec<u64> = info
+                .symbol_relocations
+                .iter()
+                .map(|(_, rva)| *rva)
+                .collect();
+            assert_eq!(
+                slots,
+                vec![0x3000, 0x3004],
+                "machine {machine} must read both its R_*_64 and JUMP_SLOT entries"
+            );
+            let _ = expected;
+            assert_eq!(info.ifuncs, vec!["time".to_string()], "machine {machine}");
+        }
+        // An unknown machine is refused by name, not reported as importing nothing.
+        let mut image = synthetic_rel32_image();
+        image[18..20].copy_from_slice(&999u16.to_le_bytes());
+        let error = super::dynamic_info(&image, 0).expect_err("unknown machine");
+        assert!(
+            error.to_string().contains("unsupported ELF machine 999"),
+            "{error}"
+        );
+    }
+
+    /// 手搓的 ELF32 REL 镜像（见 `a_rel_based_elf32_image_reports_both_tables`）。
+    fn synthetic_rel32_image() -> Vec<u8> {
+        let total = 0x120u32;
+        let mut image = vec![0u8; total as usize];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1;
+        image[5] = 1;
+        image[16..18].copy_from_slice(&2u16.to_le_bytes());
+        image[18..20].copy_from_slice(&3u16.to_le_bytes());
+        image[28..32].copy_from_slice(&0x34u32.to_le_bytes());
+        image[42..44].copy_from_slice(&32u16.to_le_bytes());
+        image[44..46].copy_from_slice(&2u16.to_le_bytes());
+        image[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        image[0x44..0x48].copy_from_slice(&total.to_le_bytes());
+        image[0x48..0x4c].copy_from_slice(&total.to_le_bytes());
+        image[0x54..0x58].copy_from_slice(&2u32.to_le_bytes());
+        image[0x58..0x5c].copy_from_slice(&0xaau32.to_le_bytes());
+        image[0x5c..0x60].copy_from_slice(&0xaau32.to_le_bytes());
+        image[0x64..0x68].copy_from_slice(&72u32.to_le_bytes());
+        image[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+        image[0x90] = 0x0a;
+        image[0x94..0x9a].copy_from_slice(b"\0time\0");
+        image[0x9a..0x9e].copy_from_slice(&0x3000u32.to_le_bytes());
+        image[0x9e..0xa2].copy_from_slice(&(6u32 | (1 << 8)).to_le_bytes());
+        image[0xa2..0xa6].copy_from_slice(&0x3004u32.to_le_bytes());
+        image[0xa6..0xaa].copy_from_slice(&(7u32 | (1 << 8)).to_le_bytes());
+        let mut table = Vec::new();
+        for (tag, value) in [
+            (5u32, 0x94u32),
+            (6, 0x74),
+            (17, 0x9a),
+            (18, 8),
+            (19, 8),
+            (23, 0xa2),
+            (2, 8),
+            (20, 17),
+            (0, 0),
+        ] {
+            table.extend_from_slice(&tag.to_le_bytes());
+            table.extend_from_slice(&value.to_le_bytes());
+        }
+        image[0xaa..0xaa + table.len()].copy_from_slice(&table);
+        image
     }
     /// `dynamic_info` 只靠程序头与 `PT_DYNAMIC` 读出导入与具名重定位：活体重组镜像没有
     /// 节头，`object` 定位 `.dynamic` 要靠节头，所以这条路径必须自己走。
