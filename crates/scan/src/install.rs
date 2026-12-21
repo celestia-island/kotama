@@ -173,7 +173,20 @@ pub fn plan_for(
     )?;
     let mut trampoline_bytes = code[..prefix.overwrite].to_vec();
     trampoline_bytes.extend_from_slice(&back);
-    let jump = jump_bytes(entry, hook)?;
+    // The hook may be farther than rel32 reaches - a payload mapped by the loader
+    // sits TiB away from the executable it was preloaded into. Then the entry's
+    // jump lands on a relay appended to the trampoline page instead: `jmp [rip]`
+    // followed by the hook's absolute address, which reaches anywhere.
+    let jump = match jump_bytes(entry, hook) {
+        Ok(jump) => jump,
+        Err(InstallError::OutOfRange) => {
+            let relay = trampoline.wrapping_add(trampoline_bytes.len() as u64 + 2);
+            trampoline_bytes.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            trampoline_bytes.extend_from_slice(&hook.to_le_bytes());
+            jump_bytes(entry, relay)?
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Install {
         trampoline: InstallWrite {
             address: trampoline,
@@ -246,6 +259,44 @@ mod tests {
                 .unwrap()
                 .to_vec()
         );
+    }
+
+    /// A hook farther than rel32 reaches is routed through a relay appended to
+    /// the trampoline: `jmp [rip+0]` then the hook's absolute address. This is the
+    /// common case, not an edge - a payload preloaded into a process is mapped
+    /// TiB away from that process's executable, and without the relay every hook
+    /// into one is unplanable.
+    ///
+    /// mutate: relay-dropped (returning the OutOfRange error instead of the relay
+    /// leaves this test red on the unwrap).
+    #[test]
+    fn a_far_hook_is_reached_through_a_relay_on_the_trampoline_page() {
+        let code = [0x55u8, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x90];
+        let entry = 0x5572_7B6B_7159u64;
+        let hook = 0x7FBF_EDCE_CCE0u64;
+        let trampoline = 0x5572_7B6B_5000u64;
+        assert!(
+            hook.abs_diff(entry) > 0x8000_0000,
+            "the fixture must be out of rel32 reach"
+        );
+        let install = plan(&code, &[], entry, hook, trampoline).expect("plans via a relay");
+        // Displaced prefix, jump back, then the relay: 6 bytes of `jmp [rip]` and
+        // the 8-byte absolute address. The relay's own address is what the entry
+        // jumps to, and it sits at prefix + back + 2 so the rip-relative zero lands
+        // on the address itself.
+        let relay_at = trampoline + 8 + JUMP_SIZE as u64 + 2;
+        let mut expected = code[..8].to_vec();
+        expected.extend_from_slice(&jump_bytes(trampoline + 8, entry + 8).unwrap());
+        expected.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(&hook.to_le_bytes());
+        assert_eq!(install.trampoline.bytes, expected);
+        assert_eq!(
+            install.jump.bytes,
+            jump_bytes(entry, relay_at).unwrap().to_vec()
+        );
+        // The near case is untouched: no relay is appended when rel32 reaches.
+        let near = plan(&code, &[], entry, entry + 0x1000, trampoline).unwrap();
+        assert_eq!(near.trampoline.bytes.len(), 8 + JUMP_SIZE);
     }
 
     /// A RIP-relative instruction in the prefix is refused by offset, not
