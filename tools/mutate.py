@@ -38,7 +38,9 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 7 when a mutant did not compile (BUILD-FAIL); it was never tested.
-8 when a mutant run hit the timeout and was killed; it never reached a verdict.
+8 when a run hit the timeout and was killed - a mutant, the baseline, or the
+restore check - because it never reached a verdict. A run that does not
+finish is not a pass, for the same reason a compile error is not.
 A run that does not finish is not a pass, for the same reason a compile error is not.
 2 when the arguments are unusable, 130 when the run is interrupted; a spec file
 that cannot be read raises instead, which is a bug in the spec rather than a verdict.
@@ -58,6 +60,50 @@ import sys
 
 
 DEFAULT_TIMEOUT_SECONDS = 900
+# How long to wait for output after the kill before abandoning it.
+POST_KILL_TIMEOUT_SECONDS = 5
+# A day. Longer than that is a mistake, not a request.
+MAX_TIMEOUT_SECONDS = 86_400
+
+
+# The run in flight, if any. A signal handler runs between frames where the
+# local `proc` is out of reach; without this a Ctrl-C would restore the file and
+# leave cargo - in its own session, deaf to the terminal - running as an orphan.
+_ACTIVE: tuple[subprocess.Popen, int | None] | None = None
+
+
+def _kill_run(proc: subprocess.Popen, child_pgid: int | None) -> None:
+    """Stop a run and, where the platform has them, its whole process group."""
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", None)
+    if killpg is not None and sigkill is not None and child_pgid is not None:
+        try:
+            killpg(child_pgid, sigkill)
+            return
+        except (ProcessLookupError, PermissionError):
+            pass
+    proc.kill()
+
+
+def _abandon_output(proc: subprocess.Popen) -> str:
+    """Collect what a killed run still has to say, then stop waiting for it."""
+    try:
+        stdout, _ = proc.communicate(timeout=POST_KILL_TIMEOUT_SECONDS)
+        return stdout or ""
+    except subprocess.TimeoutExpired:
+        pass
+    # The kill can miss: a child may have moved into a new session, and the
+    # no-group fallback only stops the one process we own. Reading without a
+    # bound would hang the run on a pipe nobody is going to close, which is the
+    # failure the timeout exists to prevent. Give up on the output; the verdict
+    # does not depend on it.
+    if proc.stdout is not None:
+        proc.stdout.close()
+    try:
+        proc.wait(timeout=POST_KILL_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+    return ""
 
 
 def run_tests(
@@ -95,10 +141,12 @@ def run_tests(
     )
     # Remember the group while the child is certainly alive: once it exits,
     # `getpgid` fails and the grandchild holding the pipe would escape.
+    global _ACTIVE
     try:
         child_pgid = os.getpgid(proc.pid)
     except OSError:
         child_pgid = None
+    _ACTIVE = (proc, child_pgid)
     timed_out = False
     try:
         stdout, _ = proc.communicate(timeout=timeout)
@@ -106,23 +154,18 @@ def run_tests(
         timed_out = True
         # Kill the session, not the process: the child that holds the pipe is
         # usually a grandchild, and it is the one keeping the read from ending.
-        # Windows has neither `killpg` nor `SIGKILL`, so the fallback is a plain
-        # kill of the one process we own - narrower, but it cannot raise for a
-        # name that does not exist there.
-        killpg = getattr(os, "killpg", None)
-        sigkill = getattr(signal, "SIGKILL", None)
-        if killpg is not None and sigkill is not None and child_pgid is not None:
-            try:
-                killpg(child_pgid if child_pgid is not None else os.getpgid(proc.pid), sigkill)
-            except (ProcessLookupError, PermissionError):
-                proc.kill()
-        else:
-            proc.kill()
-        stdout, _ = proc.communicate()
+        _kill_run(proc, child_pgid)
+        stdout = _abandon_output(proc)
+    finally:
+        _ACTIVE = None
     output = stdout or ""
     ran = sum(int(n) for n in re.findall(r"(\d+) passed", output))
     if timed_out:
-        return proc.returncode if proc.returncode is not None else -1, ran, True, True
+        # `built` is not consulted on this path - TIMEOUT pre-empts the
+        # build verdict - so it is reported as unknown (False) rather than
+        # asserted True; a caller reading the tuple must not be told the
+        # build succeeded when nobody looked.
+        return proc.returncode if proc.returncode is not None else -1, ran, False, True
     failed_to_build = (
         re.search(r"^error: could not compile", output, re.MULTILINE) is not None
         # Match libtest's own line, not the phrase: a compile error echoes the
@@ -156,6 +199,10 @@ def main() -> int:
             (root / rel).write_bytes(originals[key])
 
     def on_signal(signum: int, _frame: object) -> None:
+        # Stop the run before restoring: the tree is not clean while a test
+        # compiled from the mutant is still running against it.
+        if _ACTIVE is not None:
+            _kill_run(*_ACTIVE)
         restore_all()
         print(f"restored on signal {signum}; the tree is clean, the run is not a result")
         sys.exit(130)
@@ -169,13 +216,18 @@ def main() -> int:
     # bug, not a request for "no timeout" - zero would otherwise mean every run
     # times out immediately, which reads as the opposite of what it says.
     raw_timeout = spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    # `True` is an int in Python and would read as 1 second; a bool here is a
+    # spec mistake like any other non-number.
+    if isinstance(raw_timeout, bool):
+        print(f"timeout_seconds must be a number, got {raw_timeout!r}")
+        return 2
     try:
         timeout = float(raw_timeout)
     except (TypeError, ValueError):
         print(f"timeout_seconds must be a number, got {raw_timeout!r}")
         return 2
-    if not 0 < timeout < 86_400:
-        print(f"timeout_seconds must be between 0 and 86400, got {timeout:g}")
+    if not 0 < timeout <= MAX_TIMEOUT_SECONDS:
+        print(f"timeout_seconds must be above 0 and at most {MAX_TIMEOUT_SECONDS}, got {timeout:g}")
         return 2
     baseline, ran, _, baseline_timed_out = run_tests(root, spec["test"], env, timeout)
     print(f"baseline: {baseline} ({ran} tests)")
@@ -275,10 +327,10 @@ def main() -> int:
     print(f"caught {caught}/{ran} ran, {build_failed} build failure(s), "
           f"{timed_out_count} timeout(s), "
           f"{len(results) - ran - build_failed - timed_out_count} anchor failure(s)")
-    restored, _, _, _ = run_tests(root, spec["test"], env, timeout)
+    restored, _, _, restored_timed_out = run_tests(root, spec["test"], env, timeout)
     print(f"restored: {restored}")
     anchor_failures = len(results) - ran - build_failed - timed_out_count
-    if restored != 0 or anchor_failures or build_failed or timed_out_count:
+    if restored != 0 or restored_timed_out or anchor_failures or build_failed or timed_out_count:
         # An anchor that matched nothing means a mutant never ran; a build
         # failure or a timeout means it never got as far as a verdict.
         # None of the three is a pass.
@@ -287,6 +339,8 @@ def main() -> int:
         if build_failed:
             return 7
         if timed_out_count:
+            return 8
+        if restored_timed_out:
             return 8
         return 1
     return 0 if caught == ran else 1

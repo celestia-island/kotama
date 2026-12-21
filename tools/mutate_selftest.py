@@ -14,6 +14,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -213,6 +214,130 @@ def main() -> int:
                 code == 2 and "timeout_seconds" in out,
                 f"{code} {out}",
             )
+
+        for label, raw, want in [("boolean", "true", 2), ("exactly a day", "86400", 0)]:
+            edge = {"root": str(tmp), "test": [], "files": {"lib": "src/lib.rs"},
+                    "mutations": [], "timeout_seconds": json.loads(raw)}
+            (tmp / f"edge-{label}.json").write_text(json.dumps(edge), encoding="utf-8")
+            code, out = run(tmp / f"edge-{label}.json")
+            check(
+                f"a {label} timeout is {'refused' if want else 'accepted'} (exit {want})",
+                code == want,
+                f"{code} {out[-120:]}",
+            )
+
+        # The baseline itself can hang. That is its own verdict and its own exit
+        # code; before this it had no check, and deleting the branch left every
+        # check green.
+        slow = {"root": str(tmp), "test": [], "timeout_seconds": 1,
+                "files": {"lib": "src/lib.rs"},
+                "mutations": [{"name": "x", "file": "lib", "find": "    x * 2", "repl": "    x"}]}
+        lib.write_text(LIB_RS.replace("    x * 2", "    std::thread::sleep(std::time::Duration::from_secs(30));" + chr(10) + "    x * 2"), encoding="utf-8", newline="\n")
+        (tmp / "slow.json").write_text(json.dumps(slow), encoding="utf-8")
+        code, out = run(tmp / "slow.json")
+        check(
+            "a hanging baseline is refused with exit 8, before any mutant runs",
+            code == 8 and "baseline timed out" in out and "CAUGHT" not in out,
+            f"{code} {out}",
+        )
+        lib.write_bytes(original)
+
+        # A child that moves into its own session escapes the group kill. The run
+        # must still end - the read after the kill is bounded - and say TIMEOUT.
+        esc = {"root": str(tmp), "test": [], "timeout_seconds": 2,
+               "files": {"lib": "src/lib.rs"},
+               "mutations": [{"name": "escapes", "file": "lib", "find": "    x * 2",
+                              "repl": "    x; let _ = std::process::Command::new(\"sh\").args([\"-c\", \"setsid sleep 60 &\"]).status(); loop { std::hint::spin_loop() }"}]}
+        (tmp / "esc.json").write_text(json.dumps(esc), encoding="utf-8")
+        t0 = time.monotonic()
+        code, out = run(tmp / "esc.json")
+        elapsed = time.monotonic() - t0
+        check(
+            "a child that escapes the session still ends the run as TIMEOUT",
+            code == 8 and "TIMEOUT" in out and elapsed < 30,
+            f"{code} {elapsed:.1f}s {out[-200:]}",
+        )
+        check("the escaped run is restored", lib.read_bytes() == original)
+
+        # Drive `main` itself: baseline healthy, one caught mutant, then the restore
+        # run hangs. The exit code must say so. Patched rather than slept - the
+        # point is the wiring from the fourth tuple slot to exit 8, not the clock.
+        import importlib.util
+        spec_ = importlib.util.spec_from_file_location("mut_engine_restore", str(ENGINE))
+        eng = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(eng)
+        real_run_tests = eng.run_tests
+        calls = {"n": 0}
+        def fake_run_tests(root_, args_, env_, timeout_):
+            calls["n"] += 1
+            if calls["n"] == 1:          # baseline
+                return 0, 1, True, False
+            if calls["n"] == 2:          # the mutant
+                return 101, 0, True, False
+            return 0, 1, True, True      # restore hangs
+        eng.run_tests = fake_run_tests
+        caught_spec = write_spec(tmp, [], [{"name": "double becomes identity", "find": "    x * 2", "repl": "    x"}])
+        import sys as _sys
+        saved_argv, saved_stdout = _sys.argv, _sys.stdout
+        import io
+        _sys.argv = [str(ENGINE), str(caught_spec)]
+        _sys.stdout = io.StringIO()
+        try:
+            code_main = eng.main()
+            main_out = _sys.stdout.getvalue()
+        finally:
+            _sys.argv, _sys.stdout = saved_argv, saved_stdout
+        check(
+            "a hanging restore run makes the whole run exit 8, not 0",
+            code_main == 8 and "caught 1/1 ran" in main_out,
+            f"{code_main} {main_out[-160:]}",
+        )
+
+        # Ctrl-C in the middle of a hanging mutant. The run is in its own session,
+        # so the terminal's interrupt does not reach cargo on its own; the handler
+        # must stop it, or the test binary outlives the engine as an orphan.
+        import signal as _signal
+        import subprocess as _sub
+        (tmp / "hang-long.json").write_text(json.dumps({**hung, "timeout_seconds": 600}), encoding="utf-8")
+        eng_proc = _sub.Popen([sys.executable, str(ENGINE), str(tmp / "hang-long.json")],
+                               stdout=_sub.PIPE, stderr=_sub.STDOUT, text=True)
+        time.sleep(6)  # past the baseline, into the hanging mutant
+        eng_proc.send_signal(_signal.SIGINT)
+        try:
+            eng_out, _ = eng_proc.communicate(timeout=30)
+            eng_status = "exited"
+        except _sub.TimeoutExpired:
+            eng_proc.kill(); eng_out = ""; eng_status = "hung"
+        # Read /proc rather than shelling out to ps: a `ps | grep` pipeline
+        # matches its own grep and reports a phantom orphan.
+        def probe_processes() -> list[str]:
+            found = []
+            for entry in pathlib.Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmd = (entry / "cmdline").read_bytes().split(b"\0")[0].decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if "mutate-selftest-probe" in cmd:
+                    found.append(cmd)
+            return found
+
+        # The group kill is asynchronous: give the binary a moment to go.
+        for _ in range(30):
+            time.sleep(0.1)
+            if not probe_processes():
+                break
+        orphans = probe_processes()
+        check(
+            "an interrupt stops the run instead of orphaning it",
+            eng_status == "exited" and eng_proc.returncode == 130 and not orphans,
+            f"{eng_status} rc={eng_proc.returncode} orphans={orphans[:1]}",
+        )
+        check("an interrupted run is restored", lib.read_bytes() == original)
+        eng.run_tests = real_run_tests
+        lib.write_bytes(original)
+
 
         # A compile error whose offending source line happens to contain the
         # words. rustc echoes that line, so a plain search for the phrase would
