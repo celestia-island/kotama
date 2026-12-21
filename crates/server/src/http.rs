@@ -547,12 +547,12 @@ mod tests {
         server.shutdown().await;
     }
     /// The first half of the doc, which no test had held: a request whose body
-    /// is still arriving is waited for. The evidence is not that shutdown
-    /// *fails to return* while the body is short - a server that ignored the
-    /// request would also sit there - but that the request is then *answered*:
-    /// the last byte goes in after shutdown was called, and the reply still
-    /// comes back. Only a server that kept serving until the request finished
-    /// can produce that.
+    /// is still arriving is waited for. Two checks, each ruling out one wrong
+    /// server. With the body still short, shutdown has not returned - a server
+    /// that stopped accepting but let the connection task run detached would
+    /// return here. Then the last byte goes in and the reply comes back - a
+    /// server that ignored the request would never answer. Either alone can be
+    /// satisfied by a server that does not wait; together they cannot.
     #[tokio::test]
     async fn shutdown_waits_for_a_request_in_flight() {
         let registry = Arc::new(Registry::new());
