@@ -698,6 +698,15 @@ mod tests {
             &registry,
             r#"{"jsonrpc":"2.0","id":null,"method":"kotama.health"}"#,
         );
+        // Whatever the method: unknown, or outside the prefix — silence either way, and
+        // nothing to act on, so no audit entry.
+        silence(&registry, r#"{"jsonrpc":"2.0","method":"launch_missiles"}"#);
+        silence(&registry, r#"{"jsonrpc":"2.0","method":"other.health"}"#);
+        assert_eq!(
+            registry.audit().len(),
+            1,
+            "unknown methods leave no audit entry"
+        );
     }
 
     /// JSON 合法但不是合法请求的，回 `-32600 Invalid Request` 而不是 `-32700 Parse error`：
@@ -746,7 +755,7 @@ mod tests {
     /// 经 `handle` 走 `kotama.reference`：会话不存在回 null；这条臂此前零覆盖，
     /// 改坏它的变异根本没人看见。
     ///
-    /// mutate: M9 (the grant is reported under a renamed variant).
+    /// 没有变异钉这条（M9 钉的是有会话那条的 grant 投影）。
     #[test]
     fn reference_through_the_wire_answers_null_for_an_unknown_session() {
         let registry = Registry::new();
