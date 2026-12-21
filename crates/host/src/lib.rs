@@ -639,13 +639,20 @@ pub(crate) mod test_support {
     /// waits a moment so the child has mapped its libraries before the test reads
     /// them - not a guarantee, but the same one every copy made.
     #[cfg(all(test, target_os = "linux"))]
-    pub(crate) struct Spawned(pub std::process::Child);
+    pub(crate) struct Spawned {
+        pub child: std::process::Child,
+        /// The probe's directory, removed on drop so a pid reused later does not
+        /// meet a stale directory of the same name.
+        probe_dir: Option<std::path::PathBuf>,
+    }
 
-    #[cfg(all(test, target_os = "linux"))]
     impl Drop for Spawned {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(dir) = self.probe_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -661,12 +668,15 @@ pub(crate) mod test_support {
                 .spawn()
                 .expect("spawn the target");
             std::thread::sleep(std::time::Duration::from_millis(300));
-            Self(child)
+            Self {
+                child,
+                probe_dir: None,
+            }
         }
 
         /// The pid, as a target takes it.
         pub(crate) fn pid(&self) -> i32 {
-            i32::try_from(self.0.id()).expect("pid fits i32")
+            i32::try_from(self.child.id()).expect("pid fits i32")
         }
 
         /// A process that calls `nanosleep` in a loop, built here.
@@ -678,7 +688,9 @@ pub(crate) mod test_support {
         /// `None` when there is no `cc`; the test skips by name.
         pub(crate) fn nanosleeper() -> Option<Self> {
             let path = nanosleeper_path()?;
-            Some(Self::new(&path, &[]))
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
         }
     }
 

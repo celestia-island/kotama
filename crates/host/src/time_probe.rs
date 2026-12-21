@@ -460,8 +460,8 @@ mod tests {
         };
         let process = TargetProcess::open(child.pid()).expect("open");
         let mut child = child;
-        let _ = child.0.kill();
-        let _ = child.0.wait();
+        let _ = child.child.kill();
+        let _ = child.child.wait();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let outcome = time_probe(&process, &["nanosleep"]);
         assert!(

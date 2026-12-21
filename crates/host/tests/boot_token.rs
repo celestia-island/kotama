@@ -80,11 +80,10 @@ mod linux {
     /// target - not because the probe would not do, but because this is an
     /// integration test and cannot reach `test_support`, which is `cfg(test)`
     /// inside the crate. `sleep` is coreutils on every Linux this runs on, and
-    /// it is never asked to import anything. The
-    /// target has to still be a *live* process at `open` - a zombie left by a
-    /// child that exited and was never reaped keeps its `/proc` entry and opens
-    /// fine, so "exits at once" does not catch anything here; "reaped before
-    /// the open" does.
+    /// it is never asked to import anything. A
+    /// target that exits at once does not catch anything here: the open races
+    /// the exit and almost always wins, and the token is read at open. A target
+    /// that is reaped before the open does - its `/proc` entry is gone.
     ///
     /// MUT: target-reaped-before-open (reaping the child before `open` makes
     /// `two_processes_get_different_tokens` fail on the open, not on the tokens).
