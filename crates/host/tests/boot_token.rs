@@ -76,10 +76,11 @@ mod linux {
     /// A freshly spawned child, opened as a target. The `Child` is returned
     /// so the caller can reap it.
     ///
-    /// `/bin/sleep` is a deliberate dependency here, unlike the time-API tests
-    /// that build their own target: what this needs is *two distinct live
-    /// processes*, and the test binary is only one. `sleep` is coreutils on
-    /// every Linux this runs on, and it is never asked to import anything. The
+    /// `/bin/sleep` stays here, unlike the time-API tests that build their own
+    /// target - not because the probe would not do, but because this is an
+    /// integration test and cannot reach `test_support`, which is `cfg(test)`
+    /// inside the crate. `sleep` is coreutils on every Linux this runs on, and
+    /// it is never asked to import anything. The
     /// target has to still be a *live* process at `open` - a zombie left by a
     /// child that exited and was never reaped keeps its `/proc` entry and opens
     /// fine, so "exits at once" does not catch anything here; "reaped before
