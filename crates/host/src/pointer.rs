@@ -1403,20 +1403,18 @@ mod tests {
     /// 真实映像的区间集合与 PT_LOAD 精确相等（单桶也走校验）：这个映像的每一段
     /// 在 maps 里各占一条，合并后逐区间相同。段数不写死——它随链接器与发行版变。
     ///
-    /// 映像取系统里的一个 ELF，没有就跳过：这里要的是「真实链接器产出的映像」，
-    /// 不是某个路径必须存在。
-    ///
-    /// mutate: M42 (matches requires only coverage, not equality).
+    /// 映像取进程自己（`/proc/self/exe`）：测试二进制就是真实链接器的产物，永远
+    /// 在，也不需要某个系统命令存在。此前取 `/bin/sleep` 并把「读不出来」当成「样本
+    /// 缺席」跳过——而 `elf_loads_from_path` 的 `None` 也覆盖「存在但不是 ELF」与
+    /// 解析回归，那两类本该报错。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_matches_exactly() {
-        let Some(loads) = elf_loads_from_path("/bin/sleep") else {
-            eprintln!("skip: no /bin/sleep to read as a real image");
-            return;
-        };
-        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let loads =
+            elf_loads_from_path("/proc/self/exe").expect("the running test binary is an ELF");
+        let maps = maps_for(&loads, "/proc/self/exe", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
-            if path == "/bin/sleep" {
+            if path == "/proc/self/exe" {
                 Some(Some(loads.clone()))
             } else {
                 None
@@ -1541,17 +1539,15 @@ mod tests {
         );
     }
 
-    /// 段标志与映射权限一致的真映像通过。取系统里的一个 ELF，没有就跳过。
+    /// 段标志与映射权限一致的真映像通过。映像取进程自己，理由同上。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_permissions_follow_the_segment_flags() {
-        let Some(loads) = elf_loads_from_path("/bin/sleep") else {
-            eprintln!("skip: no /bin/sleep to read as a real image");
-            return;
-        };
-        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let loads =
+            elf_loads_from_path("/proc/self/exe").expect("the running test process is an ELF");
+        let maps = maps_for(&loads, "/proc/self/exe", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
-            if path == "/bin/sleep" {
+            if path == "/proc/self/exe" {
                 Some(Some(loads.clone()))
             } else {
                 None
