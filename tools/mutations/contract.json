@@ -13,8 +13,8 @@
     {
       "name": "M1 an address typed as a number",
       "file": "cfg",
-      "find": "    // mutate: M1 (an address typed as a number)\n    pub start: String,",
-      "repl": "    // mutate: M1 (an address typed as a number)\n    #[ts(type = \"number\")]\n    pub start: String,"
+      "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
+      "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[ts(type = \"number\")]\n    pub start: String,"
     },
     {
       "name": "M2 a bounds limit typed as a number",
@@ -39,6 +39,12 @@
       "file": "cfg",
       "find": "    #[serde(skip_serializing_if = \"Option::is_none\")]\n    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,",
       "repl": "    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,"
+    },
+    {
+      "name": "M7 an address written to the wire as a number",
+      "file": "cfg",
+      "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
+      "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[serde(serialize_with = \"start_as_number\")]\n    pub start: String,"
     }
   ],
   "note": "Not in this spec: M5 (a re-export dropped). The tests import the twelve DTOs from the crate root on purpose, so a dropped re-export is a compile error by design - the runner reports that as BUILD-FAIL, which is the right answer for a mutant whose whole job is to fail the build. There is no compilable wrong shape: any re-export that compiles still exports the name."

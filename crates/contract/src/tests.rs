@@ -48,6 +48,19 @@ fn binding(name: &str) -> String {
         .unwrap_or_else(|| panic!("missing binding {name}"))
 }
 
+/// The bindings as the Rust emits them right now, not as they were last
+/// committed. Every test that pins a declared shape reads these: a `#[ts]` or
+/// serde attribute changes what is emitted, and a committed file cannot show
+/// that. Only the drift test and the two that are about the committed directory
+/// itself keep reading `committed()`.
+fn exported() -> BTreeMap<String, String> {
+    let tmp = fresh_dir("exported");
+    export_bindings(&tmp).unwrap();
+    let live = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
+    live
+}
+
 /// The committed bindings are what `export_bindings` writes today, byte for byte.
 /// A DTO that moved and left its `.ts` behind — or a `.ts` edited by hand — fails
 /// here, and `cargo run -p kotama-contract --example regen` is the fix.
@@ -170,6 +183,11 @@ fn addresses_are_strings_and_never_bigint() {
 /// mutate: M4 (the top-level `nodes` renamed).
 #[test]
 fn the_wire_shape_is_the_cfg_document() {
+    let live = exported();
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     let cfg = binding("CfgJson.ts");
     for field in [
         "schema: string,",
@@ -237,6 +255,11 @@ fn enums_are_open_strings_not_closed_unions() {
 /// mutate: M3 (an omitted field rendered as required).
 #[test]
 fn omitted_fields_are_optional_properties() {
+    let live = exported();
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     assert!(binding("NodeJson.ts").contains("branch_cond?: string,"));
     assert!(binding("TerminatorJson.ts").contains("mnemonic?: string,"));
     assert!(binding("TerminatorJson.ts").contains("target?: string,"));
@@ -244,7 +267,7 @@ fn omitted_fields_are_optional_properties() {
     // Fields that are always present but nullable stay `T | null`: `name` and `next`.
     assert!(binding("FunctionMetaJson.ts").contains("name: string | null,"));
     assert!(binding("PageJson.ts").contains("next: string | null,"));
-    for (name, text) in committed() {
+    for (name, text) in &live {
         let nullable = text.matches("| null").count();
         assert!(
             nullable <= 2,
@@ -279,8 +302,8 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// table in the same commit. A field that changes type (an address becoming
 /// `number`, a byte count becoming `bigint`, an open enum closing into a union)
 /// fails by name, and a field that is added without a row here fails the count.
-/// The drift test catches an unregenerated binding; this catches a regenerated
-/// one that is wrong.
+/// Like the drift test this reads a live export; what it adds is the per-field
+/// table, so a regenerated binding with the wrong type fails here by name.
 ///
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
@@ -462,6 +485,17 @@ fn the_json_omits_what_serde_omits() {
         branch_cond: None,
     };
     let json = serde_json::to_string(&node).unwrap();
+    // Addresses on the wire are strings, not numbers: a 64-bit address does
+    // not fit a JavaScript number and `JSON.parse` never yields a bigint. The
+    // Rust field is a `String`, but serde can still write it as a number - that
+    // is the gap this assertion closes, and no TS binding can see it.
+    // mutate: M7 (an address written to the wire as a number)
+    assert!(
+        json.contains(r#""start":"0x10""#),
+        "start must be an address string on the wire: {json}"
+    );
+    assert!(json.contains(r#""end":"0x20""#), "end: {json}");
+    assert!(json.contains(r#""id":"0x10""#), "id: {json}");
     assert!(!json.contains("branch_cond"), "omitted: {json}");
     assert!(!json.contains("mnemonic"));
     assert!(!json.contains("target"));

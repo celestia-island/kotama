@@ -107,13 +107,23 @@ pub struct PageJson {
     pub next: Option<String>,
 }
 
+/// Serialise an address string as a bare number. Nothing uses this: it exists so
+/// that the mutant which routes `start` through it compiles, and the wire-shape
+/// test is what stops it from staying.
+#[allow(dead_code)]
+fn start_as_number<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    let parsed = u64::from_str_radix(value.trim_start_matches("0x"), 16)
+        .map_err(serde::ser::Error::custom)?;
+    serializer.serialize_u64(parsed)
+}
+
 /// 一个基本块节点。
 #[derive(Serialize, ts_rs::TS)]
 pub struct NodeJson {
     /// 块首地址（全文档唯一、跨页稳定；非 `external` 时 `edge.to` 只引用它）。
     pub id: String,
     /// 块首地址（小写 `0x%x` 字符串）。
-    // mutate: M1 (an address typed as a number)
+    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)
     pub start: String,
     /// 块尾地址（不含，小写 `0x%x` 字符串）。
     pub end: String,
