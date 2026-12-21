@@ -710,6 +710,32 @@ pub(crate) mod test_support {
         Some(binary)
     }
 
+    /// Dropping the handle reaps the child: nothing is left looping. Without
+    /// this the probe outlives every test that opened it.
+    ///
+    /// mutate: M52 (Drop does not reap).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_a_spawned_child_reaps_it() {
+        let Some(child) = Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let pid = child.pid();
+        let proc_entry = format!("/proc/{pid}");
+        assert!(std::path::Path::new(&proc_entry).exists(), "{pid} live");
+        drop(child);
+        // Reaped: gone from /proc, not merely signalled.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::path::Path::new(&proc_entry).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{pid} still in /proc after drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Run `cc` with `args`; `None` when there is no `cc` to run.
     ///
     /// "No `cc`" is whatever the OS reports as `NotFound` - which includes a `cc`

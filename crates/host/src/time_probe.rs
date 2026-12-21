@@ -212,7 +212,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use crate::test_support::Spawned;
 
-    /// `/bin/sleep` 只导入 `nanosleep`：它的 GOT 槽此刻指向 libc 的实现，不在 vDSO，
+    /// 自编靶子只导入 `nanosleep`：它的 GOT 槽此刻指向 libc 的实现，不在 vDSO，
     /// 也不是 IFUNC；`[vdso]` 在场；没导入的 API 不出现在结果里。
     ///
     /// mutate: M2 (the GOT slot is not read) / M3 (unimported APIs are listed).
