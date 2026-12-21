@@ -409,14 +409,24 @@ mod tests {
             .arg(&source)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
-            eprintln!("skip: no cc to build the hook target");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
+            .stderr(std::process::Stdio::piped())
+            .output();
+        // Skip only when there is no compiler to skip to. A `cc` that is there
+        // and fails is a failure of this test's own fixture, and reporting it as a
+        // skip would hide a broken lane behind a green run.
+        match built {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skip: no cc to build the hook target");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("cc could not be run: {err}"),
+            Ok(out) if !out.status.success() => panic!(
+                "cc failed to build the hook target ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Ok(_) => {}
         }
 
         let mut launched = launch_piped(
@@ -532,8 +542,8 @@ mod tests {
         );
 
         // And the beat is its own again - read until a line is, for the same reason.
-        let restored = wait_for_beat(&mut reader, is_own_line);
-        assert!(restored, "no beat of its own within 5s of the uninstall");
+        let back_to_own = wait_for_beat(&mut reader, is_own_line);
+        assert!(back_to_own, "no beat of its own within 5s of the uninstall");
 
         let _ = launched.child.kill();
         let _ = launched.child.wait();
