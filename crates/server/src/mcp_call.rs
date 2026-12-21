@@ -1,0 +1,390 @@
+//! `tools/call` for the face: the session group, and an honest refusal for
+//! everything else.
+//!
+//! Two tools are wired - `session_open` and `session_status` - because they are
+//! the door: every other tool needs a session id first. The other twenty-one are
+//! declared in the catalog and listed by `tools/list`; a call to one of them is
+//! answered with an error that names it, not with a result invented to look like
+//! success. A tool that answers without doing the work is a claim with nothing
+//! behind it. `session_close` is among the twenty-one on purpose: #240 took it
+//! off every wire until there is an authentication model, and this route is not
+//! a way around that.
+//!
+//! What a session is opened with is fixed here: the target's pid, a read-only
+//! grant. Opening with a write capability is not a parameter a caller gets to
+//! pass - the grant is the registry's record, and widening it is not this
+//! method's to do.
+
+use plana::jsonrpc::JsonRpcError;
+use serde_json::{json, Value};
+
+use kotama_registry::Registry;
+
+/// The MCP protocol method this face serves.
+pub const TOOLS_CALL: &str = "tools/call";
+
+/// Run one tool call for the session named in `params`.
+///
+/// The result is the protocol's `CallToolResult`: the tool's own JSON as one
+/// text content block. A bare object is what the face returned first; a client
+/// that validates against the schema rejects it, and one that defaults `content`
+/// to empty shows the agent nothing.
+///
+/// # Errors
+/// `-32602` for a malformed call, an unknown tool, a tool the face does not serve
+/// yet, or a session that does not exist - the protocol's `InvalidParamsError`,
+/// which is what it names for all four.
+pub fn tools_call(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
+    let result = tools_call_inner(registry, params)?;
+    Ok(content_result(result))
+}
+
+/// The protocol shape: one text block holding the tool's JSON.
+fn content_result(result: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": result.to_string() }],
+        "isError": false,
+    })
+}
+
+fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err(JsonRpcError::invalid_params("tools/call needs a tool name"));
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let session_id = || {
+        arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| JsonRpcError::invalid_params(&format!("{name} needs a session_id")))
+    };
+    match name {
+        "session_open" => session_open(registry, &arguments),
+        "session_status" => session_status(registry, session_id()?),
+        // `close` changes the registry's state with no grant gate and no audit
+        // entry - and unlike `open`, it acts on any session, not only a new one.
+        // #240 took it off the wire for that reason
+        // and said to wait for an authentication model; this face does not get to
+        // put it back on a different route. Refused by name like the unwired.
+        // Declared in the catalog but not served here yet. The protocol's answer
+        // for a tool it cannot run is InvalidParams, not a private code.
+        other if kotama_mcp::tools().iter().any(|tool| tool.name == other) => {
+            Err(JsonRpcError::invalid_params(&format!(
+                "{other} is declared but not served by this face yet"
+            )))
+        }
+        other => Err(JsonRpcError::invalid_params(&format!(
+            "unknown tool {other:?}"
+        ))),
+    }
+}
+
+fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let kind = arguments.get("kind").and_then(Value::as_str);
+    let target = arguments.get("target").and_then(Value::as_str);
+    let (Some(kind), Some(target)) = (kind, target) else {
+        return Err(JsonRpcError::invalid_params(
+            "session_open needs kind and target",
+        ));
+    };
+    // Only a live process by pid is opened here. A file or a snapshot needs the
+    // static pipeline behind it, and that is a different tool's work.
+    if kind != "pid" {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "session_open serves kind pid today; {kind:?} is refused by name"
+        )));
+    }
+    let Ok(pid) = target.parse::<i32>() else {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "session_open: pid {target:?} is not a number"
+        )));
+    };
+    // The registry opens the process: it is the crate that depends on the host,
+    // and the grant is built there - a face does not widen what a caller may hold.
+    let id = format!("s{}", pid);
+    let reference = registry
+        .open_read_only(&id, pid)
+        .map_err(|error| match error {
+            // The host's own words carry the OS's: "no such file" against
+            // "permission denied" tells a caller which pids exist. The CLI folds
+            // the two into one phrase for the same reason, and so does this face.
+            kotama_registry::OpenError::Host(_) => JsonRpcError::invalid_params(
+                "session_open: cannot open pid (gone or not permitted)",
+            ),
+            other => JsonRpcError::invalid_params(&format!("session_open: {other}")),
+        })?;
+    Ok(json!({
+        "session_id": reference.id,
+        "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
+        "grant": grant_of(&reference),
+    }))
+}
+
+/// The grant as the wire names it: what the registry holds for this session,
+/// read from the record - not what this face would have granted.
+fn grant_of(reference: &kotama_proto::SessionRef) -> Value {
+    json!(reference
+        .grant
+        .capabilities()
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect::<Vec<_>>())
+}
+
+fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
+    let Some(reference) = registry.reference(session_id) else {
+        return Err(unknown_session(session_id));
+    };
+    Ok(json!({
+        "session_id": reference.id,
+        "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
+        "grant": grant_of(&reference),
+    }))
+}
+
+fn unknown_session(session_id: &str) -> JsonRpcError {
+    JsonRpcError::invalid_params(&format!("unknown session {session_id:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotama_proto::Grant;
+
+    /// Unwrap the protocol shape: the tool JSON is one text block.
+    fn tool_json(result: &Value) -> Value {
+        assert_eq!(result["isError"], json!(false), "{result}");
+        let text = result["content"][0]["text"].as_str().expect("a text block");
+        serde_json::from_str(text).expect("the block holds the tool JSON")
+    }
+
+    fn self_pid() -> i32 {
+        i32::try_from(std::process::id()).expect("pid fits")
+    }
+
+    #[test]
+    fn a_call_without_a_name_is_invalid_params() {
+        let registry = Registry::new();
+        let error = tools_call(&registry, &json!({})).expect_err("no name");
+        assert_eq!(error.code, -32602);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_named_in_the_error() {
+        let registry = Registry::new();
+        let error = tools_call(&registry, &json!({ "name": "frobnicate" })).expect_err("unknown");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("frobnicate"), "{error:?}");
+    }
+
+    /// Every tool the catalog lists but this face does not serve is refused by
+    /// name - none of them answers with a result.
+    #[test]
+    fn every_unwired_tool_is_refused_by_name_not_answered() {
+        let registry = Registry::new();
+        let wired = ["session_open", "session_status"];
+        let refused = kotama_mcp::tools()
+            .iter()
+            .filter(|tool| !wired.contains(&tool.name))
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        assert!(
+            refused.len() >= 20,
+            "most of the catalog is not served: {refused:?}"
+        );
+        for name in refused {
+            let error = tools_call(&registry, &json!({ "name": name, "arguments": {} }))
+                .expect_err("not served");
+            assert_eq!(error.code, -32602, "{name}: {error:?}");
+            assert!(error.message.contains(name), "{name}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_opens_and_statuses_but_close_is_refused() {
+        let registry = Registry::new();
+        let opened = tool_json(&tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"));
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        assert_eq!(opened["target"]["pid"], json!(self_pid()));
+        let status = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_status", "arguments": { "session_id": id } }),
+            )
+            .expect("status"),
+        );
+        assert_eq!(status["session_id"], json!(id));
+        // `close` is not on this wire: #240 took it off until there is an
+        // authentication model, and a different route does not change that.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "session_close", "arguments": { "session_id": id } }),
+        )
+        .expect_err("not on the wire");
+        assert_eq!(refused.code, -32602, "{refused:?}");
+        assert!(refused.message.contains("session_close"), "{refused:?}");
+        // And the session is still there.
+        assert!(registry.reference(&id).is_some());
+        // A session nobody opened is an error that names it - the refusal of
+        // `close` took the only test of this branch with it, so it is pinned here.
+        let ghost = tools_call(
+            &registry,
+            &json!({ "name": "session_status", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("unknown");
+        assert_eq!(ghost.code, -32602, "{ghost:?}");
+        assert!(ghost.message.contains("unknown session"), "{ghost:?}");
+    }
+
+    /// The result is the protocol's shape, and the block is text: a client that
+    /// validates against the schema rejects anything else.
+    #[test]
+    fn the_result_is_a_text_content_block() {
+        let registry = Registry::new();
+        let result = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens");
+        assert_eq!(result["content"][0]["type"], json!("text"), "{result}");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(result["content"].as_array().expect("a list").len(), 1);
+    }
+
+    #[test]
+    fn opening_with_a_write_capability_is_not_a_parameter() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": {
+                "kind": "pid", "target": self_pid().to_string(),
+                "grant": { "capabilities": ["write-memory"] },
+            } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id");
+        let reference = registry.reference(id).expect("registered");
+        // The grant is what this method built, not what the caller sent.
+        assert!(!reference.grant.has(kotama_proto::Capability::WriteMemory));
+    }
+
+    #[test]
+    fn a_file_target_is_refused_by_name() {
+        let registry = Registry::new();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "file", "target": "/bin/true" } }),
+        )
+        .expect_err("not served");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("file"), "{error:?}");
+    }
+    /// The grant reported is the one the registry holds, not a constant. A
+    /// session registered through the public API with a write capability - which
+    /// this face's own `session_open` never does - must be reported as holding it.
+    #[test]
+    fn a_wider_session_is_reported_as_what_it_was_granted() {
+        use kotama_host::control::Session;
+        use kotama_proto::Capability;
+        let registry = Registry::new();
+        let process = kotama_host::TargetProcess::open(self_pid()).expect("open self");
+        registry
+            .register(
+                "wide",
+                Session::read_only(process),
+                Grant::read_only().with(Capability::WriteMemory),
+            )
+            .expect("register");
+        let status = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_status", "arguments": { "session_id": "wide" } }),
+            )
+            .expect("status"),
+        );
+        let grant = status["grant"].as_array().expect("a list of capabilities");
+        assert!(
+            grant.contains(&json!("write-memory")),
+            "the grant the registry holds, not a constant: {status}"
+        );
+        // And a read-only one names only the read-only set.
+        let process = kotama_host::TargetProcess::open(self_pid()).expect("open self");
+        registry
+            .register("narrow", Session::read_only(process), Grant::read_only())
+            .expect("register");
+        let narrow = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_status", "arguments": { "session_id": "narrow" } }),
+            )
+            .expect("status"),
+        );
+        assert!(!narrow["grant"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("write-memory")));
+    }
+    /// `kind: "snapshot"` is refused by name too, and the refusal is a parameter
+    /// error: the guard is on everything but pid, not on the one value a test
+    /// happened to try.
+    #[test]
+    fn a_snapshot_target_is_refused_by_name() {
+        let registry = Registry::new();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "snapshot", "target": self_pid().to_string() } }),
+        )
+        .expect_err("not served");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("snapshot"), "{error:?}");
+        assert_eq!(registry.len(), 0, "nothing was opened");
+    }
+
+    /// Both ways an open can fail are reported, and with the Display form: a dead
+    /// pid is the host's error, a second open of a live one is the registry's.
+    #[test]
+    fn a_dead_pid_and_a_second_open_are_reported() {
+        let registry = Registry::new();
+        let dead = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": "2147483646" } }),
+        )
+        .expect_err("no such pid");
+        assert_eq!(dead.code, -32602, "{dead:?}");
+        assert!(
+            dead.message.contains("gone or not permitted"),
+            "the two cases folded into one, as the CLI does: {dead:?}"
+        );
+        // And nothing that would tell a caller which pids exist.
+        assert!(
+            !dead.message.contains("os error") && !dead.message.contains("Host("),
+            "no errno on the wire: {dead:?}"
+        );
+        let opened = tool_json(&tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"));
+        let again = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect_err("already registered");
+        assert_eq!(again.code, -32602, "{again:?}");
+        assert!(
+            again.message.contains("already registered") && !again.message.contains("Register("),
+            "the registry's own words, not the enum's Debug: {again:?}"
+        );
+        let _ = opened;
+        assert_eq!(registry.len(), 1, "one session, not two");
+    }
+}

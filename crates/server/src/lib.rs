@@ -20,22 +20,32 @@
 //!   the TCP face - a malformed body is an HTTP 400, a notification is answered -
 //!   that difference is inherited and documented in the module, not papered over.
 //!
-//! - [`mcp_face`] - the MCP methods, `tools/list` so far, served by [`http`] under
-//!   their protocol names. The grant it filters by is the registry's record.
+//! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
+//! - [`mcp_call`] - `tools/call`: `session_open` and `session_status` run; the
+//!   other twenty-one are refused by name. Results are the protocol's
+//!   `CallToolResult` - one text block - not a bare object.
 //!
-//! Not here yet: `tools/call` (calling a tool is the work itself), a session
-//! header on the route (today `session` is a parameter, which stock MCP clients
-//! do not send), and an authentication model, without which no public address
-//! should be named.
+//! Both are served by [`http`] under their protocol names; the grant is the
+//! registry's record either way.
+//!
+//! Not here yet: the twenty-one tools that need the static pipeline or the
+//! host's writers (calling them is the work itself); `session_close`, which #240
+//! took off every wire until there is an authentication model - it changes the
+//! registry without a grant gate or an audit entry, and a different route does
+//! not change that; a session header on the route (today `session` is a
+//! parameter, which stock MCP clients do not send); and that authentication
+//! model, without which no public address should be named.
 
 #![forbid(unsafe_code)]
 
 pub mod face;
 pub mod http;
+pub mod mcp_call;
 pub mod mcp_face;
 pub mod policy;
 
 pub use face::{serve, ServeError, Server};
 pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
+pub use mcp_call::{tools_call, TOOLS_CALL};
 pub use mcp_face::{tools_list, TOOLS_LIST};
 pub use policy::{BindPolicy, BindRefusal};

@@ -11,7 +11,7 @@ pub fn tools() -> Vec<Tool> {
             "session_open",
             Group::Session,
             Some(ListModules),
-            "Open a target and get a session id. kind: file (a path on disk) | pid (a live process) | snapshot (a saved image). The id is all an agent holds; the pid and base are diagnostic only. Read-only unless a capability is granted.",
+            "Open a target and get a session id. kind: file (a path on disk) | pid (a live process) | snapshot (a saved image); the face serves pid today and refuses the others by name. The id is all an agent holds; the pid and base are diagnostic only. Read-only unless a capability is granted.",
             json!({
                 "kind": {"type": "string", "enum": ["file", "pid", "snapshot"]},
                 "target": {"type": "string"}
@@ -30,7 +30,7 @@ pub fn tools() -> Vec<Tool> {
             "session_close",
             Group::Session,
             None,
-            "Close a session: detach, release handles. History stays in the audit.",
+            "Close a session: detach, release handles. History stays in the audit. Not served by the face today - refused by name until there is an authentication model.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
         ),
