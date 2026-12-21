@@ -156,6 +156,22 @@ def main() -> int:
             f"{code} {out}",
         )
         check("a mixed run leaves the file untouched", lib.read_bytes() == original)
+
+        # A failing assertion whose message happens to contain the diagnostic
+        # phrase. The mutant compiled and its test ran, so it was caught; a
+        # substring search over the whole output would call it a build failure.
+        # This is what the line anchor exists for, so it is pinned here.
+        noisy = write_spec(tmp, [], [
+            {"name": "message mentions the phrase", "find": "assert_eq!(super::double(21), 42);",
+             "repl": "assert_eq!(super::double(21), 41, \"error: could not compile\");"},
+        ])
+        code, out = run(noisy)
+        check(
+            "a passing compile whose message mentions the phrase is still caught",
+            code == 0 and "CAUGHT" in out and "BUILD-FAIL" not in out,
+            f"{code} {out}",
+        )
+        check("the noisy run is restored", lib.read_bytes() == original)
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
         # opt-in the same spec is not checked at all, so the existing specs — which
