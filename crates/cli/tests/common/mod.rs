@@ -42,9 +42,14 @@ impl Drop for Target {
 /// Spawn the built probe and give it a moment to map its libraries.
 ///
 /// `None` only when there is no `cc`; a directory that cannot be made or a
-/// build that fails is a panic, so a skip is never a lie about why.
+/// build that fails is a panic, so a skip is never a lie about why. A probe
+/// that builds but never imports `nanosleep` is caught downstream: the
+/// time-probe report lists what the target imported.
+///
+/// mutate: probe-never-built (returning `None` here skips every CLI test
+/// that opens a target - four files stay green and say nothing).
 pub fn spawn_probe() -> Option<Target> {
-    let (dir, binary) = build_probe()?; // BITE
+    let (dir, binary) = build_probe()?;
     let child = std::process::Command::new(&binary)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -61,7 +66,6 @@ pub fn spawn_probe() -> Option<Target> {
 /// Build the probe; `None` when there is no `cc`. The directory is returned
 /// for the caller to own.
 fn build_probe() -> Option<(PathBuf, PathBuf)> {
-    return None; // BITE
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
         "kotama-cli-probe-{}-{}",
