@@ -631,14 +631,18 @@ impl AddressSpace for ProcessImage<'_> {
 /// compiler that is present and fails was reported as a skip, so a broken fixture
 /// lane read as a green run. The question is split here: no compiler is `None`
 /// and the test skips; a compiler that fails is a panic with its stderr.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_support {
-    /// Run `cc` with `args`; `None` only when there is no `cc` to run.
+    /// Run `cc` with `args`; `None` when there is no `cc` to run.
+    ///
+    /// "No `cc`" is whatever the OS reports as `NotFound` - which includes a `cc`
+    /// whose interpreter line names a missing program, since `execve` cannot tell
+    /// those apart either. Everything else that goes wrong is a panic.
     ///
     /// # Panics
-    /// When `cc` exists but cannot be run, or runs and fails. The stderr it
-    /// printed is in the message: a fixture that does not compile is a finding,
-    /// not a skip.
+    /// When `cc` runs and fails (its stderr is in the message), or cannot be run
+    /// for a reason other than being absent. A fixture that does not compile is a
+    /// finding, not a skip.
     pub(crate) fn cc(args: &[&std::ffi::OsStr]) -> Option<()> {
         match std::process::Command::new("cc")
             .args(args)

@@ -1207,7 +1207,7 @@ mod tests {
             source.as_os_str(),
         ]);
         if built.is_none() {
-            eprintln!("skip: no cc with max-page-size support");
+            eprintln!("skip: no cc to build the large-page probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

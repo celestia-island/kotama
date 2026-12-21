@@ -446,16 +446,15 @@ mod tests {
             b"int main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let ok = crate::test_support::cc(&[
+        // The compiler was there for the first build; a second that fails is a
+        // failing fixture, not a skip.
+        crate::test_support::cc(&[
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-o"),
             other.as_os_str(),
             dir.join("other.c").as_os_str(),
-        ]);
-        if ok.is_none() {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
+        ])
+        .expect("cc was present for the replaced-image probe");
         std::fs::rename(&other, &binary).expect("rename over the running image");
         let probe = time_probe(&process, &["clock_gettime"]).expect("probe");
         let _ = std::fs::remove_dir_all(&dir);
