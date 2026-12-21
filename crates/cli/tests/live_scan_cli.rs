@@ -200,6 +200,9 @@ fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
 
 /// A helper: spawn the built probe and hand its pid to `run`, then reap it.
 /// `None` only when there is no `cc`; the caller skips by name.
+///
+/// mutate: helper-skips (returning `None` here skips three narrowing tests;
+/// `common`'s own anchor is on `spawn_probe`).
 fn with_probe<T>(run: impl FnOnce(&str) -> T) -> Option<T> {
     let child = common::spawn_probe()?;
     let target = child.pid().to_string();
