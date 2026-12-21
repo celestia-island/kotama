@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Self-test for mutate.py: every guard must fire on the shape it exists for.
 
-The engine's four guards each answer to a wrong number that was once reported as
+The engine's guards each answer to a wrong number that was once reported as
 a right one. This builds a throwaway cargo project — one function, one test —
 and drives the engine through each guard against it, so a broken guard cannot
 pass silently. Run by `just mutate-selftest`.
 """
 
 from __future__ import annotations
+import os
 import json
 import pathlib
 import shutil
@@ -52,10 +53,11 @@ def write_spec(root: pathlib.Path, test: list[str], mutations: list[dict]) -> pa
     return path
 
 
-def run(spec: pathlib.Path) -> tuple[int, str]:
+def run(spec: pathlib.Path, env: dict[str, str] | None = None) -> tuple[int, str]:
     proc = subprocess.run(
         [sys.executable, str(ENGINE), str(spec)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, **(env or {})},
     )
     return proc.returncode, proc.stdout
 
@@ -81,6 +83,8 @@ def main() -> int:
         caught = write_spec(tmp, [], [{"name": "double becomes identity", "find": "    x * 2", "repl": "    x"}])
         code, out = run(caught)
         check("a caught mutant exits 0 and reports CAUGHT", code == 0 and "CAUGHT" in out, f"{code} {out}")
+        check("the summary reports the caught count", "caught 1/1 ran" in out, f"{code} {out}")
+
         check("the file is restored byte for byte", lib.read_bytes() == original)
 
         # A mutation the test cannot see: the engine must say MISSED and exit 1.
@@ -109,6 +113,114 @@ def main() -> int:
         check("a zero-test baseline is refused with exit 4", code == 4, f"{code} {out}")
         check("a refused baseline leaves the file untouched", lib.read_bytes() == original)
 
+
+        # A mutant that does not compile. cargo exits 101 for a compile error and
+        # for a failing assertion alike, so the exit code alone called this CAUGHT
+        # — twice in a row, a mutant with a typo in its replacement was reported
+        # as caught and the gap it was meant to pin stayed open. The engine must
+        # tell the two apart by the output, name it, and fail the run.
+        unbuilt = write_spec(tmp, [], [{"name": "does not compile", "find": "    x * 2", "repl": "    x * "}])
+        code, out = run(unbuilt)
+
+        check(
+            "a non-compiling mutant reports BUILD-FAIL and exits 7",
+            code == 7 and "BUILD-FAIL" in out and "CAUGHT" not in out,
+            f"{code} {out}",
+        )
+        check("a non-compiling mutant is restored byte for byte", lib.read_bytes() == original)
+
+        check(
+            "the summary reports no caught mutants for a build failure",
+            "caught 0/0 ran" in out,
+            f"{code} {out}",
+        )
+
+        # The summary line is what a reviewer reads, so it is pinned separately
+        # from the exit code: swapping the two counts left this file green while
+        # the run that prints rc 7 said "0 build failure(s), 1 anchor failure(s)".
+        check(
+            "the summary counts the build failure, not an anchor failure",
+            "1 build failure(s)" in out and "0 anchor failure(s)" in out,
+            f"{code} {out}",
+        )
+
+        # Colour on: cargo paints the word `error`, so a line-anchored match on the
+        # diagnostic would miss it and a compile failure would look like a catch.
+        # The runner passes `--color never`, so the verdict must not depend on the
+        # terminal. `ci.yml` sets CARGO_TERM_COLOR=always, so this is a real shape.
+        ccode, cout = run(unbuilt, {"CARGO_TERM_COLOR": "always"})
+        check(
+            "a compile failure is still BUILD-FAIL with colour forced on",
+            ccode == 7 and "BUILD-FAIL" in cout,
+            f"{ccode} {cout}",
+        )
+        check("the coloured run is restored", lib.read_bytes() == original)
+
+        # A failing assertion whose message happens to contain the diagnostic
+        # phrase. The mutant compiled and its test ran, so it was caught; a
+        # substring search over the whole output would call it a build failure.
+        # This is what the line anchor exists for, so it is pinned here.
+        noisy = write_spec(tmp, [], [
+            {"name": "message mentions the phrase", "find": "assert_eq!(super::double(21), 42);",
+             "repl": "assert_eq!(super::double(21), 41, \"error: could not compile\");"},
+        ])
+        code, out = run(noisy)
+        check(
+            "a passing compile whose message mentions the phrase is still caught",
+            code == 0 and "CAUGHT" in out and "BUILD-FAIL" not in out,
+            f"{code} {out}",
+        )
+
+        # The phrase at the start of a line, printed by a test that compiled and
+        # ran. libtest prints a `test result:` line when tests ran and a build
+        # failure runs none, so the guard is the absent result line, not the
+        # anchor's position.
+        forged = write_spec(tmp, [], [
+            {"name": "forged build failure", "find": "assert_eq!(super::double(21), 42);",
+             "repl": "assert_eq!(super::double(21), 41, \"\\nerror: could not compile forged by a test\");"},
+        ])
+        fcode, fout = run(forged)
+        check(
+            "a test that prints the phrase at line start is still caught",
+            fcode == 0 and "CAUGHT" in fout and "BUILD-FAIL" not in fout,
+            f"{fcode} {fout}",
+        )
+
+        # A compile error whose offending source line happens to contain the
+        # words. rustc echoes that line, so a plain search for the phrase would
+        # find it and suppress the build-failure verdict; only libtest's own
+        # `test result:` line should count, and no test ran here.
+        echo = write_spec(tmp, [], [
+            {"name": "source echoes the words", "find": "    x * 2",
+             "repl": "    let _: u32 = \"test result:\";"},
+        ])
+        ecode, eout = run(echo)
+        check(
+            "a source echo containing the words is still BUILD-FAIL",
+            ecode == 7 and "BUILD-FAIL" in eout,
+            f"{ecode} {eout}",
+        )
+
+
+        # Anchor failure and build failure in the same run: the anchor wins (a
+        # mutant that never applied has nothing to compile), and the summary still
+        # shows both counts so neither is hidden by the exit code.
+        mixed = write_spec(tmp, [], [
+            {"name": "M2 anchor gone", "find": "THIS IS NOT HERE", "repl": "x"},
+            {"name": "M9 broken", "find": "    x * 2", "repl": "    x * "},
+        ])
+        anchored_mixed = json.loads(mixed.read_text(encoding="utf-8"))
+        anchored_mixed["anchor_comments"] = False
+        mixed.write_text(json.dumps(anchored_mixed), encoding="utf-8")
+        code, out = run(mixed)
+        check(
+            "an anchor failure outranks a build failure (exit 5)",
+            code == 5 and "1 build failure(s)" in out and "1 anchor failure(s)" in out,
+            f"{code} {out}",
+        )
+        check("a mixed run leaves the file untouched", lib.read_bytes() == original)
+
+        check("the noisy run is restored", lib.read_bytes() == original)
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
         # opt-in the same spec is not checked at all, so the existing specs — which
@@ -129,6 +241,7 @@ def main() -> int:
             code == 6 and "ORPHAN" in out and "M1" in out,
             f"{code} {out}",
         )
+
         # The refusal must come before any mutant runs. "The file is untouched"
         # does not show that — the engine restores after every mutant, so an
         # untouched file is true even when the mutants ran first. What shows it

@@ -18,19 +18,31 @@ explicit root is only for a worktree outside the tree.
 Rules the engine enforces, each learned from a mistake that produced a wrong
 number before the rule existed:
 
-  - The baseline must be green AND run at least one test. A broken build makes
+  - The baseline must be green AND run at least one test. A broken baseline makes
     every mutant look CAUGHT (reported as 4/4 twice), and a selection that
-    matches nothing makes every mutant look MISSED (cargo exits 0).
+    matches nothing makes every mutant look MISSED (cargo exits 0). A broken
+    *mutant* is the same wrong number from the other side, and gets its own
+    verdict: BUILD-FAIL.
   - Every anchor must match exactly once. A silent no-op makes a mutant look
     MISSED when it never applied.
   - ANCHOR and MISSED are different verdicts, so an equivalence claim can only
     be made about a mutant that actually ran.
+  - A mutant that does not compile is BUILD-FAIL, not CAUGHT. cargo exits 101 for
+    a compile error and for an assertion alike; only "could not compile" in the
+    output tells them apart, and a mutant nobody ran tests against has not been
+    shown to be caught. The run fails on it.
   - Files are restored after each mutant and the tree is re-verified green.
 
 Exit code: 0 when every mutant that ran was caught and the tree is green;
 1 when some mutant that ran survived; 3 or 4 when the baseline is refused;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
+7 when a mutant did not compile (BUILD-FAIL); it was never tested.
+2 when the arguments are unusable, 130 when the run is interrupted; a spec file
+that cannot be read raises instead, which is a bug in the spec rather than a verdict.
+Anchors outrank build failures: a run with both exits 5, because a mutant
+that never applied has nothing to compile in the first place. The summary
+prints both counts, so neither is hidden by the exit code.
 """
 
 from __future__ import annotations
@@ -43,14 +55,40 @@ import subprocess
 import sys
 
 
-def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> tuple[int, int]:
-    """Run the selection; return (exit code, number of tests that ran)."""
+def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> tuple[int, int, bool]:
+    """Run the selection; return (exit code, tests that passed, whether it built).
+
+    `built` is false when cargo stopped at a compile error. The exit code alone
+    cannot tell that from an assertion failure - both are 101 - and a mutant that
+    does not compile has not been shown to be caught by anything."""
     proc = subprocess.run(
-        ["cargo", "test", "-q", *test_args],
+        # `--color never`: with colour on, cargo paints the word `error`, so a
+        # line-anchored match on the diagnostic misses it and a compile failure
+        # looks like a catch. The whole-run text is parsed here, so it must not
+        # depend on the terminal. `CARGO_TERM_COLOR` can also turn it on by
+        # environment, hence the explicit flag rather than relying on a pipe.
+        ["cargo", "test", "-q", "--color", "never", *test_args],
         cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
-    ran = sum(int(n) for n in re.findall(r"(\d+) passed", proc.stdout + proc.stderr))
-    return proc.returncode, ran
+    output = proc.stdout + proc.stderr
+    ran = sum(int(n) for n in re.findall(r"(\d+) passed", output))
+    # Anchor on the diagnostic cargo actually prints, on its own line: a test
+    # that merely mentions the phrase in its failure output must not be able to
+    # turn a caught mutant into a build failure. A test genuinely compiled and
+    # ran, so at least one passed line is present in that case too.
+    # Two things must hold: cargo said it could not compile, and no test ever
+    # reported a result. The second half is what stops a failing test whose own
+    # message starts a line with the phrase from passing itself off as a build
+    # failure — libtest always prints a `test result:` line when tests ran, and
+    # a build failure runs none.
+    failed_to_build = (
+        re.search(r"^error: could not compile", output, re.MULTILINE) is not None
+        # Match libtest's own line, not the phrase: a compile error echoes the
+        # offending source line, and that line can contain the words.
+        and re.search(r"^test result: (?:ok|FAILED)\.", output, re.MULTILINE) is None
+    )
+    built = not failed_to_build
+    return proc.returncode, ran, built
 
 
 def main() -> int:
@@ -85,7 +123,7 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, on_signal)
 
-    baseline, ran = run_tests(root, spec["test"], env)
+    baseline, ran, _ = run_tests(root, spec["test"], env)
     print(f"baseline: {baseline} ({ran} tests)")
     if baseline != 0:
         print("REFUSED: baseline is not green; a red build makes every mutant look caught")
@@ -157,23 +195,34 @@ def main() -> int:
         mutated = source.replace(find, repl)
         path.write_bytes(mutated.encode("utf-8"))
         try:
-            code, _ = run_tests(root, spec["test"], env)
+            code, _, built = run_tests(root, spec["test"], env)
         finally:
             path.write_bytes(raw)
-        results.append((mutation["name"], "CAUGHT" if code != 0 else "MISSED"))
+        if not built:
+            # A mutant that does not compile was not caught by a test; cargo
+            # stopped before any ran. Report it as what it is, and fail the run:
+            # two review rounds in a row passed a build failure off as a catch.
+            results.append((mutation["name"], "BUILD-FAIL"))
+        else:
+            results.append((mutation["name"], "CAUGHT" if code != 0 else "MISSED"))
 
     for name, verdict in results:
         print(f"  {verdict:<12} {name}")
     caught = sum(1 for _, v in results if v == "CAUGHT")
+    build_failed = sum(1 for _, v in results if v == "BUILD-FAIL")
     ran = sum(1 for _, v in results if v in ("CAUGHT", "MISSED"))
-    print(f"caught {caught}/{ran} ran, {len(results) - ran} anchor failure(s)")
-    restored, _ = run_tests(root, spec["test"], env)
+    print(f"caught {caught}/{ran} ran, {build_failed} build failure(s), {len(results) - ran - build_failed} anchor failure(s)")
+    restored, _, _ = run_tests(root, spec["test"], env)
     print(f"restored: {restored}")
-    anchor_failures = len(results) - ran
-    if restored != 0 or anchor_failures:
-        # An anchor that matched nothing means a mutant never ran; a run with
-        # zero mutants that ran must not report success (0 caught of 0 ran).
-        return 5 if anchor_failures else 1
+    anchor_failures = len(results) - ran - build_failed
+    if restored != 0 or anchor_failures or build_failed:
+        # An anchor that matched nothing means a mutant never ran; a build
+        # failure means it never got as far as a test. Neither is a pass.
+        if anchor_failures:
+            return 5
+        if build_failed:
+            return 7
+        return 1
     return 0 if caught == ran else 1
 
 
