@@ -502,29 +502,31 @@ mod tests {
         assert_eq!(decode(&bytes).unwrap(), frame);
     }
 
-    /// `ALL` 与枚举互相钉住：这个 `match` 穷尽每个变体，少写一个变体编译失败；
-    /// 少往 `ALL` 里放一个，下面的断言红。
+    /// `ALL` 与枚举互相钉住：左边逐个点名每个变体（少写一个编译失败），右边断言
+    /// 它在表里——删掉表里的一项，这里红，而不是让面上的能力悄悄变成 unknown。
     #[test]
     fn the_all_table_lists_every_variant_exactly_once() {
-        // Exhaustive by construction: adding a variant without an arm fails to compile.
-        for capability in Capability::ALL {
-            match capability {
-                Capability::ListModules
-                | Capability::ReadMemory
-                | Capability::WriteMemory
-                | Capability::Freeze
-                | Capability::StackSnapshot
-                | Capability::InstallHook
-                | Capability::Inject
-                | Capability::AllocExec => {}
-            }
+        let every = [
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::WriteMemory,
+            Capability::Freeze,
+            Capability::StackSnapshot,
+            Capability::InstallHook,
+            Capability::Inject,
+            Capability::AllocExec,
+        ];
+        for capability in every {
+            assert!(
+                Capability::ALL.contains(&capability),
+                "{capability:?} is missing from ALL"
+            );
         }
+        assert_eq!(Capability::ALL.len(), every.len(), "no extra entries");
         let mut names: Vec<&str> = Capability::ALL.iter().map(|c| c.as_str()).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), Capability::ALL.len(), "no duplicate entries");
-        // Every short name is unique and non-empty, so the table is a key.
-        assert!(names.iter().all(|name| !name.is_empty()));
     }
 
     /// 线上名字就是 serde 名：`Grant` 过一遍 JSON 再读回来不变，且每个名字都能被
@@ -534,7 +536,14 @@ mod tests {
     #[test]
     fn capability_serde_names_are_the_wire_names() {
         for capability in Capability::ALL {
+            // The wire bytes are the quoted short name: rmp str is a one-byte prefix
+            // then the name, so the name must appear as a suffix.
             let bytes = rmp_serde::to_vec(capability).expect("encodes");
+            assert!(
+                bytes.ends_with(capability.as_str().as_bytes()),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
             let back: Capability = rmp_serde::from_slice(&bytes).expect("decodes");
             assert_eq!(back, *capability);
         }

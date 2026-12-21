@@ -456,7 +456,7 @@ mod tests {
     /// `close` 不在面上：它是唯一改 registry 状态的方法，却既不受 `Grant` 门、
     /// 也不留审计。会话生命周期归注册表的所有者，等有鉴权模型再加。
     ///
-    /// 没有变异钉这条：把 `close` 加回 match 是加法变异，spec 的 find/replace 形态表达不了。
+    /// 没有变异钉这条（加回 `close` 臂的变异可表达，但本片没放进 spec）。
     #[test]
     fn close_is_not_on_the_wire() {
         let registry = Registry::new();
