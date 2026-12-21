@@ -546,4 +546,61 @@ mod tests {
         assert_eq!(json["error"]["code"], json!(-32602), "{json}");
         server.shutdown().await;
     }
+    /// The first half of the doc, which no test had held: a request whose body
+    /// is still arriving is waited for. The evidence is not that shutdown
+    /// *fails to return* while the body is short - a server that ignored the
+    /// request would also sit there - but that the request is then *answered*:
+    /// the last byte goes in after shutdown was called, and the reply still
+    /// comes back. Only a server that kept serving until the request finished
+    /// can produce that.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_request_in_flight() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.local_addr())
+            .await
+            .expect("connect");
+        let body = r#"{"jsonrpc":"2.0","id":"late","method":"kotama.health"}"#;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        // Everything but the last byte, so the server is mid-request.
+        stream.write_all(head.as_bytes()).await.expect("write head");
+        stream
+            .write_all(&body.as_bytes()[..body.len() - 1])
+            .await
+            .expect("write most");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Shut down on another task, then finish the request. If shutdown did
+        // not wait, the socket would be gone before the last byte mattered.
+        let shutting = tokio::spawn(server.shutdown());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stream
+            .write_all(&body.as_bytes()[body.len() - 1..])
+            .await
+            .expect("write the last byte");
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("read the reply");
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains(r#""id":"late""#),
+            "the request that was in flight got its answer: {text:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutting)
+            .await
+            .expect("shutdown returns once the request is done")
+            .expect("task joins");
+    }
 }

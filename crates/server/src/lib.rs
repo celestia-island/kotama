@@ -4,7 +4,7 @@
 //! answer again. What is missing without this crate is the *place* that answer
 //! is asked from: a socket a shell or an MCP peer connects to.
 //!
-//! Two things live here:
+//! Four things live here:
 //!
 //! - [`policy`] — where the face is allowed to listen. Binding a listener is
 //!   the moment a capability surface becomes reachable, so the decision is a
