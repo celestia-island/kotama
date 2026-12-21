@@ -203,6 +203,7 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
     let Some(method) = request.method.strip_prefix(METHOD_PREFIX) else {
         // Unknown or out of prefix: nothing to act on, so no audit entry — and
         // for a notification, no reply.
+        // mutate: M14 (an out-of-prefix notification is answered)
         if is_notification {
             return None;
         }
