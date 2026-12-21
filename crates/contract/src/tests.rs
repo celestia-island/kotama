@@ -47,8 +47,10 @@ fn committed() -> BTreeMap<String, String> {
 /// serde attribute changes what is emitted, and a committed file cannot show
 /// that. Only the drift test and the two that are about the committed directory
 /// itself read `committed()` - and the module-level `binding` is now unused.
-fn exported() -> BTreeMap<String, String> {
-    let tmp = fresh_dir("exported");
+fn exported(tag: &str) -> BTreeMap<String, String> {
+    // The tag keeps parallel tests apart: two callers sharing one directory
+    // would race between one reading and the other deleting it.
+    let tmp = fresh_dir(&format!("exported-{tag}"));
     export_bindings(&tmp).unwrap();
     let live = read_dir(&tmp);
     std::fs::remove_dir_all(&tmp).ok();
@@ -63,7 +65,7 @@ fn exported() -> BTreeMap<String, String> {
 /// against a contract that no longer exists.
 #[test]
 fn the_bindings_are_current() {
-    let fresh = exported();
+    let fresh = exported(concat!(module_path!(), "::", line!()));
     let committed = committed();
     assert_eq!(
         fresh.keys().collect::<Vec<_>>(),
@@ -131,7 +133,7 @@ fn addresses_are_strings_and_never_bigint() {
     // emits today, so a `#[ts]` attribute that turns an address into a number
     // fails here, in the test that is about addresses, rather than only in
     // the drift test that is about staleness.
-    let fresh = exported();
+    let fresh = exported(concat!(module_path!(), "::", line!()));
     let get = |name: &str| {
         fresh
             .get(name)
@@ -171,7 +173,7 @@ fn addresses_are_strings_and_never_bigint() {
 /// mutate: M4 (the top-level `nodes` renamed).
 #[test]
 fn the_wire_shape_is_the_cfg_document() {
-    let live = exported();
+    let live = exported(concat!(module_path!(), "::", line!()));
     let binding = |name: &str| {
         live.get(name)
             .unwrap_or_else(|| panic!("missing binding {name}"))
@@ -214,7 +216,7 @@ fn the_wire_shape_is_the_cfg_document() {
 /// is `string` and not a closed union.
 #[test]
 fn enums_are_open_strings_not_closed_unions() {
-    let live = exported();
+    let live = exported(concat!(module_path!(), "::", line!()));
     let binding = |name: &str| {
         live.get(name)
             .unwrap_or_else(|| panic!("missing binding {name}"))
@@ -248,7 +250,7 @@ fn enums_are_open_strings_not_closed_unions() {
 /// mutate: M3 (an omitted field rendered as required).
 #[test]
 fn omitted_fields_are_optional_properties() {
-    let live = exported();
+    let live = exported(concat!(module_path!(), "::", line!()));
     let binding = |name: &str| {
         live.get(name)
             .unwrap_or_else(|| panic!("missing binding {name}"))
@@ -412,7 +414,7 @@ fn every_field_has_the_documented_type() {
     // A live export, for the same reason as the address test: this must see
     // what the Rust emits now, or a `#[ts]` attribute that changes a field's
     // declared type passes it untouched.
-    let files = exported();
+    let files = exported(concat!(module_path!(), "::", line!()));
     assert_eq!(
         files.len(),
         expected.len(),
