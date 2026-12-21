@@ -1,0 +1,77 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "-p",
+    "kotama-proto",
+    "--lib"
+  ],
+  "files": {
+    "f": "crates/server/src/face.rs",
+    "p": "crates/proto/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an unknown session is answered without an audit entry",
+      "file": "f",
+      "find": "            let verdict = registry.authorize(session, capability);",
+      "repl": "            let verdict = Verdict::Unknown;"
+    },
+    {
+      "name": "M2 an unknown capability falls back to a default",
+      "file": "f",
+      "find": "    CAPABILITIES\n        .iter()\n        .copied()\n        .find(|capability| capability.as_str() == name)",
+      "repl": "    let _ = name;\n    Some(Capability::ReadMemory)"
+    },
+    {
+      "name": "M3 the bind happens before the policy is consulted",
+      "file": "f",
+      "find": "    let address = policy.resolve(requested).map_err(ServeError::Refused)?;",
+      "repl": "    let address = requested;\n    let _ = policy;"
+    },
+    {
+      "name": "M4 the verdict names are swapped",
+      "file": "f",
+      "find": "        Verdict::Allowed => \"allowed\",\n        Verdict::Refused => \"refused\",",
+      "repl": "        Verdict::Allowed => \"refused\",\n        Verdict::Refused => \"allowed\","
+    },
+    {
+      "name": "M5 the audit lists only allowed decisions",
+      "file": "f",
+      "find": "                    .map(|entry| json!({",
+      "repl": "                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
+    },
+    {
+      "name": "M7 a connection answers only its first line",
+      "file": "f",
+      "find": "    for line in BufReader::new(stream).lines() {",
+      "repl": "    for line in BufReader::new(stream).lines().take(1) {"
+    },
+    {
+      "name": "M9 the grant travels under a renamed variant",
+      "file": "p",
+      "find": "#[serde(rename_all = \"kebab-case\")]\npub enum Capability {",
+      "repl": "pub enum Capability {"
+    },
+    {
+      "name": "M10 dropping the server leaves the listener serving",
+      "file": "f",
+      "find": "impl Drop for Server {\n    fn drop(&mut self) {\n        self.stop.store(true, Ordering::SeqCst);\n        // mutate: M11 (drop stops the loop without waiting for it)\n        if let Some(accept) = self.accept.take() {\n            let _ = accept.join();\n        }\n    }\n}",
+      "repl": "impl Drop for Server {\n    fn drop(&mut self) {\n        self.accept.take();\n    }\n}"
+    },
+    {
+      "name": "M11 drop stops the loop without waiting for it",
+      "file": "f",
+      "find": "        if let Some(accept) = self.accept.take() {\n            let _ = accept.join();\n        }",
+      "repl": "        self.accept.take();"
+    },
+    {
+      "name": "M12 the shipped PascalCase spelling is no longer accepted",
+      "file": "p",
+      "find": "#[serde(alias = \"ListModules\")]\n    ListModules,",
+      "repl": "    ListModules,"
+    }
+  ],
+  "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."
+}

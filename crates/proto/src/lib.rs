@@ -25,20 +25,31 @@ pub const PROTO_VERSION: u16 = 3;
 
 /// 一个会话端点声明的能力。写类能力（写内存 / 冻结 / 注入）在 P3 随门禁引入，
 /// 这里先占只读集合，让握手形状稳定下来。
+///
+/// 线上名字与 [`Capability::as_str`] 是同一套（kebab-case）；每个变体同时接受它出货时的
+/// PascalCase 拼写（`#[serde(alias)]`）——Windows C agent 硬编码的是那一个，握手里
+/// 发的 `"ListModules"` 必须仍然解得开。两种拼写都认，新代码用 kebab。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "kebab-case")]
 pub enum Capability {
     /// 枚举目标进程里的模块。
+    #[serde(alias = "ListModules")]
     ListModules,
     /// 读目标进程内存。
+    #[serde(alias = "ReadMemory")]
     ReadMemory,
     /// 写目标进程内存（P3 起入表；默认不授）。
+    #[serde(alias = "WriteMemory")]
     WriteMemory,
     /// 冻结一个值（P3 起入表；默认不授）。
+    #[serde(alias = "Freeze")]
     Freeze,
     /// 自抓当前线程的栈帧（载荷内 `RtlCaptureStackBackTrace`；加法能力，默认只授 Windows 载荷）。
+    #[serde(alias = "StackSnapshot")]
     StackSnapshot,
     /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
     /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
+    #[serde(alias = "InstallHook")]
     InstallHook,
     /// 把载荷注入目标进程（宿主端能力；默认不授）。与 [`Capability::InstallHook`]
     /// 不是一件事：`InstallHook` 是**载荷**声明「我有一个钩子体入口」，`Inject` 是
@@ -54,11 +65,30 @@ pub enum Capability {
     /// `Inject` **不会出现在 [`Handshake`]** 里：载荷不声明它（载荷声明的是自己能
     /// 应答什么），宿主的 Hello 也只发只读集。所以 `handshake.supports(Inject)` 恒为
     /// false，判据只有 [`Grant::has`]。
+    #[serde(alias = "Inject")]
     Inject,
     /// 在目标进程里分配一块靠近给定地址的可执行内存（载荷内 `mmap`；
     /// 跳转仍由宿主经 capability 门禁安装）。trampoline 需要住在目标函数
     /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
+    #[serde(alias = "AllocExec")]
     AllocExec,
+}
+
+impl Capability {
+    /// 全部能力的声明顺序表。
+    ///
+    /// 加变体时这张表也跟着加——按 `as_str` 解析能力名的面（如 `kotama-server`）靠它
+    /// 与枚举同步，而不是各自维护一份名单。
+    pub const ALL: &'static [Capability] = &[
+        Self::ListModules,
+        Self::ReadMemory,
+        Self::WriteMemory,
+        Self::Freeze,
+        Self::StackSnapshot,
+        Self::InstallHook,
+        Self::Inject,
+        Self::AllocExec,
+    ];
 }
 
 impl Capability {
@@ -345,6 +375,31 @@ mod tests {
         let bytes = encode(&answered).expect("encodes");
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
+    /// 已出货的 Windows C agent 在握手里硬编码 PascalCase 能力名；它的真实字节
+    /// （msgpack：`81 a8 "Response" 81 a8 "HelloAck" 93 03 01 92 ab "ListModules" aa "ReadMemory"`）
+    /// 必须仍然解得开。这条 fixture 是手抄的字节，不是用当前编码器现造的——
+    /// 自产自销的往返对线上名漂移全瞎。
+    ///
+    /// mutate: M12 (the shipped PascalCase spelling is no longer accepted).
+    #[test]
+    fn the_shipped_c_agent_handshake_still_decodes() {
+        let shipped = [
+            0x81, 0xa8, b'R', b'e', b's', b'p', b'o', b'n', b's', b'e', // fixmap1 "Response"
+            0x81, 0xa8, b'H', b'e', b'l', b'l', b'o', b'A', b'c', b'k', // fixmap1 "HelloAck"
+            0x93, 0x03, 0x01, // fixarray3, proto 3, abi 1
+            0x92, // fixarray2
+            0xab, b'L', b'i', b's', b't', b'M', b'o', b'd', b'u', b'l', b'e', b's', // str11
+            0xaa, b'R', b'e', b'a', b'd', b'M', b'e', b'm', b'o', b'r', b'y', // str10
+        ];
+        let frame = decode(&shipped).expect("the shipped C agent's handshake decodes");
+        let Frame::Response(Response::HelloAck(handshake)) = frame else {
+            panic!("expected HelloAck, got {frame:?}");
+        };
+        assert_eq!(handshake.proto_version, PROTO_VERSION);
+        assert!(handshake.supports(Capability::ListModules));
+        assert!(handshake.supports(Capability::ReadMemory));
+        assert!(!handshake.supports(Capability::WriteMemory));
+    }
     /// The version is for incompatible changes, not for additive ones: `InstallHook`
     /// was added as a variant and a capability without a bump, and this pins that it
     /// stayed so. A C agent hard-codes this number, so a bump for an addition would
@@ -479,5 +534,55 @@ mod tests {
         });
         let bytes = encode(&frame).unwrap();
         assert_eq!(decode(&bytes).unwrap(), frame);
+    }
+
+    /// `ALL` 与枚举互相钉住：左边逐个点名每个变体（少写一个编译失败），右边断言
+    /// 它在表里——删掉表里的一项，这里红，而不是让面上的能力悄悄变成 unknown。
+    #[test]
+    fn the_all_table_lists_every_variant_exactly_once() {
+        let every = [
+            Capability::ListModules,
+            Capability::ReadMemory,
+            Capability::WriteMemory,
+            Capability::Freeze,
+            Capability::StackSnapshot,
+            Capability::InstallHook,
+            Capability::Inject,
+            Capability::AllocExec,
+        ];
+        for capability in every {
+            assert!(
+                Capability::ALL.contains(&capability),
+                "{capability:?} is missing from ALL"
+            );
+        }
+        assert_eq!(Capability::ALL.len(), every.len(), "no extra entries");
+        let mut names: Vec<&str> = Capability::ALL.iter().map(|c| c.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Capability::ALL.len(), "no duplicate entries");
+    }
+
+    /// 线上名字就是 serde 名：`Grant` 过一遍 JSON 再读回来不变，且每个名字都能被
+    /// `as_str` 认回。
+    ///
+    /// mutate: M9 (the grant travels under a renamed variant).
+    #[test]
+    fn capability_serde_names_are_the_wire_names() {
+        for capability in Capability::ALL {
+            // The wire bytes are the quoted short name: rmp str is a one-byte prefix
+            // then the name, so the name must appear as a suffix.
+            let bytes = rmp_serde::to_vec(capability).expect("encodes");
+            assert!(
+                bytes.ends_with(capability.as_str().as_bytes()),
+                "{}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let back: Capability = rmp_serde::from_slice(&bytes).expect("decodes");
+            assert_eq!(back, *capability);
+        }
+        let grant = Grant::read_only().with(Capability::Freeze);
+        let back: Grant = rmp_serde::from_slice(&rmp_serde::to_vec(&grant).unwrap()).unwrap();
+        assert_eq!(back, grant);
     }
 }
