@@ -85,7 +85,14 @@ impl std::fmt::Display for OpenError {
     }
 }
 
-impl std::error::Error for OpenError {}
+impl std::error::Error for OpenError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            Self::Register(error) => Some(error),
+        }
+    }
+}
 
 /// Why a session could not be registered.
 #[derive(Clone, PartialEq, Eq, Debug)]

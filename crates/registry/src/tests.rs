@@ -424,3 +424,60 @@ fn authorize_returns_its_own_verdict_under_concurrency() {
     });
     assert_eq!(wrong_threads, 0, "a refused write was reported as allowed");
 }
+
+/// Opening by pid registers a read-only session in one step: the grant is
+/// built here, not passed in, and the reference carries the target's own boot
+/// token.
+#[test]
+fn open_read_only_registers_a_read_only_session() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let reference = registry.open_read_only("live", pid).expect("opens");
+    assert_eq!(reference.id, "live");
+    assert_eq!(reference.target.pid(), pid);
+    assert!(!reference.target.boot_token().is_empty());
+    assert!(
+        reference.grant.has(Capability::ReadMemory)
+            && !reference.grant.has(Capability::WriteMemory),
+        "read-only, exactly"
+    );
+    assert_eq!(registry.len(), 1);
+}
+
+/// A pid that is not there is the host's error, with its Display form and the
+/// host error as its source; a second open under the same id is the registry's.
+#[test]
+fn the_two_ways_an_open_fails_are_told_apart() {
+    let registry = Registry::new();
+    let dead = registry
+        .open_read_only("dead", 2_147_483_646)
+        .expect_err("no such pid");
+    assert!(matches!(dead, OpenError::Host(_)), "{dead:?}");
+    assert!(
+        dead.to_string().starts_with("open process: "),
+        "the Display names the step: {dead}"
+    );
+    assert!(
+        std::error::Error::source(&dead).is_some(),
+        "the host error is reachable as the source"
+    );
+
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("dup", pid).expect("first opens");
+    let again = registry
+        .open_read_only("dup", pid)
+        .expect_err("already registered");
+    assert!(
+        matches!(again, OpenError::Register(RegisterError::DuplicateId(ref id)) if id == "dup"),
+        "{again:?}"
+    );
+    assert!(
+        again.to_string().contains("already registered"),
+        "the Display names the step: {again}"
+    );
+    assert!(
+        std::error::Error::source(&again).is_some(),
+        "the register error is reachable as the source"
+    );
+    assert_eq!(registry.len(), 1, "the first session is untouched");
+}
