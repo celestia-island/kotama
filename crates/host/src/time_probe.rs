@@ -560,9 +560,9 @@ mod tests {
     /// 目标 `munmap` 掉自己 GOT 槽所在的页：`/proc/<pid>/mem` 对它读是 EIO（与
     /// `PROT_NONE` 不同，那个照读）。读失败必须报错——静默的空报告看起来像
     /// 「没导入」。这一页同时载着 `.dynamic` 的尾部，所以实际失败的是 `file_image`；
-    /// 两条读路径共用同一判据，任一失败都不该产出报告。
-    ///
-    /// mutate: M11 (an unreadable slot is skipped).
+    /// 两条读路径共用同一判据，任一失败都不该产出报告。**没有变异钉这条**：把槽读取
+    /// 的 `map_err(…)?` 换成可编译的 `let Ok(raw) = … else { continue; };`，现有测试
+    /// 照过（这一页被 munmap 后先失败的是 `file_image`，不是槽读取那行）。
     #[test]
     fn an_unmapped_slot_page_is_an_error_not_a_skip() {
         let dir = std::env::temp_dir().join(format!("kotama-tp-unmap-{}", std::process::id()));
