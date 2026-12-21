@@ -42,17 +42,11 @@ fn committed() -> BTreeMap<String, String> {
     read_dir(&default_out_dir())
 }
 
-fn binding(name: &str) -> String {
-    committed()
-        .remove(name)
-        .unwrap_or_else(|| panic!("missing binding {name}"))
-}
-
 /// The bindings as the Rust emits them right now, not as they were last
 /// committed. Every test that pins a declared shape reads these: a `#[ts]` or
 /// serde attribute changes what is emitted, and a committed file cannot show
 /// that. Only the drift test and the two that are about the committed directory
-/// itself keep reading `committed()`.
+/// itself read `committed()` - and the module-level `binding` is now unused.
 fn exported() -> BTreeMap<String, String> {
     let tmp = fresh_dir("exported");
     export_bindings(&tmp).unwrap();
@@ -226,6 +220,11 @@ fn the_wire_shape_is_the_cfg_document() {
 /// is `string` and not a closed union.
 #[test]
 fn enums_are_open_strings_not_closed_unions() {
+    let live = exported();
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     let edge = binding("EdgeJson.ts");
     assert!(
         edge.contains("kind: string,"),
@@ -241,7 +240,7 @@ fn enums_are_open_strings_not_closed_unions() {
     assert!(hole.contains("reason: string,"));
     let symbol = binding("SymbolJson.ts");
     assert!(symbol.contains("kind: string,"));
-    for (name, text) in committed() {
+    for (name, text) in &live {
         assert!(
             !text.contains("\"fallthrough\"") && !text.contains("\"cond-true\""),
             "{name}: an enum was closed into a union"
@@ -511,6 +510,11 @@ fn the_json_omits_what_serde_omits() {
         confidence: None,
     };
     let json = serde_json::to_string(&edge).unwrap();
+    // Same shape on every address-bearing DTO, so a serializer swapped onto
+    // any one of them is caught here rather than only on the node.
+    assert!(json.contains(r#""from":"0x10""#), "from: {json}");
+    assert!(json.contains(r#""to":"0x20""#), "to: {json}");
+    assert!(json.contains(r#""insn":"0x1f""#), "insn: {json}");
     assert!(!json.contains("external"), "false is omitted: {json}");
     assert!(!json.contains("table"));
 
@@ -523,6 +527,7 @@ fn the_json_omits_what_serde_omits() {
         insn: None,
     };
     let json = serde_json::to_string(&hole).unwrap();
+    assert!(json.contains(r#""at":"0x30""#), "at: {json}");
     assert!(!json.contains("insn"), "{json}");
 
     // Always present, nullable: the key is there with `null`.
@@ -534,5 +539,6 @@ fn the_json_omits_what_serde_omits() {
         next: None,
     };
     let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains(r#""cursor":"0x10""#), "cursor: {json}");
     assert!(json.contains("\"next\":null"), "{json}");
 }
