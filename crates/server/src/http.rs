@@ -1,10 +1,14 @@
-//! The HTTP face: the same methods as the local wire, behind plana's router.
+//! The HTTP face: the local wire's methods plus the MCP ones, behind plana's
+//! router.
 //!
 //! The TCP face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
-//! HTTP surface - POST and WebSocket on one route - serves it. No router is
-//! written here. The bind policy is the TCP face's, unchanged: loopback and
-//! private ranges by default, a public address only when named.
+//! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
+//! only here, the MCP methods from [`crate::mcp_face`] are registered under their
+//! protocol names: the TCP face answers `-32601` to `tools/list`, because that is
+//! not a `kotama.` method. No router is written here. The bind policy is the TCP
+//! face's, unchanged: loopback and private ranges by default, a public address
+//! only when named.
 //!
 //! What differs from the TCP face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
@@ -425,10 +429,38 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(2),
             "shutdown waited for the upgraded socket: it must not, and the doc says so"
         );
-        // The other half of the same fact: after shutdown returned, the socket
-        // is still ours to use.
-        let frame = [0x81u8, 0x02, b'x', b'y'];
-        let _ = stream.write_all(&frame).await;
+        // The other half of the same fact, asserted rather than assumed: after
+        // shutdown returned, the upgraded socket still answers a real request.
+        // A client frame must be masked (RFC 6455); an unmasked one is dropped
+        // by the server and would prove nothing while looking like it did.
+        let body = br#"{"jsonrpc":"2.0","id":"after","method":"kotama.health"}"#;
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81u8, 0x80 | body.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(body.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        stream
+            .write_all(&frame)
+            .await
+            .expect("write after shutdown");
+        // Read one server frame: two header bytes, then the payload. The socket
+        // stays open, so read_to_end would wait for an EOF that never comes.
+        let read_frame = async {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await?;
+            let len = head[1] & 0x7f;
+            let mut payload = vec![0u8; len as usize];
+            stream.read_exact(&mut payload).await?;
+            Ok::<Vec<u8>, std::io::Error>(payload)
+        };
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame)
+            .await
+            .expect("the socket still answers")
+            .expect("read");
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains(r#""id":"after""#),
+            "the answer is to the request we sent: {text:?}"
+        );
         drop(stream);
     }
     /// `tools/list` over the real route: the session's grant decides what comes

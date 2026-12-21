@@ -9,9 +9,15 @@
 //! The method keeps its protocol name (`tools/list`, no `kotama.` prefix): an MCP
 //! client calls the name the protocol defines, not one this crate invents.
 //!
-//! Not here: `tools/call`. Calling a tool is the work itself - scan, lift, decomp
-//! over a session - and a stub that answered without doing it would be a claim
-//! with nothing behind it. It arrives with the tools.
+//! **One parameter is kotama's own, not the protocol's**: `session`. MCP carries
+//! no session on `tools/list` - the 2026-07 revision moved sessions off the
+//! endpoint and made them ordinary tool arguments - and this crate has no
+//! transport-level session header yet. So a stock client that sends the protocol's
+//! `{}` (or `cursor`, or `_meta`) gets `-32602` here, not a list. That is a known
+//! gap, not a mistake: the fix is a session header on the route, which arrives
+//! with the transport that owns one. Until then the parameter is the only way to
+//! say whose tools are being asked for, and the protocol's own fields are
+//! tolerated beside it rather than rejected.
 
 use plana::jsonrpc::JsonRpcError;
 use serde_json::{json, Value};
@@ -28,6 +34,8 @@ pub const TOOLS_LIST: &str = "tools/list";
 /// grant to consult, and answering with an empty list would look like a session
 /// with no tools rather than a session that does not exist.
 pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
+    // `_meta` and `cursor` are the protocol's and are ignored; `session` is
+    // kotama's and is required (see the module doc).
     let Some(session) = params.get("session").and_then(Value::as_str) else {
         return Err(JsonRpcError::invalid_params("tools/list needs a session"));
     };

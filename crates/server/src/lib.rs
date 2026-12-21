@@ -20,8 +20,13 @@
 //!   the TCP face - a malformed body is an HTTP 400, a notification is answered -
 //!   that difference is inherited and documented in the module, not papered over.
 //!
-//! Not here yet: the MCP transport itself, which rides on [`http`]; and an
-//! authentication model, without which no public address should be named.
+//! - [`mcp_face`] - the MCP methods, `tools/list` so far, served by [`http`] under
+//!   their protocol names. The grant it filters by is the registry's record.
+//!
+//! Not here yet: `tools/call` (calling a tool is the work itself), a session
+//! header on the route (today `session` is a parameter, which stock MCP clients
+//! do not send), and an authentication model, without which no public address
+//! should be named.
 
 #![forbid(unsafe_code)]
 
