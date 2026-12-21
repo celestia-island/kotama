@@ -285,7 +285,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the listener still accepts after drop");
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }
 
     /// The HTTP table covers what the TCP face routes. `METHODS` is one source
