@@ -230,6 +230,12 @@ fn payload_capabilities(target: &str) -> Vec<&'static str> {
     if target.ends_with("-pc-windows-msvc") {
         capabilities.push(kotama_proto::Capability::StackSnapshot.as_str());
     }
+    // The Linux payload allocates trampoline memory itself (the host has no remote
+    // mmap there); on Windows the host's `alloc_remote` does it, so the payload
+    // promises nothing. Mirrors `platform_extras` in the payload crate.
+    if !target.contains("windows") {
+        capabilities.push(kotama_proto::Capability::AllocExec.as_str());
+    }
     capabilities
 }
 
@@ -415,7 +421,7 @@ mod tests {
     fn manifest_capabilities_come_from_the_wire_declaration() {
         assert_eq!(
             payload_capabilities("x86_64-unknown-linux-gnu"),
-            ["list-modules", "read-memory"]
+            ["list-modules", "read-memory", "alloc-exec"]
         );
         assert_eq!(
             payload_capabilities("x86_64-pc-windows-gnu"),

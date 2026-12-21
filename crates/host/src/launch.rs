@@ -53,11 +53,28 @@ impl Drop for Launched {
 
 /// 以 `LD_PRELOAD=<payload>` 拉起 `command`，等载荷回连并完成握手。
 ///
+/// 一次 `launch` 用的 socket 路径：进程 id + 调用序号。
+///
+/// 序号而不是随机数，是因为失败信息要能复算出同一个路径；进程 id 单独不够——
+/// 同一测试二进制把测试跑成同进程的线程，只按 PID 命名会让两次并发 `launch`
+/// 抢同一个文件（一个 `bind` 成功、另一个 `Address already in use`，或者 `accept`
+/// 落到错的 listener 上）。
+fn socket_path_for(serial: u64) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "kotama-launch-{}-{serial}.sock",
+        std::process::id()
+    ))
+}
+
 /// # Errors
 /// socket 绑定 / 子进程拉起 / 握手超时或版本不匹配。
 pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    let socket_dir = std::env::temp_dir();
-    let socket = socket_dir.join(format!("kotama-launch-{}.sock", std::process::id()));
+    // One socket per *call*, not per process: the test binary runs its tests as
+    // threads of one process, so a PID-only name makes two concurrent launches race
+    // for the same path — one binds, the other gets `Address already in use` or an
+    // `accept` that lands on the wrong listener.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let socket = socket_path_for(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)
         .map_err(|e| HostError::Proc(format!("bind {}: {e}", socket.display())))?;
@@ -197,6 +214,18 @@ fn accept_with_timeout(
 
 #[cfg(test)]
 mod tests {
+
+    /// 同进程里的两次 `launch` 必须拿到两个不同路径——测试二进制把测试跑成线程，
+    /// PID 相同。只按 PID 命名会让并发 `launch` 抢同一个 socket 文件。
+    #[test]
+    fn each_launch_call_gets_its_own_socket_path() {
+        assert_ne!(socket_path_for(0), socket_path_for(1));
+        assert_eq!(
+            socket_path_for(7),
+            socket_path_for(7),
+            "deterministic per serial"
+        );
+    }
     use super::*;
 
     /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 拿一页 trampoline 内存 →
