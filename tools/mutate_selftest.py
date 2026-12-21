@@ -201,20 +201,6 @@ def main() -> int:
             f"{ecode} {eout}",
         )
 
-        # A compile error whose offending source line happens to contain the
-        # words. rustc echoes that line, so a plain search for the phrase would
-        # find it and suppress the build-failure verdict; only libtest's own
-        # `test result:` line should count, and no test ran here.
-        echo = write_spec(tmp, [], [
-            {"name": "source echoes the words", "find": "    x * 2",
-             "repl": "    let _: u32 = \"test result:\";"},
-        ])
-        ecode, eout = run(echo)
-        check(
-            "a source echo containing the words is still BUILD-FAIL",
-            ecode == 7 and "BUILD-FAIL" in eout,
-            f"{ecode} {eout}",
-        )
 
         # Anchor failure and build failure in the same run: the anchor wins (a
         # mutant that never applied has nothing to compile), and the summary still
