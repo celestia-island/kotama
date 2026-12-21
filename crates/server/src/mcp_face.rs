@@ -1,0 +1,150 @@
+//! The MCP listing, behind the HTTP face.
+//!
+//! `crates/mcp` declares the tools and owns the gate - [`Tool::registered_for`]
+//! answers "does this grant see this tool", and the grant comes from the
+//! registry's record for the session, never from the caller. This module is the
+//! transport half: one method, `tools/list`, which asks the registry what that
+//! session was granted and returns the tools that grant reaches.
+//!
+//! The method keeps its protocol name (`tools/list`, no `kotama.` prefix): an MCP
+//! client calls the name the protocol defines, not one this crate invents.
+//!
+//! Not here: `tools/call`. Calling a tool is the work itself - scan, lift, decomp
+//! over a session - and a stub that answered without doing it would be a claim
+//! with nothing behind it. It arrives with the tools.
+
+use plana::jsonrpc::JsonRpcError;
+use serde_json::{json, Value};
+
+use kotama_registry::Registry;
+
+/// The MCP protocol method this face serves.
+pub const TOOLS_LIST: &str = "tools/list";
+
+/// `tools/list` for one session.
+///
+/// # Errors
+/// `-32602` when `session` is missing or unknown - an unknown session has no
+/// grant to consult, and answering with an empty list would look like a session
+/// with no tools rather than a session that does not exist.
+pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
+    let Some(session) = params.get("session").and_then(Value::as_str) else {
+        return Err(JsonRpcError::invalid_params("tools/list needs a session"));
+    };
+    let Some(reference) = registry.reference(session) else {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "tools/list: unknown session {session}"
+        )));
+    };
+    // The gate is `registered_for`, and the grant it is given is the registry's
+    // record for this session. A caller cannot widen it: nothing here reads a
+    // grant out of the request.
+    let tools: Vec<Value> = kotama_mcp::tools()
+        .iter()
+        .filter(|tool| tool.registered_for(&reference.grant))
+        .map(|tool| {
+            let wire = tool.to_wire();
+            json!({
+                "name": wire.name,
+                "description": wire.description,
+                "inputSchema": wire.input_schema,
+            })
+        })
+        .collect();
+    Ok(json!({ "tools": tools }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kotama_host::control::Session;
+    use kotama_proto::Grant;
+
+    fn registry_with(grants: &[(&str, Grant)]) -> Registry {
+        let registry = Registry::new();
+        for (id, grant) in grants {
+            let process = kotama_host::TargetProcess::open(
+                i32::try_from(std::process::id()).expect("pid fits"),
+            )
+            .expect("open self");
+            registry
+                .register(*id, Session::read_only(process), grant.clone())
+                .expect("register");
+        }
+        registry
+    }
+
+    /// A read-only session sees only the tools that need no capability: the
+    /// list is the grant's, not the catalog's.
+    #[test]
+    fn a_read_only_grant_sees_only_the_default_tools() {
+        let registry = registry_with(&[("ro", Grant::read_only())]);
+        let listed = tools_list(&registry, &json!({ "session": "ro" })).expect("lists");
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name"))
+            .collect();
+        let default: Vec<&str> = kotama_mcp::tools()
+            .iter()
+            .filter(|tool| tool.registered_by_default())
+            .map(|tool| tool.to_wire().name)
+            .collect();
+        assert_eq!(names, default);
+        // And it is a strict subset of the catalog: the gate did something.
+        assert!(names.len() < kotama_mcp::tools().len());
+    }
+
+    /// A grant that names a write capability sees that tool; it was absent from
+    /// the read-only list above.
+    #[test]
+    fn a_grant_that_names_a_capability_sees_that_tool() {
+        let registry = registry_with(&[
+            ("ro", Grant::read_only()),
+            (
+                "rw",
+                Grant::read_only().with(kotama_proto::Capability::WriteMemory),
+            ),
+        ]);
+        let ro = tools_list(&registry, &json!({ "session": "ro" })).expect("ro");
+        let rw = tools_list(&registry, &json!({ "session": "rw" })).expect("rw");
+        let has = |listed: &Value, name: &str| {
+            listed["tools"]
+                .as_array()
+                .expect("tools")
+                .iter()
+                .any(|tool| tool["name"] == name)
+        };
+        let write_tool = kotama_mcp::tools()
+            .into_iter()
+            .find(|tool| !tool.registered_by_default())
+            .map(|tool| tool.to_wire().name)
+            .expect("a tool outside the default set");
+        assert!(!has(&ro, write_tool), "read-only must not see {write_tool}");
+        assert!(has(&rw, write_tool), "the grant naming it must");
+    }
+
+    /// No session is `-32602`, and so is a session the registry does not know:
+    /// an empty list would be indistinguishable from a session with no tools.
+    #[test]
+    fn a_missing_or_unknown_session_is_invalid_params() {
+        let registry = registry_with(&[("ro", Grant::read_only())]);
+        for params in [json!({}), json!({ "session": "ghost" })] {
+            let error = tools_list(&registry, &params).expect_err("refused");
+            assert_eq!(error.code, -32602, "{params}");
+        }
+    }
+
+    /// The wire shape is the catalog's own: name, description and schema, with
+    /// the schema's field spelled the way MCP spells it.
+    #[test]
+    fn the_listed_shape_carries_the_schema() {
+        let registry = registry_with(&[("ro", Grant::read_only())]);
+        let listed = tools_list(&registry, &json!({ "session": "ro" })).expect("lists");
+        let first = &listed["tools"][0];
+        assert!(first["name"].is_string());
+        assert!(first["description"].is_string());
+        assert!(first["inputSchema"].is_object(), "{first}");
+    }
+}

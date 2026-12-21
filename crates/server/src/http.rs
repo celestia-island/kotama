@@ -24,11 +24,18 @@ use crate::policy::BindPolicy;
 
 /// Build the method table the HTTP face serves.
 ///
-/// Every method goes through the same `dispatch` the TCP face uses, so a
-/// verdict is reached and audited identically whichever face asked.
+/// Every `kotama.` method goes through the same `dispatch` the TCP face uses, so a
+/// verdict is reached and audited identically whichever face asked. The MCP
+/// methods are registered beside them under their protocol names - an MCP client
+/// calls `tools/list`, not `kotama.tools/list`.
 #[must_use]
 pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
     let mut map = RpcMethodMap::empty();
+    let mcp = Arc::clone(&registry);
+    map = map.method(crate::mcp_face::TOOLS_LIST, move |params| {
+        let mcp = Arc::clone(&mcp);
+        async move { crate::mcp_face::tools_list(&mcp, &params) }
+    });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
         let registry = Arc::clone(&registry);
@@ -106,10 +113,17 @@ impl HttpServer {
     }
 
     /// Signals the listener and waits for the server task to finish, so a caller
-    /// that returns from here knows nothing is still being served. There is no
-    /// internal ceiling: a bound would return while requests were still running,
-    /// and the caller could not tell. A test that needs to avoid waiting wraps
-    /// this in its own timeout instead of changing what it promises.
+    /// that returns from here knows nothing is still being served.
+    ///
+    /// There is no internal ceiling: a bound would return while requests were
+    /// still running, and the caller could not tell. A test that needs to avoid
+    /// waiting wraps this in its own timeout instead of changing what it promises.
+    ///
+    /// **What this does not cover**: an upgraded WebSocket. axum hands the socket
+    /// to `on_upgrade`'s own task, which graceful shutdown does not count, so this
+    /// can return while a WebSocket is still live. A caller that needs every
+    /// socket closed must track its own sessions and stop accepting first - the
+    /// limit is pinned by a test rather than left implicit.
     pub async fn shutdown(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -373,5 +387,89 @@ mod tests {
         .await
         .expect_err("public address");
         assert!(matches!(error, ServeError::Refused(_)), "{error}");
+    }
+    /// What `shutdown` does and does not cover: an HTTP request in flight is
+    /// waited for (axum's graceful path counts the connection task), but an
+    /// upgraded WebSocket is not - the socket is handed to `on_upgrade`'s own
+    /// task, which this server does not track. Pin the second half so the
+    /// documented limit cannot silently become a claim.
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_upgraded_websocket() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let addr = server.local_addr();
+        // Upgrade by hand: the handshake is a plain HTTP GET with the WS headers.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.expect("read");
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            head.contains("101"),
+            "the handshake must upgrade, or this test asserts nothing: {head}"
+        );
+        let started = std::time::Instant::now();
+        server.shutdown().await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown waited for the upgraded socket: it must not, and the doc says so"
+        );
+        // The other half of the same fact: after shutdown returned, the socket
+        // is still ours to use.
+        let frame = [0x81u8, 0x02, b'x', b'y'];
+        let _ = stream.write_all(&frame).await;
+        drop(stream);
+    }
+    /// `tools/list` over the real route: the session's grant decides what comes
+    /// back, and the method keeps its protocol name - no `kotama.` prefix.
+    #[tokio::test]
+    async fn the_mcp_list_is_served_over_the_face() {
+        use kotama_host::control::Session;
+        use kotama_proto::Grant;
+        let registry = Arc::new(Registry::new());
+        let process =
+            kotama_host::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        registry
+            .register("ro", Session::read_only(process), Grant::read_only())
+            .expect("register");
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"ro"}}"#,
+        )
+        .await;
+        let tools = json["result"]["tools"].as_array().expect("tools");
+        assert!(!tools.is_empty(), "a read-only session still has tools");
+        // The default set only: the write tools need a capability this grant lacks.
+        assert!(
+            tools.len() < kotama_mcp::tools().len(),
+            "the grant trimmed the catalog"
+        );
+        // An unknown session is a parameter error, not an empty list.
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"ghost"}}"#,
+        )
+        .await;
+        assert_eq!(json["error"]["code"], json!(-32602), "{json}");
+        server.shutdown().await;
     }
 }

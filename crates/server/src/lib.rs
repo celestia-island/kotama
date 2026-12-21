@@ -27,8 +27,10 @@
 
 pub mod face;
 pub mod http;
+pub mod mcp_face;
 pub mod policy;
 
 pub use face::{serve, ServeError, Server};
 pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
+pub use mcp_face::{tools_list, TOOLS_LIST};
 pub use policy::{BindPolicy, BindRefusal};
