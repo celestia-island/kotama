@@ -10,9 +10,9 @@
 //!   本 crate 永不打开进程、不读内存。
 //! - **能力不另造枚举**。[`Grant`] 直接装 [`Capability`]，不平行定义一套；
 //!   写类能力（`WriteMemory` / `Freeze` / `InstallHook` / `Inject`）**默认不授**，由调用方
-//!   显式加进 [`Grant`]。⚠️ 线上名字是 serde 的变体名（`"ListModules"`，PascalCase），
-//!   **不是** [`Capability::as_str`] 的 kebab 短名（`"list-modules"`）——短名是
-//!   manifest / CLI 的家，线格式是 serde 的家，两者不同，跨语言硬解时别混。
+//!   显式加进 [`Grant`]。线上名字是 kebab 短名（`"list-modules"`，与 [`Capability::as_str`]
+//!   同一套）；serde 同时接受出货时的 PascalCase 拼写（`"ListModules"`），那是
+//!   Windows C agent 硬编码的一个。跨语言硬解时两种都认，新代码用 kebab。
 //! - **目标身份由调用方给**。PID 会被复用，所以 [`TargetRef`] 带一个不透明的
 //!   `boot_token`（Linux 的 starttime、Windows 的 creation time 都行）；本 crate 只承载，
 //!   不负责取它。

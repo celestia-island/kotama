@@ -438,7 +438,7 @@ mod tests {
     /// 丢弃句柄就停止接受连接——一个仍然在服务的监听器，是调用方以为已经关掉的
     /// 面。`shutdown()` 等价于丢弃，这里两条路径都验证。
     ///
-    /// mutate: M8 (dropping the server leaves the listener serving).
+    /// 由 M10 / M11 钉住。
     #[test]
     fn dropping_the_server_stops_accepting() {
         let registry = Arc::new(Registry::new());
