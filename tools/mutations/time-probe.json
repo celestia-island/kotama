@@ -1,0 +1,62 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "time_probe"
+  ],
+  "files": {
+    "t": "crates/host/src/time_probe.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M2 the GOT slot is not read",
+      "file": "t",
+      "find": "        let value = decode_slot(&raw);",
+      "repl": "        let value = 0;\n        let _ = &raw;"
+    },
+    {
+      "name": "M3 unimported APIs are listed",
+      "file": "t",
+      "find": "        else {\n            continue;\n        };\n        let slot = image.base + rva;",
+      "repl": "        else {\n            found.push(TimeApi { name: (*name).to_string(), got_slot: 0, value: 0, where_: \"unmapped\", region: String::new(), is_ifunc: false });\n            continue;\n        };\n        let slot = image.base + rva;"
+    },
+    {
+      "name": "M4 IFUNC is never reported",
+      "file": "t",
+      "find": "            is_ifunc: ifunc_names.contains(*name),",
+      "repl": "            is_ifunc: false,"
+    },
+    {
+      "name": "M5 vdso is never reported",
+      "file": "t",
+      "find": "    if entry.path == \"[vdso]\" {\n        return (\"vdso\", \"[vdso]\".to_string());\n    }",
+      "repl": "    let _ = &entry.path;"
+    },
+    {
+      "name": "M9 the slot is always read as 8 bytes",
+      "file": "t",
+      "find": "    if raw.len() == 4 {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M10 the relocation table is read from disk",
+      "file": "t",
+      "find": "    let (bytes, bias) = image.file_image(process)?;",
+      "repl": "    let bytes = std::fs::read(&image.path).map_err(|e| HostError::Proc(e.to_string()))?;\n    let bias = image.base;"
+    },
+    {
+      "name": "M12 main is only the mapping carrying the base",
+      "file": "t",
+      "find": "    if entry.path == main_path {\n        return (\"main\", entry.path.clone());\n    }",
+      "repl": "    let _ = main_path;"
+    },
+    {
+      "name": "M13 libc is a substring match on the path",
+      "file": "t",
+      "find": "    if libc_path == Some(entry.path.as_str()) {",
+      "repl": "    if entry.path.contains(\"libc\") {"
+    }
+  ]
+}

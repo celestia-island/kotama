@@ -1,0 +1,32 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "time_probe_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs"
+  },
+  "anchor_comments": false,
+  "mutations": [
+    {
+      "name": "M6 the report is about kotama itself",
+      "file": "m",
+      "find": "        pid: probe.pid,",
+      "repl": "        pid: std::process::id() as i32,"
+    },
+    {
+      "name": "M7 unimported APIs are listed",
+      "file": "m",
+      "find": "    let names: Vec<&str> = owned.iter().map(String::as_str).collect();",
+      "repl": "    let full: Vec<String> = kotama_host::time_probe::DEFAULT_TIME_APIS.iter().map(|n| n.to_string()).collect();\n    let names: Vec<&str> = full.iter().map(String::as_str).collect();"
+    },
+    {
+      "name": "M8 --api is ignored",
+      "file": "m",
+      "find": "    let owned: Vec<String> = if apis.is_empty() {",
+      "repl": "    let apis: Vec<String> = Vec::new();\n    let owned: Vec<String> = if apis.is_empty() {"
+    }
+  ]
+}

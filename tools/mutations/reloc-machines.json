@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--lib",
+    "riscv_and"
+  ],
+  "files": {
+    "i": "crates/image/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M5 an unknown machine falls back to the x86 numbers",
+      "file": "i",
+      "find": "                243 => (2, 5),       // RISC-V: R_RISCV_64, R_RISCV_JUMP_SLOT\n                258 => (2, 5),       // LoongArch: R_LARCH_64, R_LARCH_JUMP_SLOT",
+      "repl": "                243 | 258 => (6, 7),"
+    }
+  ]
+}

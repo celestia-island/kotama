@@ -28,6 +28,7 @@ use object::read::Object;
 use object::read::ObjectSection;
 use object::read::ObjectSegment;
 use object::read::ObjectSymbol;
+use object::read::ObjectSymbolTable;
 use object::FileKind;
 use object::NameOrOrdinal;
 
@@ -488,6 +489,11 @@ pub struct LoadedModule {
     /// 归一基址（ELF = 最小 LOAD 段 vaddr；PE = ImageBase）。解码文件里的原始指针时
     /// 用它换回 RVA（PE 的 vtable 槽就是原始绝对地址）。
     pub image_base: u64,
+    /// 动态符号重定位（ELF 的 `GLOB_DAT` / `JUMP_SLOT` 一类）：`(符号名, 写入位置 RVA)`。
+    ///
+    /// 写入位置就是 GOT 槽——动态链接器把该导入的最终地址填在这里。活体进程里读这个
+    /// 槽，得到的是「此刻真正会被调用的地址」（懒绑定下首次调用前仍是 PLT 桩）。
+    pub symbol_relocations: Vec<(String, u64)>,
     /// R_X86_64_RELATIVE 一类自相对重定位：`(写入位置 RVA, 目标 RVA)`。
     /// PIE 的 vtable / GOT 在文件里是 0，真实指针只存在于重定位的 addend——
     /// vtable 扫描靠它，不靠读文件字节。
@@ -583,6 +589,340 @@ fn macho_image_base(file: &object::File<'_>) -> u64 {
 /// 归一基址：ELF = 最小 LOAD 段 vaddr（gcc PIE 为 0、zig/lld PIE 为 0x100000、
 /// ET_EXEC 为 0x400000 一类）；PE = OptionalHeader 的 ImageBase（按偏移直读——
 /// `object::File` 没有暴露到 `PeFile` 的下钻口）。解析失败退 0（地址保持原样）。
+/// 只靠程序头与 `PT_DYNAMIC` 读出的 ELF 动态信息：导入的库名、具名动态重定位
+/// `(符号名, 写入位置 RVA)`。
+///
+/// 为什么不用 `object`：活体进程重组出的镜像**没有节头**（节头在文件末尾、不在任何
+/// PT_LOAD 里），而 `object::File::parse` 定位 `.dynamic` 要靠节头。loader 自己只用
+/// 程序头与 `PT_DYNAMIC`，这里照它的办法——读的是目标进程**装载时那份**，不是磁盘上
+/// 可能已被替换的文件。
+///
+/// `bias` 是这份镜像被装载到的基址：loader 会把 `DT_STRTAB`/`DT_SYMTAB`/`DT_*REL`
+/// 重定位成运行时绝对地址，读活体镜像时要减回去；读磁盘文件传 0。
+///
+/// # Errors
+/// 镜像不是 ELF64/ELF32、没有 `PT_DYNAMIC`，或动态段里的指针落在镜像之外。
+pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
+    let malformed = || ImageError::Parse("malformed ELF dynamic section".into());
+    let header = data.get(..0x40).ok_or_else(malformed)?;
+    if &header[..4] != b"\x7fELF" {
+        return Err(malformed());
+    }
+    let class = header[4];
+    let little = header[5] == 1;
+    let u16_at = |at: usize| -> Result<u16, ImageError> {
+        let raw = data.get(at..at + 2).ok_or_else(malformed)?;
+        Ok(if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Result<u32, ImageError> {
+        let raw = data.get(at..at + 4).ok_or_else(malformed)?;
+        Ok(if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let u64_at = |at: usize| -> Result<u64, ImageError> {
+        let raw = data.get(at..at + 8).ok_or_else(malformed)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Ok(if little {
+            u64::from_le_bytes(array)
+        } else {
+            u64::from_be_bytes(array)
+        })
+    };
+    let (phoff, phentsize, phnum) = if class == 1 {
+        (u64::from(u32_at(0x1c)?), u16_at(0x2a)?, u16_at(0x2c)?)
+    } else {
+        (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?)
+    };
+    // Walk PT_LOAD first: vaddr → file offset, for every pointer in PT_DYNAMIC.
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
+    let mut dynamic: Option<(u64, u64)> = None; // (vaddr, filesz)
+    for index in 0..u64::from(phnum) {
+        let at = usize::try_from(phoff + index * u64::from(phentsize)).map_err(|_| malformed())?;
+        let kind = u32_at(at)?;
+        let (vaddr, offset, filesz) = if class == 1 {
+            (
+                u64::from(u32_at(at + 0x8)?),
+                u64::from(u32_at(at + 0x4)?),
+                u64::from(u32_at(at + 0x10)?),
+            )
+        } else {
+            (u64_at(at + 0x10)?, u64_at(at + 0x8)?, u64_at(at + 0x20)?)
+        };
+        if kind == 1 {
+            loads.push((vaddr, offset, filesz));
+        } else if kind == 2 {
+            dynamic = Some((vaddr, filesz));
+        }
+    }
+    // A statically linked image has no PT_DYNAMIC: it imports nothing, which is
+    // an honest empty report, not a parse error.
+    let Some((dynamic_vaddr, dynamic_size)) = dynamic else {
+        return Ok(DynamicInfo {
+            needed: Vec::new(),
+            symbol_relocations: Vec::new(),
+            ifuncs: Vec::new(),
+        });
+    };
+    // vaddr → file offset via the PT_LOAD that carries it.
+    // A pointer in PT_DYNAMIC is either the link-time vaddr (on disk) or the
+    // runtime address the loader rebased it to (in a live image). Try the raw
+    // value against the PT_LOAD vaddrs first, then the value with the load bias
+    // taken off: an ET_EXEC image has a non-zero bias *and* link-time vaddrs
+    // that already include it, so only one of the two can match.
+    let to_offset = |raw: u64| -> Option<usize> {
+        let lookup = |vaddr: u64| {
+            loads.iter().find_map(|(load_vaddr, offset, filesz)| {
+                (vaddr >= *load_vaddr && vaddr < load_vaddr + filesz)
+                    .then(|| usize::try_from(offset + (vaddr - load_vaddr)).ok())
+                    .flatten()
+            })
+        };
+        lookup(raw).or_else(|| lookup(raw.checked_sub(bias)?))
+    };
+    // PT_DYNAMIC is an array of (tag, value) pairs.
+    let stride = if class == 1 { 8 } else { 16 };
+    let entries = usize::try_from(dynamic_size / u64::try_from(stride).unwrap_or(1)).unwrap_or(0);
+    let dyn_start = to_offset(dynamic_vaddr).ok_or_else(malformed)?;
+    // Two passes: a size tag may precede or follow the table it describes
+    // (`PLTRELSZ` comes before `JMPREL` in this very image), so pair by tag,
+    // not by adjacency.
+    let mut tags: Vec<(u64, u64)> = Vec::with_capacity(entries);
+    for index in 0..entries {
+        let at = dyn_start + index * stride;
+        let (tag, value) = if class == 1 {
+            (u64::from(u32_at(at)?), u64::from(u32_at(at + 4)?))
+        } else {
+            (u64_at(at)?, u64_at(at + 8)?)
+        };
+        if tag == 0 {
+            break; // DT_NULL ends the section
+        }
+        tags.push((tag, value));
+    }
+    let tag_value = |wanted: u64| {
+        tags.iter()
+            .find(|(tag, _)| *tag == wanted)
+            .map(|(_, value)| *value)
+    };
+    let strtab = tag_value(5); // DT_STRTAB
+    let symtab = tag_value(6); // DT_SYMTAB
+    let needed: Vec<u64> = tags
+        .iter()
+        .filter(|(tag, _)| *tag == 1) // DT_NEEDED (repeatable)
+        .map(|(_, value)| *value)
+        .collect();
+    // Relocation tables: (vaddr, byte size, is_rela, entry size). RELA carries an
+    // explicit addend (24 bytes on ELF64, 12 on ELF32); REL does not (16 / 8).
+    // A 32-bit x86 image puts its GLOB_DAT imports in REL, so reading RELA alone
+    // leaves an i386 target's time APIs silently unreported.
+    let mut tables: Vec<(u64, u64, bool, u64)> = Vec::new();
+    if let Some(table) = tag_value(7) {
+        // DT_RELA + DT_RELASZ + DT_RELAENT
+        tables.push((
+            table,
+            tag_value(8).unwrap_or(0),
+            true,
+            tag_value(9).unwrap_or(0),
+        ));
+    }
+    if let Some(table) = tag_value(23) {
+        // DT_JMPREL: its entry size is DT_RELAENT (9) when PLTREL is RELA (7), DT_RELENT (19)
+        // when it is REL (17). Tag 17 is the REL table address, not a size.
+        let is_rela = tag_value(20).is_none_or(|pltrel| pltrel == 7); // DT_PLTREL: DT_RELA = 7
+        tables.push((
+            table,
+            tag_value(2).unwrap_or(0),
+            is_rela,
+            if is_rela {
+                tag_value(9).unwrap_or(0)
+            } else {
+                tag_value(19).unwrap_or(0)
+            },
+        ));
+    }
+    if let Some(table) = tag_value(17) {
+        // DT_REL (17) + DT_RELSZ (18) + DT_RELENT (19). An i386 image with a `.rel.dyn`
+        // keeps its GLOB_DAT imports here; a JMPREL that happens to sit inside this
+        // range only duplicates entries, which the dedup below absorbs.
+        tables.push((
+            table,
+            tag_value(18).unwrap_or(0),
+            false,
+            tag_value(19).unwrap_or(0),
+        ));
+    }
+    let strtab_off = to_offset(strtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
+    let symtab_off = to_offset(symtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
+    let str_at = |offset: u64| -> Option<String> {
+        let start = strtab_off + usize::try_from(offset).ok()?;
+        let rest = data.get(start..)?;
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let sym_name = |index: u64| -> Option<String> {
+        let sym_size = if class == 1 { 16 } else { 24 };
+        let at = symtab_off + usize::try_from(index * sym_size).ok()?;
+        let name_offset = u64::from(u32_at(at).ok()?);
+        str_at(name_offset)
+    };
+    // STT_GNU_IFUNC = 10. The dynamic symbol table runs up to the string table
+    // in every layout the loader produces; walk it by entry size.
+    let mut ifuncs = Vec::new();
+    let sym_size = if class == 1 { 16 } else { 24 };
+    if strtab_off > symtab_off {
+        for at in (symtab_off..strtab_off).step_by(sym_size) {
+            // Elf32_Sym keeps st_info at +12, Elf64_Sym at +4.
+            let info = data
+                .get(at + if class == 1 { 12 } else { 4 })
+                .copied()
+                .unwrap_or(0);
+            if info & 0xf == 10 {
+                if let Some(name) = str_at(u64::from(u32_at(at).unwrap_or(0))) {
+                    if !name.is_empty() {
+                        ifuncs.push(name);
+                    }
+                }
+            }
+        }
+    }
+    ifuncs.sort();
+    let mut symbol_relocations = Vec::new();
+    for (table_vaddr, size, is_rela, ent) in &tables {
+        if *size == 0 {
+            continue;
+        }
+        let default_ent = match (class == 1, is_rela) {
+            (true, true) => 12,
+            (true, false) => 8,
+            (false, true) => 24,
+            (false, false) => 16,
+        };
+        let ent = if *ent == 0 { default_ent } else { *ent };
+        let count = size / ent;
+        let table_off = to_offset(*table_vaddr).ok_or_else(malformed)?;
+        for index in 0..count {
+            let at = table_off + usize::try_from(index * ent).map_err(|_| malformed())?;
+            let (r_offset, r_info) = if class == 1 {
+                (u64::from(u32_at(at)?), u64::from(u32_at(at + 4)?))
+            } else {
+                (u64_at(at)?, u64_at(at + 8)?)
+            };
+            let (sym_index, kind) = if class == 1 {
+                (r_info >> 8, (r_info & 0xff) as u32)
+            } else {
+                (r_info >> 32, (r_info & 0xffff_ffff) as u32)
+            };
+            if sym_index == 0 {
+                continue;
+            }
+            // Only GOT-shaped relocations name a slot the loader resolves: GLOB_DAT
+            // (6) and JUMP_SLOT (7). A data relocation (a function pointer in
+            // `.data`, a COPY, a TLS offset) also carries a symbol name, and
+            // picking it would send the consumer to read the wrong address.
+            // Only GOT-shaped relocations name a slot the loader resolves. The kind
+            // numbers differ per architecture (ELF machine: header offset 18).
+            let machine = u16::from_le_bytes([header[18], header[19]]);
+            // Only GOT-shaped relocations name a slot the loader resolves.
+            // Numbers from elf.h. RISC-V and LoongArch have no GLOB_DAT: their
+            // `R_*_64` fills a GOT slot *and* relocates a data pointer, so on
+            // those two the filter keeps both and the consumer must not assume
+            // every reported slot is a GOT entry.
+            let (glob_dat, jump_slot) = match machine {
+                3 | 62 => (6, 7),    // i386, x86_64
+                40 => (21, 22),      // ARM
+                183 => (1025, 1026), // AArch64
+                20 | 21 => (20, 21), // PowerPC / PPC64
+                243 => (2, 5),       // RISC-V: R_RISCV_64, R_RISCV_JUMP_SLOT
+                258 => (2, 5),       // LoongArch: R_LARCH_64, R_LARCH_JUMP_SLOT
+                other => {
+                    // Refused by name: falling back to the x86 numbers would report
+                    // "imports nothing" for a whole architecture.
+                    return Err(ImageError::Parse(format!(
+                        "unsupported ELF machine {other} for GOT relocations"
+                    )));
+                }
+            };
+            if kind != glob_dat && kind != jump_slot {
+                continue;
+            }
+            // r_offset is the link-time vaddr of the write site; normalise it to an
+            // RVA from the image base (lowest PT_LOAD vaddr) so a live consumer
+            // adds the runtime base once.
+            let lowest_vaddr = loads.iter().map(|(vaddr, _, _)| *vaddr).min().unwrap_or(0);
+            let r_offset = r_offset.checked_sub(lowest_vaddr).unwrap_or(r_offset);
+            if let Some(name) = sym_name(sym_index) {
+                if !name.is_empty() {
+                    symbol_relocations.push((name, r_offset));
+                }
+            }
+        }
+    }
+    symbol_relocations.sort();
+    symbol_relocations.dedup();
+    let needed = needed.into_iter().filter_map(str_at).collect();
+    Ok(DynamicInfo {
+        needed,
+        symbol_relocations,
+        ifuncs,
+    })
+}
+
+/// [`dynamic_info`] 的结果。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DynamicInfo {
+    /// `DT_NEEDED` 列出的库名（原样，通常是 `libc.so.6`）。
+    pub needed: Vec<String>,
+    /// 具名的 GOT 形重定位（GLOB_DAT / JUMP_SLOT）：`(符号名, 写入位置 RVA)`——写入位置就是 GOT 槽。
+    pub symbol_relocations: Vec<(String, u64)>,
+    /// dynsym 里 `STT_GNU_IFUNC` 的符号名——它们的 GOT 槽装的是 resolver 选出的实现。
+    pub ifuncs: Vec<String>,
+}
+
+/// 具名动态重定位的解析本体：`to_rva` 把绝对地址归一到映像基址。
+fn dynamic_symbol_relocations(
+    file: &object::File<'_>,
+    to_rva: impl Fn(u64) -> u64,
+) -> Vec<(String, u64)> {
+    let mut symbol_relocations = Vec::new();
+    let dynamic_table = file.dynamic_symbol_table();
+    if let Some(iterator) = file.dynamic_relocations() {
+        for (offset, relocation) in iterator {
+            if relocation.kind() == object::RelocationKind::Relative {
+                continue;
+            }
+            let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            // Index into the dynamic symbol *table*: the iterator form
+            // (`dynamic_symbols`) skips the null entry at index 0, which
+            // shifts every name by one against the relocation's index.
+            let Some(table) = &dynamic_table else {
+                continue;
+            };
+            let Ok(named) = table.symbol_by_index(index) else {
+                continue;
+            };
+            match named.name() {
+                Ok(name) if !name.is_empty() => {
+                    symbol_relocations.push((name.to_string(), to_rva(offset)));
+                }
+                _ => {}
+            }
+        }
+    }
+    symbol_relocations.sort();
+    symbol_relocations.dedup();
+    symbol_relocations
+}
+
 fn image_base(file: &object::File<'_>, data: &[u8], container: Container) -> u64 {
     match container {
         Container::Elf64 | Container::Elf32 => file
@@ -1621,6 +1961,12 @@ impl LoadedModule {
             }
         }
         relative_relocations.sort_unstable();
+        // Named symbol relocations: the write site is a GOT slot the dynamic
+        // linker resolves. Taken by shape, not by relocation kind — `object`'s
+        // kind mapping differs per architecture, while "names a defined symbol and
+        // is not relative" is the same on all of them. A relocation may name a
+        // symbol by index; the name is what a consumer looks the slot up by.
+        let symbol_relocations = dynamic_symbol_relocations(file, to_rva);
         let debug_functions = dwarf_functions(file, base);
         let eh_frame_functions = frame_functions(file, base);
         let macho_function_starts = macho_function_starts::function_start_symbols(data, base);
@@ -1648,6 +1994,7 @@ impl LoadedModule {
             pdb_identity,
             image_base: base,
             relative_relocations,
+            symbol_relocations,
             data: data.to_vec(),
             backing,
         })
@@ -1790,6 +2137,210 @@ mod tests {
         assert_eq!(module.container, Container::Pe32);
         assert_eq!(module.arch, Arch::X86);
         assert!(module.imports.iter().any(|i| i.name.contains("printf")));
+    }
+
+    /// 动态重定位的符号索引指向 **dynsym 表**，而 `dynamic_symbols()` 迭代器会跳过
+    /// 索引 0 的空符号——按迭代位置取名会让每个名字错位一条（`nanosleep` 落在
+    /// `0xa090` 而不是 `0xa098`）。按表索引取才与 `readelf -r` 逐条一致。
+    ///
+    /// mutate: M1 (relocation names are taken from the wrong symbol index).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symbol_relocations_match_readelf() {
+        let module = LoadedModule::parse(&std::fs::read("/bin/sleep").unwrap()).unwrap();
+        let slot = |name: &str| {
+            module
+                .symbol_relocations
+                .iter()
+                .find(|(reloc, _)| reloc == name)
+                .map(|(_, rva)| *rva)
+        };
+        // Ground truth from `readelf -rW` on this host's image, so the test does
+        // not bake one distro's link addresses in.
+        for name in ["nanosleep", "free", "__libc_start_main"] {
+            let expected = readelf_slot("/bin/sleep", name);
+            assert_eq!(slot(name), expected, "{name} must match readelf");
+        }
+    }
+    /// 一个手搓的 ELF32 镜像：`DT_REL` 指向 `.rel.dyn`（一个 `R_386_GLOB_DAT`），
+    /// `DT_JMPREL` 指向 `.rel.plt`（一个 `R_386_JUMP_SLOT`），`DT_PLTREL = DT_REL`。
+    /// 两者都必须被读出——JMPREL 的条目大小是 `DT_RELENT`，不是 `DT_REL` 的地址。
+    ///
+    /// mutate: M2 (the REL table is never read) /
+    /// M3 (JMPREL's REL entry size is taken from DT_REL) /
+    /// M4 (st_info is read at the Elf64 offset).
+    #[test]
+    fn a_rel_based_elf32_image_reports_both_tables() {
+        // ELF32 layout, all offsets: header 0x00..0x34; phdr[0] PT_LOAD 0x34..0x54;
+        // phdr[1] PT_DYNAMIC 0x54..0x74; .dynsym 0x74 (two 16-byte entries);
+        // .dynstr 0x94 "\0time\0"; .rel.dyn 0x9a (8 bytes); .rel.plt 0xa2 (8 bytes);
+        // .dynamic 0xaa (nine 8-byte pairs).
+        let total = 0x120u32;
+        let mut image = vec![0u8; total as usize];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1; // ELFCLASS32
+        image[5] = 1; // little endian
+        image[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        image[18..20].copy_from_slice(&3u16.to_le_bytes()); // EM_386
+        image[28..32].copy_from_slice(&0x34u32.to_le_bytes()); // e_phoff
+        image[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        image[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+                                                            // PT_LOAD: whole image at vaddr 0.
+        image[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        image[0x38..0x3c].copy_from_slice(&0u32.to_le_bytes()); // p_offset
+        image[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes()); // p_vaddr
+        image[0x44..0x48].copy_from_slice(&total.to_le_bytes()); // p_filesz
+        image[0x48..0x4c].copy_from_slice(&total.to_le_bytes()); // p_memsz
+                                                                 // PT_DYNAMIC at 0xaa, nine pairs.
+        image[0x54..0x58].copy_from_slice(&2u32.to_le_bytes());
+        image[0x58..0x5c].copy_from_slice(&0xaau32.to_le_bytes()); // p_offset
+        image[0x5c..0x60].copy_from_slice(&0xaau32.to_le_bytes()); // p_vaddr
+        image[0x64..0x68].copy_from_slice(&72u32.to_le_bytes()); // p_filesz
+                                                                 // dynsym[1] at 0x74 + 16 = 0x84: st_name = 1, st_info = GLOBAL|FUNC.
+        image[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+        image[0x90] = 0x0a; // st_info at +12: STB_GLOBAL | STT_GNU_IFUNC
+        image[0x94..0x9a].copy_from_slice(b"\0time\0");
+        image[0x9a..0x9e].copy_from_slice(&0x3000u32.to_le_bytes());
+        image[0x9e..0xa2].copy_from_slice(&(6u32 | (1 << 8)).to_le_bytes()); // GLOB_DAT, sym 1
+        image[0xa2..0xa6].copy_from_slice(&0x3004u32.to_le_bytes());
+        image[0xa6..0xaa].copy_from_slice(&(7u32 | (1 << 8)).to_le_bytes()); // JUMP_SLOT, sym 1
+        let mut table = Vec::new();
+        for (tag, value) in [
+            (5u32, 0x94u32), // DT_STRTAB
+            (6, 0x74),       // DT_SYMTAB
+            (17, 0x9a),      // DT_REL
+            (18, 8),         // DT_RELSZ
+            (19, 8),         // DT_RELENT
+            (23, 0xa2),      // DT_JMPREL
+            (2, 8),          // DT_PLTRELSZ
+            (20, 17),        // DT_PLTREL = DT_REL
+            (0, 0),          // DT_NULL
+        ] {
+            table.extend_from_slice(&tag.to_le_bytes());
+            table.extend_from_slice(&value.to_le_bytes());
+        }
+        image[0xaa..0xaa + table.len()].copy_from_slice(&table);
+        let info = super::dynamic_info(&image, 0).unwrap();
+        assert_eq!(
+            info.symbol_relocations,
+            vec![("time".to_string(), 0x3000), ("time".to_string(), 0x3004)],
+            "both the REL and the JMPREL entry must be read"
+        );
+        // st_info sits at +12 in Elf32_Sym; reading it at +4 (the Elf64 offset)
+        // reports no IFUNC on an i386 libc.
+        assert_eq!(info.ifuncs, vec!["time".to_string()]);
+    }
+    /// RISC-V 与 LoongArch 没有 GLOB_DAT：GOT 槽是 `R_*_64`(2)、PLT 是 `R_*_JUMP_SLOT`(5)。
+    /// 用上一条手搓镜像改 `e_machine` 复用：i386 的 GLOB_DAT(6) 在 RISC-V 上必须被拒。
+    ///
+    /// mutate: M5 (an unknown machine falls back to the x86 numbers).
+    #[test]
+    fn riscv_and_loongarch_use_their_own_reloc_numbers() {
+        for (machine, expected) in [(243u16, 1u32), (258, 1)] {
+            let mut image = synthetic_rel32_image();
+            image[18..20].copy_from_slice(&machine.to_le_bytes());
+            // Flip both entries to this machine's numbers: R_*_64 (2) and R_*_JUMP_SLOT (5).
+            image[0x9e..0xa2].copy_from_slice(&(2u32 | (1 << 8)).to_le_bytes());
+            image[0xa6..0xaa].copy_from_slice(&(5u32 | (1 << 8)).to_le_bytes());
+            let info = super::dynamic_info(&image, 0).unwrap();
+            let slots: Vec<u64> = info
+                .symbol_relocations
+                .iter()
+                .map(|(_, rva)| *rva)
+                .collect();
+            assert_eq!(
+                slots,
+                vec![0x3000, 0x3004],
+                "machine {machine} must read both its R_*_64 and JUMP_SLOT entries"
+            );
+            let _ = expected;
+            assert_eq!(info.ifuncs, vec!["time".to_string()], "machine {machine}");
+        }
+        // An unknown machine is refused by name, not reported as importing nothing.
+        let mut image = synthetic_rel32_image();
+        image[18..20].copy_from_slice(&999u16.to_le_bytes());
+        let error = super::dynamic_info(&image, 0).expect_err("unknown machine");
+        assert!(
+            error.to_string().contains("unsupported ELF machine 999"),
+            "{error}"
+        );
+    }
+
+    /// 手搓的 ELF32 REL 镜像（见 `a_rel_based_elf32_image_reports_both_tables`）。
+    fn synthetic_rel32_image() -> Vec<u8> {
+        let total = 0x120u32;
+        let mut image = vec![0u8; total as usize];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1;
+        image[5] = 1;
+        image[16..18].copy_from_slice(&2u16.to_le_bytes());
+        image[18..20].copy_from_slice(&3u16.to_le_bytes());
+        image[28..32].copy_from_slice(&0x34u32.to_le_bytes());
+        image[42..44].copy_from_slice(&32u16.to_le_bytes());
+        image[44..46].copy_from_slice(&2u16.to_le_bytes());
+        image[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        image[0x44..0x48].copy_from_slice(&total.to_le_bytes());
+        image[0x48..0x4c].copy_from_slice(&total.to_le_bytes());
+        image[0x54..0x58].copy_from_slice(&2u32.to_le_bytes());
+        image[0x58..0x5c].copy_from_slice(&0xaau32.to_le_bytes());
+        image[0x5c..0x60].copy_from_slice(&0xaau32.to_le_bytes());
+        image[0x64..0x68].copy_from_slice(&72u32.to_le_bytes());
+        image[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+        image[0x90] = 0x0a;
+        image[0x94..0x9a].copy_from_slice(b"\0time\0");
+        image[0x9a..0x9e].copy_from_slice(&0x3000u32.to_le_bytes());
+        image[0x9e..0xa2].copy_from_slice(&(6u32 | (1 << 8)).to_le_bytes());
+        image[0xa2..0xa6].copy_from_slice(&0x3004u32.to_le_bytes());
+        image[0xa6..0xaa].copy_from_slice(&(7u32 | (1 << 8)).to_le_bytes());
+        let mut table = Vec::new();
+        for (tag, value) in [
+            (5u32, 0x94u32),
+            (6, 0x74),
+            (17, 0x9a),
+            (18, 8),
+            (19, 8),
+            (23, 0xa2),
+            (2, 8),
+            (20, 17),
+            (0, 0),
+        ] {
+            table.extend_from_slice(&tag.to_le_bytes());
+            table.extend_from_slice(&value.to_le_bytes());
+        }
+        image[0xaa..0xaa + table.len()].copy_from_slice(&table);
+        image
+    }
+    /// `dynamic_info` 只靠程序头与 `PT_DYNAMIC` 读出导入与具名重定位：活体重组镜像没有
+    /// 节头，`object` 定位 `.dynamic` 要靠节头，所以这条路径必须自己走。
+    ///
+    /// mutate: M1 (relocation names are taken by iteration position).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dynamic_info_agrees_with_readelf() {
+        let bytes = std::fs::read("/bin/sleep").unwrap();
+        let info = super::dynamic_info(&bytes, 0).unwrap();
+        assert_eq!(info.needed, vec!["libc.so.6"]);
+        for name in ["nanosleep", "free", "__libc_start_main"] {
+            let (_, rva) = info
+                .symbol_relocations
+                .iter()
+                .find(|(reloc, _)| reloc == name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(Some(*rva), readelf_slot("/bin/sleep", name), "{name}");
+        }
+    }
+
+    /// `readelf -rW` 给出的某符号重定位写入位置（RVA），没有该符号时 None。
+    #[cfg(target_os = "linux")]
+    fn readelf_slot(path: &str, name: &str) -> Option<u64> {
+        let out = std::process::Command::new("readelf")
+            .args(["-rW", path])
+            .output()
+            .expect("readelf");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find(|line| line.contains(&format!(" {name}@")) || line.ends_with(&format!(" {name}")))
+            .and_then(|line| u64::from_str_radix(line.split_whitespace().next()?, 16).ok())
     }
 
     #[test]

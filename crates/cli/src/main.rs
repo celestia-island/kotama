@@ -54,6 +54,8 @@ Commands:
                              --unknown records every aligned slot first (Cheat
                              Engine's unknown-initial-value entry), then narrows;
                              candidates stop at 200000 and `truncated` says so
+  live time-probe <pid> [--api NAME]...
+                             List which time APIs a live process imports and where their GOT slots point
   live ptrscan <pid> <target> [--max-depth N] [--max-offset N] [--max-slots N] [--limit N]
                              [--max-visits N] [--width 4|8]
                              Pointer scan: walk back from the target address to static
@@ -447,6 +449,11 @@ fn live(args: &[String]) -> ExitCode {
         "ptrscan" => {
             let args: Vec<String> = iter.cloned().collect();
             live_pointer_scan(open_process(), &args)
+        }
+        #[cfg(target_os = "linux")]
+        "time-probe" => {
+            let args: Vec<String> = iter.cloned().collect();
+            live_time_probe(open_process(), &args)
         }
         "write" => {
             let args: Vec<String> = iter.cloned().collect();
@@ -1313,6 +1320,98 @@ fn live_analyze_elf(
     eprintln!("kotama: no PE module in pid {pid} (live ELF analysis is Linux-only)");
     ExitCode::from(2)
 }
+/// `live time-probe <pid> [--api NAME]...`：只读侦察目标导入了哪些时间 API、
+/// 它们的 GOT 槽指向哪里（libc / vDSO / 主映像 / 未解析）、是否 IFUNC。变速的前置。
+#[cfg(target_os = "linux")]
+fn live_time_probe(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
+    let mut apis: Vec<String> = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--api" => match args.get(index + 1) {
+                Some(name) => {
+                    apis.push(name.clone());
+                    index += 2;
+                }
+                None => {
+                    eprintln!("kotama: --api wants a name");
+                    return ExitCode::from(2);
+                }
+            },
+            other => {
+                eprintln!("kotama: unknown time-probe argument `{other}`");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let owned: Vec<String> = if apis.is_empty() {
+        kotama_host::time_probe::DEFAULT_TIME_APIS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect()
+    } else {
+        apis
+    };
+    let names: Vec<&str> = owned.iter().map(String::as_str).collect();
+    match kotama_host::time_probe::time_probe(&process, &names) {
+        Ok(probe) => print_time_probe(probe),
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn print_time_probe(probe: kotama_host::time_probe::TimeProbe) -> ExitCode {
+    use serde::Serialize;
+    #[derive(Serialize)]
+    struct ApiJson {
+        name: String,
+        got_slot: String,
+        value: String,
+        where_: &'static str,
+        region: String,
+        ifunc: bool,
+    }
+    #[derive(Serialize)]
+    struct Report {
+        pid: i32,
+        main_image: String,
+        image_base: String,
+        vdso: Option<[String; 2]>,
+        apis: Vec<ApiJson>,
+    }
+    let report = Report {
+        pid: probe.pid,
+        main_image: probe.main_image.clone(),
+        image_base: format!("0x{:x}", probe.image_base),
+        vdso: probe
+            .vdso
+            .map(|(start, end)| [format!("0x{start:x}"), format!("0x{end:x}")]),
+        apis: probe
+            .apis
+            .iter()
+            .map(|api| ApiJson {
+                name: api.name.clone(),
+                got_slot: format!("0x{:x}", api.got_slot),
+                value: format!("0x{:x}", api.value),
+                where_: api.where_,
+                region: api.region.clone(),
+                ifunc: api.is_ifunc,
+            })
+            .collect(),
+    };
+    match serde_json::to_string_pretty(&report) {
+        Ok(json) => println!("{json}"),
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `live ptrscan`：把目标地址反推到静态模块锚，输出链 JSON。
 fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
     use kotama_host::pointer;

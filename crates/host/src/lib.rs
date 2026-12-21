@@ -22,6 +22,7 @@ pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod launch;
 #[cfg(target_os = "linux")]
+#[cfg(target_os = "linux")]
 pub mod live_elf;
 #[cfg(target_os = "windows")]
 pub mod pipe;
@@ -29,6 +30,8 @@ pub mod pointer;
 pub mod scanner;
 #[cfg(target_os = "windows")]
 pub mod stack;
+#[cfg(target_os = "linux")]
+pub mod time_probe;
 #[cfg(target_os = "linux")]
 pub mod trace;
 #[cfg(target_os = "windows")]

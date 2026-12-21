@@ -61,6 +61,99 @@ impl LiveElf {
         &self.sections
     }
 
+    /// 按**文件布局**重组一份可喂给 `object`/`LoadedModule::parse` 的镜像：每条 PT_LOAD 的
+    /// 文件背书部分从目标内存读出、放回它的 `p_offset`，段间空洞保持零。全程不读磁盘——
+    /// 运行中被 unlink 或替换的映像因此仍给出**装载时那份**重定位表，而不是替换后的垃圾。
+    ///
+    /// 返回 `(镜像字节, load bias)`：loader 把 `PT_DYNAMIC` 里的指针重定位成
+    /// `load bias + vaddr`，解析器要减回去。`load bias = base − (最低 p_vaddr & !0xfff)`，
+    /// 与 `LiveElf::base` 只在最低 `p_vaddr` 落在首页时相等。
+    ///
+    /// # Errors
+    /// 读目标内存失败，或映像头部不可解析。
+    pub fn file_image(&self, process: &TargetProcess) -> Result<(Vec<u8>, u64), HostError> {
+        let header = process.read_absolute(self.base, 64)?;
+        let class = header[4];
+        let (phoff, phentsize, phnum) = if class == 1 {
+            (
+                u64::from(u32::from_le_bytes(header[0x1c..0x20].try_into().unwrap())),
+                u16::from_le_bytes([header[0x2a], header[0x2b]]),
+                u16::from_le_bytes([header[0x2c], header[0x2d]]),
+            )
+        } else {
+            (
+                u64::from_le_bytes(header[0x20..0x28].try_into().unwrap()),
+                u16::from_le_bytes([header[0x36], header[0x37]]),
+                u16::from_le_bytes([header[0x38], header[0x39]]),
+            )
+        };
+        let table = process.read_absolute(
+            self.base + phoff,
+            usize::try_from(u64::from(phentsize) * u64::from(phnum)).unwrap_or(usize::MAX),
+        )?;
+        let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
+        for index in 0..u64::from(phnum) {
+            let at = usize::try_from(index * u64::from(phentsize)).unwrap();
+            if u32::from_le_bytes(table[at..at + 4].try_into().unwrap()) != 1 {
+                continue;
+            }
+            let (vaddr, offset, filesz) = if class == 1 {
+                (
+                    u64::from(u32::from_le_bytes(
+                        table[at + 0x8..at + 0xc].try_into().unwrap(),
+                    )),
+                    u64::from(u32::from_le_bytes(
+                        table[at + 0x4..at + 0x8].try_into().unwrap(),
+                    )),
+                    u64::from(u32::from_le_bytes(
+                        table[at + 0x10..at + 0x14].try_into().unwrap(),
+                    )),
+                )
+            } else {
+                (
+                    u64::from_le_bytes(table[at + 0x10..at + 0x18].try_into().unwrap()),
+                    u64::from_le_bytes(table[at + 0x8..at + 0x10].try_into().unwrap()),
+                    u64::from_le_bytes(table[at + 0x20..at + 0x28].try_into().unwrap()),
+                )
+            };
+            loads.push((vaddr, offset, filesz));
+        }
+        let lowest_vaddr = loads.iter().map(|(vaddr, _, _)| *vaddr).min().unwrap_or(0);
+        let bias = self.base.saturating_sub(lowest_vaddr & !0xfff);
+        let total = loads
+            .iter()
+            .map(|(_, offset, filesz)| offset + filesz)
+            .max()
+            .unwrap_or(0);
+        let mut image = vec![0u8; usize::try_from(total).unwrap_or(usize::MAX)];
+        for (vaddr, offset, filesz) in &loads {
+            let start = usize::try_from(*offset).unwrap();
+            let end = start + usize::try_from(*filesz).unwrap();
+            if end > image.len() {
+                continue;
+            }
+            let bytes = process.read_absolute(bias + vaddr, end - start)?;
+            image[start..end].copy_from_slice(&bytes);
+        }
+        // Zero the section-header fields: the live process never maps the section
+        // headers (they sit at the file's tail, outside every PT_LOAD), and a
+        // parser that trusts `e_shoff` would read zeros and refuse the image. With
+        // them cleared, `object` reads only the program headers — which is all the
+        // dynamic relocations need.
+        if image.len() >= 0x40 {
+            if class == 1 {
+                // ELF32: e_shoff at 0x20 (u32), e_shentsize/e_shnum/e_shstrndx at 0x2e..0x34.
+                image[0x20..0x24].fill(0);
+                image[0x2e..0x34].fill(0);
+            } else {
+                // ELF64: e_shoff at 0x28, the three counts at 0x3a..0x40.
+                image[0x28..0x30].fill(0);
+                image[0x3a..0x40].fill(0);
+            }
+        }
+        Ok((image, bias))
+    }
+
     /// 这个活体映像的模块指纹。
     ///
     /// 配方与静态侧相同（`module_id_from_sections`），但**输入不同**：活体没有节头表，

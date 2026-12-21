@@ -1,0 +1,38 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--lib",
+    "a_rel_based"
+  ],
+  "files": {
+    "i": "crates/image/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 relocation names are taken from the wrong symbol index",
+      "file": "i",
+      "find": "            let (sym_index, kind) = if class == 1 {\n                (r_info >> 8, (r_info & 0xff) as u32)\n            } else {\n                (r_info >> 32, (r_info & 0xffff_ffff) as u32)\n            };",
+      "repl": "            let (sym_index, kind) = if class == 1 {\n                ((r_info >> 8) / 2, (r_info & 0xff) as u32)\n            } else {\n                ((r_info >> 32) / 2, (r_info & 0xffff_ffff) as u32)\n            };"
+    },
+    {
+      "name": "M2 the REL table is never read",
+      "file": "i",
+      "find": "    if let Some(table) = tag_value(17) {",
+      "repl": "    if let Some(table) = tag_value(17).filter(|_| false) {"
+    },
+    {
+      "name": "M3 JMPREL's REL entry size is taken from DT_REL",
+      "file": "i",
+      "find": "                tag_value(19).unwrap_or(0)\n            },",
+      "repl": "                tag_value(17).unwrap_or(0)\n            },"
+    },
+    {
+      "name": "M4 st_info is read at the Elf64 offset",
+      "file": "i",
+      "find": "            let info = data\n                .get(at + if class == 1 { 12 } else { 4 })",
+      "repl": "            let info = data.get(at + 4)"
+    }
+  ]
+}
