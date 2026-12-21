@@ -288,10 +288,9 @@ mod tests {
     /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 在**主映像**旁边拿一页，断言它落在
     /// rel32 内；另一条断言钉住 `near` 取的是目标映像而不是载荷自己。
     ///
-    /// 后一条是必要的：载荷与目标映像都在同一个 rel32 里（扫描窗 ±64 MiB 两侧都够
-    /// 得着），把 `near` 退回 `modules.first()` 的载荷基址，距离断言照样成立。
-    ///
-    /// 它不装跳转：目标代码页是 `r-xp`，写入需要页保护 RMW，那是下一片的事。
+    /// 后一条是必要的：距离断言只要求「分配页靠近 `near`」，把 `near` 退回
+    /// `modules.first()` 的载荷基址，分配页照样落在它旁边、断言照样成立——
+    /// 钉住 `near` 是目标映像的，只能是「两者相距甚远」这一条。
     #[test]
     fn live_e2e_alloc_exec_lands_within_rel32_of_the_main_image() {
         if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {

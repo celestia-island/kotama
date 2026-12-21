@@ -13,8 +13,8 @@
     {
       "name": "M12 the request's body name is skipped on the wire",
       "file": "p",
-      "find": "        body: String,\n    },\n}",
-      "repl": "        #[serde(skip)]\n        body: String,\n    },\n}"
+      "find": "    InstallHook {\n        /// 声明表里的钩子体名。\n        body: String,\n    },",
+      "repl": "    InstallHook {\n        #[serde(skip)]\n        /// 声明表里的钩子体名。\n        body: String,\n    },"
     },
     {
       "name": "M13 the reply's entry address is skipped on the wire",

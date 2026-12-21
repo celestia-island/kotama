@@ -235,13 +235,13 @@ fn an_empty_boot_token_is_refused_on_the_wire() {
     );
 }
 
-/// `AllocExec` 排在 `InstallHook` 与 `Inject` 之间，与枚举声明序一致。`Grant` 的
-/// 序列化、短名表都按这个次序读；两处不一致会让「先声明先出现」不再成立。
+/// `AllocExec` 排在声明序的末尾（`InstallHook` → `Inject` → `AllocExec`）。`Grant`
+/// 的序列化按这个次序读；与声明序不一致会让「先声明先出现」不再成立。
 ///
-/// MUT: alloc-exec-ranked-with-inject (giving it `Inject`'s slot collapses the two
+/// MUT: alloc-exec-ranks-with-inject (giving it `Inject`'s slot collapses the two
 /// in a grant holding both).
 #[test]
-fn alloc_exec_ranks_between_install_hook_and_inject() {
+fn alloc_exec_ranks_after_inject_in_a_grant() {
     let grant = Grant::read_only()
         .with(Capability::Inject)
         .with(Capability::AllocExec)

@@ -5,9 +5,9 @@
 //!
 //! 版本与兼容：**加法**变更（`Request` / `Response` 加变体、`Capability` 加值）**不**递增
 //! `PROTO_VERSION`——能力表就是它的兼容机制：载荷只声明自己能应答的，宿主只发对端声明过的
-//! （[`Handshake::supports`]）。加法变体一律**追加在枚举末尾**，既有变体的序号因此不动；
-//! 新宿主要问旧载荷时靠能力表避免发错方法——真发过去，C agent 回错误、Rust 载荷会断连，
-//! 两种都不算「乱执行」。
+//! （[`Handshake::supports`]）。变体在线上按**名字**编码（不是序号），所以加法与既有变体的
+//! 位置无关：旧端认不出名字就报错，不会把别的请求读成新变体。新宿主要问旧载荷时仍靠
+//! 能力表避免发错方法——真发过去，C agent 回错误、Rust 载荷会断连，两种都不算「乱执行」。
 //! `PROTO_VERSION` 只在**结构不兼容**时递增（字段改名/改型、帧格式变、语义反转），握手不匹配一律拒绝。
 //! 两者不能混：C agent 与各语言载荷各自硬编码这个数字，递增一次就拒连所有未同步的载荷。
 //!
@@ -302,6 +302,29 @@ mod tests {
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
 
+    /// 变体在线上是**名字**，不是序号：`Request` / `InstallHook` / `Error` 都以字符串出现。
+    /// 加法变体因此与位置无关——旧端解码时按名字找，认不出就报错，不会把别的请求
+    /// 读成新变体。这条钉住的是「加法安全」的前提，而不是某个枚举的顺序。
+    #[test]
+    fn the_wire_names_variants_rather_than_numbering_them() {
+        let bytes =
+            encode(&Frame::Request(Request::InstallHook { body: "x".into() })).expect("encodes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("Request") && text.contains("InstallHook"),
+            "a variant travels by name: {text:?}"
+        );
+        let bytes = encode(&Frame::Response(Response::Error {
+            code: -1,
+            message: "m".into(),
+        }))
+        .expect("encodes");
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("Response") && text.contains("Error"),
+            "a variant travels by name: {text:?}"
+        );
+    }
     /// `AllocExec` / `ExecMemory` 也要原样过线：请求的两个字段与回包的地址都不能被
     /// `#[serde(skip)]` 吞掉，否则宿主要么按 `near=0` 分配（远离目标）、要么拿到 0
     /// 当地址。
