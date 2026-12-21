@@ -403,30 +403,19 @@ mod tests {
             ),
         )
         .expect("write source");
-        let built = std::process::Command::new("cc")
-            .args(["-O0", "-rdynamic", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        // Skip only when there is no compiler to skip to. A `cc` that is there
-        // and fails is a failure of this test's own fixture, and reporting it as a
-        // skip would hide a broken lane behind a green run.
-        match built {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("skip: no cc to build the hook target");
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
-            Err(err) => panic!("cc could not be run: {err}"),
-            Ok(out) if !out.status.success() => panic!(
-                "cc failed to build the hook target ({}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ),
-            Ok(_) => {}
+        // Skip only when there is no compiler to skip to; see `test_support::cc`.
+        if crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-rdynamic"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            eprintln!("skip: no cc to build the hook target");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
         }
 
         let mut launched = launch_piped(

@@ -764,17 +764,14 @@ mod tests {
             b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-no-pie", "-O0", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-no-pie"),
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build an ET_EXEC probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -895,17 +892,14 @@ mod tests {
             b"#include <unistd.h>\nstatic unsigned char big[262144];\nint main(void){for(;;)pause();return big[1];}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-no-pie", "-O0", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-no-pie"),
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the bss probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -967,17 +961,14 @@ mod tests {
             b"#include <unistd.h>\nstatic unsigned char huge[104857600];\nint main(void){huge[0]=1;for(;;)pause();return huge[1];}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-no-pie", "-O0", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-no-pie"),
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the oversized probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -1010,18 +1001,13 @@ mod tests {
             b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .arg("-O0")
-            .arg("-o")
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the deleted-image probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -1062,18 +1048,13 @@ mod tests {
             b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <stdlib.h>\n#include <unistd.h>\nint main(int argc,char**argv){int fd=open(\"/proc/self/exe\",O_RDONLY);struct stat st;fstat(fd,&st);unsigned long want=(argc>1)?strtoul(argv[1],0,0):(unsigned long)st.st_size;void*p=mmap((void*)0x700000000000ull,(size_t)want,PROT_READ,MAP_PRIVATE|MAP_FIXED_NOREPLACE,fd,0);(void)p;for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .arg("-O0")
-            .arg("-o")
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the private-copy probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -1151,35 +1132,29 @@ mod tests {
         dlopen_line.push_str(&library.to_string_lossy());
         dlopen_line.push_str("\",RTLD_NOW);for(;;)pause();return 0;}\n");
         std::fs::write(&driver, dlopen_line).unwrap();
-        let build = |args: &[&std::ffi::OsStr]| {
-            std::process::Command::new("cc")
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
-                .ok()
-                .is_some_and(|out| out.status.success())
-        };
-        let built = build(&[
+        let first = crate::test_support::cc(&[
             std::ffi::OsStr::new("-shared"),
             std::ffi::OsStr::new("-fPIC"),
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-o"),
             library.as_os_str(),
             source.as_os_str(),
-        ]) && build(&[
+        ]);
+        if first.is_none() {
+            eprintln!("skip: no cc to build the dlopen probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // The compiler was there a moment ago; a driver that fails to link is a
+        // failing fixture, not a skip.
+        crate::test_support::cc(&[
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-o"),
             binary.as_os_str(),
             driver.as_os_str(),
             std::ffi::OsStr::new("-ldl"),
-        ]);
-        if !built {
-            eprintln!("skip: no cc to build the dlopen probe");
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
+        ])
+        .expect("cc was present for the library");
         let child = Spawned::new(&binary, &[]);
         let _ = std::fs::remove_dir_all(&dir);
         let process = TargetProcess::open(child.pid()).expect("open the dlopen probe");
@@ -1224,18 +1199,15 @@ mod tests {
             b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-O0", "-Wl,-z,max-page-size=0x200000", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
-            eprintln!("skip: no cc with max-page-size support");
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-Wl,-z,max-page-size=0x200000"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ]);
+        if built.is_none() {
+            eprintln!("skip: no cc to build the large-page probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

@@ -487,17 +487,11 @@ mod tests {
         }
     }
 
-    /// 用 cc 编一个靶子；没有 cc 就返回 false（测试按名跳过）。
+    /// 用 cc 编一个靶子；没有 cc 就返回 `None`（测试按名跳过），编不过则 panic。
     #[cfg(target_os = "linux")]
-    fn compile(args: &[&str]) -> bool {
-        std::process::Command::new("cc")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success())
+    fn compile(args: &[&str]) -> Option<()> {
+        let borrowed: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+        crate::test_support::cc(&borrowed)
     }
     fn write_u32(bytes: &mut [u8], at: usize, value: u32) {
         bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -777,7 +771,7 @@ mod tests {
         let binary = scratch.path().join("probe");
         std::fs::write(
             &source,
-            b"__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;)pause();return 0;}\n",
+            b"#include <unistd.h>\n__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;)pause();return 0;}\n",
         )
         .unwrap();
         let built = compile(&[
@@ -788,7 +782,7 @@ mod tests {
             binary.to_str().unwrap(),
             source.to_str().unwrap(),
         ]);
-        if !built {
+        if built.is_none() {
             eprintln!("skip: no cc to build an ET_EXEC probe");
             return;
         }
@@ -852,20 +846,23 @@ mod tests {
         let (sa, sx) = (source.to_str().unwrap(), extra.to_str().unwrap());
         let lib_a = a.join("libdup.so");
         let lib_z = z.join("libdup.so");
-        let built = compile(&["-shared", "-fPIC", "-O0", "-o", lib_a.to_str().unwrap(), sa])
-            && compile(&[
-                "-shared",
-                "-fPIC",
-                "-O0",
-                "-o",
-                lib_z.to_str().unwrap(),
-                sa,
-                sx,
-            ]);
-        if !built {
+        let first = compile(&["-shared", "-fPIC", "-O0", "-o", lib_a.to_str().unwrap(), sa]);
+        if first.is_none() {
             eprintln!("skip: no cc to build the duplicate libraries");
             return;
         }
+        // The compiler was there a moment ago; a second build that fails is a
+        // failing fixture, not a skip.
+        compile(&[
+            "-shared",
+            "-fPIC",
+            "-O0",
+            "-o",
+            lib_z.to_str().unwrap(),
+            sa,
+            sx,
+        ])
+        .expect("cc was present for the first library");
         let main_c = scratch.path().join("main.c");
         std::fs::write(
             &main_c,
@@ -878,16 +875,16 @@ mod tests {
             .replace("LIB_Z", &lib_z.to_string_lossy());
         std::fs::write(&main_c, main_src).unwrap();
         let binary = scratch.path().join("main");
-        if !compile(&[
+        // cc was present for the libraries; a link that fails now is a failing
+        // fixture, not a skip.
+        compile(&[
             "-O0",
             "-o",
             binary.to_str().unwrap(),
             main_c.to_str().unwrap(),
             "-ldl",
-        ]) {
-            eprintln!("skip: no cc to link the loader");
-            return;
-        }
+        ])
+        .expect("cc was present for the libraries");
         let child = Spawned::spawn(&binary);
         let process = TargetProcess::open(child.pid()).unwrap();
         let shared = remote_symbol(&process, "libdup.so!dup_shared");

@@ -624,6 +624,45 @@ impl AddressSpace for ProcessImage<'_> {
     }
 }
 
+/// Test support shared by the modules that compile a target on the spot.
+///
+/// Every such test used to ask the same question the same wrong way: "did `cc`
+/// succeed, or is there no `cc`?" - one `bool` for two different answers. A
+/// compiler that is present and fails was reported as a skip, so a broken fixture
+/// lane read as a green run. The question is split here: no compiler is `None`
+/// and the test skips; a compiler that fails is a panic with its stderr.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) mod test_support {
+    /// Run `cc` with `args`; `None` when there is no `cc` to run.
+    ///
+    /// "No `cc`" is whatever the OS reports as `NotFound` - which includes a `cc`
+    /// whose interpreter line names a missing program, since `execve` cannot tell
+    /// those apart either. Everything else that goes wrong is a panic.
+    ///
+    /// # Panics
+    /// When `cc` runs and fails (its stderr is in the message), or cannot be run
+    /// for a reason other than being absent. A fixture that does not compile is a
+    /// finding, not a skip.
+    pub(crate) fn cc(args: &[&std::ffi::OsStr]) -> Option<()> {
+        match std::process::Command::new("cc")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => Some(()),
+            Ok(out) => panic!(
+                "cc failed to build a test fixture ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("cc could not be run: {err}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

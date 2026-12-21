@@ -426,17 +426,13 @@ mod tests {
             b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);pause();}return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-O0", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the replaced-image probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
@@ -447,23 +443,18 @@ mod tests {
         let other = dir.join("other");
         std::fs::write(
             dir.join("other.c"),
-            b"int main(void){for(;;)pause();return 0;}\n",
+            b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
-        let ok = std::process::Command::new("cc")
-            .args(["-O0", "-o"])
-            .arg(&other)
-            .arg(dir.join("other.c"))
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !ok {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
+        // The compiler was there for the first build; a second that fails is a
+        // failing fixture, not a skip.
+        crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            other.as_os_str(),
+            dir.join("other.c").as_os_str(),
+        ])
+        .expect("cc was present for the replaced-image probe");
         std::fs::rename(&other, &binary).expect("rename over the running image");
         let probe = time_probe(&process, &["clock_gettime"]).expect("probe");
         let _ = std::fs::remove_dir_all(&dir);
@@ -574,17 +565,14 @@ mod tests {
             b"#include <sys/mman.h>\n#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;munmap((void*)0x404000,0x1000);for(;;){}return 0;}\n",
         )
         .unwrap();
-        let built = std::process::Command::new("cc")
-            .args(["-O0", "-no-pie", "-o"])
-            .arg(&binary)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| out.status.success());
-        if !built {
+        let built = crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-no-pie"),
+            std::ffi::OsStr::new("-o"),
+            (binary).as_os_str(),
+            (source).as_os_str(),
+        ]);
+        if built.is_none() {
             eprintln!("skip: no cc to build the unmap probe");
             let _ = std::fs::remove_dir_all(&dir);
             return;
