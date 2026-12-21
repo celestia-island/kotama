@@ -38,6 +38,9 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 7 when a mutant did not compile (BUILD-FAIL); it was never tested.
+Anchors outrank build failures: a run with both exits 5, because a mutant
+that never applied has nothing to compile in the first place. The summary
+prints both counts, so neither is hidden by the exit code.
 """
 
 from __future__ import annotations
@@ -98,7 +101,7 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, on_signal)
 
-    baseline, ran, built = run_tests(root, spec["test"], env)
+    baseline, ran, _ = run_tests(root, spec["test"], env)
     print(f"baseline: {baseline} ({ran} tests)")
     if baseline != 0:
         print("REFUSED: baseline is not green; a red build makes every mutant look caught")

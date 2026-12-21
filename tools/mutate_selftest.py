@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Self-test for mutate.py: every guard must fire on the shape it exists for.
 
-The engine's four guards each answer to a wrong number that was once reported as
+The engine's guards each answer to a wrong number that was once reported as
 a right one. This builds a throwaway cargo project — one function, one test —
 and drives the engine through each guard against it, so a broken guard cannot
 pass silently. Run by `just mutate-selftest`.
@@ -123,6 +123,19 @@ def main() -> int:
             f"{code} {out}",
         )
         check("a non-compiling mutant is restored byte for byte", lib.read_bytes() == original)
+        # The summary line is what a reviewer reads, so it is pinned separately
+        # from the exit code: swapping the two counts left this file green while
+        # the run that prints rc 7 said "0 build failure(s), 1 anchor failure(s)".
+        check(
+            "the summary counts the build failure, not an anchor failure",
+            "1 build failure(s)" in out and "0 anchor failure(s)" in out,
+            f"{code} {out}",
+        )
+        check(
+            "the summary reports no caught mutants for a build failure",
+            "caught 0/0 ran" in out,
+            f"{code} {out}",
+        )
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
         # opt-in the same spec is not checked at all, so the existing specs — which
@@ -143,6 +156,7 @@ def main() -> int:
             code == 6 and "ORPHAN" in out and "M1" in out,
             f"{code} {out}",
         )
+
         # The refusal must come before any mutant runs. "The file is untouched"
         # does not show that — the engine restores after every mutant, so an
         # untouched file is true even when the mutants ran first. What shows it
