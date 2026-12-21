@@ -97,9 +97,17 @@ def run_tests(
         timed_out = True
         # Kill the session, not the process: the child that holds the pipe is
         # usually a grandchild, and it is the one keeping the read from ending.
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
+        # Windows has neither `killpg` nor `SIGKILL`, so the fallback is a plain
+        # kill of the one process we own - narrower, but it cannot raise for a
+        # name that does not exist there.
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        if killpg is not None and sigkill is not None:
+            try:
+                killpg(os.getpgid(proc.pid), sigkill)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+        else:
             proc.kill()
         stdout, _ = proc.communicate()
     output = stdout or ""
