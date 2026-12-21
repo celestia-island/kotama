@@ -108,9 +108,10 @@ pub struct PageJson {
 }
 
 /// Serialise an address string as a bare number. Nothing uses this: it exists so
-/// that the mutant which routes `start` through it compiles, and the wire-shape
-/// test is what stops it from staying.
-#[allow(dead_code)]
+/// that the mutant which routes `start` through it compiles under `cargo test`,
+/// and the wire-shape test is what stops it from staying. Test-only, so the
+/// published library does not carry a hook for mutation scaffolding.
+#[cfg(test)]
 fn start_as_number<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
     let parsed = u64::from_str_radix(value.trim_start_matches("0x"), 16)
         .map_err(serde::ser::Error::custom)?;
