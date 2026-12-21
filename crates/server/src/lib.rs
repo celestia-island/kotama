@@ -14,13 +14,21 @@
 //!   `JsonRpcError`), not one written here. Every decision in it goes through the
 //!   registry, which records it in the audit.
 //!
-//! Not here yet: the HTTP listener that carries the MCP transport. It sits on top of
-//! this crate — the policy and the registry hand-off are what it needs from it.
+//! - [`http`] - the same methods behind plana's HTTP router: POST and WebSocket
+//!   on one route, mounted through `RpcMethodMap`. No router is written here. The
+//!   bind policy is the TCP face's, unchanged. Where plana's router differs from
+//!   the TCP face - a malformed body is an HTTP 400, a notification is answered -
+//!   that difference is inherited and documented in the module, not papered over.
+//!
+//! Not here yet: the MCP transport itself, which rides on [`http`]; and an
+//! authentication model, without which no public address should be named.
 
 #![forbid(unsafe_code)]
 
 pub mod face;
+pub mod http;
 pub mod policy;
 
 pub use face::{serve, ServeError, Server};
+pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
 pub use policy::{BindPolicy, BindRefusal};

@@ -150,7 +150,7 @@ fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
 ///
 /// Kept free of sockets so the dispatch itself can be tested without binding
 /// anything: what a method answers is the part worth pinning.
-fn handle(registry: &Registry, line: &str) -> Option<String> {
+pub(crate) fn handle(registry: &Registry, line: &str) -> Option<String> {
     // Parse to a generic Value first: plana's `Id` is an untagged enum, so a
     // request with an array or object id fails the whole `JsonRpcRequest` decode
     // and would be reported as a parse error — the wrong code. A line that is
@@ -227,10 +227,13 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
 }
 
 /// Every method this face serves, under [`METHOD_PREFIX`].
-const METHOD_PREFIX: &str = "kotama.";
+pub(crate) const METHOD_PREFIX: &str = "kotama.";
+
+/// The method names, without the prefix, in the order the face lists them.
+pub(crate) const METHODS: &[&str] = &["health", "audit", "reference", "authorize"];
 
 /// Route one method to its result or its error.
-fn dispatch(
+pub(crate) fn dispatch(
     registry: &Registry,
     method: &str,
     params: &Value,
