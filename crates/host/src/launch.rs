@@ -509,16 +509,17 @@ mod tests {
             &hook_body.to_le_bytes(),
             "the relay names the hook body"
         );
-        // With the hook in, the beat *is* getpid: the next line the target prints
-        // carries the pid in place of 1..=4. That is behaviour changed by the
-        // install, read from the target's own stdout - not inferred from bytes.
+        // With the hook in, the beat *is* getpid: a line the target prints carries
+        // the pid in place of 1..=4. That is behaviour changed by the install, read
+        // from the target's own stdout - not inferred from bytes. Read until one
+        // does: the pipe may still hold a beat from before the install landed,
+        // and asserting on exactly the next line would fail on timing, not on the
+        // hook. (The Windows e2e reads the same way, for the same reason.)
         let pid = launched.child.id();
-        let hooked = wait_next_beat(&mut reader);
-        assert_eq!(
-            hooked.trim_end(),
-            format!("hookme: {pid}"),
-            "a hooked beat prints the pid"
-        );
+        let hooked = wait_for_beat(&mut reader, |line| {
+            line.trim_end() == format!("hookme: {pid}")
+        });
+        assert!(hooked, "no beat printed the pid within 5s of the install");
 
         session.uninstall_hook(&install).expect("uninstall");
         let restored = process
@@ -530,12 +531,9 @@ mod tests {
             "the entry is its own again"
         );
 
-        // And the beat is its own again: the next line is back in 1..=4.
-        let after = wait_next_beat(&mut reader);
-        assert!(
-            is_own_line(&after),
-            "after uninstall the beat is its own again: {after:?}"
-        );
+        // And the beat is its own again - read until a line is, for the same reason.
+        let restored = wait_for_beat(&mut reader, is_own_line);
+        assert!(restored, "no beat of its own within 5s of the uninstall");
 
         let _ = launched.child.kill();
         let _ = launched.child.wait();
@@ -556,12 +554,26 @@ mod tests {
         }
     }
 
-    fn wait_next_beat(reader: &mut std::io::BufReader<std::process::ChildStdout>) -> String {
+    /// Read lines until one satisfies `want`, or 5s pass. Lines that do not are
+    /// drained, not asserted on: a beat from before an install or uninstall
+    /// landed may still be in the pipe.
+    fn wait_for_beat(
+        reader: &mut std::io::BufReader<std::process::ChildStdout>,
+        want: impl Fn(&str) -> bool,
+    ) -> bool {
         use std::io::BufRead as _;
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).expect("read the next beat");
-        assert!(n > 0, "the target closed stdout");
-        line
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read a beat");
+            assert!(n > 0, "the target closed stdout");
+            if want(&line) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+        }
     }
 
     /// The beat's own line is `hookme: N` with N in 1..=4.

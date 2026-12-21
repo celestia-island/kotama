@@ -16,6 +16,8 @@
 //! farther than rel32 reaches from the entry - the usual case for a payload the
 //! loader maps far from the executable - the page also ends in a relay, `jmp
 //! [rip+0]` and the hook's absolute address, and the entry's jump lands there.
+//! That is x64 only; at 32 bits a far hook is refused, since the relay's eight
+//! address bytes would read as a `disp32` and a zero.
 //! An instruction
 //! that addresses memory relative to RIP — `mov rax, [rip+X]`, a call through
 //! the GOT, any `lea` of a global — reads a different address once moved, so a
@@ -41,8 +43,9 @@ pub enum InstallError {
         /// Offset of the instruction from the entry.
         at: u64,
     },
-    /// The trampoline is farther than rel32 reaches from the entry. (A hook that
-    /// far is routed through a relay instead; only the page itself has to be near.)
+    /// Out of rel32 reach: the trampoline page from the entry, or - at 32 bits,
+    /// where no relay is written - the hook from the entry. (A hook that far is
+    /// routed through a relay at 64 bits; only the page itself has to be near.)
     OutOfRange,
 }
 
@@ -54,7 +57,9 @@ impl std::fmt::Display for InstallError {
                 f,
                 "RIP-relative instruction at +{at:#x} cannot be relocated"
             ),
-            Self::OutOfRange => f.write_str("trampoline is farther than rel32 reaches"),
+            Self::OutOfRange => {
+                f.write_str("trampoline, or the hook at 32 bits, is farther than rel32 reaches")
+            }
         }
     }
 }
@@ -129,14 +134,18 @@ pub fn plan(
 
 /// Plan the same two writes for a target of the given bitness.
 ///
-/// The jump is `E9 rel32` on x86 as it is on x64 — the same five bytes, the same
-/// `rel32` reach — so what changes with the bitness is how the displaced prefix is
-/// *decoded*, not what is written. `plan` is this function at 64.
+/// The entry jump is `E9 rel32` on x86 as it is on x64 - the same five bytes, the
+/// same `rel32` reach - and the displaced prefix is *decoded* at the given bitness.
+/// What does change with the bitness is the far hook: at 64 bits it is reached
+/// through a relay on the trampoline page, at 32 bits it is refused. `plan` is this
+/// function at 64.
 ///
 /// # Errors
-/// As [`plan`]; [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any
-/// bitness other than 32 or 64 — 16 is refused because this planner writes a five-byte
-/// `E9 rel32`, which is a three-byte `E9 rel16` there.
+/// As [`plan`], except that at 32 bits a hook beyond `rel32` is
+/// [`InstallError::OutOfRange`] too (no relay is written there);
+/// [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any bitness other
+/// than 32 or 64 - 16 is refused because this planner writes a five-byte `E9 rel16`
+/// there.
 pub fn plan_for(
     code: &[u8],
     entries: &[u64],
