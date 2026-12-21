@@ -1,9 +1,10 @@
 //! Targets the CLI tests open: built here, not taken from the system.
 //!
-//! `kotama_host::test_support` builds the same probe for the host's own tests,
-//! but it is `cfg(test)` inside that crate and an integration test cannot
-//! reach it. This is the CLI's copy, written out for the same reason the image
-//! crate has its own: the dependency order runs down, not up.
+//! `kotama_host::test_support` builds the same probe for the host's own tests
+//! (minus the `malloc`/`free` the host has no use for), but it is `cfg(test)`
+//! inside that crate and an integration test cannot reach it. This is the CLI's
+//! copy, written out for the same reason the image crate has its own: the
+//! dependency order runs down, not up.
 //!
 //! What the tests need from a target is one of two things, and only the first
 //! is about the binary: a target that imports `nanosleep` and nothing else
