@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 kotama-registry.workspace = true
+kotama-mcp.workspace = true
 kotama-proto.workspace = true
 plana.workspace = true
 axum.workspace = true

@@ -1,10 +1,14 @@
-//! The HTTP face: the same methods as the local wire, behind plana's router.
+//! The HTTP face: the local wire's methods plus the MCP ones, behind plana's
+//! router.
 //!
 //! The TCP face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
-//! HTTP surface - POST and WebSocket on one route - serves it. No router is
-//! written here. The bind policy is the TCP face's, unchanged: loopback and
-//! private ranges by default, a public address only when named.
+//! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
+//! only here, the MCP methods from [`crate::mcp_face`] are registered under their
+//! protocol names: the TCP face answers `-32601` to `tools/list`, because that is
+//! not a `kotama.` method. No router is written here. The bind policy is the TCP
+//! face's, unchanged: loopback and private ranges by default, a public address
+//! only when named.
 //!
 //! What differs from the TCP face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
@@ -24,11 +28,18 @@ use crate::policy::BindPolicy;
 
 /// Build the method table the HTTP face serves.
 ///
-/// Every method goes through the same `dispatch` the TCP face uses, so a
-/// verdict is reached and audited identically whichever face asked.
+/// Every `kotama.` method goes through the same `dispatch` the TCP face uses, so a
+/// verdict is reached and audited identically whichever face asked. The MCP
+/// methods are registered beside them under their protocol names - an MCP client
+/// calls `tools/list`, not `kotama.tools/list`.
 #[must_use]
 pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
     let mut map = RpcMethodMap::empty();
+    let mcp = Arc::clone(&registry);
+    map = map.method(crate::mcp_face::TOOLS_LIST, move |params| {
+        let mcp = Arc::clone(&mcp);
+        async move { crate::mcp_face::tools_list(&mcp, &params) }
+    });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
         let registry = Arc::clone(&registry);
@@ -105,11 +116,20 @@ impl HttpServer {
         self.address
     }
 
-    /// Signals the listener and waits for the server task to finish, so a caller
-    /// that returns from here knows nothing is still being served. There is no
-    /// internal ceiling: a bound would return while requests were still running,
-    /// and the caller could not tell. A test that needs to avoid waiting wraps
-    /// this in its own timeout instead of changing what it promises.
+    /// Signals the listener and waits for the server task to finish.
+    ///
+    /// What that covers: the accept loop, and HTTP requests in flight - axum's
+    /// graceful path counts their connection tasks, so this does not return while
+    /// one is being served. What it does not cover: an upgraded WebSocket. axum
+    /// hands that socket to `on_upgrade`'s own task, which the graceful path never
+    /// counts, so this can return while a WebSocket is still live - and still
+    /// answering every method this face serves, not merely open. A caller that
+    /// needs every socket closed must track its own sessions and stop accepting
+    /// first. Both halves are pinned by tests rather than left implicit.
+    ///
+    /// There is no internal ceiling: a bound would return while requests were
+    /// still running, and the caller could not tell. A test that needs to avoid
+    /// waiting wraps this in its own timeout instead of changing what it promises.
     pub async fn shutdown(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -373,5 +393,214 @@ mod tests {
         .await
         .expect_err("public address");
         assert!(matches!(error, ServeError::Refused(_)), "{error}");
+    }
+    /// What `shutdown` does and does not cover: an HTTP request in flight is
+    /// waited for (axum's graceful path counts the connection task), but an
+    /// upgraded WebSocket is not - the socket is handed to `on_upgrade`'s own
+    /// task, which this server does not track. Pin the second half so the
+    /// documented limit cannot silently become a claim.
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_upgraded_websocket() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let addr = server.local_addr();
+        // Upgrade by hand: the handshake is a plain HTTP GET with the WS headers.
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.expect("read");
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            head.contains("101"),
+            "the handshake must upgrade, or this test asserts nothing: {head}"
+        );
+        // Wrapped in a timeout on purpose: a shutdown that *did* wait for the
+        // upgraded socket would hang this test, not fail it, and the doc says
+        // the test is where the bound belongs.
+        let started = std::time::Instant::now();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.shutdown())
+            .await
+            .expect("shutdown must not wait for an upgraded WebSocket");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown waited for the upgraded socket: it must not, and the doc says so"
+        );
+        // The other half of the same fact, asserted rather than assumed: after
+        // shutdown returned, the upgraded socket still answers a real request.
+        // A client frame must be masked (RFC 6455); an unmasked one is dropped
+        // by the server and would prove nothing while looking like it did.
+        let body = br#"{"jsonrpc":"2.0","id":"after","method":"kotama.health"}"#;
+        let mask = [0x11u8, 0x22, 0x33, 0x44];
+        let mut frame = vec![0x81u8, 0x80 | body.len() as u8];
+        frame.extend_from_slice(&mask);
+        frame.extend(body.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+        stream
+            .write_all(&frame)
+            .await
+            .expect("write after shutdown");
+        // Read one server frame: two header bytes, then the payload. The socket
+        // stays open, so read_to_end would wait for an EOF that never comes.
+        let read_frame = async {
+            let mut head = [0u8; 2];
+            stream.read_exact(&mut head).await?;
+            let len = head[1] & 0x7f;
+            let mut payload = vec![0u8; len as usize];
+            stream.read_exact(&mut payload).await?;
+            Ok::<Vec<u8>, std::io::Error>(payload)
+        };
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), read_frame)
+            .await
+            .expect("the socket still answers")
+            .expect("read");
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains(r#""id":"after""#),
+            "the answer is to the request we sent: {text:?}"
+        );
+        drop(stream);
+    }
+    /// `tools/list` over the real route: the session's grant decides what comes
+    /// back, and the method keeps its protocol name - no `kotama.` prefix.
+    #[tokio::test]
+    async fn the_mcp_list_is_served_over_the_face() {
+        use kotama_host::control::Session;
+        use kotama_proto::Grant;
+        let registry = Arc::new(Registry::new());
+        let process =
+            kotama_host::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        registry
+            .register("ro", Session::read_only(process), Grant::read_only())
+            .expect("register");
+        // A second session whose grant names a write capability: the route must
+        // tell the two apart. With only the read-only session, a list that ignored
+        // the grant and returned the default set would pass every assertion here.
+        let process =
+            kotama_host::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        registry
+            .register(
+                "rw",
+                Session::read_only(process),
+                Grant::read_only().with(kotama_proto::Capability::WriteMemory),
+            )
+            .expect("register");
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"ro"}}"#,
+        )
+        .await;
+        let tools = json["result"]["tools"].as_array().expect("tools");
+        assert!(!tools.is_empty(), "a read-only session still has tools");
+        // The default set only: the write tools need a capability this grant lacks.
+        assert!(
+            tools.len() < kotama_mcp::tools().len(),
+            "the grant trimmed the catalog"
+        );
+        // The direction that distinguishes the gate from the default set: the
+        // same call for the session that was granted a write capability sees a
+        // tool the read-only list does not.
+        let rw = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"rw"}}"#,
+        )
+        .await;
+        let rw_tools = rw["result"]["tools"].as_array().expect("tools");
+        assert!(
+            rw_tools.len() > tools.len(),
+            "a grant naming a capability must see more: {} vs {}",
+            rw_tools.len(),
+            tools.len()
+        );
+        let has = |list: &[Value], name: &str| list.iter().any(|tool| tool["name"] == name);
+        let extra: Vec<&str> = rw_tools
+            .iter()
+            .filter(|tool| !has(tools, tool["name"].as_str().unwrap_or("")))
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!extra.is_empty(), "the extra tools must be visible by name");
+        // An unknown session is a parameter error, not an empty list.
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"ghost"}}"#,
+        )
+        .await;
+        assert_eq!(json["error"]["code"], json!(-32602), "{json}");
+        server.shutdown().await;
+    }
+    /// The first half of the doc, which no test had held: a request whose body
+    /// is still arriving is waited for. The evidence is not that shutdown
+    /// *fails to return* while the body is short - a server that ignored the
+    /// request would also sit there - but that the request is then *answered*:
+    /// the last byte goes in after shutdown was called, and the reply still
+    /// comes back. Only a server that kept serving until the request finished
+    /// can produce that.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_request_in_flight() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(server.local_addr())
+            .await
+            .expect("connect");
+        let body = r#"{"jsonrpc":"2.0","id":"late","method":"kotama.health"}"#;
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        // Everything but the last byte, so the server is mid-request.
+        stream.write_all(head.as_bytes()).await.expect("write head");
+        stream
+            .write_all(&body.as_bytes()[..body.len() - 1])
+            .await
+            .expect("write most");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Shut down on another task, then finish the request. If shutdown did
+        // not wait, the socket would be gone before the last byte mattered.
+        let shutting = tokio::spawn(server.shutdown());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        stream
+            .write_all(&body.as_bytes()[body.len() - 1..])
+            .await
+            .expect("write the last byte");
+        let mut reply = Vec::new();
+        stream
+            .read_to_end(&mut reply)
+            .await
+            .expect("read the reply");
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            text.contains(r#""id":"late""#),
+            "the request that was in flight got its answer: {text:?}"
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), shutting)
+            .await
+            .expect("shutdown returns once the request is done")
+            .expect("task joins");
     }
 }
