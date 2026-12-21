@@ -637,11 +637,12 @@ mod tests {
             ),
         )
         .await;
-        let id = opened["result"]["session_id"]
+        let text = opened["result"]["content"][0]["text"]
             .as_str()
-            .expect("an id")
-            .to_string();
-        assert_eq!(opened["result"]["target"]["pid"], json!(pid));
+            .expect("a text block");
+        let opened: Value = serde_json::from_str(text).expect("the tool JSON");
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        assert_eq!(opened["target"]["pid"], json!(pid));
         // An unwired tool is refused by name, not answered.
         let refused = post(
             server.local_addr(),
@@ -650,7 +651,7 @@ mod tests {
             ),
         )
         .await;
-        assert_eq!(refused["error"]["code"], json!(-32001), "{refused}");
+        assert_eq!(refused["error"]["code"], json!(-32602), "{refused}");
         assert!(
             refused["error"]["message"]
                 .as_str()
@@ -660,16 +661,20 @@ mod tests {
         );
         // The session is real: it is in the registry.
         assert!(registry.reference(&id).is_some());
-        // Close it, and the registry forgets it.
-        let closed = post(
+        // `close` stays off the wire: refused by name, and the session survives.
+        let refused_close = post(
             server.local_addr(),
             &format!(
                 r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"session_close","arguments":{{"session_id":"{id}"}}}}}}"#
             ),
         )
         .await;
-        assert_eq!(closed["result"]["closed"], json!(id));
-        assert!(registry.reference(&id).is_none());
+        assert_eq!(
+            refused_close["error"]["code"],
+            json!(-32602),
+            "{refused_close}"
+        );
+        assert!(registry.reference(&id).is_some(), "refused, so not closed");
         server.shutdown().await;
     }
 }
