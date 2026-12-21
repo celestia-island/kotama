@@ -74,8 +74,9 @@ pub async fn serve_http(
     let stop = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&stop);
     let handle = tokio::spawn(async move {
-        // The serve result is dropped on purpose: a listener error ends the
-        // task, and the handle exists to be joined on shutdown, not read.
+        // The result is dropped on purpose. axum's graceful serve returns
+        // `Ok` on every path that ends it - accept errors are retried inside - so
+        // what is left is a panic, and the handle is for joining on shutdown.
         let _ = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 signal.notified().await;

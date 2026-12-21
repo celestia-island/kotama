@@ -65,7 +65,7 @@ rmp-serde = "^1"
 # Already in the lock through plana; declared here because the HTTP face uses
 # them directly (axum for the router, tokio for the listener).
 axum = { version = "^0.8", features = ["ws"] }
-tokio = { version = "^1", features = ["rt", "net", "macros"] }
+tokio = { version = "^1", features = ["rt", "net", "macros", "sync", "io-util"] }
 plana = { version = "^0.13", default-features = false }
 lacrymira = "^0.2"
 lacrymira-redb = "^0.2"
