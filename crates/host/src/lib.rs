@@ -710,8 +710,9 @@ pub(crate) mod test_support {
         Some(binary)
     }
 
-    /// Dropping the handle reaps the child: nothing is left looping. Without
-    /// this the probe outlives every test that opened it.
+    /// Dropping the handle reaps the child: nothing is left looping. A test
+    /// that drops without reaping does not fail - it leaves the probe looping
+    /// past the run - so the reap is pinned here rather than assumed.
     ///
     /// mutate: M52 (Drop does not reap).
     #[cfg(target_os = "linux")]
