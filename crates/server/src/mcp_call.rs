@@ -232,6 +232,30 @@ mod tests {
         assert!(refused.message.contains("session_close"), "{refused:?}");
         // And the session is still there.
         assert!(registry.reference(&id).is_some());
+        // A session nobody opened is an error that names it - the refusal of
+        // `close` took the only test of this branch with it, so it is pinned here.
+        let ghost = tools_call(
+            &registry,
+            &json!({ "name": "session_status", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("unknown");
+        assert_eq!(ghost.code, -32602, "{ghost:?}");
+        assert!(ghost.message.contains("unknown session"), "{ghost:?}");
+    }
+
+    /// The result is the protocol's shape, and the block is text: a client that
+    /// validates against the schema rejects anything else.
+    #[test]
+    fn the_result_is_a_text_content_block() {
+        let registry = Registry::new();
+        let result = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens");
+        assert_eq!(result["content"][0]["type"], json!("text"), "{result}");
+        assert_eq!(result["isError"], json!(false), "{result}");
+        assert_eq!(result["content"].as_array().expect("a list").len(), 1);
     }
 
     #[test]

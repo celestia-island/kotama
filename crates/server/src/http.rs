@@ -4,9 +4,9 @@
 //! The TCP face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
 //! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
-//! only here, the MCP methods from [`crate::mcp_face`] are registered under their
-//! protocol names: the TCP face answers `-32601` to `tools/list`, because that is
-//! not a `kotama.` method. No router is written here. The bind policy is the TCP
+//! only here, the MCP methods - `tools/list` from [`crate::mcp_face`], `tools/call`
+//! from [`crate::mcp_call`] - are registered under their protocol names: the TCP
+//! face answers `-32601` to either, because neither is a `kotama.` method. No router is written here. The bind policy is the TCP
 //! face's, unchanged: loopback and private ranges by default, a public address
 //! only when named.
 //!
