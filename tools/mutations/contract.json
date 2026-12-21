@@ -47,5 +47,5 @@
       "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[serde(serialize_with = \"start_as_number\")]\n    pub start: String,"
     }
   ],
-  "note": "Not in this spec: M5 (a re-export dropped). The tests import the twelve DTOs from the crate root on purpose, so a dropped re-export is a compile error by design - the runner reports that as BUILD-FAIL, which is the right answer for a mutant whose whole job is to fail the build. There is no compilable wrong shape: any re-export that compiles still exports the name."
+  "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."
 }

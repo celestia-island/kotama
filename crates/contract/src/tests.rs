@@ -63,10 +63,7 @@ fn exported() -> BTreeMap<String, String> {
 /// against a contract that no longer exists.
 #[test]
 fn the_bindings_are_current() {
-    let tmp = fresh_dir("drift");
-    export_bindings(&tmp).unwrap();
-    let fresh = read_dir(&tmp);
-    std::fs::remove_dir_all(&tmp).ok();
+    let fresh = exported();
     let committed = committed();
     assert_eq!(
         fresh.keys().collect::<Vec<_>>(),
@@ -134,10 +131,7 @@ fn addresses_are_strings_and_never_bigint() {
     // emits today, so a `#[ts]` attribute that turns an address into a number
     // fails here, in the test that is about addresses, rather than only in
     // the drift test that is about staleness.
-    let tmp = fresh_dir("addresses");
-    export_bindings(&tmp).unwrap();
-    let fresh = read_dir(&tmp);
-    std::fs::remove_dir_all(&tmp).ok();
+    let fresh = exported();
     let get = |name: &str| {
         fresh
             .get(name)
@@ -418,10 +412,7 @@ fn every_field_has_the_documented_type() {
     // A live export, for the same reason as the address test: this must see
     // what the Rust emits now, or a `#[ts]` attribute that changes a field's
     // declared type passes it untouched.
-    let tmp = fresh_dir("field-types");
-    export_bindings(&tmp).unwrap();
-    let files = read_dir(&tmp);
-    std::fs::remove_dir_all(&tmp).ok();
+    let files = exported();
     assert_eq!(
         files.len(),
         expected.len(),
