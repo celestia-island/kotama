@@ -5,8 +5,8 @@
 //! "may this id do that", and the audit it keeps is the reason a refusal is
 //! visible rather than silent.
 //!
-//! The envelope is plana's JSON-RPC 2.0; what is not here yet is the HTTP face that
-//! will carry the MCP transport.
+//! The envelope is plana's JSON-RPC 2.0. The HTTP face that carries the MCP
+//! transport is [`crate::http`]; it routes through the same `dispatch`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
