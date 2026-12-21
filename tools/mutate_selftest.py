@@ -109,6 +109,20 @@ def main() -> int:
         check("a zero-test baseline is refused with exit 4", code == 4, f"{code} {out}")
         check("a refused baseline leaves the file untouched", lib.read_bytes() == original)
 
+
+        # A mutant that does not compile. cargo exits 101 for a compile error and
+        # for a failing assertion alike, so the exit code alone called this CAUGHT
+        # — twice in a row, a mutant with a typo in its replacement was reported
+        # as caught and the gap it was meant to pin stayed open. The engine must
+        # tell the two apart by the output, name it, and fail the run.
+        unbuilt = write_spec(tmp, [], [{"name": "does not compile", "find": "    x * 2", "repl": "    x * "}])
+        code, out = run(unbuilt)
+        check(
+            "a non-compiling mutant reports BUILD-FAIL and exits 7",
+            code == 7 and "BUILD-FAIL" in out and "CAUGHT" not in out,
+            f"{code} {out}",
+        )
+        check("a non-compiling mutant is restored byte for byte", lib.read_bytes() == original)
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
         # opt-in the same spec is not checked at all, so the existing specs — which
