@@ -345,24 +345,34 @@ def main() -> int:
         _eng = _ilu.module_from_spec(_spec)
         _spec.loader.exec_module(_eng)
         _saved = {n: getattr(_os, n, None) for n in ('getpgid', 'killpg')}
+        import signal as _signal_mod
+        _saved_sig = {n: getattr(_signal_mod, n, None) for n in ('SIGHUP', 'SIGKILL')}
         for _n in ('getpgid', 'killpg'):
             if hasattr(_os, _n):
                 delattr(_os, _n)
+        for _n in ('SIGHUP', 'SIGKILL'):
+            if hasattr(_signal_mod, _n):
+                delattr(_signal_mod, _n)
         _exc = ''
         try:
             _code, _ran, _built, _to = _eng.run_tests(tmp, [], dict(_os.environ), 60.0)
         except Exception as exc:  # the point is that it must not raise
             _code, _ran, _built, _to = -999, 0, False, False
             _exc = repr(exc)
+
         finally:
             for _n, _v in _saved.items():
                 if _v is not None:
                     setattr(_os, _n, _v)
+            for _n, _v in _saved_sig.items():
+                if _v is not None:
+                    setattr(_signal_mod, _n, _v)
         check(
             'a host without process groups still runs the plain path',
             _code == 0 and _ran >= 1 and not _to,
             f'{_exc} code={_code} ran={_ran}',
         )
+
         eng.run_tests = real_run_tests
         lib.write_bytes(original)
 
@@ -456,6 +466,43 @@ def main() -> int:
         code, out = anchored(two, True)
         check("a range comment covers both ids", "ORPHAN" not in out, f"{code} {out}")
         lib.write_bytes(original)
+
+        # The same host as above, driven through main(): SIGHUP is also absent on
+        # Windows, and an unconditional lookup for it stopped the engine before any
+        # run - so the group-kill fallbacks were never even reached. Standalone try:
+        # it owns its own removal and restore rather than nesting in the one above.
+        import io as _io
+        import signal as _sig
+        _saved2 = {n: getattr(_sig, n, None) for n in ('SIGHUP', 'SIGKILL')}
+        _saved2.update({n: getattr(_os, n, None) for n in ('getpgid', 'killpg')})
+        for _n in ('SIGHUP', 'SIGKILL'):
+            if hasattr(_sig, _n):
+                delattr(_sig, _n)
+        for _n in ('getpgid', 'killpg'):
+            if hasattr(_os, _n):
+                delattr(_os, _n)
+        _handlers = {n: _sig.getsignal(getattr(_sig, n)) for n in ('SIGTERM', 'SIGINT')}
+        _argv, _stdout = sys.argv, sys.stdout
+        _plain = write_spec(tmp, [], [{"name": "plain identity", "find": "    x * 2", "repl": "    x"}])
+        sys.argv = [str(ENGINE), str(_plain)]
+        sys.stdout = _io.StringIO()
+        try:
+            _rc = _eng.main()
+            _out = sys.stdout.getvalue()
+        except Exception as exc:  # the point is that it must not raise
+            _rc, _out = -999, repr(exc)
+        finally:
+            sys.argv, sys.stdout = _argv, _stdout
+            for _n, _h in _handlers.items():
+                _sig.signal(getattr(_sig, _n), _h)
+            for _n, _v in _saved2.items():
+                if _v is not None:
+                    setattr(_sig if _n.startswith('SIG') else _os, _n, _v)
+        check(
+            'main() runs on a host without SIGHUP or process groups',
+            _rc == 0 and 'CAUGHT' in _out,
+            f'{_rc} {_out[-120:]}',
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

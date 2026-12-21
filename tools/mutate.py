@@ -139,8 +139,6 @@ def run_tests(
         env=env,
         start_new_session=True,
     )
-    # Remember the group while the child is certainly alive: once it exits,
-    # `getpgid` fails and the grandchild holding the pipe would escape.
     global _ACTIVE
     # Remember the group while the child is certainly alive: once it exits,
     # `getpgid` fails and the grandchild holding the pipe would escape. Both the
@@ -212,8 +210,13 @@ def main() -> int:
         print(f"restored on signal {signum}; the tree is clean, the run is not a result")
         sys.exit(130)
 
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(sig, on_signal)
+    # By name: SIGHUP does not exist on Windows, and an unconditional attribute
+    # lookup here would stop the engine before its first run, so none of the
+    # group-kill fallbacks above would ever be reached.
+    for name in ("SIGTERM", "SIGINT", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, on_signal)
 
     # A per-run ceiling, so a mutant that makes a test hang ends as TIMEOUT
     # instead of holding the whole run open. Generous by default: a slow but
