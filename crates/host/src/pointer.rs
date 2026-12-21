@@ -570,9 +570,9 @@ pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u
 }
 /// 目标进程（真实文件）的模块映射：每条模块一条，见 [`module_mappings_with`]。
 ///
-/// 判据：路径是普通文件且能读出 ELF 头；按 bias 把同路径映射分桶，只有
-/// **maps 区间集合恰好等于该文件的 PT_LOAD 布局**的桶是模块——把同一文件再映射
-/// 一遍（按页、按段、改权限都一样）得到的区间集合对不上，不是模块。读不出 ELF 头的
+/// 判据：路径是普通文件且能读出 ELF 头；候选 bias 从段表反推（每个映射起点都是
+/// 某个段的页对齐 vaddr 加上 bias），只有 **maps 区间集合等于该文件的 PT_LOAD 布局**
+/// 的候选是模块——把同一文件再映射
 /// 路径（脚本、数据文件、wine 下的 PE）按旧口径：有可执行映射。
 #[cfg(target_os = "linux")]
 #[must_use]
@@ -631,35 +631,59 @@ pub fn module_mappings_with(
         // image does not: with `-z max-page-size=0x200000` its segments differ in
         // that quantity by megabytes, so clustering by `start - offset` splits one
         // image into several buckets and none of them matches the whole PT_LOAD
-        // table - the module silently disappears. Candidate biases come from the
-        // segment table instead: every mapped start is some segment's page-aligned
-        // vaddr above the bias.
-        let mut candidates: Vec<u64> = Vec::new();
-        for entry in &same_path {
+        // table - the module silently disappears.
+        //
+        // Candidate biases come from the segment table: a mapping's start is some
+        // segment's page-aligned vaddr above the bias. Only the lowest mapping of
+        // each near-cluster is asked, so the candidate count is the number of
+        // clusters times the number of segments rather than every mapping times
+        // every segment - a process is free to have tens of thousands of mappings
+        // and this runs on every one of them.
+        // Sorted once, so each candidate's members are found by binary search
+        // instead of a scan: a process may map one file thousands of times, and
+        // the scan made that quadratic.
+        let mut sorted: Vec<&crate::MapEntry> = same_path.clone();
+        sorted.sort_unstable_by_key(|entry| entry.start);
+        let mapped = |start: u64| {
+            sorted
+                .binary_search_by_key(&start, |entry| entry.start)
+                .is_ok()
+        };
+        let mut candidates: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        for (_, members) in buckets_of(&same_path, bias_of) {
+            let Some(lowest) = members.iter().map(|entry| entry.start).min() else {
+                continue;
+            };
             for (vaddr, _, _, _, _) in &loads.segments {
-                if let Some(base) = entry.start.checked_sub(vaddr & !0xfff) {
-                    if !candidates.contains(&base) {
-                        candidates.push(base);
+                if let Some(base) = lowest.checked_sub(vaddr & !0xfff) {
+                    // A candidate is worth looking at only when the segment it was
+                    // derived from actually starts where the mapping does.
+                    if base.checked_add(vaddr & !0xfff).is_some_and(mapped) {
+                        candidates.insert(base);
                     }
                 }
             }
         }
-        candidates.sort_unstable();
         for bias in candidates {
             // The entries that belong to this candidate: their start, read as an
             // image address, falls inside one of the segments' file-backed pages.
-            let members: Vec<&crate::MapEntry> = same_path
-                .iter()
-                .copied()
-                .filter(|entry| {
-                    let image_addr = entry.start.wrapping_sub(bias);
-                    loads.segments.iter().any(|(vaddr, _, filesz, _, _)| {
-                        let seg_start = vaddr & !0xfff;
-                        let seg_end = (vaddr + filesz + 0xfff) & !0xfff;
-                        image_addr >= seg_start && image_addr < seg_end
-                    })
-                })
-                .collect();
+            // Saturating arithmetic, because a malformed ELF's `p_vaddr + p_filesz`
+            // can overflow and a reader must reject that rather than panic.
+            // Members by span: for every segment, the mappings whose start falls in
+            // its page-aligned file-backed window. Two partition points per segment
+            // instead of a scan per entry.
+            let mut members: Vec<&crate::MapEntry> = Vec::new();
+            for (vaddr, _, filesz, _, _) in &loads.segments {
+                let lo = bias.saturating_add(vaddr & !0xfff);
+                let hi = bias
+                    .saturating_add(*vaddr)
+                    .saturating_add(*filesz)
+                    .saturating_add(0xfff)
+                    & !0xfff;
+                let from = sorted.partition_point(|entry| entry.start < lo);
+                let to = sorted.partition_point(|entry| entry.start < hi);
+                members.extend_from_slice(&sorted[from..to]);
+            }
             if members.is_empty() || !members.iter().any(|entry| entry.executable) {
                 continue;
             }
@@ -677,7 +701,7 @@ pub fn module_mappings_with(
             let end = loads
                 .segments
                 .iter()
-                .map(|(vaddr, _, _, memsz, _)| bias + vaddr + memsz)
+                .map(|(vaddr, _, _, memsz, _)| bias.saturating_add(*vaddr).saturating_add(*memsz))
                 .max()
                 .unwrap_or(path_end)
                 .max(path_end);
@@ -699,18 +723,21 @@ fn buckets_of<'a>(
     same_path: &[&'a crate::MapEntry],
     bias_of: impl Fn(&crate::MapEntry) -> u64,
 ) -> Vec<(u64, Vec<&'a crate::MapEntry>)> {
-    let mut buckets: Vec<(u64, Vec<&crate::MapEntry>)> = Vec::new();
-    for entry in same_path {
-        let bias = bias_of(entry);
-        match buckets
-            .iter_mut()
-            .find(|(kept, _)| bias.abs_diff(*kept) <= 8 * 0x1000)
-        {
-            Some((_, members)) => members.push(entry),
-            None => buckets.push((bias, vec![entry])),
+    // Sorted first, then compared with the one bucket it could belong to: scanning
+    // the bucket list for each mapping is quadratic, and a process may map
+    // thousands of copies of one file.
+    let mut ordered: Vec<(u64, &'a crate::MapEntry)> = same_path
+        .iter()
+        .map(|entry| (bias_of(entry), *entry))
+        .collect();
+    ordered.sort_unstable_by_key(|(bias, _)| *bias);
+    let mut buckets: Vec<(u64, Vec<&'a crate::MapEntry>)> = Vec::new();
+    for (bias, entry) in ordered {
+        match buckets.last_mut() {
+            Some((kept, members)) if bias - *kept <= 8 * 0x1000 => members.push(entry),
+            _ => buckets.push((bias, vec![entry])),
         }
     }
-    buckets.sort_by_key(|(bias, _)| *bias);
     buckets
 }
 
@@ -1441,46 +1468,71 @@ mod tests {
     ///
     /// 用系统二进制当样本是因为链接器怎么排段决定了这条路径的形状；`cc` 在同
     /// 一台机器上给的布局不一定带这个特征。样本不在就跳过。
+    ///
+    /// mutate: M50 (the member span runs past the segment end).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_page_binary_is_recognised_in_a_live_process() {
-        // Candidates that are built with large pages; the first that exists wins.
-        let candidate = ["/usr/bin/gperf", "/usr/bin/mkfontscale", "/usr/bin/xinit"]
-            .into_iter()
-            .find(|path| std::path::Path::new(path).exists());
-        let Some(binary) = candidate else {
+        // Candidates built with large pages; the first that exists **and has the
+        // shape** wins. A 4 KiB build of the same program has p_vaddr == p_offset
+        // on every segment, and the clustering this test guards against does not
+        // misfire there - a green run on such a sample would say nothing.
+        // Only programs that read stdin: `mkfontscale` exits at once (and writes
+        // into its working directory), and `xinit` starts an X server.
+        let candidates = ["/usr/bin/gperf"];
+        let mut sample = None;
+        for binary in candidates {
+            if !std::path::Path::new(binary).is_file() {
+                continue;
+            }
+            let Some(loads) = elf_loads_from_path(binary) else {
+                continue;
+            };
+            let deltas: Vec<i64> = loads
+                .segments
+                .iter()
+                .map(|(vaddr, offset, _, _, _)| *vaddr as i64 - *offset as i64)
+                .collect();
+            let spread = deltas.iter().max().copied().unwrap_or(0)
+                - deltas.iter().min().copied().unwrap_or(0);
+            if spread >= 0x8000 {
+                sample = Some(binary);
+                break;
+            }
+        }
+        let Some(binary) = sample else {
             eprintln!("skip: no large-page binary on this system");
             return;
         };
-        // The sample has to actually carry the shape this test is about. The same
-        // program built with 4 KiB pages has `p_vaddr == p_offset` on every
-        // segment, and the clustering this test guards against does not misfire
-        // there - so a green run on such a sample would say nothing. Skip by name
-        // instead of passing for the wrong reason.
-        let loads = elf_loads_from_path(binary).expect("the sample is an ELF");
-        let deltas: Vec<i64> = loads
-            .segments
-            .iter()
-            .map(|(vaddr, offset, _, _, _)| *vaddr as i64 - *offset as i64)
-            .collect();
-        let spread =
-            deltas.iter().max().copied().unwrap_or(0) - deltas.iter().min().copied().unwrap_or(0);
-        if spread < 0x8000 {
-            eprintln!("skip: {binary} is not built with large pages");
-            return;
-        }
+        // A scratch directory of its own: some of these tools write files into
+        // the working directory, and writing them into the crate is not a side
+        // effect a test should have.
+        let dir = std::env::temp_dir().join(format!("kotama-bigpage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let mut child = std::process::Command::new(binary)
+            .current_dir(&dir)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn the large-page probe");
-        // Give it a moment to map, then read its maps while it is still alive.
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let maps =
-            std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap_or_default();
+        // Not every one of these tools waits for input: some exit at once. A
+        // sample that is already gone has no maps to read, and that is a reason
+        // to skip rather than to fail.
+        let alive = child.try_wait().ok().flatten().is_none();
+        let maps = if alive {
+            std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap_or_default()
+        } else {
+            String::new()
+        };
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        if !alive {
+            eprintln!("skip: {binary} exited before its maps could be read");
+            return;
+        }
         assert!(!maps.is_empty(), "the probe published its maps");
         let mappings = module_mappings_from_maps(&maps);
         let found = mappings.iter().find(|m| m.path == binary);
@@ -1492,11 +1544,11 @@ mod tests {
         assert!(found.end > found.start, "the module has a range");
     }
 
-    /// 大页对齐映像的段间 \`p_vaddr - p_offset\` 差数兆字节，按 bias 聚类会把它们拆散，
-    /// 整张映像被静默丢掉——探针路径（\`live_elf\`）早已按 ELF 魔数枚举候选避开这一点，
+    /// 大页对齐映像的段间 `p_vaddr - p_offset` 差数兆字节，按 `start - offset` 聚类会把它们拆散，
+    /// 整张映像被静默丢掉——探针路径（`live_elf`）早已按 ELF 魔数枚举候选避开这一点，
     /// 这条路没有。这条测试用一条大页形状的 PT_LOAD 表钉住它。
     ///
-    /// mutate: M31 (a non-image bucket still anchors) 的反面：大页映像整张消失。
+    /// mutate: M50 (the member span runs past the segment end).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_page_image_is_not_split_into_buckets() {
