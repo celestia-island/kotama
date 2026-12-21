@@ -171,6 +171,21 @@ def main() -> int:
             f"{code} {out}",
         )
 
+        # A mutant that makes the test hang. The run must end as TIMEOUT, not hold
+        # the whole thing open, and the file must still be restored.
+        hung = {"root": str(tmp), "test": [], "timeout_seconds": 2,
+                "files": {"lib": "src/lib.rs"},
+                "mutations": [{"name": "spins forever", "file": "lib",
+                                "find": "    x * 2", "repl": "    loop { std::hint::spin_loop() }"}]}
+        (tmp / "hang.json").write_text(json.dumps(hung), encoding="utf-8")
+        code, out = run(tmp / "hang.json")
+        check(
+            "a hanging mutant reports TIMEOUT and exits 8",
+            code == 8 and "TIMEOUT" in out and "1 timeout(s)" in out,
+            f"{code} {out}",
+        )
+        check("a hanging run is restored", lib.read_bytes() == original)
+
         # The phrase at the start of a line, printed by a test that compiled and
         # ran. libtest prints a `test result:` line when tests ran and a build
         # failure runs none, so the guard is the absent result line, not the

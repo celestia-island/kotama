@@ -38,6 +38,8 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 7 when a mutant did not compile (BUILD-FAIL); it was never tested.
+8 when a mutant run hit the timeout and was killed; it never reached a verdict.
+A run that does not finish is not a pass, for the same reason a compile error is not.
 2 when the arguments are unusable, 130 when the run is interrupted; a spec file
 that cannot be read raises instead, which is a bug in the spec rather than a verdict.
 Anchors outrank build failures: a run with both exits 5, because a mutant
@@ -55,41 +57,62 @@ import subprocess
 import sys
 
 
-def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> tuple[int, int, bool]:
-    """Run the selection; return (exit code, tests that passed, whether it built).
+def run_tests(
+    root: pathlib.Path,
+    test_args: list[str],
+    env: dict[str, str],
+    timeout: float,
+) -> tuple[int, int, bool, bool]:
+    """Run the selection; return (exit code, tests that passed, built, timed out).
 
     `built` is false when cargo stopped at a compile error. The exit code alone
     cannot tell that from an assertion failure - both are 101 - and a mutant that
-    does not compile has not been shown to be caught by anything."""
-    proc = subprocess.run(
+    does not compile has not been shown to be caught by anything.
+
+    `timeout` is not a nicety. A mutant can make a test hang, and a hanging test
+    can leak a child of its own: the run then blocks on reading a pipe that the
+    grandchild still holds, long after cargo itself is a zombie. The whole run is
+    started in its own session so the kill reaches that grandchild too - killing
+    only `cargo` leaves the pipe open and the read never returns."""
+    proc = subprocess.Popen(
         # `--color never`: with colour on, cargo paints the word `error`, so a
         # line-anchored match on the diagnostic misses it and a compile failure
         # looks like a catch. The whole-run text is parsed here, so it must not
         # depend on the terminal. `CARGO_TERM_COLOR` can also turn it on by
         # environment, hence the explicit flag rather than relying on a pipe.
         ["cargo", "test", "-q", "--color", "never", *test_args],
-        cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        start_new_session=True,
     )
-    output = proc.stdout + proc.stderr
+    timed_out = False
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        # Kill the session, not the process: the child that holds the pipe is
+        # usually a grandchild, and it is the one keeping the read from ending.
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        stdout, _ = proc.communicate()
+    output = stdout or ""
     ran = sum(int(n) for n in re.findall(r"(\d+) passed", output))
-    # Anchor on the diagnostic cargo actually prints, on its own line: a test
-    # that merely mentions the phrase in its failure output must not be able to
-    # turn a caught mutant into a build failure. A test genuinely compiled and
-    # ran, so at least one passed line is present in that case too.
-    # Two things must hold: cargo said it could not compile, and no test ever
-    # reported a result. The second half is what stops a failing test whose own
-    # message starts a line with the phrase from passing itself off as a build
-    # failure — libtest always prints a `test result:` line when tests ran, and
-    # a build failure runs none.
+    if timed_out:
+        return proc.returncode if proc.returncode is not None else -1, ran, True, True
     failed_to_build = (
         re.search(r"^error: could not compile", output, re.MULTILINE) is not None
         # Match libtest's own line, not the phrase: a compile error echoes the
         # offending source line, and that line can contain the words.
         and re.search(r"^test result: (?:ok|FAILED)\.", output, re.MULTILINE) is None
     )
-    built = not failed_to_build
-    return proc.returncode, ran, built
-
+    return proc.returncode, ran, not failed_to_build, False
 
 def main() -> int:
     if len(sys.argv) != 2:
@@ -123,8 +146,15 @@ def main() -> int:
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, on_signal)
 
-    baseline, ran, _ = run_tests(root, spec["test"], env)
+    # A per-run ceiling, so a mutant that makes a test hang ends as TIMEOUT
+    # instead of holding the whole run open. Generous by default: a slow but
+    # healthy spec should never hit it.
+    timeout = float(spec.get("timeout_seconds", 900))
+    baseline, ran, _, baseline_timed_out = run_tests(root, spec["test"], env, timeout)
     print(f"baseline: {baseline} ({ran} tests)")
+    if baseline_timed_out:
+        print(f"baseline timed out after {timeout:g}s")
+        return 8
     if baseline != 0:
         print("REFUSED: baseline is not green; a red build makes every mutant look caught")
         return 3
@@ -195,10 +225,13 @@ def main() -> int:
         mutated = source.replace(find, repl)
         path.write_bytes(mutated.encode("utf-8"))
         try:
-            code, _, built = run_tests(root, spec["test"], env)
+            code, _, built, timed_out = run_tests(root, spec["test"], env, timeout)
         finally:
             path.write_bytes(raw)
-        if not built:
+        if timed_out:
+            # The run never finished, so nothing was shown either way.
+            results.append((mutation["name"], "TIMEOUT"))
+        elif not built:
             # A mutant that does not compile was not caught by a test; cargo
             # stopped before any ran. Report it as what it is, and fail the run:
             # two review rounds in a row passed a build failure off as a catch.
@@ -210,18 +243,24 @@ def main() -> int:
         print(f"  {verdict:<12} {name}")
     caught = sum(1 for _, v in results if v == "CAUGHT")
     build_failed = sum(1 for _, v in results if v == "BUILD-FAIL")
+    timed_out_count = sum(1 for _, v in results if v == "TIMEOUT")
     ran = sum(1 for _, v in results if v in ("CAUGHT", "MISSED"))
-    print(f"caught {caught}/{ran} ran, {build_failed} build failure(s), {len(results) - ran - build_failed} anchor failure(s)")
-    restored, _, _ = run_tests(root, spec["test"], env)
+    print(f"caught {caught}/{ran} ran, {build_failed} build failure(s), "
+          f"{timed_out_count} timeout(s), "
+          f"{len(results) - ran - build_failed - timed_out_count} anchor failure(s)")
+    restored, _, _, _ = run_tests(root, spec["test"], env, timeout)
     print(f"restored: {restored}")
-    anchor_failures = len(results) - ran - build_failed
-    if restored != 0 or anchor_failures or build_failed:
+    anchor_failures = len(results) - ran - build_failed - timed_out_count
+    if restored != 0 or anchor_failures or build_failed or timed_out_count:
         # An anchor that matched nothing means a mutant never ran; a build
-        # failure means it never got as far as a test. Neither is a pass.
+        # failure or a timeout means it never got as far as a verdict.
+        # None of the three is a pass.
         if anchor_failures:
             return 5
         if build_failed:
             return 7
+        if timed_out_count:
+            return 8
         return 1
     return 0 if caught == ran else 1
 
