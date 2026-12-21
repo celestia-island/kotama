@@ -14,6 +14,7 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -171,6 +172,21 @@ def main() -> int:
             f"{code} {out}",
         )
 
+        # A mutant that makes the test hang. The run must end as TIMEOUT, not hold
+        # the whole thing open, and the file must still be restored.
+        hung = {"root": str(tmp), "test": [], "timeout_seconds": 2,
+                "files": {"lib": "src/lib.rs"},
+                "mutations": [{"name": "spins forever", "file": "lib",
+                                "find": "    x * 2", "repl": "    loop { std::hint::spin_loop() }"}]}
+        (tmp / "hang.json").write_text(json.dumps(hung), encoding="utf-8")
+        code, out = run(tmp / "hang.json")
+        check(
+            "a hanging mutant reports TIMEOUT and exits 8",
+            code == 8 and "TIMEOUT" in out and "1 timeout(s)" in out,
+            f"{code} {out}",
+        )
+        check("a hanging run is restored", lib.read_bytes() == original)
+
         # The phrase at the start of a line, printed by a test that compiled and
         # ran. libtest prints a `test result:` line when tests ran and a build
         # failure runs none, so the guard is the absent result line, not the
@@ -185,6 +201,181 @@ def main() -> int:
             fcode == 0 and "CAUGHT" in fout and "BUILD-FAIL" not in fout,
             f"{fcode} {fout}",
         )
+
+        # A timeout that cannot mean what it says: zero or negative would make
+        # every run time out at once, which reads as the opposite of "no limit".
+        for label, raw in [("zero", "0"), ("negative", "-5"), ("text", '"soon"')]:
+            bad = {"root": str(tmp), "test": [], "files": {"lib": "src/lib.rs"},
+                   "mutations": [], "timeout_seconds": json.loads(raw)}
+            (tmp / f"bad-{label}.json").write_text(json.dumps(bad), encoding="utf-8")
+            code, out = run(tmp / f"bad-{label}.json")
+            check(
+                f"a {label} timeout is refused with exit 2",
+                code == 2 and "timeout_seconds" in out,
+                f"{code} {out}",
+            )
+
+        for label, raw, want in [("boolean", "true", 2), ("exactly a day", "86400", 0)]:
+            edge = {"root": str(tmp), "test": [], "files": {"lib": "src/lib.rs"},
+                    "mutations": [], "timeout_seconds": json.loads(raw)}
+            (tmp / f"edge-{label}.json").write_text(json.dumps(edge), encoding="utf-8")
+            code, out = run(tmp / f"edge-{label}.json")
+            check(
+                f"a {label} timeout is {'refused' if want else 'accepted'} (exit {want})",
+                code == want,
+                f"{code} {out[-120:]}",
+            )
+
+        # The baseline itself can hang. That is its own verdict and its own exit
+        # code; before this it had no check, and deleting the branch left every
+        # check green.
+        slow = {"root": str(tmp), "test": [], "timeout_seconds": 1,
+                "files": {"lib": "src/lib.rs"},
+                "mutations": [{"name": "x", "file": "lib", "find": "    x * 2", "repl": "    x"}]}
+        lib.write_text(LIB_RS.replace("    x * 2", "    std::thread::sleep(std::time::Duration::from_secs(30));" + chr(10) + "    x * 2"), encoding="utf-8", newline="\n")
+        (tmp / "slow.json").write_text(json.dumps(slow), encoding="utf-8")
+        code, out = run(tmp / "slow.json")
+        check(
+            "a hanging baseline is refused with exit 8, before any mutant runs",
+            code == 8 and "baseline timed out" in out and "CAUGHT" not in out,
+            f"{code} {out}",
+        )
+        lib.write_bytes(original)
+
+        # A child that moves into its own session escapes the group kill. The run
+        # must still end - the read after the kill is bounded - and say TIMEOUT.
+        esc = {"root": str(tmp), "test": [], "timeout_seconds": 2,
+               "files": {"lib": "src/lib.rs"},
+               "mutations": [{"name": "escapes", "file": "lib", "find": "    x * 2",
+                              "repl": "    x; let _ = std::process::Command::new(\"sh\").args([\"-c\", \"setsid sleep 60 &\"]).status(); loop { std::hint::spin_loop() }"}]}
+        (tmp / "esc.json").write_text(json.dumps(esc), encoding="utf-8")
+        t0 = time.monotonic()
+        code, out = run(tmp / "esc.json")
+        elapsed = time.monotonic() - t0
+        check(
+            "a child that escapes the session still ends the run as TIMEOUT",
+            code == 8 and "TIMEOUT" in out and elapsed < 30,
+            f"{code} {elapsed:.1f}s {out[-200:]}",
+        )
+        check("the escaped run is restored", lib.read_bytes() == original)
+
+        # Drive `main` itself: baseline healthy, one caught mutant, then the restore
+        # run hangs. The exit code must say so. Patched rather than slept - the
+        # point is the wiring from the fourth tuple slot to exit 8, not the clock.
+        import importlib.util
+        spec_ = importlib.util.spec_from_file_location("mut_engine_restore", str(ENGINE))
+        eng = importlib.util.module_from_spec(spec_)
+        spec_.loader.exec_module(eng)
+        real_run_tests = eng.run_tests
+        calls = {"n": 0}
+        def fake_run_tests(root_, args_, env_, timeout_):
+            calls["n"] += 1
+            if calls["n"] == 1:          # baseline
+                return 0, 1, True, False
+            if calls["n"] == 2:          # the mutant
+                return 101, 0, True, False
+            return 0, 1, True, True      # restore hangs
+        eng.run_tests = fake_run_tests
+        caught_spec = write_spec(tmp, [], [{"name": "double becomes identity", "find": "    x * 2", "repl": "    x"}])
+        import sys as _sys
+        saved_argv, saved_stdout = _sys.argv, _sys.stdout
+        import io
+        _sys.argv = [str(ENGINE), str(caught_spec)]
+        _sys.stdout = io.StringIO()
+        try:
+            code_main = eng.main()
+            main_out = _sys.stdout.getvalue()
+        finally:
+            _sys.argv, _sys.stdout = saved_argv, saved_stdout
+        check(
+            "a hanging restore run makes the whole run exit 8, not 0",
+            code_main == 8 and "caught 1/1 ran" in main_out,
+            f"{code_main} {main_out[-160:]}",
+        )
+
+        # Ctrl-C in the middle of a hanging mutant. The run is in its own session,
+        # so the terminal's interrupt does not reach cargo on its own; the handler
+        # must stop it, or the test binary outlives the engine as an orphan.
+        import signal as _signal
+        import subprocess as _sub
+        (tmp / "hang-long.json").write_text(json.dumps({**hung, "timeout_seconds": 600}), encoding="utf-8")
+        eng_proc = _sub.Popen([sys.executable, str(ENGINE), str(tmp / "hang-long.json")],
+                               stdout=_sub.PIPE, stderr=_sub.STDOUT, text=True)
+        time.sleep(6)  # past the baseline, into the hanging mutant
+        eng_proc.send_signal(_signal.SIGINT)
+        try:
+            eng_out, _ = eng_proc.communicate(timeout=30)
+            eng_status = "exited"
+        except _sub.TimeoutExpired:
+            eng_proc.kill(); eng_out = ""; eng_status = "hung"
+        # Read /proc rather than shelling out to ps: a `ps | grep` pipeline
+        # matches its own grep and reports a phantom orphan.
+        def probe_processes() -> list[str]:
+            found = []
+            for entry in pathlib.Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    cmd = (entry / "cmdline").read_bytes().split(b"\0")[0].decode("utf-8", "replace")
+                except OSError:
+                    continue
+                if "mutate-selftest-probe" in cmd:
+                    found.append(cmd)
+            return found
+
+        # The group kill is asynchronous: give the binary a moment to go.
+        for _ in range(30):
+            time.sleep(0.1)
+            if not probe_processes():
+                break
+        orphans = probe_processes()
+        check(
+            "an interrupt stops the run instead of orphaning it",
+            eng_status == "exited" and eng_proc.returncode == 130 and not orphans,
+            f"{eng_status} rc={eng_proc.returncode} orphans={orphans[:1]}",
+        )
+        check("an interrupted run is restored", lib.read_bytes() == original)
+
+        # A host without process groups at all (Windows has neither getpgid nor
+        # killpg). The plain path must not even look for one: an unconditional
+        # lookup crashed every run on such a host, not just the timing-out ones.
+        import importlib.util as _ilu
+        import os as _os
+        _spec = _ilu.spec_from_file_location('mut_engine_nogroup', str(ENGINE))
+        _eng = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_eng)
+        _saved = {n: getattr(_os, n, None) for n in ('getpgid', 'killpg')}
+        import signal as _signal_mod
+        _saved_sig = {n: getattr(_signal_mod, n, None) for n in ('SIGHUP', 'SIGKILL')}
+        for _n in ('getpgid', 'killpg'):
+            if hasattr(_os, _n):
+                delattr(_os, _n)
+        for _n in ('SIGHUP', 'SIGKILL'):
+            if hasattr(_signal_mod, _n):
+                delattr(_signal_mod, _n)
+        _exc = ''
+        try:
+            _code, _ran, _built, _to = _eng.run_tests(tmp, [], dict(_os.environ), 60.0)
+        except Exception as exc:  # the point is that it must not raise
+            _code, _ran, _built, _to = -999, 0, False, False
+            _exc = repr(exc)
+
+        finally:
+            for _n, _v in _saved.items():
+                if _v is not None:
+                    setattr(_os, _n, _v)
+            for _n, _v in _saved_sig.items():
+                if _v is not None:
+                    setattr(_signal_mod, _n, _v)
+        check(
+            'a host without process groups still runs the plain path',
+            _code == 0 and _ran >= 1 and not _to,
+            f'{_exc} code={_code} ran={_ran}',
+        )
+
+        eng.run_tests = real_run_tests
+        lib.write_bytes(original)
+
 
         # A compile error whose offending source line happens to contain the
         # words. rustc echoes that line, so a plain search for the phrase would
@@ -275,6 +466,43 @@ def main() -> int:
         code, out = anchored(two, True)
         check("a range comment covers both ids", "ORPHAN" not in out, f"{code} {out}")
         lib.write_bytes(original)
+
+        # The same host as above, driven through main(): SIGHUP is also absent on
+        # Windows, and an unconditional lookup for it stopped the engine before any
+        # run - so the group-kill fallbacks were never even reached. Standalone try:
+        # it owns its own removal and restore rather than nesting in the one above.
+        import io as _io
+        import signal as _sig
+        _saved2 = {n: getattr(_sig, n, None) for n in ('SIGHUP', 'SIGKILL')}
+        _saved2.update({n: getattr(_os, n, None) for n in ('getpgid', 'killpg')})
+        for _n in ('SIGHUP', 'SIGKILL'):
+            if hasattr(_sig, _n):
+                delattr(_sig, _n)
+        for _n in ('getpgid', 'killpg'):
+            if hasattr(_os, _n):
+                delattr(_os, _n)
+        _handlers = {n: _sig.getsignal(getattr(_sig, n)) for n in ('SIGTERM', 'SIGINT')}
+        _argv, _stdout = sys.argv, sys.stdout
+        _plain = write_spec(tmp, [], [{"name": "plain identity", "find": "    x * 2", "repl": "    x"}])
+        sys.argv = [str(ENGINE), str(_plain)]
+        sys.stdout = _io.StringIO()
+        try:
+            _rc = _eng.main()
+            _out = sys.stdout.getvalue()
+        except Exception as exc:  # the point is that it must not raise
+            _rc, _out = -999, repr(exc)
+        finally:
+            sys.argv, sys.stdout = _argv, _stdout
+            for _n, _h in _handlers.items():
+                _sig.signal(getattr(_sig, _n), _h)
+            for _n, _v in _saved2.items():
+                if _v is not None:
+                    setattr(_sig if _n.startswith('SIG') else _os, _n, _v)
+        check(
+            'main() runs on a host without SIGHUP or process groups',
+            _rc == 0 and 'CAUGHT' in _out,
+            f'{_rc} {_out[-120:]}',
+        )
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
