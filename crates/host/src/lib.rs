@@ -722,12 +722,20 @@ pub(crate) mod test_support {
             b"#include <time.h>\nint main(void){struct timespec t={30,0};for(;;)nanosleep(&t,0);return 0;}\n",
         )
         .unwrap_or_else(|error| panic!("write the probe source {}: {error}", source.display()));
-        cc(&[
+        // No `cc`: take the directory back out, so a skip leaves nothing behind
+        // for a later pid to meet. Anything else that goes wrong inside `cc` is
+        // a panic, and a panicking test's directory is the least of it.
+        if cc(&[
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-o"),
             binary.as_os_str(),
             source.as_os_str(),
-        ])?;
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
         Some(binary)
     }
 
@@ -746,7 +754,18 @@ pub(crate) mod test_support {
         let pid = child.pid();
         let proc_entry = format!("/proc/{pid}");
         assert!(std::path::Path::new(&proc_entry).exists(), "{pid} live");
+        let probe_dir = child
+            .probe_dir
+            .clone()
+            .expect("the handle owns a directory");
+        assert!(probe_dir.is_dir(), "{} left in place", probe_dir.display());
         drop(child);
+        // The directory goes with the child: a pid reused later must not meet it.
+        assert!(
+            !probe_dir.exists(),
+            "{} outlived the handle",
+            probe_dir.display()
+        );
         // Reaped: gone from /proc, not merely signalled.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while std::path::Path::new(&proc_entry).exists() {
