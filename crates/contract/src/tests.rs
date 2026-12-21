@@ -49,7 +49,10 @@ fn committed() -> BTreeMap<String, String> {
 /// needs both copies to compare, the second is about the committed directory.
 fn exported(tag: &str) -> BTreeMap<String, String> {
     // The tag keeps parallel tests apart: two callers sharing one directory
-    // would race between one reading and the other deleting it.
+    // would race between one reading and the other deleting it. A caller may
+    // pass a module path, and `:` is not a legal path component on Windows - it
+    // is the drive and alternate-stream separator - so it is replaced.
+    let tag = tag.replace(':', "-");
     let tmp = fresh_dir(&format!("exported-{tag}"));
     export_bindings(&tmp).unwrap();
     let live = read_dir(&tmp);

@@ -112,6 +112,7 @@ pub struct PageJson {
 /// and the wire-shape test is what stops it from staying. Test-only, so the
 /// published library does not carry a hook for mutation scaffolding.
 #[cfg(test)]
+#[allow(dead_code)] // only a mutant ever calls it
 fn start_as_number<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
     let parsed = u64::from_str_radix(value.trim_start_matches("0x"), 16)
         .map_err(serde::ser::Error::custom)?;
