@@ -1,12 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Three tools are wired - `session_open`, `session_status`, `session_close` -
-//! because they are the door: every other tool needs a session id first. The
-//! other twenty are declared in the catalog and listed by `tools/list`; a call
-//! to one of them is answered with an error that names it, not with a result
-//! invented to look like success. A tool that answers without doing the work is
-//! a claim with nothing behind it.
+//! Two tools are wired - `session_open` and `session_status` - because they are
+//! the door: every other tool needs a session id first. The other twenty-one are
+//! declared in the catalog and listed by `tools/list`; a call to one of them is
+//! answered with an error that names it, not with a result invented to look like
+//! success. A tool that answers without doing the work is a claim with nothing
+//! behind it. `session_close` is among the twenty-one on purpose: #240 took it
+//! off every wire until there is an authentication model, and this route is not
+//! a way around that.
 //!
 //! What a session is opened with is fixed here: the target's pid, a read-only
 //! grant. Opening with a write capability is not a parameter a caller gets to
