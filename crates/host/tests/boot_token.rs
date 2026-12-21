@@ -79,10 +79,13 @@ mod linux {
     /// `/bin/sleep` is a deliberate dependency here, unlike the time-API tests
     /// that build their own target: what this needs is *two distinct live
     /// processes*, and the test binary is only one. `sleep` is coreutils on
-    /// every Linux this runs on, and it is never asked to import anything - a
-    /// target that exits at once would make the second token unreadable.
+    /// every Linux this runs on, and it is never asked to import anything. The
+    /// target has to still be a *live* process at `open` - a zombie left by a
+    /// child that exited and was never reaped keeps its `/proc` entry and opens
+    /// fine, so "exits at once" does not catch anything here; "reaped before
+    /// the open" does.
     ///
-    /// MUT: target-exits-at-once (a target that is gone before `open` makes
+    /// MUT: target-reaped-before-open (reaping the child before `open` makes
     /// `two_processes_get_different_tokens` fail on the open, not on the tokens).
     fn spawn_child() -> (std::process::Child, TargetProcess) {
         let child = std::process::Command::new("/bin/sleep")

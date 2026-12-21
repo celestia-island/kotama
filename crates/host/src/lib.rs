@@ -684,8 +684,12 @@ pub(crate) mod test_support {
 
     /// Build the nanosleep probe and return its path; `None` when there is no `cc`.
     ///
-    /// The directory stays: a caller that spawns the file itself needs it there,
-    /// and a spawned one keeps its mapping after the directory goes.
+    /// Only a missing compiler is a skip. A directory that cannot be made or a
+    /// source that cannot be written is a failure and panics: folding it into
+    /// the skip would print "no cc" on a machine that has one, and the test
+    /// would pass for a reason that is not true. The directory stays: a caller
+    /// that spawns the file itself needs it there, and a spawned one keeps its
+    /// mapping after the directory goes.
     pub(crate) fn nanosleeper_path() -> Option<std::path::PathBuf> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -693,14 +697,19 @@ pub(crate) mod test_support {
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        std::fs::create_dir_all(&dir).ok()?;
+        // `create_dir`, not `create_dir_all`: a stale directory of the same name
+        // must surface as an error, not be reused - it could hold someone else's
+        // binary. The name carries the pid and a counter, so a collision is a
+        // finding.
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the probe directory {}: {error}", dir.display()));
         let source = dir.join("nanosleeper.c");
         let binary = dir.join("nanosleeper");
         std::fs::write(
             &source,
             b"#include <time.h>\nint main(void){struct timespec t={30,0};for(;;)nanosleep(&t,0);return 0;}\n",
         )
-        .ok()?;
+        .unwrap_or_else(|error| panic!("write the probe source {}: {error}", source.display()));
         cc(&[
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-o"),
