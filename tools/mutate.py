@@ -76,7 +76,15 @@ def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> 
     # that merely mentions the phrase in its failure output must not be able to
     # turn a caught mutant into a build failure. A test genuinely compiled and
     # ran, so at least one passed line is present in that case too.
-    failed_to_build = re.search(r"^error: could not compile", output, re.MULTILINE) is not None
+    # Two things must hold: cargo said it could not compile, and no test ever
+    # reported a result. The second half is what stops a failing test whose own
+    # message starts a line with the phrase from passing itself off as a build
+    # failure — libtest always prints a `test result:` line when tests ran, and
+    # a build failure runs none.
+    failed_to_build = (
+        re.search(r"^error: could not compile", output, re.MULTILINE) is not None
+        and "test result:" not in output
+    )
     built = not failed_to_build
     return proc.returncode, ran, built
 

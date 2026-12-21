@@ -83,6 +83,7 @@ def main() -> int:
         caught = write_spec(tmp, [], [{"name": "double becomes identity", "find": "    x * 2", "repl": "    x"}])
         code, out = run(caught)
         check("a caught mutant exits 0 and reports CAUGHT", code == 0 and "CAUGHT" in out, f"{code} {out}")
+        check("the summary reports the caught count", "caught 1/1 ran" in out, f"{code} {out}")
 
         check("the file is restored byte for byte", lib.read_bytes() == original)
 
@@ -167,7 +168,22 @@ def main() -> int:
         check(
             "a passing compile whose message mentions the phrase is still caught",
             code == 0 and "CAUGHT" in out and "BUILD-FAIL" not in out,
-            f"{ccode} {cout}",
+            f"{code} {out}",
+        )
+
+        # The phrase at the start of a line, printed by a test that compiled and
+        # ran. libtest prints a `test result:` line when tests ran and a build
+        # failure runs none, so the guard is the absent result line, not the
+        # anchor's position.
+        forged = write_spec(tmp, [], [
+            {"name": "forged build failure", "find": "assert_eq!(super::double(21), 42);",
+             "repl": "assert_eq!(super::double(21), 41, \"\\nerror: could not compile forged by a test\");"},
+        ])
+        fcode, fout = run(forged)
+        check(
+            "a test that prints the phrase at line start is still caught",
+            fcode == 0 and "CAUGHT" in fout and "BUILD-FAIL" not in fout,
+            f"{fcode} {fout}",
         )
 
         # Anchor failure and build failure in the same run: the anchor wins (a
