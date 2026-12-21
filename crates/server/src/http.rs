@@ -1,0 +1,377 @@
+//! The HTTP face: the same methods as the local wire, behind plana's router.
+//!
+//! The TCP face (#241) speaks plana's envelope line by line over a socket; this
+//! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
+//! HTTP surface - POST and WebSocket on one route - serves it. No router is
+//! written here. The bind policy is the TCP face's, unchanged: loopback and
+//! private ranges by default, a public address only when named.
+//!
+//! What differs from the TCP face is plana's router, not this crate: a malformed
+//! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
+//! answered with `id: null` where the TCP face stays silent. Both are inherited
+//! and are not papered over.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use plana::jsonrpc::{rpc_axum_router, JsonRpcError, RpcMethodMap};
+use serde_json::{json, Value};
+
+use kotama_registry::Registry;
+
+use crate::face::{dispatch, METHOD_PREFIX};
+use crate::policy::BindPolicy;
+
+/// Build the method table the HTTP face serves.
+///
+/// Every method goes through the same `dispatch` the TCP face uses, so a
+/// verdict is reached and audited identically whichever face asked.
+#[must_use]
+pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
+    let mut map = RpcMethodMap::empty();
+    for method in crate::face::METHODS {
+        let name = format!("{METHOD_PREFIX}{method}");
+        let registry = Arc::clone(&registry);
+        map = map.method(&name, move |params| {
+            let registry = Arc::clone(&registry);
+            async move {
+                let params = match params {
+                    Value::Null => json!({}),
+                    other => other,
+                };
+                match dispatch(&registry, method, &params) {
+                    (Some(result), _) => Ok(result),
+                    (_, Some(error)) => Err(error),
+                    (None, None) => Err(JsonRpcError::internal_error("no answer")),
+                }
+            }
+        });
+    }
+    map
+}
+
+/// The axum router: plana's, over [`method_map`].
+pub fn router(registry: Arc<Registry>) -> axum::Router {
+    rpc_axum_router(method_map(registry))
+}
+
+/// Bind the policy-checked address and serve the router on it until dropped.
+///
+/// # Errors
+/// [`ServeError::Refused`] when the policy rejects the address,
+/// [`ServeError::Io`] when the listener cannot bind.
+pub async fn serve_http(
+    registry: Arc<Registry>,
+    requested: SocketAddr,
+    policy: &BindPolicy,
+) -> Result<HttpServer, ServeError> {
+    let address = policy.resolve(requested).map_err(ServeError::Refused)?;
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .map_err(ServeError::Io)?;
+    let address = listener.local_addr().map_err(ServeError::Io)?;
+    let app = router(registry);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&stop);
+    let handle = tokio::spawn(async move {
+        // The result is dropped on purpose. axum's graceful serve returns
+        // `Ok` on every path that ends it - accept errors are retried inside - so
+        // what is left is a panic, and the handle is for joining on shutdown.
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                signal.notified().await;
+            })
+            .await;
+    });
+    Ok(HttpServer {
+        address,
+        stop,
+        handle: Some(handle),
+    })
+}
+
+/// A running HTTP face.
+#[derive(Debug)]
+pub struct HttpServer {
+    address: SocketAddr,
+    stop: Arc<tokio::sync::Notify>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl HttpServer {
+    /// The address actually bound.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Signals the listener and waits for the server task to finish, so a caller
+    /// that returns from here knows nothing is still being served. There is no
+    /// internal ceiling: a bound would return while requests were still running,
+    /// and the caller could not tell. A test that needs to avoid waiting wraps
+    /// this in its own timeout instead of changing what it promises.
+    pub async fn shutdown(mut self) {
+        self.stop.notify_one();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        self.stop.notify_one();
+    }
+}
+
+/// Why the HTTP face could not start.
+#[derive(Debug)]
+pub enum ServeError {
+    /// The policy refused the address before anything was bound.
+    Refused(crate::policy::BindRefusal),
+    /// The listener could not be bound.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ServeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => write!(f, "refused: {refusal}"),
+            Self::Io(error) => write!(f, "bind: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ServeError {}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::BindPolicy;
+
+    /// One raw HTTP POST, returning the parsed JSON body of the reply.
+    /// Hand-rolled so the test needs no HTTP client dependency.
+    async fn post(addr: SocketAddr, body: &str) -> Value {
+        let (status, text) = post_raw(addr, body).await;
+        assert!(status.contains("200"), "{status} {text}");
+        serde_json::from_str(text.lines().last().unwrap_or("")).expect("json body")
+    }
+
+    /// One raw HTTP POST, returning (status line, whole body text).
+    async fn post_raw(addr: SocketAddr, body: &str) -> (String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text.lines().next().unwrap_or("").to_string();
+        (status, text)
+    }
+
+    /// Over the real route, inherited from plana's `handle_request`: a
+    /// notification (no id) is answered with `id: null`, where the TCP face stays
+    /// silent. (The method-as-id shape belongs to `RpcMethodMap::dispatch`, which
+    /// the router never calls; an earlier version of this test pinned that helper
+    /// and called it the HTTP face.) This goes over a socket, so it is the route
+    /// that is pinned, not a helper beside it.
+    #[tokio::test]
+    async fn a_notification_is_answered_with_a_null_id_unlike_the_tcp_face() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let line = r#"{"jsonrpc":"2.0","method":"kotama.health"}"#;
+        let json = post(server.local_addr(), line).await;
+        assert_eq!(json["id"], Value::Null, "{json}");
+        assert!(json.get("result").is_some(), "answered, not silenced");
+        // The TCP face on the same line: silence.
+        assert!(crate::face::handle(&registry, line).is_none());
+        server.shutdown().await;
+    }
+
+    /// A malformed body is an HTTP 400, not a JSON-RPC envelope - inherited from
+    /// the router's extractor. A batch is also a 400 here where the TCP face says
+    /// `-32600`. Both are pinned so the table in the module doc cannot drift.
+    #[tokio::test]
+    async fn a_malformed_body_and_a_batch_are_http_400() {
+        let server = serve_http(
+            Arc::new(Registry::new()),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        // Three shapes, three different 400s - the router's extractor answers
+        // none of them with a JSON-RPC envelope the TCP face would produce:
+        // a body that is not JSON is `text/plain`, and a JSON value the request
+        // type cannot decode (a batch, a missing field, a bad id) is a bare
+        // `-32700` object with no `jsonrpc` and no echoed id.
+        for (body, want) in [
+            ("not json", "text/plain"),
+            ("", "text/plain"),
+            (
+                r#"[{"jsonrpc":"2.0","id":1,"method":"kotama.health"}]"#,
+                "-32700",
+            ),
+        ] {
+            let (status, text) = post_raw(server.local_addr(), body).await;
+            assert!(status.contains("400"), "{body:?}: {status} {text}");
+            assert!(text.contains(want), "{body:?}: expected {want} in {text}");
+        }
+        server.shutdown().await;
+    }
+
+    /// An error from `dispatch` reaches the client as a JSON-RPC error, not as
+    /// a null result: `authorize` without a capability is `-32602` over HTTP.
+    #[tokio::test]
+    async fn an_invalid_params_error_travels_through_the_route() {
+        let server = serve_http(
+            Arc::new(Registry::new()),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"e","method":"kotama.authorize","params":{"session":"s"}}"#,
+        )
+        .await;
+        let error = json["error"].as_object().expect("an error object");
+        assert_eq!(error["code"], json!(-32602), "{json}");
+        assert_eq!(json["id"], json!("e"));
+        server.shutdown().await;
+    }
+
+    /// Dropping the server stops it, and `shutdown` waits for it - the TCP face's
+    /// two guarantees, on this face too.
+    #[tokio::test]
+    async fn dropping_stops_and_shutdown_waits() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let addr = server.local_addr();
+        server.shutdown().await;
+        // A blocking connect: on this runtime the task cannot be polled while it
+        // blocks, so `is_err` means serve actually stopped before shutdown
+        // returned - not that a subsequent await let it finish.
+        assert!(std::net::TcpStream::connect(addr).is_err());
+
+        let server = serve_http(registry, addr, &BindPolicy::lan_only())
+            .await
+            .expect("rebinds");
+        let addr = server.local_addr();
+        drop(server);
+        // Dropping only signals; give the task a chance to observe it.
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(addr).is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the listener still accepts after drop");
+    }
+
+    /// The HTTP table covers what the TCP face routes. `METHODS` is one source
+    /// and `dispatch`'s `match` is another; this compares the table against the
+    /// face itself, so a method dropped from the list fails here instead of only
+    /// in review. The face is asked through `handle`, which never reads `METHODS`.
+    #[tokio::test]
+    async fn the_table_covers_every_method_the_tcp_face_routes() {
+        // Exact, in order: a name added here that `dispatch` does not route, or a
+        // route added to `dispatch` without a name here passes every test: Rust
+        // has no reflectable arm table, so that direction is kept by the note on
+        // `face::METHODS` and by review, not by an assertion.
+        assert_eq!(
+            crate::face::METHODS,
+            &["health", "audit", "reference", "authorize"],
+            "a route added to `dispatch` needs its name here"
+        );
+        let registry = Arc::new(Registry::new());
+        let map = method_map(Arc::clone(&registry));
+        let line = r#"{"jsonrpc":"2.0","id":1,"method":"kotama.HEALTH"}"#;
+        for method in ["health", "audit", "reference", "authorize"] {
+            let name = format!("kotama.{method}");
+            // The TCP face knows it: anything but -32601.
+            let tcp =
+                crate::face::handle(&registry, &line.replace("HEALTH", method)).expect("answered");
+            let tcp: Value = serde_json::from_str(&tcp).expect("json");
+            assert_ne!(
+                tcp["error"]["code"],
+                json!(-32601),
+                "{name}: the TCP face routes it"
+            );
+            // So must the HTTP table.
+            let http = map.dispatch(Some(json!({})), &name).await;
+            assert_ne!(
+                http.error.as_ref().map(|e| e.code),
+                Some(-32601),
+                "{name}: the HTTP table must route it too"
+            );
+        }
+    }
+
+    /// A method outside the table is `-32601`, as on the TCP face.
+    #[test]
+    fn an_unknown_method_is_not_found() {
+        let map = method_map(Arc::new(Registry::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let response = rt.block_on(map.dispatch(None, "kotama.launch_missiles"));
+        let error = response.error.expect("not found");
+        assert_eq!(error.code, -32601);
+    }
+
+    /// Over a real socket: the policy-checked address serves the router, and
+    /// the registry is consulted - a decision lands in the audit.
+    #[tokio::test]
+    async fn the_router_serves_over_http_and_audits() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let json = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":7,"method":"kotama.authorize","params":{"session":"ghost","capability":"read-memory"}}"#,
+        )
+        .await;
+        assert_eq!(json["id"], json!(7));
+        assert_eq!(json["result"]["verdict"], json!("unknown"));
+        assert_eq!(registry.audit().len(), 1, "the decision was audited");
+        server.shutdown().await;
+    }
+
+    /// The policy gates the HTTP face before anything is bound, as it does the
+    /// TCP one.
+    #[tokio::test]
+    async fn a_public_address_is_refused_before_any_bind() {
+        let error = serve_http(
+            Arc::new(Registry::new()),
+            "8.8.8.8:8080".parse().expect("public"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect_err("public address");
+        assert!(matches!(error, ServeError::Refused(_)), "{error}");
+    }
+}

@@ -5,8 +5,8 @@
 //! "may this id do that", and the audit it keeps is the reason a refusal is
 //! visible rather than silent.
 //!
-//! The envelope is plana's JSON-RPC 2.0; what is not here yet is the HTTP face that
-//! will carry the MCP transport.
+//! The envelope is plana's JSON-RPC 2.0. The HTTP face that carries the MCP
+//! transport is [`crate::http`]; it routes through the same `dispatch`.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -150,7 +150,7 @@ fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
 ///
 /// Kept free of sockets so the dispatch itself can be tested without binding
 /// anything: what a method answers is the part worth pinning.
-fn handle(registry: &Registry, line: &str) -> Option<String> {
+pub(crate) fn handle(registry: &Registry, line: &str) -> Option<String> {
     // Parse to a generic Value first: plana's `Id` is an untagged enum, so a
     // request with an array or object id fails the whole `JsonRpcRequest` decode
     // and would be reported as a parse error — the wrong code. A line that is
@@ -227,10 +227,19 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
 }
 
 /// Every method this face serves, under [`METHOD_PREFIX`].
-const METHOD_PREFIX: &str = "kotama.";
+pub(crate) const METHOD_PREFIX: &str = "kotama.";
+
+/// The method names, without the prefix, in the order the face lists them.
+///
+/// Every arm added to `dispatch` below needs its name here: the HTTP face builds its
+/// table from this list, so a route missing here is served over TCP and `-32601`
+/// over HTTP. The reverse is not enforced - Rust has no reflectable arm table, so an
+/// arm added to `dispatch` without a name here compiles and passes every test. The
+/// test below pins this list exactly, in order, and nothing more.
+pub(crate) const METHODS: &[&str] = &["health", "audit", "reference", "authorize"];
 
 /// Route one method to its result or its error.
-fn dispatch(
+pub(crate) fn dispatch(
     registry: &Registry,
     method: &str,
     params: &Value,
