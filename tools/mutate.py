@@ -38,6 +38,8 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 7 when a mutant did not compile (BUILD-FAIL); it was never tested.
+2 for a malformed spec or unusable arguments, and 130 when the run is interrupted;
+both come from the harness rather than from a verdict.
 Anchors outrank build failures: a run with both exits 5, because a mutant
 that never applied has nothing to compile in the first place. The summary
 prints both counts, so neither is hidden by the exit code.
@@ -65,7 +67,12 @@ def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> 
     )
     output = proc.stdout + proc.stderr
     ran = sum(int(n) for n in re.findall(r"(\d+) passed", output))
-    built = "could not compile" not in output
+    # Anchor on the diagnostic cargo actually prints, on its own line: a test
+    # that merely mentions the phrase in its failure output must not be able to
+    # turn a caught mutant into a build failure. A test genuinely compiled and
+    # ran, so at least one passed line is present in that case too.
+    failed_to_build = re.search(r"^error: could not compile", output, re.MULTILINE) is not None
+    built = not failed_to_build
     return proc.returncode, ran, built
 
 

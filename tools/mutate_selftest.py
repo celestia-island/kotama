@@ -123,6 +123,13 @@ def main() -> int:
             f"{code} {out}",
         )
         check("a non-compiling mutant is restored byte for byte", lib.read_bytes() == original)
+
+        check(
+            "the summary reports no caught mutants for a build failure",
+            "caught 0/0 ran" in out,
+            f"{code} {out}",
+        )
+
         # The summary line is what a reviewer reads, so it is pinned separately
         # from the exit code: swapping the two counts left this file green while
         # the run that prints rc 7 said "0 build failure(s), 1 anchor failure(s)".
@@ -131,11 +138,24 @@ def main() -> int:
             "1 build failure(s)" in out and "0 anchor failure(s)" in out,
             f"{code} {out}",
         )
+
+        # Anchor failure and build failure in the same run: the anchor wins (a
+        # mutant that never applied has nothing to compile), and the summary still
+        # shows both counts so neither is hidden by the exit code.
+        mixed = write_spec(tmp, [], [
+            {"name": "M2 anchor gone", "find": "THIS IS NOT HERE", "repl": "x"},
+            {"name": "M9 broken", "find": "    x * 2", "repl": "    x * "},
+        ])
+        anchored_mixed = json.loads(mixed.read_text(encoding="utf-8"))
+        anchored_mixed["anchor_comments"] = False
+        mixed.write_text(json.dumps(anchored_mixed), encoding="utf-8")
+        code, out = run(mixed)
         check(
-            "the summary reports no caught mutants for a build failure",
-            "caught 0/0 ran" in out,
+            "an anchor failure outranks a build failure (exit 5)",
+            code == 5 and "1 build failure(s)" in out and "1 anchor failure(s)" in out,
             f"{code} {out}",
         )
+        check("a mixed run leaves the file untouched", lib.read_bytes() == original)
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
         # opt-in the same spec is not checked at all, so the existing specs — which
