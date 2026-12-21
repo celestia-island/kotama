@@ -1400,17 +1400,23 @@ mod tests {
         );
     }
 
-    /// 真实映像的区间集合与 PT_LOAD 精确相等（单桶也走校验）——`/bin/sleep` 的
-    /// 四段在 maps 里就是四条，合并后逐区间相同。
+    /// 拿一个真实映像的 PT_LOAD，合成它应有的 maps 行，matcher 原样接受（单桶也
+    /// 走校验）。**这不是**与 `/proc/<pid>/maps` 对账——maps 行由同一份段表推出，
+    /// 所以这里验的是「matcher 接受真实链接器产出的段表」，不是「真实 maps 读对了」。
+    /// 段数不写死：它随链接器与发行版变。
     ///
-    /// mutate: M42 (matches requires only coverage, not equality).
+    /// 映像取进程自己（`/proc/self/exe`）：测试二进制就是真实链接器的产物，永远
+    /// 在，也不需要某个系统命令存在。此前取 `/bin/sleep` 并把「读不出来」当成「样本
+    /// 缺席」跳过——而 `elf_loads_from_path` 的 `None` 也覆盖「存在但不是 ELF」与
+    /// 解析回归，那两类本该报错。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_matches_exactly() {
-        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
-        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let loads =
+            elf_loads_from_path("/proc/self/exe").expect("the running test binary is an ELF");
+        let maps = maps_for(&loads, "/proc/self/exe", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
-            if path == "/bin/sleep" {
+            if path == "/proc/self/exe" {
                 Some(Some(loads.clone()))
             } else {
                 None
@@ -1535,14 +1541,18 @@ mod tests {
         );
     }
 
-    /// 段标志与映射权限一致的真映像通过（sleep 的段有 R/X 与 RW）。
+    /// 由真实段表合成的映射行能让 matcher 接受；单模块、不合并多段。
+    ///
+    /// 与上一条同样只验「接受」，不对账真实 `/proc/<pid>/maps`——段标志到权限
+    /// 的换算由 `maps_for` 自己做，这条不独立验证它。映像取进程自己，理由同上。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_permissions_follow_the_segment_flags() {
-        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
-        let maps = maps_for(&loads, "/bin/sleep", 0x400000);
+        let loads =
+            elf_loads_from_path("/proc/self/exe").expect("the running test process is an ELF");
+        let maps = maps_for(&loads, "/proc/self/exe", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
-            if path == "/bin/sleep" {
+            if path == "/proc/self/exe" {
                 Some(Some(loads.clone()))
             } else {
                 None
