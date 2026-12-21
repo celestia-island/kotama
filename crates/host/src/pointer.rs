@@ -1452,6 +1452,23 @@ mod tests {
             eprintln!("skip: no large-page binary on this system");
             return;
         };
+        // The sample has to actually carry the shape this test is about. The same
+        // program built with 4 KiB pages has `p_vaddr == p_offset` on every
+        // segment, and the clustering this test guards against does not misfire
+        // there - so a green run on such a sample would say nothing. Skip by name
+        // instead of passing for the wrong reason.
+        let loads = elf_loads_from_path(binary).expect("the sample is an ELF");
+        let deltas: Vec<i64> = loads
+            .segments
+            .iter()
+            .map(|(vaddr, offset, _, _, _)| *vaddr as i64 - *offset as i64)
+            .collect();
+        let spread =
+            deltas.iter().max().copied().unwrap_or(0) - deltas.iter().min().copied().unwrap_or(0);
+        if spread < 0x8000 {
+            eprintln!("skip: {binary} is not built with large pages");
+            return;
+        }
         let mut child = std::process::Command::new(binary)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
