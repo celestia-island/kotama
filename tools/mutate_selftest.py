@@ -335,6 +335,34 @@ def main() -> int:
             f"{eng_status} rc={eng_proc.returncode} orphans={orphans[:1]}",
         )
         check("an interrupted run is restored", lib.read_bytes() == original)
+
+        # A host without process groups at all (Windows has neither getpgid nor
+        # killpg). The plain path must not even look for one: an unconditional
+        # lookup crashed every run on such a host, not just the timing-out ones.
+        import importlib.util as _ilu
+        import os as _os
+        _spec = _ilu.spec_from_file_location('mut_engine_nogroup', str(ENGINE))
+        _eng = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_eng)
+        _saved = {n: getattr(_os, n, None) for n in ('getpgid', 'killpg')}
+        for _n in ('getpgid', 'killpg'):
+            if hasattr(_os, _n):
+                delattr(_os, _n)
+        _exc = ''
+        try:
+            _code, _ran, _built, _to = _eng.run_tests(tmp, [], dict(_os.environ), 60.0)
+        except Exception as exc:  # the point is that it must not raise
+            _code, _ran, _built, _to = -999, 0, False, False
+            _exc = repr(exc)
+        finally:
+            for _n, _v in _saved.items():
+                if _v is not None:
+                    setattr(_os, _n, _v)
+        check(
+            'a host without process groups still runs the plain path',
+            _code == 0 and _ran >= 1 and not _to,
+            f'{_exc} code={_code} ran={_ran}',
+        )
         eng.run_tests = real_run_tests
         lib.write_bytes(original)
 

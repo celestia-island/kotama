@@ -41,12 +41,12 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 8 when a run hit the timeout and was killed - a mutant, the baseline, or the
 restore check - because it never reached a verdict. A run that does not
 finish is not a pass, for the same reason a compile error is not.
-A run that does not finish is not a pass, for the same reason a compile error is not.
 2 when the arguments are unusable, 130 when the run is interrupted; a spec file
 that cannot be read raises instead, which is a bug in the spec rather than a verdict.
-Anchors outrank build failures: a run with both exits 5, because a mutant
-that never applied has nothing to compile in the first place. The summary
-prints both counts, so neither is hidden by the exit code.
+Anchors outrank build failures, which outrank timeouts: 5, then 7, then 8. A
+mutant that never applied has nothing to compile, and one that would not
+compile never reached a run that could hang. The summary prints all three
+counts, so no verdict is hidden by the exit code.
 """
 
 from __future__ import annotations
@@ -142,8 +142,13 @@ def run_tests(
     # Remember the group while the child is certainly alive: once it exits,
     # `getpgid` fails and the grandchild holding the pipe would escape.
     global _ACTIVE
+    # Remember the group while the child is certainly alive: once it exits,
+    # `getpgid` fails and the grandchild holding the pipe would escape. Both the
+    # lookup and the call are POSIX-only; Windows has neither, so the group is
+    # simply unknown there and the kill falls back to the one process we own.
+    getpgid = getattr(os, "getpgid", None)
     try:
-        child_pgid = os.getpgid(proc.pid)
+        child_pgid = getpgid(proc.pid) if getpgid is not None else None
     except OSError:
         child_pgid = None
     _ACTIVE = (proc, child_pgid)
@@ -308,7 +313,8 @@ def main() -> int:
         finally:
             path.write_bytes(raw)
         if timed_out:
-            # The run never finished, so nothing was shown either way.
+            # The run never finished. Tests that already reported may have
+            # shown something, but the run as a whole did not reach a verdict.
             results.append((mutation["name"], "TIMEOUT"))
         elif not built:
             # A mutant that does not compile was not caught by a test; cargo
@@ -328,7 +334,10 @@ def main() -> int:
           f"{timed_out_count} timeout(s), "
           f"{len(results) - ran - build_failed - timed_out_count} anchor failure(s)")
     restored, _, _, restored_timed_out = run_tests(root, spec["test"], env, timeout)
-    print(f"restored: {restored}")
+    print(
+        f"restored: {restored}"
+        + (" (timed out)" if restored_timed_out else "")
+    )
     anchor_failures = len(results) - ran - build_failed - timed_out_count
     if restored != 0 or restored_timed_out or anchor_failures or build_failed or timed_out_count:
         # An anchor that matched nothing means a mutant never ran; a build
