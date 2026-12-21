@@ -1743,18 +1743,74 @@ mod tests {
             data_vaddr + 0x10,
             "the chain's anchor offset is relative to the load bias"
         );
-        // And the segments carry p_filesz, not p_memsz: /bin/sleep's last PT_LOAD
-        // is 0x4f0 on file and 0x6b0 in memory (`readelf -l`), and it has exactly
-        // four PT_LOADs (the rest of its headers are NOTE/GNU_*).
-        let sleep = std::fs::read("/usr/bin/sleep").unwrap();
-        let sleep_loads = elf_loads(&sleep).unwrap();
-        assert_eq!(sleep_loads.segments.len(), 4, "{sleep_loads:?}");
-        let (_last_vaddr, _last_offset, last_size, _last_memsz, _flags) =
-            *sleep_loads.segments.last().unwrap();
-        assert_eq!(
-            last_size, 0x4f0,
-            "the last segment is read by p_filesz, not p_memsz (0x6b0)"
+        // And the segments carry p_filesz, not p_memsz. The oracle is a target
+        // built here with a .bss far larger than its file image, so the two
+        // numbers differ by design rather than by whichever system binary the
+        // test used to hardcode (a `/usr/bin/sleep` from one distro is not the
+        // next one's).
+        let dir = std::env::temp_dir().join(format!("kotama-filesz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("bigbss.c");
+        let binary = dir.join("bigbss");
+        std::fs::write(
+            &source,
+            b"#include <unistd.h>\nchar big[0x40000];\nint main(void){for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        if crate::test_support::cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            eprintln!("skip: no cc to build the large-.bss target");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let bytes = std::fs::read(&binary).unwrap();
+        let loads = elf_loads(&bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // The last PT_LOAD is the one that carries .bss: its memory size runs past
+        // its file size. `elf_loads` must report the file size - a reader that went
+        // on to p_memsz would read past the image. The oracle is the program header
+        // table read by hand from the bytes, so the check does not go through the
+        // function it is checking.
+        let (_vaddr, _offset, reported, _memsz, _flags) = *loads.segments.last().unwrap();
+        let (header_filesz, header_memsz) = last_load_sizes_from_bytes(&bytes);
+        assert!(
+            header_memsz > header_filesz,
+            "the fixture's last segment must have a .bss tail: filesz={header_filesz:#x} memsz={header_memsz:#x}"
         );
+        assert_eq!(
+            reported, header_filesz,
+            "the last segment is read by p_filesz, not p_memsz ({header_memsz:#x})"
+        );
+    }
+
+    /// `(p_filesz, p_memsz)` of the last PT_LOAD, decoded from the ELF64 header by
+    /// hand - an oracle for `elf_loads` that shares no code with it.
+    #[cfg(target_os = "linux")]
+    fn last_load_sizes_from_bytes(bytes: &[u8]) -> (u64, u64) {
+        assert_eq!(&bytes[..4], b"\x7fELF");
+        assert_eq!(bytes[4], 2, "ELF64");
+        let phoff = u64::from_le_bytes(bytes[0x20..0x28].try_into().unwrap());
+        let phentsize = u16::from_le_bytes(bytes[0x36..0x38].try_into().unwrap()) as usize;
+        let phnum = u16::from_le_bytes(bytes[0x38..0x3a].try_into().unwrap()) as usize;
+        let mut last = None;
+        for i in 0..phnum {
+            let at = phoff as usize + i * phentsize;
+            let p_type = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            if p_type == 1 {
+                // PT_LOAD: p_type(4) p_flags(4) p_offset(8) p_vaddr(8) p_paddr(8)
+                // p_filesz(8) p_memsz(8) p_align(8)
+                let filesz = u64::from_le_bytes(bytes[at + 0x20..at + 0x28].try_into().unwrap());
+                let memsz = u64::from_le_bytes(bytes[at + 0x28..at + 0x30].try_into().unwrap());
+                last = Some((filesz, memsz));
+            }
+        }
+        last.expect("the fixture has a PT_LOAD")
     }
 
     /// 32 位目标用 4 字节槽：8 字节读会把两个相邻 32 位值粘成一个不存在的指针。
