@@ -293,7 +293,9 @@ mod tests {
     #[tokio::test]
     async fn the_table_covers_every_method_the_tcp_face_routes() {
         // Exact, in order: a name added here that `dispatch` does not route, or a
-        // route added to `dispatch` without a name here, both have to fail.
+        // route added to `dispatch` without a name here passes every test: Rust
+        // has no reflectable arm table, so that direction is kept by the note on
+        // `face::METHODS` and by review, not by an assertion.
         assert_eq!(
             crate::face::METHODS,
             &["health", "audit", "reference", "authorize"],
