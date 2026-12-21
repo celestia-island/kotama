@@ -81,6 +81,9 @@ mod linux {
     /// processes*, and the test binary is only one. `sleep` is coreutils on
     /// every Linux this runs on, and it is never asked to import anything - a
     /// target that exits at once would make the second token unreadable.
+    ///
+    /// MUT: target-exits-at-once (a target that is gone before `open` makes
+    /// `two_processes_get_different_tokens` fail on the open, not on the tokens).
     fn spawn_child() -> (std::process::Child, TargetProcess) {
         let child = std::process::Command::new("/bin/sleep")
             .arg("30")
