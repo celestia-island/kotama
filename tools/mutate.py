@@ -38,8 +38,8 @@ Exit code: 0 when every mutant that ran was caught and the tree is green;
 5 when an anchor matched nothing (a mutant that never ran is not a pass);
 6 when a named mutant has no `mutate: M<n>` comment in the files it mutates.
 7 when a mutant did not compile (BUILD-FAIL); it was never tested.
-2 for a malformed spec or unusable arguments, and 130 when the run is interrupted;
-both come from the harness rather than from a verdict.
+2 when the arguments are unusable, 130 when the run is interrupted; a spec file
+that cannot be read raises instead, which is a bug in the spec rather than a verdict.
 Anchors outrank build failures: a run with both exits 5, because a mutant
 that never applied has nothing to compile in the first place. The summary
 prints both counts, so neither is hidden by the exit code.
