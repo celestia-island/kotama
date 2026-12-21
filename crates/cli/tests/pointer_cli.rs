@@ -2,6 +2,8 @@
 //! itself, and the CLI's output shape.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -117,9 +119,11 @@ fn a_chain_from_a_static_root_to_a_heap_leaf_is_found() {
 /// mutate: M10 (only the first chain is emitted).
 #[test]
 fn a_real_process_yields_static_anchored_chains() {
-    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+    let Some(child) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.pid())).unwrap();
     let target = &maps
         .lines()
         .find(|line| line.contains("rw-p"))
@@ -127,11 +131,9 @@ fn a_real_process_yields_static_anchored_chains() {
         .unwrap()
         .to_string();
     let output = kotama()
-        .args([&child.id().to_string(), &format!("0x{target}")])
+        .args([&child.pid().to_string(), &format!("0x{target}")])
         .output()
         .unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
     let stdout = stdout_of(&output);
     let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
     let count = report["count"].as_u64().unwrap();
@@ -201,9 +203,11 @@ fn the_target_accepts_hex_and_decimal() {
 /// mutate: M18 (the chain limit is not applied) / M25 (the cap is off by one).
 #[test]
 fn limit_caps_a_target_that_has_chains() {
-    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+    let Some(child) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.pid())).unwrap();
     let target = maps
         .lines()
         .find(|line| line.contains("rw-p"))
@@ -214,7 +218,7 @@ fn limit_caps_a_target_that_has_chains() {
         let out = stdout_of(
             &kotama()
                 .args([
-                    &child.id().to_string(),
+                    &child.pid().to_string(),
                     &format!("0x{target}"),
                     "--limit",
                     limit,
@@ -233,8 +237,6 @@ fn limit_caps_a_target_that_has_chains() {
     assert_eq!(count("0"), 0);
     assert_eq!(count("1"), 1);
     assert!(count("100000") > 1);
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// `--max-offset` and the target share one parser: hex `0x…` and decimal both
@@ -284,9 +286,11 @@ fn max_offset_accepts_hex_and_refuses_garbage() {
 #[test]
 fn max_visits_is_honoured_and_reported() {
     // A real target with many pointers into it: the budget is what stops the walk.
-    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap();
+    let Some(child) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
+    let maps = std::fs::read_to_string(format!("/proc/{}/maps", child.pid())).unwrap();
     let target = maps
         .lines()
         .find(|line| line.contains("rw-p"))
@@ -296,7 +300,7 @@ fn max_visits_is_honoured_and_reported() {
     let out = stdout_of(
         &kotama()
             .args([
-                &child.id().to_string(),
+                &child.pid().to_string(),
                 &format!("0x{target}"),
                 "--max-visits",
                 "7",
@@ -304,8 +308,6 @@ fn max_visits_is_honoured_and_reported() {
             .output()
             .unwrap(),
     );
-    let _ = child.kill();
-    let _ = child.wait();
     let report: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(
         report["visits"].as_u64().unwrap(),

@@ -2,6 +2,8 @@
 //! is present, plus `--module <name>` and the missing-module error.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::process::Command;
 
 fn kotama() -> Command {
@@ -20,20 +22,14 @@ fn parse(stdout: &[u8]) -> serde_json::Value {
 /// mutate: M8 (the main image is not used when --module is absent).
 #[test]
 fn live_analyze_falls_back_to_the_main_elf_image() {
-    let mut child = Command::new("/bin/sleep")
-        .arg("20")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn sleep");
-    std::thread::sleep(std::time::Duration::from_millis(250));
+    let Some(child) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
     let output = kotama()
-        .args(["live", "analyze", &child.id().to_string()])
+        .args(["live", "analyze", &child.pid().to_string()])
         .output()
         .expect("run kotama");
-    let _ = child.kill();
-    let _ = child.wait();
     assert!(
         output.status.success(),
         "{}",
@@ -41,7 +37,7 @@ fn live_analyze_falls_back_to_the_main_elf_image() {
     );
     let report = parse(&output.stdout);
     assert!(
-        report["path"].as_str().unwrap().ends_with("/sleep"),
+        report["path"].as_str().unwrap().ends_with("/probe"),
         "{report}"
     );
     assert_eq!(report["container"].as_str(), Some("elf64"));

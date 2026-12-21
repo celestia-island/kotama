@@ -2,6 +2,8 @@
 //! value first, then narrowing — the CLI path, not just the library call.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::process::Command;
 
 fn kotama() -> Command {
@@ -162,16 +164,17 @@ fn a_large_process_reports_truncated_instead_of_a_silent_prefix() {
 /// `collect_region_aligns_on_absolute_addresses` fixture, not this CLI test.
 #[test]
 fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
-    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-    let target = child.id().to_string();
+    let Some(child) = common::spawn_probe() else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
+    let target = child.pid().to_string();
     // Give execve a moment to replace the image before scanning its maps.
     std::thread::sleep(std::time::Duration::from_millis(250));
     let output = kotama()
         .args([&target, "--unknown", "u64"])
         .output()
         .unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
     assert!(
         output.status.success(),
         "{}",
@@ -195,15 +198,15 @@ fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
     }
 }
 
-/// A helper: spawn `/bin/sleep 20` and hand its pid to `run`, then reap it.
-fn with_sleep<T>(run: impl FnOnce(&str) -> T) -> T {
-    let mut child = Command::new("/bin/sleep").arg("20").spawn().unwrap();
-    let target = child.id().to_string();
-    std::thread::sleep(std::time::Duration::from_millis(250));
-    let out = run(&target);
-    let _ = child.kill();
-    let _ = child.wait();
-    out
+/// A helper: spawn the built probe and hand its pid to `run`, then reap it.
+/// `None` only when there is no `cc`; the caller skips by name.
+///
+/// mutate: helper-skips (returning `None` here skips three narrowing tests;
+/// `common`'s own anchor is on `spawn_probe`).
+fn with_probe<T>(run: impl FnOnce(&str) -> T) -> Option<T> {
+    let child = common::spawn_probe()?;
+    let target = child.pid().to_string();
+    Some(run(&target))
 }
 
 fn count_of(stdout: &str) -> usize {
@@ -233,7 +236,7 @@ fn scan(args: &[&str]) -> String {
 /// policy filters).
 #[test]
 fn unknown_collects_more_than_the_exact_zero_scan() {
-    with_sleep(|target| {
+    let Some(_) = with_probe(|target| {
         let unknown = count_of(&scan(&[target, "--unknown", "u32"]));
         let exact = count_of(&scan(&[target, "--exact", "u32:0"]));
         assert!(
@@ -244,7 +247,10 @@ fn unknown_collects_more_than_the_exact_zero_scan() {
             unknown > exact,
             "unknown {unknown} must exceed exact-zero {exact}"
         );
-    });
+    }) else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
 }
 
 /// Narrowing with `unchanged` on a mostly idle process keeps candidates — a
@@ -253,7 +259,7 @@ fn unknown_collects_more_than_the_exact_zero_scan() {
 /// mutate: M13 (the session kind is replaced).
 #[test]
 fn unchanged_after_unknown_keeps_candidates() {
-    with_sleep(|target| {
+    let Some(_) = with_probe(|target| {
         let out = scan(&[
             target,
             "--unknown",
@@ -267,7 +273,10 @@ fn unchanged_after_unknown_keeps_candidates() {
             count_of(&out) > 0,
             "unchanged must keep the stable slots: {out}"
         );
-    });
+    }) else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
 }
 
 /// `--times N` really runs N rounds — each round waits 400ms for the target to
@@ -278,7 +287,7 @@ fn unchanged_after_unknown_keeps_candidates() {
 /// test does not cover).
 #[test]
 fn times_runs_the_requested_number_of_rounds() {
-    with_sleep(|target| {
+    let Some(_) = with_probe(|target| {
         let started = std::time::Instant::now();
         let _ = scan(&[
             target,
@@ -294,12 +303,20 @@ fn times_runs_the_requested_number_of_rounds() {
             elapsed >= std::time::Duration::from_millis(2200),
             "six rounds slept only {elapsed:?}"
         );
-    });
+    }) else {
+        eprintln!("skip: no cc to build the probe");
+        return;
+    };
 }
 
 /// Every narrowing predicate separates candidates in the direction it names.
 /// An increasing and a decreasing counter make `increased` and `decreased`
 /// deterministic; `changed` / `unchanged` then have wide margins.
+///
+/// `/bin/sh` and `/bin/sleep` are the *target* here, not a sample: the shell
+/// loop is what makes a memory cell count, and `sleep` is its beat. A built
+/// probe would have to be a different program for each direction; the shell
+/// already is one.
 ///
 /// mutate: M15 (unchanged accepts everything) / M16 (changed rejects everything)
 /// / M17 (increased accepts everything) / M18 (decreased rejects everything).
