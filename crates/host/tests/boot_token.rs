@@ -75,6 +75,18 @@ mod linux {
 
     /// A freshly spawned child, opened as a target. The `Child` is returned
     /// so the caller can reap it.
+    ///
+    /// `/bin/sleep` stays here, unlike the time-API tests that build their own
+    /// target - not because the probe would not do, but because this is an
+    /// integration test and cannot reach `test_support`, which is `cfg(test)`
+    /// inside the crate. `sleep` is coreutils on every Linux this runs on, and
+    /// it is never asked to import anything. A
+    /// target that exits at once does not catch anything here: the open races
+    /// the exit and almost always wins, and the token is read at open. A target
+    /// that is reaped before the open does - its `/proc` entry is gone.
+    ///
+    /// MUT: target-reaped-before-open (reaping the child before `open` makes
+    /// `two_processes_get_different_tokens` fail on the open, not on the tokens).
     fn spawn_child() -> (std::process::Child, TargetProcess) {
         let child = std::process::Command::new("/bin/sleep")
             .arg("30")

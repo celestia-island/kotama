@@ -633,37 +633,8 @@ fn arch_from_machine(machine: u16) -> Arch {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 一个会一直跑的子进程，Drop 时杀掉并回收；stdio 接 null 免得继承捕获管道。
     #[cfg(target_os = "linux")]
-    struct Spawned(std::process::Child);
-
-    #[cfg(target_os = "linux")]
-    impl Drop for Spawned {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Spawned {
-        fn new(program: &std::path::Path, args: &[&str]) -> Self {
-            let child = std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn the target");
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Self(child)
-        }
-
-        fn pid(&self) -> i32 {
-            self.0.id() as i32
-        }
-    }
+    use crate::test_support::Spawned;
 
     /// 本进程的 libc：段区间落在 maps 的可执行区间内，读出的字节与
     /// `/proc/self/mem` 同址读取逐字节相同。

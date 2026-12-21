@@ -430,37 +430,8 @@ fn c_str_at(bytes: &[u8], offset: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 一个会一直跑的子进程， Drop 时杀掉并回收——断言早失败也不留孤儿。
-    /// stdio 全部接到 null：它不继承测试进程的管道，免得 capture 驱动等到天荒地老。
     #[cfg(target_os = "linux")]
-    struct Spawned(std::process::Child);
-
-    #[cfg(target_os = "linux")]
-    impl Drop for Spawned {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    impl Spawned {
-        fn spawn(binary: &std::path::Path) -> Self {
-            let child = std::process::Command::new(binary)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn the probe");
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Self(child)
-        }
-
-        fn pid(&self) -> i32 {
-            self.0.id() as i32
-        }
-    }
+    use crate::test_support::Spawned;
 
     /// 一个临时目录， Drop 时删掉。
     #[cfg(target_os = "linux")]
@@ -696,18 +667,17 @@ mod tests {
     }
 
     /// Another process's libc resolves through *its* maps, not this one's: a
-    /// spawned `/bin/sleep` (itself a PIE, like its libc) is asked for `nanosleep`,
+    /// spawned probe built here (a PIE, like its libc) is asked for `nanosleep`,
     /// and the entry is read back while the child lives. The ET_EXEC arithmetic has
     /// its own test with a real non-PIE target; this one pins the "not my maps" half.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_spawned_process_resolves_libc_through_its_own_maps() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("20")
-            .spawn()
-            .expect("spawn sleep");
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let process = TargetProcess::open(child.id() as i32).expect("open sleep");
+        let Some(child) = Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let process = TargetProcess::open(child.pid()).expect("open the probe");
         let found = remote_symbol(&process, "libc.so.6!nanosleep").expect("libc is mapped");
         assert!(!found.is_empty(), "{found:?}");
         // The address is executable in the *child*, and the first instruction is
@@ -716,8 +686,7 @@ mod tests {
             .read_absolute(found[0].address, 2)
             .expect("read entry");
         assert_ne!(&code[..], &[0x0b, 0x0f], "UD2 is not a function entry");
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
     }
 
     /// glibc's dynsym has two `clock_gettime` rows (`@GLIBC_2.2.5` and
@@ -802,7 +771,7 @@ mod tests {
             .segments
             .first()
             .map_or(0, |segment| segment.0);
-        let child = Spawned::spawn(&binary);
+        let child = Spawned::new(&binary, &[]);
         let process = TargetProcess::open(child.pid()).unwrap();
         let found = remote_symbol(&process, "probe!kotama_probe_export").expect("resolve");
         let code = process.read_absolute(found[0].address, 4);
@@ -885,7 +854,7 @@ mod tests {
             "-ldl",
         ])
         .expect("cc was present for the libraries");
-        let child = Spawned::spawn(&binary);
+        let child = Spawned::new(&binary, &[]);
         let process = TargetProcess::open(child.pid()).unwrap();
         let shared = remote_symbol(&process, "libdup.so!dup_shared");
         let extra = remote_symbol(&process, "libdup.so!dup_z_extra");

@@ -633,6 +633,150 @@ impl AddressSpace for ProcessImage<'_> {
 /// and the test skips; a compiler that fails is a panic with its stderr.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_support {
+    /// A child process a test can open as a target, reaped on drop.
+    ///
+    /// Three modules kept a private copy of this; it lives here now. The spawn
+    /// waits a moment so the child has mapped its libraries before the test reads
+    /// them - not a guarantee, but the same one every copy made.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) struct Spawned {
+        pub child: std::process::Child,
+        /// The probe's directory, removed on drop so a pid reused later does not
+        /// meet a stale directory of the same name.
+        probe_dir: Option<std::path::PathBuf>,
+    }
+
+    impl Drop for Spawned {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(dir) = self.probe_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    impl Spawned {
+        /// Spawn `program` with `args`, with no stdio, and give it a moment.
+        pub(crate) fn new(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Self {
+            let child = std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the target");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Self {
+                child,
+                probe_dir: None,
+            }
+        }
+
+        /// The pid, as a target takes it.
+        pub(crate) fn pid(&self) -> i32 {
+            i32::try_from(self.child.id()).expect("pid fits i32")
+        }
+
+        /// A process that calls `nanosleep` in a loop, built here.
+        ///
+        /// The time-API tests need a target that imports `nanosleep` - that is
+        /// what puts libc's clock entries in its maps. `/bin/sleep` was the sample,
+        /// which made every one of those tests a claim about the system's binary.
+        /// This one is built from four lines of C, so the import is the test's own.
+        /// `None` when there is no `cc`; the test skips by name.
+        pub(crate) fn nanosleeper() -> Option<Self> {
+            let path = nanosleeper_path()?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
+    }
+
+    /// Build the nanosleep probe and return its path; `None` when there is no `cc`.
+    ///
+    /// Only a missing compiler is a skip. A directory that cannot be made or a
+    /// source that cannot be written is a failure and panics: folding it into
+    /// the skip would print "no cc" on a machine that has one, and the test
+    /// would pass for a reason that is not true. The directory stays: a caller
+    /// that spawns the file itself needs it there, and a spawned one keeps its
+    /// mapping after the directory goes.
+    pub(crate) fn nanosleeper_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-nanosleeper-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: a stale directory of the same name
+        // must surface as an error, not be reused - it could hold someone else's
+        // binary. The name carries the pid and a counter, so a collision is a
+        // finding.
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the probe directory {}: {error}", dir.display()));
+        let source = dir.join("nanosleeper.c");
+        let binary = dir.join("nanosleeper");
+        std::fs::write(
+            &source,
+            b"#include <time.h>\nint main(void){struct timespec t={30,0};for(;;)nanosleep(&t,0);return 0;}\n",
+        )
+        .unwrap_or_else(|error| panic!("write the probe source {}: {error}", source.display()));
+        // No `cc`: take the directory back out, so a skip leaves nothing behind
+        // for a later pid to meet. Anything else that goes wrong inside `cc` is
+        // a panic, and a panicking test's directory is the least of it.
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
+    }
+
+    /// Dropping the handle reaps the child: nothing is left looping. A test
+    /// that drops without reaping does not fail - it leaves the probe looping
+    /// past the run - so the reap is pinned here rather than assumed.
+    ///
+    /// mutate: M52 (Drop does not reap).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_a_spawned_child_reaps_it() {
+        let Some(child) = Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let pid = child.pid();
+        let proc_entry = format!("/proc/{pid}");
+        assert!(std::path::Path::new(&proc_entry).exists(), "{pid} live");
+        let probe_dir = child
+            .probe_dir
+            .clone()
+            .expect("the handle owns a directory");
+        assert!(probe_dir.is_dir(), "{} left in place", probe_dir.display());
+        drop(child);
+        // The directory goes with the child: a pid reused later must not meet it.
+        assert!(
+            !probe_dir.exists(),
+            "{} outlived the handle",
+            probe_dir.display()
+        );
+        // Reaped: gone from /proc, not merely signalled.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::path::Path::new(&proc_entry).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{pid} still in /proc after drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Run `cc` with `args`; `None` when there is no `cc` to run.
     ///
     /// "No `cc`" is whatever the OS reports as `NotFound` - which includes a `cc`

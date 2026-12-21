@@ -209,65 +209,45 @@ pub(crate) fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::test_support::Spawned;
 
-    /// 一个会一直跑的子进程，Drop 时杀掉并回收；stdio 接 null。
-    struct Spawned(std::process::Child);
-
-    impl Drop for Spawned {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    impl Spawned {
-        fn new(program: &str, args: &[&str]) -> Self {
-            let child = std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .expect("spawn the target");
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Self(child)
-        }
-
-        fn pid(&self) -> i32 {
-            self.0.id() as i32
-        }
-    }
-
-    /// `/bin/sleep` 只导入 `nanosleep`：它的 GOT 槽此刻指向 libc 的实现，不在 vDSO，
+    /// 自编靶子只导入 `nanosleep`：它的 GOT 槽此刻指向 libc 的实现，不在 vDSO，
     /// 也不是 IFUNC；`[vdso]` 在场；没导入的 API 不出现在结果里。
     ///
     /// mutate: M2 (the GOT slot is not read) / M3 (unimported APIs are listed).
     #[test]
-    fn a_sleep_process_resolves_nanosleep_into_libc() {
-        let child = Spawned::new("/bin/sleep", &["20"]);
+    fn a_nanosleeper_process_resolves_nanosleep_into_libc() {
+        let Some(child) = Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
         let process = TargetProcess::open(child.pid()).expect("open sleep");
         let probe = time_probe(&process, DEFAULT_TIME_APIS).expect("probe");
-        assert!(probe.main_image.ends_with("/sleep"), "{}", probe.main_image);
+        assert!(
+            probe.main_image.ends_with("/nanosleeper"),
+            "{}",
+            probe.main_image
+        );
         assert!(probe.vdso.is_some(), "[vdso] is mapped on this kernel");
         let names: Vec<&str> = probe.apis.iter().map(|api| api.name.as_str()).collect();
-        assert_eq!(names, vec!["nanosleep"], "sleep imports only nanosleep");
+        assert_eq!(names, vec!["nanosleep"], "the probe imports only nanosleep");
         let nanosleep = &probe.apis[0];
         assert_eq!(nanosleep.where_, "libc");
         assert!(nanosleep.region.ends_with("libc.so.6"));
         assert!(!nanosleep.is_ifunc, "nanosleep is an ordinary function");
         assert_ne!(nanosleep.value, 0);
-        // The slot is the image's own relocation for nanosleep, rebased — not a
-        // constant baked from this host's /bin/sleep (another distro links it
-        // at a different address).
+        // The slot is the image's own relocation for nanosleep, rebased - not a
+        // constant baked from any host's binary.
         let on_disk = kotama_image::LoadedModule::parse(
-            &std::fs::read("/bin/sleep").expect("sleep is on disk"),
+            &std::fs::read(format!("/proc/{}/exe", child.pid())).expect("the probe is on disk"),
         )
-        .expect("sleep parses");
+        .expect("the probe parses");
         let (_, rva) = on_disk
             .symbol_relocations
             .iter()
             .find(|(name, _)| name == "nanosleep")
-            .expect("sleep imports nanosleep");
+            .expect("the probe imports nanosleep");
         assert_eq!(nanosleep.got_slot, probe.image_base + rva);
     }
 
@@ -474,17 +454,14 @@ mod tests {
     fn a_target_that_exits_mid_probe_is_an_error() {
         // Open the handle while it lives, then let it die: the probe starts from
         // the handle and must fail when the maps/slot are gone.
-        let mut child = std::process::Command::new("/bin/sleep")
-            .args(["20"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn");
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let process = TargetProcess::open(child.id() as i32).expect("open");
-        let _ = child.kill();
-        let _ = child.wait();
+        let Some(child) = Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let process = TargetProcess::open(child.pid()).expect("open");
+        let mut child = child;
+        let _ = child.child.kill();
+        let _ = child.child.wait();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let outcome = time_probe(&process, &["nanosleep"]);
         assert!(
