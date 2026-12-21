@@ -9,12 +9,13 @@
 //! - [`policy`] — where the face is allowed to listen. Binding a listener is
 //!   the moment a capability surface becomes reachable, so the decision is a
 //!   value that can be tested on its own, not a line inside a bind call.
-//! - [`face`] — the local wire. Newline-delimited JSON over a TCP socket; every
-//!   decision in it goes through the registry, which records it in the audit.
+//! - [`face`] — the local wire. JSON-RPC 2.0 over a TCP socket, one message per
+//!   line; the envelope is plana's (`JsonRpcRequest` / `JsonRpcResponse` /
+//!   `JsonRpcError`), not one written here. Every decision in it goes through the
+//!   registry, which records it in the audit.
 //!
-//! Not here yet: the HTTP listener that carries the MCP transport, and plana's
-//! JSON-RPC envelope. Both sit on top of this crate rather than inside it — the
-//! policy and the registry hand-off are what they need from it.
+//! Not here yet: the HTTP listener that carries the MCP transport. It sits on top of
+//! this crate — the policy and the registry hand-off are what it needs from it.
 
 #![forbid(unsafe_code)]
 

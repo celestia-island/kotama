@@ -39,8 +39,8 @@
     {
       "name": "M5 the audit lists only allowed decisions",
       "file": "f",
-      "find": "                    .map(|entry| json!({",
-      "repl": "                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
+      "find": "                    .into_iter()\n                    .map(|entry| json!({",
+      "repl": "                    .into_iter()\n                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
     },
     {
       "name": "M7 a connection answers only its first line",
@@ -49,10 +49,10 @@
       "repl": "    for line in BufReader::new(stream).lines().take(1) {"
     },
     {
-      "name": "M9 the grant travels under a renamed variant",
-      "file": "p",
-      "find": "#[serde(rename_all = \"kebab-case\")]\npub enum Capability {",
-      "repl": "pub enum Capability {"
+      "name": "M9 the grant is reported under a renamed variant",
+      "file": "f",
+      "find": "                        \"grant\": reference.grant,",
+      "repl": "                        \"grant\": serde_json::to_value(reference.grant.iter().map(|c| format!(\"{c:?}\")).collect::<Vec<_>>()).unwrap(),"
     },
     {
       "name": "M10 dropping the server leaves the listener serving",

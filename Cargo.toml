@@ -61,6 +61,8 @@ sha2 = "^0.11"
 gimli = "^0.34"
 pdb = "^0.8"
 rmp-serde = "^1"
+# plana JSON-RPC 2.0 wire types (JsonRpcRequest/Response/Error); kotama does not write its own envelope.
+plana = { version = "^0.13", default-features = false }
 lacrymira = "^0.2"
 lacrymira-redb = "^0.2"
 libc = "^0.2"

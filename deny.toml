@@ -41,3 +41,10 @@ highlight = "all"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+# The family protocol foundation carries the SySL 1.0 text via license-file; the hash pins it so a
+# swapped license would fail loudly.
+[[licenses.clarify]]
+name = "plana"
+expression = "LicenseRef-SySL-1.0"
+license-files = [{ path = "LICENSE", hash = 0x3a612cdb }]

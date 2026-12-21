@@ -12,6 +12,8 @@ publish.workspace = true
 [dependencies]
 kotama-registry.workspace = true
 kotama-proto.workspace = true
+plana.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 
 [lints]

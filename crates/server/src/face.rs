@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use kotama_proto::Capability;
 use kotama_registry::{Registry, Verdict};
+use plana::jsonrpc::{Id, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 
 use crate::policy::{BindPolicy, BindRefusal};
@@ -140,23 +141,52 @@ fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
     Ok(())
 }
 
-/// One request line to one reply value.
+/// One request line to one JSON-RPC response, as text.
+///
+/// The envelope is plana's: `JsonRpcRequest` in, `JsonRpcResponse` out, errors as
+/// `JsonRpcError` with the standard codes. This face writes no envelope of its own.
 ///
 /// Kept free of sockets so the dispatch itself can be tested without binding
 /// anything: what a method answers is the part worth pinning.
-fn handle(registry: &Registry, line: &str) -> Value {
-    let request: Value = match serde_json::from_str(line) {
-        Ok(value) => value,
-        Err(error) => return failure(&format!("malformed request: {error}")),
+fn handle(registry: &Registry, line: &str) -> String {
+    // A line that is not a JSON-RPC message at all still owes the caller a
+    // response with id null — the spec's one allowance for it.
+    let request: JsonRpcRequest = match serde_json::from_str(line) {
+        Ok(request) => request,
+        Err(error) => {
+            return reply_error(
+                Id::Null,
+                JsonRpcError::parse_error().with_data(json!({ "detail": error.to_string() })),
+            )
+        }
     };
-    let Some(method) = request.get("method").and_then(Value::as_str) else {
-        return failure("request has no method");
+    let id = request.id.clone().unwrap_or(Id::Null);
+    let Some(method) = request.method.strip_prefix(METHOD_PREFIX) else {
+        return reply_error(id, JsonRpcError::method_not_found(&request.method));
     };
+    let params = request.params.unwrap_or(Value::Null);
+    let (result, error) = dispatch(registry, method, &params);
+    match (result, error) {
+        (Some(result), _) => reply(id, result),
+        (_, Some(error)) => reply_error(id, error),
+        (None, None) => reply_error(id, JsonRpcError::internal_error("no answer")),
+    }
+}
+
+/// Every method this face serves, under [`METHOD_PREFIX`].
+const METHOD_PREFIX: &str = "kotama.";
+
+/// Route one method to its result or its error.
+fn dispatch(
+    registry: &Registry,
+    method: &str,
+    params: &Value,
+) -> (Option<Value>, Option<JsonRpcError>) {
     match method {
-        "health" => json!({ "ok": true, "result": { "sessions": registry.len() } }),
-        "audit" => json!({
-            "ok": true,
-            "result": {
+        "health" => (Some(json!({ "sessions": registry.len() })), None),
+        "audit" => (
+            Some(json!({
+                // mutate: M5 (the audit lists only allowed decisions)
                 "entries": registry
                     .audit()
                     .into_iter()
@@ -166,52 +196,87 @@ fn handle(registry: &Registry, line: &str) -> Value {
                         "verdict": verdict_name(entry.verdict),
                     }))
                     .collect::<Vec<_>>(),
-            },
-        }),
+            })),
+            None,
+        ),
         "reference" => {
-            let Some(session) = request.get("session").and_then(Value::as_str) else {
-                return failure("reference needs a session");
+            let Some(session) = params.get("session").and_then(Value::as_str) else {
+                return (
+                    None,
+                    Some(JsonRpcError::invalid_params("reference needs a session")),
+                );
             };
-            match registry.reference(session) {
-                Some(reference) => json!({
-                    "ok": true,
-                    "result": {
+            (
+                Some(match registry.reference(session) {
+                    Some(reference) => json!({
                         "id": reference.id,
                         "target": {
                             "pid": reference.target.pid(),
                             "boot_token": reference.target.boot_token(),
                         },
-                        // Wire names, not serde names: a caller must be able to hand
-                        // a granted capability straight back to `authorize`.
                         // mutate: M9 (the grant travels under a renamed variant)
                         "grant": reference.grant,
-                    },
+                    }),
+                    None => Value::Null,
                 }),
-                None => json!({ "ok": true, "result": Value::Null }),
-            }
+                None,
+            )
         }
         "authorize" => {
-            let Some(session) = request.get("session").and_then(Value::as_str) else {
-                return failure("authorize needs a session");
+            let Some(session) = params.get("session").and_then(Value::as_str) else {
+                return (
+                    None,
+                    Some(JsonRpcError::invalid_params("authorize needs a session")),
+                );
             };
-            let Some(name) = request.get("capability").and_then(Value::as_str) else {
-                return failure("authorize needs a capability");
+            let Some(name) = params.get("capability").and_then(Value::as_str) else {
+                return (
+                    None,
+                    Some(JsonRpcError::invalid_params("authorize needs a capability")),
+                );
             };
             let Some(capability) = parse_capability(name) else {
-                return failure(&format!("unknown capability: {name}"));
+                return (
+                    None,
+                    Some(JsonRpcError::invalid_params(&format!(
+                        "unknown capability: {name}"
+                    ))),
+                );
             };
             // mutate: M1 (an unknown session is answered without an audit entry)
             let verdict = registry.authorize(session, capability);
-            json!({ "ok": true, "result": { "verdict": verdict_name(verdict) } })
+            (Some(json!({ "verdict": verdict_name(verdict) })), None)
         }
-
-        other => failure(&format!("unknown method: {other}")),
+        other => (
+            None,
+            Some(JsonRpcError::method_not_found(&format!(
+                "{METHOD_PREFIX}{other}"
+            ))),
+        ),
     }
 }
 
-fn failure(message: &str) -> Value {
-    json!({ "ok": false, "error": message })
+fn reply(id: Id, result: Value) -> String {
+    let response = JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION.into(),
+        id,
+        result: Some(result),
+        error: None,
+    };
+    serde_json::to_string(&response).expect("a response always serialises")
 }
+
+fn reply_error(id: Id, error: JsonRpcError) -> String {
+    let response = JsonRpcResponse {
+        jsonrpc: JSONRPC_VERSION.into(),
+        id,
+        result: None,
+        error: Some(error),
+    };
+    serde_json::to_string(&response).expect("a response always serialises")
+}
+
+const JSONRPC_VERSION: &str = "2.0";
 
 // mutate: M4 (the verdict names are swapped)
 fn verdict_name(verdict: Verdict) -> &'static str {
@@ -222,7 +287,6 @@ fn verdict_name(verdict: Verdict) -> &'static str {
     }
 }
 
-/// Parse a capability by its wire name (`read-memory`, not `ReadMemory`).
 // mutate: M2 (an unknown capability falls back to a default)
 fn parse_capability(name: &str) -> Option<Capability> {
     CAPABILITIES
@@ -230,7 +294,6 @@ fn parse_capability(name: &str) -> Option<Capability> {
         .copied()
         .find(|capability| capability.as_str() == name)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,22 +311,52 @@ mod tests {
         stream
     }
 
-    /// 未知会话的判定是 `unknown`，而它照样进审计——拒绝可见正是审计的用途。
+    /// 发一行、读回一行、解成 `JsonRpcResponse`。
+    fn round_trip(stream: &mut TcpStream, line: &str) -> JsonRpcResponse {
+        use std::io::{BufRead, BufReader, Write};
+        writeln!(stream, "{line}").expect("writes");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut text = String::new();
+        reader.read_line(&mut text).expect("reads a reply");
+        serde_json::from_str(&text).expect("reply is a JSON-RPC response")
+    }
 
+    fn call(id: &str, method: &str, params: Value) -> String {
+        serde_json::to_string(&JsonRpcRequest {
+            jsonrpc: JSONRPC_VERSION.into(),
+            id: Some(Id::String(id.into())),
+            method: method.into(),
+            params: Some(params),
+        })
+        .expect("encodes")
+    }
+
+    fn parse(text: &str) -> JsonRpcResponse {
+        serde_json::from_str(text).expect("reply is a JSON-RPC response")
+    }
+
+    /// 未知会话的判定是 `unknown`，而它照样进审计——拒绝可见正是审计的用途。
+    ///
+    /// mutate: M1 (an unknown session is answered without an audit entry).
     #[test]
     fn an_unknown_session_is_answered_and_audited() {
         let registry = Registry::new();
-        let reply = handle(
+        let reply = parse(&handle(
             &registry,
-            r#"{"method":"authorize","session":"ghost","capability":"read-memory"}"#,
-        );
-        assert_eq!(reply["ok"], json!(true));
-        assert_eq!(reply["result"]["verdict"], json!("unknown"));
+            &call(
+                "r1",
+                "kotama.authorize",
+                json!({ "session": "ghost", "capability": "read-memory" }),
+            ),
+        ));
+        assert_eq!(reply.id, Id::String("r1".into()));
+        assert_eq!(reply.result.unwrap()["verdict"], json!("unknown"));
         assert_eq!(registry.audit().len(), 1);
     }
 
-    /// 能力名走线上名字；拼错的名字被拒绝，而不是被当成某个默认能力。
-
+    /// 能力名走线上名字；拼错的名字是 `invalid params`，而不是被当成某个默认能力。
+    ///
+    /// mutate: M2 (an unknown capability falls back to a default).
     #[test]
     fn a_capability_is_parsed_by_its_wire_name() {
         assert_eq!(
@@ -272,29 +365,76 @@ mod tests {
         );
         assert_eq!(parse_capability("ReadMemory"), None);
         let registry = Registry::new();
-        let reply = handle(
+        let reply = parse(&handle(
             &registry,
-            r#"{"method":"authorize","session":"s","capability":"readMemory"}"#,
+            &call(
+                "r2",
+                "kotama.authorize",
+                json!({ "session": "s", "capability": "readMemory" }),
+            ),
+        ));
+        let error = reply.error.expect("an unknown capability is an error");
+        assert_eq!(error.code, -32602);
+        assert!(
+            error.message.contains("unknown capability"),
+            "{}",
+            error.message
         );
-        assert_eq!(reply["ok"], json!(false));
-        assert!(reply["error"]
-            .as_str()
-            .unwrap()
-            .contains("unknown capability"));
     }
 
-    /// 未知方法报错，不会被当成 health 之类的兜底。
+    /// 不是 JSON-RPC 的行按规范回 `parse error`，id 为 null。
     #[test]
-    fn an_unknown_method_is_an_error() {
+    fn a_line_that_is_not_jsonrpc_is_a_parse_error() {
         let registry = Registry::new();
-        let reply = handle(&registry, r#"{"method":"launch_missiles"}"#);
-        assert_eq!(reply["ok"], json!(false));
+        let reply = parse(&handle(&registry, "not json"));
+        assert_eq!(reply.id, Id::Null);
+        assert_eq!(reply.error.expect("parse error").code, -32700);
+    }
+
+    /// 前缀外的方法是 `method not found`；`kotama.` 下不认识的也是。
+    #[test]
+    fn an_unknown_method_is_method_not_found() {
+        let registry = Registry::new();
+        for method in ["launch_missiles", "kotama.launch_missiles"] {
+            let reply = parse(&handle(&registry, &call("r", method, Value::Null)));
+            assert_eq!(reply.error.expect("not found").code, -32601, "{method}");
+        }
+    }
+
+    /// 缺参数是 `invalid params`，点名缺的是哪一个。
+    #[test]
+    fn a_missing_parameter_is_invalid_params() {
+        let registry = Registry::new();
+        let reply = parse(&handle(
+            &registry,
+            &call("r", "kotama.authorize", json!({})),
+        ));
+        let error = reply.error.expect("invalid params");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("session"), "{}", error.message);
+    }
+
+    /// 请求 id 原样回到响应里：数字与字符串两种都要认。
+    #[test]
+    fn the_request_id_comes_back_whatever_its_type() {
+        let registry = Registry::new();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":7,"method":"kotama.health"}"#,
+            r#"{"jsonrpc":"2.0","id":"abc","method":"kotama.health"}"#,
+        ] {
+            let reply = parse(&handle(&registry, line));
+            assert!(reply.result.is_some(), "{line}");
+        }
+        let reply = parse(&handle(
+            &registry,
+            r#"{"jsonrpc":"2.0","id":7,"method":"kotama.health"}"#,
+        ));
+        assert_eq!(reply.id, Id::Number(7));
     }
 
     /// 活体往返：策略放行的回环上绑起来，问 health 再关掉。
     #[test]
     fn the_face_answers_health_on_loopback() {
-        use std::io::{BufRead, BufReader, Write};
         let registry = Arc::new(Registry::new());
         let server = serve(
             Arc::clone(&registry),
@@ -302,22 +442,19 @@ mod tests {
             &BindPolicy::lan_only(),
         )
         .expect("binds loopback");
-        let address = server.local_addr();
-        let mut stream = connect(address);
-        stream
-            .write_all(b"{\"method\":\"health\"}\n")
-            .expect("writes");
-        let mut line = String::new();
-        BufReader::new(stream)
-            .read_line(&mut line)
-            .expect("reads a reply");
-        let reply: Value = serde_json::from_str(&line).expect("reply is json");
-        assert_eq!(reply["result"]["sessions"], json!(0));
+        let mut stream = connect(server.local_addr());
+        let reply = round_trip(
+            &mut stream,
+            r#"{"jsonrpc":"2.0","id":"h1","method":"kotama.health"}"#,
+        );
+        assert_eq!(reply.id, Id::String("h1".into()));
+        assert_eq!(reply.result.unwrap()["sessions"], json!(0));
         server.shutdown();
     }
 
     /// 策略拒绝时连监听器都不建：拒绝发生在 bind 之前。
-
+    ///
+    /// mutate: M3 (the bind happens before the policy is consulted).
     #[test]
     fn a_public_address_is_refused_before_any_bind() {
         let registry = Arc::new(Registry::new());
@@ -348,10 +485,15 @@ mod tests {
         let registry = Registry::new();
         let _ = handle(
             &registry,
-            r#"{"method":"authorize","session":"ghost","capability":"read-memory"}"#,
+            &call(
+                "a",
+                "kotama.authorize",
+                json!({ "session": "ghost", "capability": "read-memory" }),
+            ),
         );
-        let reply = handle(&registry, r#"{"method":"audit"}"#);
-        let entries = reply["result"]["entries"].as_array().expect("entries");
+        let reply = parse(&handle(&registry, &call("b", "kotama.audit", Value::Null)));
+        let result = reply.result.expect("audit answers");
+        let entries = result["entries"].as_array().expect("entries");
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["verdict"], json!("unknown"));
     }
@@ -369,14 +511,14 @@ mod tests {
         )
         .expect("binds loopback");
         let mut stream = connect(server.local_addr());
-        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-        for _ in 0..2 {
-            writeln!(stream, r#"{{"method":"health"}}"#).expect("writes");
-            let mut line = String::new();
-            reader.read_line(&mut line).expect("reads a reply");
-            let reply: Value = serde_json::from_str(&line).expect("reply is json");
-            assert_eq!(reply["ok"], json!(true));
+        for id in ["1", "2"] {
+            let reply = round_trip(
+                &mut stream,
+                &format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"kotama.health"}}"#),
+            );
+            assert_eq!(reply.id, Id::String(id.into()));
         }
+        stream.shutdown(std::net::Shutdown::Both).ok();
         server.shutdown();
     }
 
@@ -393,21 +535,25 @@ mod tests {
         )
         .expect("binds loopback");
         let address = server.local_addr();
-        let mut first = connect(address);
+        let first = connect(address);
         let mut second = connect(address);
         // Keep `first` open and unanswered while `second` is served.
-        writeln!(second, r#"{{"method":"health"}}"#).expect("writes");
-        let mut line = String::new();
-        BufReader::new(second)
-            .read_line(&mut line)
-            .expect("second is served while the first is idle");
-        assert!(line.contains("\"ok\":true"), "{line}");
-        let _ = first.write_all(b"");
+        let reply = round_trip(
+            &mut second,
+            r#"{"jsonrpc":"2.0","id":"s","method":"kotama.health"}"#,
+        );
+        assert!(
+            reply.result.is_some(),
+            "second is served while the first is idle"
+        );
         first.shutdown(std::net::Shutdown::Both).ok();
+        second.shutdown(std::net::Shutdown::Both).ok();
         server.shutdown();
     }
 
     /// 关闭之后不再接受连接。
+    ///
+    /// mutate: M11 (drop stops the loop without waiting for it).
     #[test]
     fn shutdown_stops_accepting() {
         let registry = Arc::new(Registry::new());
@@ -435,9 +581,7 @@ mod tests {
     }
 
     /// 丢弃句柄就停止接受连接——一个仍然在服务的监听器，是调用方以为已经关掉的
-    /// 面。`shutdown()` 等价于丢弃，这里两条路径都验证。
-    ///
-    /// 由 M10 / M11 钉住。
+    /// 面。由 M10 / M11 钉住。
     #[test]
     fn dropping_the_server_stops_accepting() {
         let registry = Arc::new(Registry::new());
@@ -452,20 +596,7 @@ mod tests {
         assert!(TcpStream::connect(address).is_err());
     }
 
-    /// `close` 不在面上：它是唯一改 registry 状态的方法，却既不受 `Grant` 门、
-    /// 也不留审计。会话生命周期归注册表的所有者，等有鉴权模型再加。
-    ///
-    /// 没有变异钉这条（加回 `close` 臂的变异可表达，但本片没放进 spec）。
-    #[test]
-    fn close_is_not_on_the_wire() {
-        let registry = Registry::new();
-        let reply = handle(&registry, r#"{"method":"close","session":"s"}"#);
-        assert_eq!(reply["ok"], json!(false));
-        assert!(reply["error"].as_str().unwrap().contains("unknown method"));
-    }
-
-    /// 一份授予过一遍 serde 再读回来还是同一份授予：serde 名与线上名字是同一套，
-    /// `reference` 回的 grant 能被原样喂回 `authorize`。
+    /// 一份授予过一遍 serde 再读回来还是同一份授予：serde 名与线上名字是同一套。
     ///
     /// mutate: M9 (the grant travels under serde names the parser refuses).
     #[test]
@@ -487,5 +618,19 @@ mod tests {
         assert!(names.contains(&"freeze".to_string()));
         let back: kotama_proto::Grant = serde_json::from_value(wire).expect("grant reads back");
         assert_eq!(back, grant);
+    }
+
+    /// `close` 不在面上：它是唯一改 registry 状态的方法，却既不受 `Grant` 门、
+    /// 也不留审计。会话生命周期归注册表的所有者，等有鉴权模型再加。
+    ///
+    /// 没有变异钉这条（加回 `close` 臂的变异可表达，但本片没放进 spec）。
+    #[test]
+    fn close_is_not_on_the_wire() {
+        let registry = Registry::new();
+        let reply = parse(&handle(
+            &registry,
+            &call("c", "kotama.close", json!({ "session": "s" })),
+        ));
+        assert_eq!(reply.error.expect("not on the wire").code, -32601);
     }
 }
