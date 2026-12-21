@@ -93,6 +93,12 @@ def run_tests(
         env=env,
         start_new_session=True,
     )
+    # Remember the group while the child is certainly alive: once it exits,
+    # `getpgid` fails and the grandchild holding the pipe would escape.
+    try:
+        child_pgid = os.getpgid(proc.pid)
+    except OSError:
+        child_pgid = None
     timed_out = False
     try:
         stdout, _ = proc.communicate(timeout=timeout)
@@ -105,9 +111,9 @@ def run_tests(
         # name that does not exist there.
         killpg = getattr(os, "killpg", None)
         sigkill = getattr(signal, "SIGKILL", None)
-        if killpg is not None and sigkill is not None:
+        if killpg is not None and sigkill is not None and child_pgid is not None:
             try:
-                killpg(os.getpgid(proc.pid), sigkill)
+                killpg(child_pgid if child_pgid is not None else os.getpgid(proc.pid), sigkill)
             except (ProcessLookupError, PermissionError):
                 proc.kill()
         else:
