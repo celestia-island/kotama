@@ -62,7 +62,12 @@ def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> 
     cannot tell that from an assertion failure - both are 101 - and a mutant that
     does not compile has not been shown to be caught by anything."""
     proc = subprocess.run(
-        ["cargo", "test", "-q", *test_args],
+        # `--color never`: with colour on, cargo paints the word `error`, so a
+        # line-anchored match on the diagnostic misses it and a compile failure
+        # looks like a catch. The whole-run text is parsed here, so it must not
+        # depend on the terminal. `CARGO_TERM_COLOR` can also turn it on by
+        # environment, hence the explicit flag rather than relying on a pipe.
+        ["cargo", "test", "-q", "--color", "never", *test_args],
         cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
     output = proc.stdout + proc.stderr

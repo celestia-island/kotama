@@ -8,6 +8,7 @@ pass silently. Run by `just mutate-selftest`.
 """
 
 from __future__ import annotations
+import os
 import json
 import pathlib
 import shutil
@@ -52,10 +53,11 @@ def write_spec(root: pathlib.Path, test: list[str], mutations: list[dict]) -> pa
     return path
 
 
-def run(spec: pathlib.Path) -> tuple[int, str]:
+def run(spec: pathlib.Path, env: dict[str, str] | None = None) -> tuple[int, str]:
     proc = subprocess.run(
         [sys.executable, str(ENGINE), str(spec)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env={**os.environ, **(env or {})},
     )
     return proc.returncode, proc.stdout
 
@@ -81,6 +83,7 @@ def main() -> int:
         caught = write_spec(tmp, [], [{"name": "double becomes identity", "find": "    x * 2", "repl": "    x"}])
         code, out = run(caught)
         check("a caught mutant exits 0 and reports CAUGHT", code == 0 and "CAUGHT" in out, f"{code} {out}")
+
         check("the file is restored byte for byte", lib.read_bytes() == original)
 
         # A mutation the test cannot see: the engine must say MISSED and exit 1.
@@ -117,6 +120,7 @@ def main() -> int:
         # tell the two apart by the output, name it, and fail the run.
         unbuilt = write_spec(tmp, [], [{"name": "does not compile", "find": "    x * 2", "repl": "    x * "}])
         code, out = run(unbuilt)
+
         check(
             "a non-compiling mutant reports BUILD-FAIL and exits 7",
             code == 7 and "BUILD-FAIL" in out and "CAUGHT" not in out,
@@ -139,6 +143,33 @@ def main() -> int:
             f"{code} {out}",
         )
 
+        # Colour on: cargo paints the word `error`, so a line-anchored match on the
+        # diagnostic would miss it and a compile failure would look like a catch.
+        # The runner passes `--color never`, so the verdict must not depend on the
+        # terminal. `ci.yml` sets CARGO_TERM_COLOR=always, so this is a real shape.
+        ccode, cout = run(unbuilt, {"CARGO_TERM_COLOR": "always"})
+        check(
+            "a compile failure is still BUILD-FAIL with colour forced on",
+            ccode == 7 and "BUILD-FAIL" in cout,
+            f"{ccode} {cout}",
+        )
+        check("the coloured run is restored", lib.read_bytes() == original)
+
+        # A failing assertion whose message happens to contain the diagnostic
+        # phrase. The mutant compiled and its test ran, so it was caught; a
+        # substring search over the whole output would call it a build failure.
+        # This is what the line anchor exists for, so it is pinned here.
+        noisy = write_spec(tmp, [], [
+            {"name": "message mentions the phrase", "find": "assert_eq!(super::double(21), 42);",
+             "repl": "assert_eq!(super::double(21), 41, \"error: could not compile\");"},
+        ])
+        code, out = run(noisy)
+        check(
+            "a passing compile whose message mentions the phrase is still caught",
+            code == 0 and "CAUGHT" in out and "BUILD-FAIL" not in out,
+            f"{ccode} {cout}",
+        )
+
         # Anchor failure and build failure in the same run: the anchor wins (a
         # mutant that never applied has nothing to compile), and the summary still
         # shows both counts so neither is hidden by the exit code.
@@ -157,20 +188,6 @@ def main() -> int:
         )
         check("a mixed run leaves the file untouched", lib.read_bytes() == original)
 
-        # A failing assertion whose message happens to contain the diagnostic
-        # phrase. The mutant compiled and its test ran, so it was caught; a
-        # substring search over the whole output would call it a build failure.
-        # This is what the line anchor exists for, so it is pinned here.
-        noisy = write_spec(tmp, [], [
-            {"name": "message mentions the phrase", "find": "assert_eq!(super::double(21), 42);",
-             "repl": "assert_eq!(super::double(21), 41, \"error: could not compile\");"},
-        ])
-        code, out = run(noisy)
-        check(
-            "a passing compile whose message mentions the phrase is still caught",
-            code == 0 and "CAUGHT" in out and "BUILD-FAIL" not in out,
-            f"{code} {out}",
-        )
         check("the noisy run is restored", lib.read_bytes() == original)
         # Comment anchors, opt-in. A spec named `M<n>` that sets `anchor_comments`
         # must find a `mutate: M<n>` comment for every mutant it names; without the
