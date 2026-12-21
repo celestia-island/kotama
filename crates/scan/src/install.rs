@@ -144,8 +144,8 @@ pub fn plan(
 /// As [`plan`], except that at 32 bits a hook beyond `rel32` is
 /// [`InstallError::OutOfRange`] too (no relay is written there);
 /// [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any bitness other
-/// than 32 or 64 - 16 is refused because this planner writes a five-byte `E9 rel16`
-/// there.
+/// than 32 or 64 - 16 is refused because the five-byte `E9 rel32` this planner
+/// writes would be a three-byte `E9 rel16` there.
 pub fn plan_for(
     code: &[u8],
     entries: &[u64],
