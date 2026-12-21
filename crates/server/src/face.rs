@@ -647,7 +647,7 @@ mod tests {
 
     /// 一份授予过一遍 serde 再读回来还是同一份授予：serde 名与线上名字是同一套。
     ///
-    /// mutate: M9 (the grant travels under serde names the parser refuses).
+    /// 没有变异钉这条（M9 钉的是 `reference` 经 `handle` 的 grant 投影；这条只验 Grant 自身的 serde 往返）。
     #[test]
     fn a_grant_survives_the_wire_under_its_wire_names() {
         let grant = kotama_proto::Grant::read_only().with(Capability::Freeze);
