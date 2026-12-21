@@ -41,12 +41,18 @@ pub struct Launched {
     pub child: Child,
     /// 与载荷的帧流。
     pub stream: UnixStream,
+    /// 目标的 stdout，只有 [`launch_piped`] 给；[`launch`] 把它丢进 `/dev/null`。
+    pub stdout: Option<std::process::ChildStdout>,
     /// socket 路径（Drop 清理）。
     socket: PathBuf,
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
+        // The target goes with the handle: a test that panics mid-session would
+        // otherwise leave a hookme looping on the box until something reaped it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
         let _ = std::fs::remove_file(&self.socket);
     }
 }
@@ -69,6 +75,19 @@ fn socket_path_for(serial: u64) -> std::path::PathBuf {
 /// # Errors
 /// socket 绑定 / 子进程拉起 / 握手超时或版本不匹配。
 pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> {
+    launch_with(payload, command, Stdio::null())
+}
+
+/// 同 [`launch`]，但目标的 stdout 接管为管道（[`Launched::stdout`]），给要看目标
+/// 输出的 e2e 用。
+///
+/// # Errors
+/// 同 [`launch`]。
+pub fn launch_piped(payload: &str, command: &[String]) -> Result<Launched, HostError> {
+    launch_with(payload, command, Stdio::piped())
+}
+
+fn launch_with(payload: &str, command: &[String], stdout: Stdio) -> Result<Launched, HostError> {
     // One socket per *call*, not per process: the test binary runs its tests as
     // threads of one process, so a PID-only name makes two concurrent launches race
     // for the same path — one binds, the other gets `Address already in use` or an
@@ -83,10 +102,11 @@ pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> 
         .args(&command[1..])
         .env("LD_PRELOAD", payload)
         .env("KOTAMA_PAYLOAD_SOCKET", &socket)
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| HostError::Process(format!("spawn {:?}: {e}", command[0])))?;
+    let stdout = child.stdout.take();
     let _pid = child.id() as i32;
 
     // 接线窗口：载荷 25ms×200 重试连接，这里给 15s 上限。
@@ -99,6 +119,7 @@ pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> 
     let mut launched = Launched {
         child,
         stream,
+        stdout,
         socket,
     };
     // 握手：版本不匹配 = 拒绝（无回退）。
@@ -336,6 +357,241 @@ mod tests {
         );
         let _ = launched.child.kill();
         let _ = launched.child.wait();
+    }
+
+    /// The whole hook chain over the wire, on Linux: the payload resolves a
+    /// declared body and allocates the trampoline page itself, the host plans the
+    /// jump through a relay and writes it. The target's behaviour changes - the
+    /// beat prints the pid - and uninstall restores it.
+    ///
+    /// The body installed is `libc`'s `getpid`, not the payload's own: it has the
+    /// target's C ABI, where the payload's body is a Rust fn over a `HookSlot` and
+    /// what that is called as is still an open decision. Resolving the declared
+    /// body is still exercised, so the protocol link is not skipped - only not
+    /// jumped into. The Windows e2e writes a stub by hand into memory the host
+    /// allocated; here the payload allocates, which is the shape the protocol was
+    /// drawn for and the only one on this platform.
+    ///
+    /// The target is compiled on the spot with `-rdynamic`, so the entry is found
+    /// by name through the same resolver a real session uses, not by scanning.
+    ///
+    /// mutate: hook-not-installed (an `install_hook` that writes nothing leaves the
+    /// beat at its own value; the assertion below reads the target's stdout).
+    #[test]
+    fn live_e2e_a_hook_installed_over_the_wire_changes_the_target() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let Ok(payload) = std::env::var("KOTAMA_PAYLOAD_SO") else {
+            eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
+            return;
+        };
+        let payload = std::fs::canonicalize(&payload).expect("payload path");
+
+        let dir = std::env::temp_dir().join(format!("kotama-hook-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let source = dir.join("hookme.c");
+        let binary = dir.join("hookme");
+        std::fs::write(
+            &source,
+            concat!(
+                "#include <stdio.h>\n#include <unistd.h>\n",
+                "__attribute__((noinline, used)) int beat(int i) { volatile int t = i & 3; return t + 1; }\n",
+                "int main(void) { for (int i = 0;; i++) { ",
+                "printf(\"hookme: %d\\n\", beat(i)); fflush(stdout); usleep(100000); } return 0; }\n",
+            ),
+        )
+        .expect("write source");
+        let built = std::process::Command::new("cc")
+            .args(["-O0", "-rdynamic", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output();
+        // Skip only when there is no compiler to skip to. A `cc` that is there
+        // and fails is a failure of this test's own fixture, and reporting it as a
+        // skip would hide a broken lane behind a green run.
+        match built {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skip: no cc to build the hook target");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(err) => panic!("cc could not be run: {err}"),
+            Ok(out) if !out.status.success() => panic!(
+                "cc failed to build the hook target ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Ok(_) => {}
+        }
+
+        let mut launched = launch_piped(
+            payload.to_str().expect("utf-8 payload path"),
+            &[binary.to_str().expect("utf-8 binary path").to_string()],
+        )
+        .expect("launch");
+        let mut reader = std::io::BufReader::new(launched.stdout.take().expect("piped stdout"));
+        let first = wait_first_beat(&mut reader);
+        assert!(
+            first.contains("hookme:"),
+            "the target prints its beat: {first}"
+        );
+
+        // The entry, by name, through the resolver a real session uses.
+        let pid = launched.child.id() as i32;
+        let process = crate::TargetProcess::open(pid).expect("open hookme");
+        let beat = crate::exports::remote_symbol(&process, "hookme!beat")
+            .expect("resolve beat")
+            .into_iter()
+            .next()
+            .expect("beat is exported");
+        let entry = beat.address;
+
+        // The hook body's address, from the payload, and a trampoline page it
+        // allocates itself near the entry.
+        let handshake = wire::handshake(&mut launched.stream).expect("second handshake");
+        assert!(
+            handshake.supports(Capability::InstallHook),
+            "the payload declares install-hook"
+        );
+        // The protocol link is exercised for what it is - the payload names a body
+        // - but the body installed is `libc`'s `getpid`, resolved by name like any
+        // other symbol. It has the target's C ABI (`int f(int)` here: the argument
+        // is ignored, the return value replaces the beat's), where the payload's
+        // own body is a Rust fn over a `HookSlot` and what it is called as is an
+        // open decision. So this e2e proves the chain and the relay against a
+        // live target without depending on that decision.
+        let declared = wire::resolve_hook_body(&mut launched.stream, &handshake, "double-the-tick")
+            .expect("the payload resolves its declared body");
+        assert!(declared != 0, "a resolved body has an address");
+        let hook_body = crate::exports::remote_symbol(&process, "libc.so.6!getpid")
+            .expect("resolve getpid")
+            .into_iter()
+            .next()
+            .expect("libc exports getpid")
+            .address;
+        let trampoline = wire::alloc_exec(&mut launched.stream, &handshake, 64, entry)
+            .expect("alloc the trampoline page");
+
+        // The payload is mapped TiB from the executable it was preloaded into,
+        // so the body is out of rel32 reach and the plan routes through a relay.
+        // That is the case this e2e exists for; a near hook would not exercise it.
+        assert!(
+            hook_body.abs_diff(entry) > 0x8000_0000,
+            "the fixture must need a relay: {hook_body:#x} vs {entry:#x}"
+        );
+        let code = process.read_absolute(entry, 16).expect("read the entry");
+        let install =
+            kotama_scan::install::plan(&code, &[], entry, hook_body, trampoline).expect("plan");
+        assert!(
+            install.trampoline.bytes.len() > install.original.len() + 5,
+            "the plan carries a relay, not just the way back"
+        );
+
+        let session = crate::control::Session::with_write(process).expect("with_write");
+        session.install_hook(&install).expect("install");
+        let process = session.process();
+        let jumped = process
+            .read_absolute(entry, 5)
+            .expect("read the entry back");
+        assert_eq!(jumped, install.jump.bytes, "the entry holds the jump");
+        // Where the entry jump lands, decoded from the bytes read back out of the
+        // target - not from where the plan meant to put the relay.
+        let displacement = i32::from_le_bytes([jumped[1], jumped[2], jumped[3], jumped[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        let relay_at = lands_at;
+        let relay = process
+            .read_absolute(relay_at, 14)
+            .expect("read the relay back");
+        assert_eq!(
+            &relay[..6],
+            &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00],
+            "jmp [rip+0] is where the entry was pointed"
+        );
+        assert_eq!(
+            &relay[6..],
+            &hook_body.to_le_bytes(),
+            "the relay names the hook body"
+        );
+        // With the hook in, the beat *is* getpid: a line the target prints carries
+        // the pid in place of 1..=4. That is behaviour changed by the install, read
+        // from the target's own stdout - not inferred from bytes. Read until one
+        // does: the pipe may still hold a beat from before the install landed,
+        // and asserting on exactly the next line would fail on timing, not on the
+        // hook. (The Windows e2e reads the same way, for the same reason.)
+        let pid = launched.child.id();
+        let hooked = wait_for_beat(&mut reader, |line| {
+            line.trim_end() == format!("hookme: {pid}")
+        });
+        assert!(hooked, "no beat printed the pid within 5s of the install");
+
+        session.uninstall_hook(&install).expect("uninstall");
+        let restored = process
+            .read_absolute(entry, 5)
+            .expect("read the entry again");
+        assert_eq!(
+            restored,
+            install.original[..5],
+            "the entry is its own again"
+        );
+
+        // And the beat is its own again - read until a line is, for the same reason.
+        let back_to_own = wait_for_beat(&mut reader, is_own_line);
+        assert!(back_to_own, "no beat of its own within 5s of the uninstall");
+
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn wait_first_beat(reader: &mut std::io::BufReader<std::process::ChildStdout>) -> String {
+        use std::io::BufRead as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read a beat");
+            assert!(n > 0, "the target closed stdout before its first beat");
+            if line.contains("hookme:") {
+                return line;
+            }
+            assert!(std::time::Instant::now() < deadline, "no beat within 15s");
+        }
+    }
+
+    /// Read lines until one satisfies `want`, or 5s pass. Lines that do not are
+    /// drained, not asserted on: a beat from before an install or uninstall
+    /// landed may still be in the pipe.
+    fn wait_for_beat(
+        reader: &mut std::io::BufReader<std::process::ChildStdout>,
+        want: impl Fn(&str) -> bool,
+    ) -> bool {
+        use std::io::BufRead as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read a beat");
+            assert!(n > 0, "the target closed stdout");
+            if want(&line) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+
+    /// The beat's own line is `hookme: N` with N in 1..=4.
+    fn is_own_line(line: &str) -> bool {
+        line.trim_end()
+            .strip_prefix("hookme: ")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (1..=4).contains(&n))
     }
 
     /// The base of the module whose path matches `wanted`, fed by the payload.

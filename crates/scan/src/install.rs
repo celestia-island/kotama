@@ -12,7 +12,13 @@
 //! three-byte `E9 rel16` there, so accepting it would produce a corrupt jump.
 //!
 //! A five-byte `E9 rel32` covers the entry; the trampoline holds the displaced
-//! instructions followed by a jump back to `entry + overwrite`. An instruction
+//! instructions followed by a jump back to `entry + overwrite`. When the hook is
+//! farther than rel32 reaches from the entry - the usual case for a payload the
+//! loader maps far from the executable - the page also ends in a relay, `jmp
+//! [rip+0]` and the hook's absolute address, and the entry's jump lands there.
+//! That is x64 only; at 32 bits a far hook is refused, since the relay's eight
+//! address bytes would read as a `disp32` and a zero.
+//! An instruction
 //! that addresses memory relative to RIP — `mov rax, [rip+X]`, a call through
 //! the GOT, any `lea` of a global — reads a different address once moved, so a
 //! prefix containing one is `Unsupported`, not silently mis-executed. Most
@@ -37,7 +43,9 @@ pub enum InstallError {
         /// Offset of the instruction from the entry.
         at: u64,
     },
-    /// The hook or trampoline is farther than rel32 reaches from the entry.
+    /// Out of rel32 reach: the trampoline page from the entry, or - at 32 bits,
+    /// where no relay is written - the hook from the entry. (A hook that far is
+    /// routed through a relay at 64 bits; only the page itself has to be near.)
     OutOfRange,
 }
 
@@ -49,7 +57,9 @@ impl std::fmt::Display for InstallError {
                 f,
                 "RIP-relative instruction at +{at:#x} cannot be relocated"
             ),
-            Self::OutOfRange => f.write_str("hook is farther than rel32 reaches"),
+            Self::OutOfRange => {
+                f.write_str("trampoline, or the hook at 32 bits, is farther than rel32 reaches")
+            }
         }
     }
 }
@@ -92,7 +102,8 @@ pub struct InstallWrite {
 /// trampoline rather than in a half-written jump.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Install {
-    /// The displaced instructions, then a jump back to the entry's tail.
+    /// The displaced instructions, then a jump back to the entry's tail, then -
+    /// only when the hook is out of rel32 reach - the relay the entry jumps to.
     pub trampoline: InstallWrite,
     /// The `E9 rel32` over the entry.
     pub jump: InstallWrite,
@@ -109,7 +120,8 @@ pub struct Install {
 /// # Errors
 /// [`InstallError::Prefix`] if the entry cannot take the jump;
 /// [`InstallError::RipRelative`] if a displaced instruction cannot be moved;
-/// [`InstallError::OutOfRange`] if either jump does not fit in rel32.
+/// [`InstallError::OutOfRange`] if the trampoline page does not fit in rel32 of
+/// the entry (a hook that far goes through a relay and is not an error).
 pub fn plan(
     code: &[u8],
     entries: &[u64],
@@ -122,14 +134,18 @@ pub fn plan(
 
 /// Plan the same two writes for a target of the given bitness.
 ///
-/// The jump is `E9 rel32` on x86 as it is on x64 — the same five bytes, the same
-/// `rel32` reach — so what changes with the bitness is how the displaced prefix is
-/// *decoded*, not what is written. `plan` is this function at 64.
+/// The entry jump is `E9 rel32` on x86 as it is on x64 - the same five bytes, the
+/// same `rel32` reach - and the displaced prefix is *decoded* at the given bitness.
+/// What does change with the bitness is the far hook: at 64 bits it is reached
+/// through a relay on the trampoline page, at 32 bits it is refused. `plan` is this
+/// function at 64.
 ///
 /// # Errors
-/// As [`plan`]; [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any
-/// bitness other than 32 or 64 — 16 is refused because this planner writes a five-byte
-/// `E9 rel32`, which is a three-byte `E9 rel16` there.
+/// As [`plan`], except that at 32 bits a hook beyond `rel32` is
+/// [`InstallError::OutOfRange`] too (no relay is written there);
+/// [`InstallError::Prefix`] with [`PrefixError::Unsupported`] for any bitness other
+/// than 32 or 64 - 16 is refused because the five-byte `E9 rel32` this planner
+/// writes would be a three-byte `E9 rel16` there.
 pub fn plan_for(
     code: &[u8],
     entries: &[u64],
@@ -173,7 +189,28 @@ pub fn plan_for(
     )?;
     let mut trampoline_bytes = code[..prefix.overwrite].to_vec();
     trampoline_bytes.extend_from_slice(&back);
-    let jump = jump_bytes(entry, hook)?;
+    // The hook may be farther than rel32 reaches - a payload mapped by the loader
+    // sits TiB away from the executable it was preloaded into. Then the entry's
+    // jump lands on a relay appended to the trampoline page instead: `jmp [rip]`
+    // followed by the hook's absolute address, which reaches anywhere.
+    let jump = match jump_bytes(entry, hook) {
+        Ok(jump) => jump,
+        Err(InstallError::OutOfRange) if bitness == 64 => {
+            // `jmp [rip+0]` reads its target from the instruction *after* it, so
+            // the relay starts exactly where the next byte goes and the displacement
+            // is zero. (A first version added 2 here and landed the entry jump in
+            // the middle of the relay displacement; the unit test had pinned that
+            // landing spot as the expected value.)
+            let relay = trampoline.wrapping_add(trampoline_bytes.len() as u64);
+            trampoline_bytes.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            trampoline_bytes.extend_from_slice(&hook.to_le_bytes());
+            jump_bytes(entry, relay)?
+        }
+        // At 32 bits the relay would decode as `jmp dword ptr [0]` - the eight
+        // address bytes read as a disp32 and a zero. Refused as before; a 32-bit
+        // relay is a different encoding and is not written here.
+        Err(error) => return Err(error),
+    };
     Ok(Install {
         trampoline: InstallWrite {
             address: trampoline,
@@ -246,6 +283,73 @@ mod tests {
                 .unwrap()
                 .to_vec()
         );
+    }
+
+    /// A hook farther than rel32 reaches is routed through a relay appended to
+    /// the trampoline: `jmp [rip+0]` then the hook's absolute address. This is the
+    /// common case, not an edge - a payload preloaded into a process is mapped
+    /// TiB away from that process's executable, and without the relay every hook
+    /// into one is unplanable.
+    ///
+    /// mutate: relay-dropped (returning the OutOfRange error instead of the relay
+    /// leaves this test red on the unwrap).
+    #[test]
+    fn a_far_hook_is_reached_through_a_relay_on_the_trampoline_page() {
+        let code = [0x55u8, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x90];
+        let entry = 0x5572_7B6B_7159u64;
+        let hook = 0x7FBF_EDCE_CCE0u64;
+        let trampoline = 0x5572_7B6B_5000u64;
+        assert!(
+            hook.abs_diff(entry) > 0x8000_0000,
+            "the fixture must be out of rel32 reach"
+        );
+        let install = plan(&code, &[], entry, hook, trampoline).expect("plans via a relay");
+        // The trampoline page: displaced prefix, the way back, then the relay.
+        let mut expected = code[..8].to_vec();
+        expected.extend_from_slice(&jump_bytes(trampoline + 8, entry + 8).unwrap());
+        expected.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        expected.extend_from_slice(&hook.to_le_bytes());
+        assert_eq!(install.trampoline.bytes, expected);
+
+        // Decode the entry jump rather than re-deriving where it should land: the
+        // landing spot is read out of the bytes the target will actually execute.
+        // A relay placed two bytes off would pass an assertion that recomputed the
+        // same wrong address, and did.
+        let jump = &install.jump.bytes;
+        assert_eq!(jump[0], 0xE9, "the entry holds E9 rel32");
+        let displacement = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        let offset = (lands_at - trampoline) as usize;
+        let page = &install.trampoline.bytes[offset..];
+        assert_eq!(
+            &page[..6],
+            &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00],
+            "the jump lands on jmp [rip+0], not inside it"
+        );
+        assert_eq!(
+            &page[6..14],
+            &hook.to_le_bytes(),
+            "and rip+0 from there is the hook's address"
+        );
+        // The near case is untouched: no relay is appended when rel32 reaches.
+        let near = plan(&code, &[], entry, entry + 0x1000, trampoline).unwrap();
+        assert_eq!(near.trampoline.bytes.len(), 8 + JUMP_SIZE);
+    }
+
+    /// At 32 bits a far hook is still refused: the relay is written in its 64-bit
+    /// form only, and that form decodes at 32 bits as `jmp dword ptr [0]`.
+    ///
+    /// mutate: relay-at-32 (dropping the bitness guard returns the x64 relay for a
+    /// 32-bit target, which reads its target from address zero).
+    #[test]
+    fn a_far_hook_at_32_bits_is_refused_not_relayed() {
+        let code = [0x55u8, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x90];
+        let far = plan_for(&code, &[], 32, 0x1000, 0x7FBF_EDCE_CCE0, 0x9000);
+        assert_eq!(far, Err(InstallError::OutOfRange));
+        // Near hooks at 32 bits plan as before.
+        plan_for(&code, &[], 32, 0x1000, 0x2000, 0x9000).expect("near 32-bit hook plans");
     }
 
     /// A RIP-relative instruction in the prefix is refused by offset, not
