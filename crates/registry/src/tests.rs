@@ -481,3 +481,51 @@ fn the_two_ways_an_open_fails_are_told_apart() {
     );
     assert_eq!(registry.len(), 1, "the first session is untouched");
 }
+
+/// A live session's module table: the registry decides, the handle reads, and
+/// the decision is in the audit like every other one.
+///
+/// mutate: table-not-audited (reading the table without going through
+/// `authorize_handle` leaves no entry).
+#[test]
+fn the_module_table_comes_with_an_audit_entry() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("live", pid).expect("opens");
+    let before = registry.audit().len();
+    let table = registry.module_table("live").expect("reads the table");
+    assert!(!table.is_empty(), "a live process has modules");
+    assert!(
+        table.iter().any(|module| !module.path.is_empty()),
+        "at least one module has a path: {table:?}"
+    );
+    let after = registry.audit();
+    assert_eq!(after.len(), before + 1, "one decision, one entry");
+    let last = after.last().expect("an entry");
+    assert_eq!(last.session, "live");
+    assert_eq!(last.capability, Capability::ListModules);
+    assert_eq!(last.verdict, Verdict::Allowed);
+}
+
+/// A session nobody opened has no table, and the answer says which kind of no.
+///
+/// mutate: table-unknown-as-refused (reporting an unknown id as a refused one
+/// hides a typo as a permission problem).
+#[test]
+fn a_table_for_an_unknown_session_is_unknown_not_refused() {
+    let registry = Registry::new();
+    let error = registry.module_table("ghost").expect_err("no such session");
+    assert!(
+        matches!(error, TableError::Denied(Verdict::Unknown)),
+        "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("no session by that id"),
+        "{error}"
+    );
+    assert_eq!(
+        registry.audit().last().map(|d| d.verdict),
+        Some(Verdict::Unknown),
+        "the refusal is audited too"
+    );
+}

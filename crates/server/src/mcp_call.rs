@@ -64,6 +64,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
     match name {
         "session_open" => session_open(registry, &arguments),
         "session_status" => session_status(registry, session_id()?),
+        "live_modules" => live_modules(registry, session_id()?),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -134,6 +135,43 @@ fn grant_of(reference: &kotama_proto::SessionRef) -> Value {
         .collect::<Vec<_>>())
 }
 
+fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
+    // The registry decides and audits; the face never holds the handle past the
+    // call, and never links the host to get it.
+    let table = registry
+        .module_table(session_id)
+        .map_err(|error| JsonRpcError::invalid_params(&format!("live_modules: {error}")))?;
+    let modules: Vec<Value> = table
+        .into_iter()
+        .map(|module| {
+            // The fingerprint is the mapped file's, parsed here: a static read of
+            // a local file, not another look at the target. What it buys is the
+            // id every later tool takes, and the reason the base stays home -
+            // an agent that never sees a base cannot compute one.
+            let (module_id, reason) = match std::fs::read(&module.path) {
+                Ok(bytes) => match kotama_image::LoadedModule::parse(&bytes) {
+                    Ok(loaded) => (Some(loaded.module_id().to_hex()), None),
+                    Err(error) => (None, Some(format!("the file did not parse: {error}"))),
+                },
+                Err(error) => (None, Some(format!("the file could not be read: {error}"))),
+            };
+            let uri = module_id.as_ref().map(|id| format!("kotama://{id}"));
+            let mut entry = json!({
+                "module_id": module_id,
+                "uri": uri,
+                "kind": module.kind,
+                "size": module.size,
+                "path": module.path,
+            });
+            if let Some(reason) = reason {
+                entry["why_no_id"] = Value::String(reason);
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({ "modules": modules }))
+}
+
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
@@ -185,7 +223,7 @@ mod tests {
     #[test]
     fn every_unwired_tool_is_refused_by_name_not_answered() {
         let registry = Registry::new();
-        let wired = ["session_open", "session_status"];
+        let wired = ["session_open", "session_status", "live_modules"];
         let refused = kotama_mcp::tools()
             .iter()
             .filter(|tool| !wired.contains(&tool.name))
@@ -386,5 +424,72 @@ mod tests {
         );
         let _ = opened;
         assert_eq!(registry.len(), 1, "one session, not two");
+    }
+
+    /// The module table the face returns: ids and uris, and **no base**.
+    ///
+    /// The contract is that an agent holds `session_id`, `module_id` and a
+    /// `kotama://` uri - never a base address, because an agent with a base can
+    /// compute addresses the capability model never agreed to. So the absence is
+    /// asserted as hard as the presence.
+    ///
+    /// mutate: base-in-the-table (returning `module.base` hands out exactly
+    /// what the tool descriptions promise it will not).
+    #[test]
+    fn the_module_table_carries_ids_and_no_base() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("reads the table"),
+        );
+        let modules = table["modules"].as_array().expect("a list");
+        assert!(!modules.is_empty(), "a live process has modules");
+        assert!(
+            modules.iter().any(|module| module["module_id"].is_string()),
+            "at least one module carries an id: {table}"
+        );
+        for module in modules {
+            assert!(
+                module.get("base").is_none(),
+                "the base must not be on the wire: {module}"
+            );
+            // The id and the uri travel together or not at all.
+            match module["module_id"].as_str() {
+                Some(id) => {
+                    assert_eq!(module["uri"], json!(format!("kotama://{id}")), "{module}");
+                }
+                None => {
+                    assert!(module["uri"].is_null(), "no id, no uri: {module}");
+                    assert!(
+                        module["why_no_id"].is_string(),
+                        "and the reason is named: {module}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A session nobody opened has no table, and the refusal is the registry's.
+    #[test]
+    fn a_table_for_an_unknown_session_is_refused() {
+        let registry = Registry::new();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "live_modules", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("no such session");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("no session by that id"), "{error:?}");
     }
 }
