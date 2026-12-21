@@ -39,8 +39,8 @@
     {
       "name": "M5 the audit lists only allowed decisions",
       "file": "f",
-      "find": "                    .map(|entry| json!({",
-      "repl": "                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
+      "find": "                    .into_iter()\n                    .map(|entry| json!({",
+      "repl": "                    .into_iter()\n                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
     },
     {
       "name": "M7 a connection answers only its first line",
@@ -49,10 +49,10 @@
       "repl": "    for line in BufReader::new(stream).lines().take(1) {"
     },
     {
-      "name": "M9 the grant travels under a renamed variant",
-      "file": "p",
-      "find": "#[serde(rename_all = \"kebab-case\")]\npub enum Capability {",
-      "repl": "pub enum Capability {"
+      "name": "M9 the grant is reported under a renamed variant",
+      "file": "f",
+      "find": "                        \"grant\": reference.grant,",
+      "repl": "                        \"grant\": Value::Null,"
     },
     {
       "name": "M10 dropping the server leaves the listener serving",
@@ -71,6 +71,18 @@
       "file": "p",
       "find": "#[serde(alias = \"ListModules\")]\n    ListModules,",
       "repl": "    ListModules,"
+    },
+    {
+      "name": "M13 a notification is answered",
+      "file": "f",
+      "find": "    if is_notification {\n        return None;\n    }\n    match (result, error) {",
+      "repl": "    match (result, error) {"
+    },
+    {
+      "name": "M14 an out-of-prefix notification is answered",
+      "file": "f",
+      "find": "        if is_notification {\n            return None;\n        }\n        return Some(reply_error(",
+      "repl": "        return Some(reply_error("
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."

@@ -566,7 +566,7 @@ mod tests {
     /// 线上名字就是 serde 名：`Grant` 过一遍 JSON 再读回来不变，且每个名字都能被
     /// `as_str` 认回。
     ///
-    /// mutate: M9 (the grant travels under a renamed variant).
+    /// 钉住 `rename_all`：去掉它 serde 名就与线上名分家。
     #[test]
     fn capability_serde_names_are_the_wire_names() {
         for capability in Capability::ALL {
