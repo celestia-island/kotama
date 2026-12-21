@@ -1420,6 +1420,37 @@ mod tests {
         assert_eq!(mappings[0].base, 0x400000);
     }
 
+    /// The 32-bit branch reads p_filesz too. Synthetic, because no 32-bit image
+    /// reaches `elf_loads` on this platform's paths - which is exactly why a
+    /// mutation of that branch had survived every test.
+    ///
+    /// mutate: M33 (the 32-bit branch reads p_memsz as the size).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_32_bit_load_is_sized_by_p_filesz_not_p_memsz() {
+        let mut bytes = vec![0u8; 52 + 32];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[4] = 1; // ELFCLASS32
+        bytes[5] = 1; // little-endian
+        bytes[0x1c..0x20].copy_from_slice(&52u32.to_le_bytes()); // e_phoff, right after the ehdr
+        bytes[0x2a..0x2c].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        bytes[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = 52;
+        bytes[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        bytes[ph + 0x04..ph + 0x08].copy_from_slice(&0u32.to_le_bytes()); // p_offset
+        bytes[ph + 0x08..ph + 0x0c].copy_from_slice(&0x1000u32.to_le_bytes()); // p_vaddr
+        bytes[ph + 0x10..ph + 0x14].copy_from_slice(&0x100u32.to_le_bytes()); // p_filesz
+        bytes[ph + 0x14..ph + 0x18].copy_from_slice(&0x300u32.to_le_bytes()); // p_memsz
+        let loads = elf_loads(&bytes).expect("a 32-bit ELF with one PT_LOAD");
+        assert_eq!(loads.segments.len(), 1);
+        let (_vaddr, _offset, filesz, memsz, _flags) = loads.segments[0];
+        assert_eq!(filesz, 0x100, "the 32-bit size is p_filesz, not p_memsz");
+        assert_eq!(
+            memsz, 0x300,
+            "and the memory size is reported as its own field"
+        );
+    }
+
     /// 畸形 ELF 头：`e_phoff` 指向几百 MiB 之外——从头部拒绝，不按头部的大小分配。
     #[cfg(target_os = "linux")]
     #[test]
