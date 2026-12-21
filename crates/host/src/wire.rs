@@ -233,6 +233,36 @@ where
     }
 }
 
+/// Ask the payload for a page of executable memory within rel32 of `near`,
+/// for a trampoline. The payload does the `mmap` (the host has no remote one);
+/// the jump that lands in it is still the host's to install.
+///
+/// # Errors
+/// The payload did not declare `alloc-exec`, or the allocation failed.
+pub fn alloc_exec<S>(
+    stream: &mut S,
+    handshake: &Handshake,
+    size: u32,
+    near: u64,
+) -> Result<u64, HostError>
+where
+    S: Read + Write,
+{
+    if !handshake.supports(Capability::AllocExec) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability alloc-exec in the handshake; refusing to send a request it cannot answer",
+        ));
+    }
+    match request(stream, &Request::AllocExec { size, near })? {
+        Response::ExecMemory { address } => Ok(address),
+        Response::Error { code, message } => {
+            Err(HostError::Proc(format!("alloc exec: {code} {message}")))
+        }
+        other => Err(HostError::Proc(format!(
+            "unexpected alloc exec reply: {other:?}"
+        ))),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +330,39 @@ mod tests {
         }
     }
 
+    /// A payload that declared `alloc-exec` answers with an address and the host hands
+    /// it back untouched — `plan` will measure rel32 from it.
+    ///
+    /// mutate: alloc-drops-the-address (answering `0` sends the trampoline to the null page).
+    #[test]
+    fn a_declared_alloc_exec_resolves_to_the_address_the_payload_gave() {
+        let declared = handshake_with(&[Capability::AllocExec]);
+        let mut stream = framed(Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        }));
+        assert!(
+            alloc_exec(&mut stream, &declared, 64, 0x7f00_1000)
+                .is_ok_and(|address| address == 0x7f00_2000),
+            "the address must come back untouched"
+        );
+    }
+
+    /// The host does not send `AllocExec` to a payload that did not declare it: an
+    /// older payload would not know the request. Refused before any bytes are sent.
+    #[test]
+    fn alloc_exec_is_refused_without_the_capability() {
+        let silent = handshake_with(&[]);
+        let mut stream = framed(Frame::Response(Response::ExecMemory {
+            address: 0x7f00_2000,
+        }));
+        let error = alloc_exec(&mut stream, &silent, 64, 0x7f00_1000)
+            .expect_err("an undeclared capability is refused");
+        assert!(matches!(error, HostError::CapabilityDenied(_)), "{error}");
+        assert_eq!(
+            stream.sent, 0,
+            "nothing must be sent to a payload that cannot answer"
+        );
+    }
     /// A payload that declared the capability answers with an address, and the host
     /// hands that address back untouched — it is what `install_hook` will jump to.
     ///

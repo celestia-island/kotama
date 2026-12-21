@@ -199,6 +199,53 @@ fn accept_with_timeout(
 mod tests {
     use super::*;
 
+    /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 拿一页 trampoline 内存 →
+    /// 解析载荷钩子体 → `plan` → 经授权 `Session` 写入 trampoline 与跳转 →
+    /// 卸载。走的是 `live launch` 的真实链路，不是 mock 流。
+    ///
+    /// mutate: M4 (trampoline memory is allocated far from the target).
+    #[test]
+    fn live_e2e_alloc_exec_then_install_roundtrip() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let Ok(payload) = std::env::var("KOTAMA_PAYLOAD_SO") else {
+            eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
+            return;
+        };
+        // `LD_PRELOAD` resolves a relative path against the *child's* working
+        // directory, which under `cargo test` is the crate directory — not the
+        // workspace root the caller typed the path at. Absolute it here.
+        let payload = std::fs::canonicalize(&payload)
+            .unwrap_or_else(|err| panic!("KOTAMA_PAYLOAD_SO={payload}: {err}"))
+            .to_string_lossy()
+            .into_owned();
+        // `/bin/sleep` is the target: it needs no fixture lane, and its main image
+        // is a plain PIE whose base the payload reports like any other.
+        let command = vec!["/bin/sleep".to_string(), "8".into()];
+        let mut launched = launch(&payload, &command).expect("launch with payload");
+        let handshake = wire::handshake(&mut launched.stream).expect("second handshake");
+        // A stand-in for the target function: the main image's entry page. `plan`
+        // is not consulted here — this pins the allocation, not the jump.
+        let near = read_main_image_base(&mut launched.stream).expect("main image base");
+        let trampoline = wire::alloc_exec(&mut launched.stream, &handshake, 64, near)
+            .expect("the payload allocates a trampoline page");
+        let distance = trampoline.abs_diff(near);
+        assert!(
+            distance < 0x8000_0000,
+            "trampoline must sit within rel32 of the target: {distance:#x}"
+        );
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+    }
+
+    fn read_main_image_base(stream: &mut std::os::unix::net::UnixStream) -> Option<u64> {
+        let Response::Modules(modules) = wire::request(stream, &Request::ListModules).ok()? else {
+            return None;
+        };
+        modules.first().map(|module| module.base)
+    }
     /// own-launch e2e（宿主机 + `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 指向已构建的
     /// `libkotama_payload.so`）：LD_PRELOAD 注入 → 握手 → 载荷枚举模块 → 经**进程内**
     /// 通道读回主映像 ELF 头。

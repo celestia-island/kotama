@@ -35,6 +35,10 @@ pub enum Capability {
     Freeze,
     /// 自抓当前线程的栈帧（载荷内 `RtlCaptureStackBackTrace`；加法能力，默认只授 Windows 载荷）。
     StackSnapshot,
+    /// 在目标进程里分配一块靠近给定地址的可执行内存（载荷内 `mmap`；
+    /// 跳转仍由宿主经 capability 门禁安装）。trampoline 需要住在目标函数
+    /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
+    AllocExec,
     /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
     /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
     InstallHook,
@@ -66,6 +70,7 @@ impl Capability {
             Self::Freeze => "freeze",
             Self::StackSnapshot => "stack-snapshot",
             Self::InstallHook => "install-hook",
+            Self::AllocExec => "alloc-exec",
             // mutate: M2 (inject named as install-hook)
             Self::Inject => "inject",
         }
@@ -181,6 +186,16 @@ pub enum Request {
         /// 最多抓取的帧数（载荷按自身实现上限夹取；0 视为默认）。
         max_frames: u32,
     },
+    /// 在目标进程里分配一块可执行内存，尽量靠近 `near`（需 `AllocExec`
+    /// 能力）。trampoline 住在目标函数的 rel32 范围内；载荷 `.so` 的段不可写，
+    /// 所以这块内存由载荷自己 `mmap`。`near` 只是提示：内核不保证照办，
+    /// 调用方用返回的地址算距离。
+    AllocExec {
+        /// 字节数（向上取整到页）。
+        size: u32,
+        /// 选址提示：想靠近的目标地址。
+        near: u64,
+    },
     /// 解析一个已声明的钩子体：返回它在载荷内的入口地址（需 `InstallHook` 能力）。
     ///
     /// 载荷只回答「这段钩子代码在哪」，**不**写目标内存：把跳转写进入口仍由宿主的
@@ -208,6 +223,11 @@ pub enum Response {
     HookBody {
         /// 钩子体在目标进程里的入口地址。
         entry: u64,
+    },
+    /// 分配出的可执行内存（目标进程绝对地址）。分配失败走 [`Response::Error`]。
+    ExecMemory {
+        /// 基址。
+        address: u64,
     },
     /// 错误。
     Error {

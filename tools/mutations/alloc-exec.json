@@ -1,0 +1,26 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "alloc_exec"
+  ],
+  "files": {
+    "p": "crates/payload/src/lib.rs"
+  },
+  "anchor_comments": false,
+  "mutations": [
+    {
+      "name": "M13 the allocator ignores the near hint",
+      "file": "p",
+      "find": "        for candidate in [base.wrapping_add(offset), base.wrapping_sub(offset)] {",
+      "repl": "        for candidate in [0u64] {\n            let _ = offset;"
+    },
+    {
+      "name": "M14 an oversized request is not refused",
+      "file": "p",
+      "find": "    if size == 0 || size > 0x1000 {\n        return Err(format!(\"AllocExec size {size} is outside 1..=4096\"));\n    }",
+      "repl": "    let _ = size;"
+    }
+  ]
+}

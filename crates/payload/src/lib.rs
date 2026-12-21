@@ -110,6 +110,17 @@ pub(crate) fn dispatch(request: Request) -> Response {
             code: -32004,
             message: "payload write lane ships with the host capability gate (P4)".into(),
         },
+        // Allocate executable memory next to `near` for a trampoline. The payload
+        // is the only one that can do this: the host has no remote mmap, and the
+        // payload's own segments are not writable. The jump itself is still the
+        // host's to install, through its own capability gate.
+        Request::AllocExec { size, near } => match alloc_exec(size, near) {
+            Ok(address) => Response::ExecMemory { address },
+            Err(message) => Response::Error {
+                code: -32007,
+                message,
+            },
+        },
         // Resolve a declared hook body to its entry address. The payload does not write
         // the target here: the host installs the jump through its own capability gate.
         Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body) {
@@ -156,7 +167,7 @@ fn platform_extras() -> &'static [kotama_proto::Capability] {
 /// 见 [`platform_extras`] 的平台说明：Linux 载荷没有自抓栈的实现，不声明。
 #[cfg(target_os = "linux")]
 fn platform_extras() -> &'static [kotama_proto::Capability] {
-    &[]
+    &[kotama_proto::Capability::AllocExec]
 }
 
 /// A payload's capability set as a pure function of its platform's extras and its table.
@@ -165,6 +176,73 @@ fn platform_extras() -> &'static [kotama_proto::Capability] {
 /// lives in that `cfg` function and nowhere else. What a Linux host cannot observe is
 /// an edit to the *Windows* extras — that arm is not compiled here — and the Windows
 /// bench's one assertion covers it; everything else is observable from either host.
+/// `mmap` 一块 `PROT_READ | PROT_WRITE | PROT_EXEC` 内存，**必须**落在 `near` 的 rel32
+/// （±2 GiB）范围内。
+///
+/// trampoline 要从目标函数跳过来再跳回去，超范围 `plan` 就报 `OutOfRange`。内核对
+/// 不带 `MAP_FIXED` 的 `addr` 只当建议——实测它会完全无视，把内存放到几百 GiB 外——
+/// 所以这里从 `near` 向外按页扫描，用 `MAP_FIXED_NOREPLACE` 找第一块空位：命中已映射
+/// 区域时内核回 `EEXIST`，不会覆盖任何东西。
+///
+/// # Errors
+/// 扫完 rel32 窗口仍无空位，或 `mmap` 报其它错。
+#[cfg(target_os = "linux")]
+fn alloc_exec(size: u32, near: u64) -> Result<u64, String> {
+    let length = page_round(size)?;
+    // Search outward from `near` in both directions, one page at a time, within
+    // the rel32 window. A real process leaves a free page within a few dozen probes;
+    // the cap makes a pathological layout fail fast instead of spinning.
+    const WINDOW: u64 = 0x8000_0000 - 0x1000;
+    const MAX_PROBES: u64 = 0x4000;
+    let base = near & !0xfffu64;
+    for step in 0..MAX_PROBES {
+        let offset = step * 0x1000;
+        for candidate in [base.wrapping_add(offset), base.wrapping_sub(offset)] {
+            let distance = candidate.abs_diff(near);
+            if distance > WINDOW || candidate < 0x1000 {
+                continue;
+            }
+            // SAFETY: `MAP_FIXED_NOREPLACE` never overwrites; `candidate` is page-aligned
+            // and non-null; `length` is a validated page multiple.
+            let address = unsafe {
+                libc::mmap(
+                    candidate as *mut libc::c_void,
+                    length,
+                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED_NOREPLACE,
+                    -1,
+                    0,
+                )
+            };
+            if address != libc::MAP_FAILED {
+                return Ok(address as u64);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(format!("mmap near {near:#x}: {error}"));
+            }
+        }
+    }
+    Err(format!(
+        "no free page within rel32 of {near:#x} after {MAX_PROBES} probes"
+    ))
+}
+
+/// 把字节数向上取整到页；超出一页时点名拒绝——一条 trampoline 只有几十字节。
+#[cfg(target_os = "linux")]
+fn page_round(size: u32) -> Result<usize, String> {
+    if size == 0 || size > 0x1000 {
+        return Err(format!("AllocExec size {size} is outside 1..=4096"));
+    }
+    Ok(0x1000)
+}
+
+/// 非 Linux 台架：这块内存由宿主端的 `alloc_remote` 提供（Windows 已实现），载荷不分配。
+#[cfg(not(target_os = "linux"))]
+fn alloc_exec(_size: u32, _near: u64) -> Result<u64, String> {
+    Err("the payload allocates executable memory on Linux only".into())
+}
+
 fn declared_capabilities<R>(
     platform_extras: &[kotama_proto::Capability],
     table: &[HookEntry<R>],
@@ -447,8 +525,11 @@ mod tests {
     /// shape assertion fails); mutate: hook-line-dropped (both shapes lose `InstallHook`).
     #[test]
     fn both_platforms_declare_the_hook_capability() {
-        // The shape for each platform's extras, from the one function.
-        let linux = declared_capabilities(&[], &HOOK_TABLE);
+        // The shape for each platform's extras, from the one function. Linux's extra
+        // is AllocExec (the payload mmaps trampoline memory; the host has no remote
+        // mmap); Windows's is StackSnapshot (its trampolines come from the host's
+        // `alloc_remote`).
+        let linux = declared_capabilities(&[kotama_proto::Capability::AllocExec], &HOOK_TABLE);
         let windows =
             declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
         for (name, set) in [("linux", &linux), ("windows", &windows)] {
@@ -468,9 +549,13 @@ mod tests {
             [
                 kotama_proto::Capability::ListModules,
                 kotama_proto::Capability::ReadMemory,
+                kotama_proto::Capability::AllocExec,
                 kotama_proto::Capability::InstallHook,
             ]
         );
+        // The platform's own extra, and only its own.
+        assert!(linux.contains(&kotama_proto::Capability::AllocExec));
+        assert!(!windows.contains(&kotama_proto::Capability::AllocExec));
         assert_eq!(
             windows,
             [
@@ -490,9 +575,10 @@ mod tests {
         // Comparing the arm to the function fed with the same extras is a tautology for
         // the extras themselves, so this host's extras are pinned by name as well.
         #[cfg(target_os = "linux")]
-        assert!(
-            platform_extras().is_empty(),
-            "the Linux payload declares no extras (StackSnapshot is Windows-only)"
+        assert_eq!(
+            platform_extras(),
+            &[kotama_proto::Capability::AllocExec],
+            "the Linux payload's one extra is AllocExec (trampoline memory); StackSnapshot is Windows-only"
         );
         #[cfg(target_os = "windows")]
         assert_eq!(
@@ -514,6 +600,55 @@ mod tests {
     fn install_hook_is_not_in_the_read_only_baseline() {
         assert!(
             !kotama_proto::READ_ONLY_CAPABILITIES.contains(&kotama_proto::Capability::InstallHook)
+        );
+    }
+
+    /// `AllocExec` 给出的内存必须在 `near` 的 rel32 范围内（±2 GiB），否则 trampoline
+    /// 跳不回目标函数；且它要真能执行——写一条 `ret` 进去并调用它。
+    ///
+    /// mutate: M3 (AllocExec ignores `near`).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_lands_within_rel32_and_is_executable() {
+        // This test's own code is a fine stand-in for a target function.
+        let near = alloc_exec as *const () as u64;
+        let Response::ExecMemory { address } = dispatch(Request::AllocExec { size: 16, near })
+        else {
+            panic!("AllocExec must succeed on Linux");
+        };
+        let distance = address.abs_diff(near);
+        assert!(
+            distance < 0x8000_0000,
+            "trampoline memory must be within rel32 of the target: {distance:#x}"
+        );
+        // Executable: write `c3` (ret) and call it through a function pointer.
+        // SAFETY: the page is PROT_READ|PROT_WRITE|PROT_EXEC and freshly ours.
+        unsafe {
+            std::ptr::write(address as *mut u8, 0xc3);
+            let ret: extern "C" fn() = std::mem::transmute(address as usize);
+            ret();
+        }
+    }
+
+    /// 超过一页的请求是调用方的错误（一条 trampoline 只有几十字节），点名拒绝，
+    /// 不是去映射 4 GiB。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alloc_exec_refuses_an_oversized_request() {
+        let response = dispatch(Request::AllocExec {
+            size: u32::MAX,
+            near: 0,
+        });
+        let Response::Error { code, message } = response else {
+            panic!("a 4 GiB request must be refused, not mapped");
+        };
+        assert_eq!(code, -32007);
+        // Naming the size is the point: "no free page" would report the same error
+        // code after a scan, and a caller could not tell a bad request from a full
+        // address space.
+        assert!(
+            message.contains("size"),
+            "the refusal must name the size: {message}"
         );
     }
 }

@@ -1,0 +1,26 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "alloc_exec"
+  ],
+  "files": {
+    "w": "crates/host/src/wire.rs"
+  },
+  "anchor_comments": false,
+  "mutations": [
+    {
+      "name": "M15 the allocator answers zero whatever the payload said",
+      "file": "w",
+      "find": "        Response::ExecMemory { address } => Ok(address),",
+      "repl": "        Response::ExecMemory { address: _ } => Ok(0),"
+    },
+    {
+      "name": "M16 the allocator sends without checking the handshake",
+      "file": "w",
+      "find": "    if !handshake.supports(Capability::AllocExec) {\n        return Err(HostError::CapabilityDenied(\n            \"payload did not declare capability alloc-exec in the handshake; refusing to send a request it cannot answer\",\n        ));\n    }\n    match request(stream, &Request::AllocExec { size, near })? {",
+      "repl": "    match request(stream, &Request::AllocExec { size, near })? {"
+    }
+  ]
+}
