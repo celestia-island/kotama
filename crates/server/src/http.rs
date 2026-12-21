@@ -90,6 +90,9 @@ pub async fn serve_http(
     })
 }
 
+/// How long `shutdown` waits for the server task before giving up.
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A running HTTP face.
 #[derive(Debug)]
 pub struct HttpServer {
@@ -109,7 +112,9 @@ impl HttpServer {
     pub async fn shutdown(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
+            // Bounded: without this a listener that never stops would hang the
+            // caller, and the test that removes graceful serving would hang too.
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await;
         }
     }
 }
@@ -262,14 +267,24 @@ mod tests {
         .expect("binds");
         let addr = server.local_addr();
         server.shutdown().await;
-        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
+        // A blocking connect: on this runtime the task cannot be polled while it
+        // blocks, so `is_err` means serve actually stopped before shutdown
+        // returned - not that a subsequent await let it finish.
+        assert!(std::net::TcpStream::connect(addr).is_err());
 
         let server = serve_http(registry, addr, &BindPolicy::lan_only())
             .await
             .expect("rebinds");
         let addr = server.local_addr();
         drop(server);
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Dropping only signals; give the task a chance to observe it.
+        for _ in 0..50 {
+            if std::net::TcpStream::connect(addr).is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the listener still accepts after drop");
         assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }
 
@@ -279,6 +294,13 @@ mod tests {
     /// in review. The face is asked through `handle`, which never reads `METHODS`.
     #[tokio::test]
     async fn the_table_covers_every_method_the_tcp_face_routes() {
+        // Exact, in order: a name added here that `dispatch` does not route, or a
+        // route added to `dispatch` without a name here, both have to fail.
+        assert_eq!(
+            crate::face::METHODS,
+            &["health", "audit", "reference", "authorize"],
+            "a route added to `dispatch` needs its name here"
+        );
         let registry = Arc::new(Registry::new());
         let map = method_map(Arc::clone(&registry));
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"kotama.HEALTH"}"#;
