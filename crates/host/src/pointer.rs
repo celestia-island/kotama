@@ -1400,14 +1400,20 @@ mod tests {
         );
     }
 
-    /// 真实映像的区间集合与 PT_LOAD 精确相等（单桶也走校验）——`/bin/sleep` 的
-    /// 四段在 maps 里就是四条，合并后逐区间相同。
+    /// 真实映像的区间集合与 PT_LOAD 精确相等（单桶也走校验）：这个映像的每一段
+    /// 在 maps 里各占一条，合并后逐区间相同。段数不写死——它随链接器与发行版变。
+    ///
+    /// 映像取系统里的一个 ELF，没有就跳过：这里要的是「真实链接器产出的映像」，
+    /// 不是某个路径必须存在。
     ///
     /// mutate: M42 (matches requires only coverage, not equality).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_matches_exactly() {
-        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
+        let Some(loads) = elf_loads_from_path("/bin/sleep") else {
+            eprintln!("skip: no /bin/sleep to read as a real image");
+            return;
+        };
         let maps = maps_for(&loads, "/bin/sleep", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
             if path == "/bin/sleep" {
@@ -1535,11 +1541,14 @@ mod tests {
         );
     }
 
-    /// 段标志与映射权限一致的真映像通过（sleep 的段有 R/X 与 RW）。
+    /// 段标志与映射权限一致的真映像通过。取系统里的一个 ELF，没有就跳过。
     #[cfg(target_os = "linux")]
     #[test]
     fn a_real_image_permissions_follow_the_segment_flags() {
-        let loads = elf_loads_from_path("/bin/sleep").expect("sleep is an ELF");
+        let Some(loads) = elf_loads_from_path("/bin/sleep") else {
+            eprintln!("skip: no /bin/sleep to read as a real image");
+            return;
+        };
         let maps = maps_for(&loads, "/bin/sleep", 0x400000);
         let mappings = module_mappings_with(&maps, &|path| {
             if path == "/bin/sleep" {
