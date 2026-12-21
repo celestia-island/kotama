@@ -122,7 +122,20 @@ fn the_crate_root_names_all_twelve_types() {
 /// mutate: M1 (an address typed as a number) / M2 (a bounds limit as a number).
 #[test]
 fn addresses_are_strings_and_never_bigint() {
-    let node = binding("NodeJson.ts");
+    // Exported now, not read from the committed copy: this pins what the Rust
+    // emits today, so a `#[ts]` attribute that turns an address into a number
+    // fails here, in the test that is about addresses, rather than only in
+    // the drift test that is about staleness.
+    let tmp = fresh_dir("addresses");
+    export_bindings(&tmp).unwrap();
+    let fresh = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
+    let get = |name: &str| {
+        fresh
+            .get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
+    let node = get("NodeJson.ts");
     assert!(
         node.contains("start: string,"),
         "node start is an address string"
@@ -132,16 +145,16 @@ fn addresses_are_strings_and_never_bigint() {
         "node end is an address string"
     );
     assert!(node.contains("id: string,"), "node id is an address string");
-    let edge = binding("EdgeJson.ts");
+    let edge = get("EdgeJson.ts");
     assert!(edge.contains("from: string,"));
     assert!(edge.contains("to: string,"));
     assert!(edge.contains("insn: string,"));
-    let bounds = binding("BoundsJson.ts");
+    let bounds = get("BoundsJson.ts");
     assert!(
         bounds.contains("limit: string,"),
         "bounds limit is an address string"
     );
-    for (name, text) in committed() {
+    for (name, text) in &fresh {
         assert!(
             !text.contains("bigint"),
             "{name}: JSON never carries a bigint"

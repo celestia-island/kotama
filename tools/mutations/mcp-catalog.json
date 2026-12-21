@@ -26,7 +26,7 @@
       "name": "M3 duplicate names allowed",
       "file": "b",
       "find": "        if !names.insert(tool.name) {",
-      "repl": "        if false {"
+      "repl": "        let _dup = names.insert(tool.name);\n        if false {"
     },
     {
       "name": "M4 description ceiling removed",
