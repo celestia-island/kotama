@@ -67,6 +67,26 @@ pub struct Decision {
     pub verdict: Verdict,
 }
 
+/// Why a session could not be opened from a pid.
+#[derive(Debug)]
+pub enum OpenError {
+    /// The process could not be opened.
+    Host(kotama_host::HostError),
+    /// The id is already registered.
+    Register(RegisterError),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Host(error) => write!(f, "open process: {error}"),
+            Self::Register(error) => write!(f, "register: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
 /// Why a session could not be registered.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RegisterError {
@@ -116,6 +136,24 @@ impl Registry {
                 audit: Vec::new(),
             }),
         }
+    }
+
+    /// Open a live process by pid as a read-only session, registered under `id`.
+    ///
+    /// This is the one way a face opens a target: the registry owns the
+    /// session's lifetime from the first moment, and the grant is built here
+    /// rather than taken from the caller - a face cannot hand in a wider one.
+    /// Opening the process is `kotama-host`'s to do, and the registry is the
+    /// crate that depends on it; the faces do not.
+    ///
+    /// # Errors
+    /// `HostError` if the process cannot be opened; `RegisterError` if `id`
+    /// is taken.
+    pub fn open_read_only(&self, id: impl Into<String>, pid: i32) -> Result<SessionRef, OpenError> {
+        let process = kotama_host::TargetProcess::open(pid).map_err(OpenError::Host)?;
+        let session = crate::Session::read_only(process);
+        self.register(id, session, Grant::read_only())
+            .map_err(OpenError::Register)
     }
 
     /// Register a live session under `id` with the grant it is given.

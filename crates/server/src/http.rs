@@ -40,6 +40,11 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
         let mcp = Arc::clone(&mcp);
         async move { crate::mcp_face::tools_list(&mcp, &params) }
     });
+    let mcp = Arc::clone(&registry);
+    map = map.method(crate::mcp_call::TOOLS_CALL, move |params| {
+        let mcp = Arc::clone(&mcp);
+        async move { crate::mcp_call::tools_call(&mcp, &params) }
+    });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
         let registry = Arc::clone(&registry);
@@ -610,5 +615,61 @@ mod tests {
             .await
             .expect("shutdown returns once the request is done")
             .expect("task joins");
+    }
+    /// `tools/call` over the real route, with the shape MCP clients send: the
+    /// tool name and its arguments under `params`.
+    #[tokio::test]
+    async fn a_tool_is_called_over_the_face() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let pid = std::process::id();
+        // Open a session on this very test process.
+        let opened = post(
+            server.local_addr(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"session_open","arguments":{{"kind":"pid","target":"{pid}"}}}}}}"#
+            ),
+        )
+        .await;
+        let id = opened["result"]["session_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        assert_eq!(opened["result"]["target"]["pid"], json!(pid));
+        // An unwired tool is refused by name, not answered.
+        let refused = post(
+            server.local_addr(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"module_overview","arguments":{{"session_id":"{id}","module_id":"x"}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], json!(-32001), "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("module_overview"),
+            "{refused}"
+        );
+        // The session is real: it is in the registry.
+        assert!(registry.reference(&id).is_some());
+        // Close it, and the registry forgets it.
+        let closed = post(
+            server.local_addr(),
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"session_close","arguments":{{"session_id":"{id}"}}}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(closed["result"]["closed"], json!(id));
+        assert!(registry.reference(&id).is_none());
+        server.shutdown().await;
     }
 }
