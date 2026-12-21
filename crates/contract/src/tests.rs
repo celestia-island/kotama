@@ -4,7 +4,8 @@
 //! fields are optional on both sides of the line.
 
 // Imported from the crate root on purpose: these `pub use`s are the public
-// surface, and a dropped re-export has to fail the build (mutate M5).
+// surface, and a dropped re-export has to fail the build. That is the check:
+// it needs no mutant, and the spec's note says so.
 use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
@@ -89,7 +90,7 @@ fn export_bindings_is_deterministic() {
 }
 
 /// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
-/// fails the build (mutate M5 names them). They are the closure of `CfgJson`;
+/// fails the build; no mutant is needed for that. They are the closure of `CfgJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
 fn the_crate_root_names_all_twelve_types() {
@@ -392,7 +393,13 @@ fn every_field_has_the_documented_type() {
             &["at: string,", "reason: string,", "insn?: string,"],
         ),
     ];
-    let files = committed();
+    // A live export, for the same reason as the address test: this must see
+    // what the Rust emits now, or a `#[ts]` attribute that changes a field's
+    // declared type passes it untouched.
+    let tmp = fresh_dir("field-types");
+    export_bindings(&tmp).unwrap();
+    let files = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
     assert_eq!(
         files.len(),
         expected.len(),
