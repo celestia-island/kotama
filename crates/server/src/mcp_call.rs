@@ -76,12 +76,23 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     let id = format!("s{}", pid);
     let reference = registry
         .open_read_only(&id, pid)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error:?}")))?;
+        .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
     Ok(json!({
         "session_id": reference.id,
         "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
-        "grant": "read-only",
+        "grant": grant_of(&reference),
     }))
+}
+
+/// The grant as the wire names it: what the registry holds for this session,
+/// read from the record - not what this face would have granted.
+fn grant_of(reference: &kotama_proto::SessionRef) -> Value {
+    json!(reference
+        .grant
+        .capabilities()
+        .iter()
+        .map(|capability| capability.as_str())
+        .collect::<Vec<_>>())
 }
 
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
@@ -91,7 +102,7 @@ fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRp
     Ok(json!({
         "session_id": reference.id,
         "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
-        "grant": "read-only",
+        "grant": grant_of(&reference),
     }))
 }
 
@@ -118,6 +129,7 @@ fn unknown_session(session_id: &str) -> JsonRpcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotama_proto::Grant;
 
     fn self_pid() -> i32 {
         i32::try_from(std::process::id()).expect("pid fits")
@@ -218,5 +230,46 @@ mod tests {
         .expect_err("not served");
         assert_eq!(error.code, -32001);
         assert!(error.message.contains("file"), "{error:?}");
+    }
+    /// The grant reported is the one the registry holds, not a constant. A
+    /// session registered through the public API with a write capability - which
+    /// this face's own `session_open` never does - must be reported as holding it.
+    #[test]
+    fn a_wider_session_is_reported_as_what_it_was_granted() {
+        use kotama_host::control::Session;
+        use kotama_proto::Capability;
+        let registry = Registry::new();
+        let process = kotama_host::TargetProcess::open(self_pid()).expect("open self");
+        registry
+            .register(
+                "wide",
+                Session::read_only(process),
+                Grant::read_only().with(Capability::WriteMemory),
+            )
+            .expect("register");
+        let status = tools_call(
+            &registry,
+            &json!({ "name": "session_status", "arguments": { "session_id": "wide" } }),
+        )
+        .expect("status");
+        let grant = status["grant"].as_array().expect("a list of capabilities");
+        assert!(
+            grant.contains(&json!("write-memory")),
+            "the grant the registry holds, not a constant: {status}"
+        );
+        // And a read-only one names only the read-only set.
+        let process = kotama_host::TargetProcess::open(self_pid()).expect("open self");
+        registry
+            .register("narrow", Session::read_only(process), Grant::read_only())
+            .expect("register");
+        let narrow = tools_call(
+            &registry,
+            &json!({ "name": "session_status", "arguments": { "session_id": "narrow" } }),
+        )
+        .expect("status");
+        assert!(!narrow["grant"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("write-memory")));
     }
 }
