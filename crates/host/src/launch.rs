@@ -359,14 +359,18 @@ mod tests {
         let _ = launched.child.wait();
     }
 
-    /// The whole hook chain over the wire, on Linux: the payload names the hook
-    /// body, allocates the trampoline page itself, and the host plans the jump and
-    /// writes it. The target's behaviour changes; uninstall restores it.
+    /// The whole hook chain over the wire, on Linux: the payload resolves a
+    /// declared body and allocates the trampoline page itself, the host plans the
+    /// jump through a relay and writes it. The target's behaviour changes - the
+    /// beat prints the pid - and uninstall restores it.
     ///
-    /// Every step goes through the protocol. The Windows e2e allocates with the
-    /// host's own `alloc_remote` and writes a stub by hand; here the payload does
-    /// both, which is the shape the protocol was drawn for - and the only one that
-    /// exists on this platform.
+    /// The body installed is `libc`'s `getpid`, not the payload's own: it has the
+    /// target's C ABI, where the payload's body is a Rust fn over a `HookSlot` and
+    /// what that is called as is still an open decision. Resolving the declared
+    /// body is still exercised, so the protocol link is not skipped - only not
+    /// jumped into. The Windows e2e writes a stub by hand into memory the host
+    /// allocated; here the payload allocates, which is the shape the protocol was
+    /// drawn for and the only one on this platform.
     ///
     /// The target is compiled on the spot with `-rdynamic`, so the entry is found
     /// by name through the same resolver a real session uses, not by scanning.
@@ -444,9 +448,22 @@ mod tests {
             handshake.supports(Capability::InstallHook),
             "the payload declares install-hook"
         );
-        let hook_body =
-            wire::resolve_hook_body(&mut launched.stream, &handshake, "double-the-tick")
-                .expect("resolve the hook body");
+        // The protocol link is exercised for what it is - the payload names a body
+        // - but the body installed is `libc`'s `getpid`, resolved by name like any
+        // other symbol. It has the target's C ABI (`int f(int)` here: the argument
+        // is ignored, the return value replaces the beat's), where the payload's
+        // own body is a Rust fn over a `HookSlot` and what it is called as is an
+        // open decision. So this e2e proves the chain and the relay against a
+        // live target without depending on that decision.
+        let declared = wire::resolve_hook_body(&mut launched.stream, &handshake, "double-the-tick")
+            .expect("the payload resolves its declared body");
+        assert!(declared != 0, "a resolved body has an address");
+        let hook_body = crate::exports::remote_symbol(&process, "libc.so.6!getpid")
+            .expect("resolve getpid")
+            .into_iter()
+            .next()
+            .expect("libc exports getpid")
+            .address;
         let trampoline = wire::alloc_exec(&mut launched.stream, &handshake, 64, entry)
             .expect("alloc the trampoline page");
 
@@ -465,10 +482,6 @@ mod tests {
             "the plan carries a relay, not just the way back"
         );
 
-        // The hook body is a Rust fn over a HookSlot - not this target's ABI - so
-        // the entry is not left pointing at it: the install is written, read
-        // back, and undone. What is pinned is that the relay lands in the target
-        // byte for byte and that the target survives the round trip.
         let session = crate::control::Session::with_write(process).expect("with_write");
         session.install_hook(&install).expect("install");
         let process = session.process();
@@ -496,6 +509,17 @@ mod tests {
             &hook_body.to_le_bytes(),
             "the relay names the hook body"
         );
+        // With the hook in, the beat *is* getpid: the next line the target prints
+        // carries the pid in place of 1..=4. That is behaviour changed by the
+        // install, read from the target's own stdout - not inferred from bytes.
+        let pid = launched.child.id();
+        let hooked = wait_next_beat(&mut reader);
+        assert_eq!(
+            hooked.trim_end(),
+            format!("hookme: {pid}"),
+            "a hooked beat prints the pid"
+        );
+
         session.uninstall_hook(&install).expect("uninstall");
         let restored = process
             .read_absolute(entry, 5)
@@ -506,12 +530,11 @@ mod tests {
             "the entry is its own again"
         );
 
-        // The target is still ticking its own beat: the write and the undo left
-        // it alive, and the next line is the beat's, not garbage.
+        // And the beat is its own again: the next line is back in 1..=4.
         let after = wait_next_beat(&mut reader);
         assert!(
             is_own_line(&after),
-            "the target survives the round trip and keeps its beat: {after:?}"
+            "after uninstall the beat is its own again: {after:?}"
         );
 
         let _ = launched.child.kill();

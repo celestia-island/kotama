@@ -186,7 +186,7 @@ pub fn plan_for(
     // followed by the hook's absolute address, which reaches anywhere.
     let jump = match jump_bytes(entry, hook) {
         Ok(jump) => jump,
-        Err(InstallError::OutOfRange) => {
+        Err(InstallError::OutOfRange) if bitness == 64 => {
             // `jmp [rip+0]` reads its target from the instruction *after* it, so
             // the relay starts exactly where the next byte goes and the displacement
             // is zero. (A first version added 2 here and landed the entry jump in
@@ -197,6 +197,9 @@ pub fn plan_for(
             trampoline_bytes.extend_from_slice(&hook.to_le_bytes());
             jump_bytes(entry, relay)?
         }
+        // At 32 bits the relay would decode as `jmp dword ptr [0]` - the eight
+        // address bytes read as a disp32 and a zero. Refused as before; a 32-bit
+        // relay is a different encoding and is not written here.
         Err(error) => return Err(error),
     };
     Ok(Install {
@@ -324,6 +327,20 @@ mod tests {
         // The near case is untouched: no relay is appended when rel32 reaches.
         let near = plan(&code, &[], entry, entry + 0x1000, trampoline).unwrap();
         assert_eq!(near.trampoline.bytes.len(), 8 + JUMP_SIZE);
+    }
+
+    /// At 32 bits a far hook is still refused: the relay is written in its 64-bit
+    /// form only, and that form decodes at 32 bits as `jmp dword ptr [0]`.
+    ///
+    /// mutate: relay-at-32 (dropping the bitness guard returns the x64 relay for a
+    /// 32-bit target, which reads its target from address zero).
+    #[test]
+    fn a_far_hook_at_32_bits_is_refused_not_relayed() {
+        let code = [0x55u8, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x90];
+        let far = plan_for(&code, &[], 32, 0x1000, 0x7FBF_EDCE_CCE0, 0x9000);
+        assert_eq!(far, Err(InstallError::OutOfRange));
+        // Near hooks at 32 bits plan as before.
+        plan_for(&code, &[], 32, 0x1000, 0x2000, 0x9000).expect("near 32-bit hook plans");
     }
 
     /// A RIP-relative instruction in the prefix is refused by offset, not
