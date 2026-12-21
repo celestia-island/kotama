@@ -57,6 +57,9 @@ import subprocess
 import sys
 
 
+DEFAULT_TIMEOUT_SECONDS = 900
+
+
 def run_tests(
     root: pathlib.Path,
     test_args: list[str],
@@ -156,8 +159,18 @@ def main() -> int:
 
     # A per-run ceiling, so a mutant that makes a test hang ends as TIMEOUT
     # instead of holding the whole run open. Generous by default: a slow but
-    # healthy spec should never hit it.
-    timeout = float(spec.get("timeout_seconds", 900))
+    # healthy spec should never hit it. A non-positive or absurd value is a spec
+    # bug, not a request for "no timeout" - zero would otherwise mean every run
+    # times out immediately, which reads as the opposite of what it says.
+    raw_timeout = spec.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
+    try:
+        timeout = float(raw_timeout)
+    except (TypeError, ValueError):
+        print(f"timeout_seconds must be a number, got {raw_timeout!r}")
+        return 2
+    if not 0 < timeout < 86_400:
+        print(f"timeout_seconds must be between 0 and 86400, got {timeout:g}")
+        return 2
     baseline, ran, _, baseline_timed_out = run_tests(root, spec["test"], env, timeout)
     print(f"baseline: {baseline} ({ran} tests)")
     if baseline_timed_out:

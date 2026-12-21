@@ -201,6 +201,19 @@ def main() -> int:
             f"{fcode} {fout}",
         )
 
+        # A timeout that cannot mean what it says: zero or negative would make
+        # every run time out at once, which reads as the opposite of "no limit".
+        for label, raw in [("zero", "0"), ("negative", "-5"), ("text", '"soon"')]:
+            bad = {"root": str(tmp), "test": [], "files": {"lib": "src/lib.rs"},
+                   "mutations": [], "timeout_seconds": json.loads(raw)}
+            (tmp / f"bad-{label}.json").write_text(json.dumps(bad), encoding="utf-8")
+            code, out = run(tmp / f"bad-{label}.json")
+            check(
+                f"a {label} timeout is refused with exit 2",
+                code == 2 and "timeout_seconds" in out,
+                f"{code} {out}",
+            )
+
         # A compile error whose offending source line happens to contain the
         # words. rustc echoes that line, so a plain search for the phrase would
         # find it and suppress the build-failure verdict; only libtest's own
