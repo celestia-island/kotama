@@ -608,65 +608,79 @@ pub fn module_mappings_with(
         };
         let same_path: Vec<&crate::MapEntry> =
             entries.iter().filter(|entry| entry.path == path).collect();
-        let mut buckets: Vec<(u64, Vec<&crate::MapEntry>)> = Vec::new();
+        let Some(loads) = loads else {
+            // Non-ELF images (wine PE, scripts) have no PT_LOAD table; they are
+            // grouped by proximity and accepted on having an executable mapping.
+            for (bias, members) in buckets_of(&same_path, bias_of) {
+                if !members.iter().any(|entry| entry.executable) {
+                    continue;
+                }
+                let start = members.iter().map(|e| e.start).min().unwrap_or(bias);
+                let end = members.iter().map(|e| e.end).max().unwrap_or(start);
+                out.push(ModuleMapping {
+                    start,
+                    end,
+                    base: start,
+                    path: path.to_string(),
+                });
+            }
+            continue;
+        };
+        // A load bias belongs to the image, but `start - offset` only equals it when
+        // every segment has the same `p_vaddr - p_offset`. A large-page-aligned
+        // image does not: with `-z max-page-size=0x200000` its segments differ in
+        // that quantity by megabytes, so clustering by `start - offset` splits one
+        // image into several buckets and none of them matches the whole PT_LOAD
+        // table - the module silently disappears. Candidate biases come from the
+        // segment table instead: every mapped start is some segment's page-aligned
+        // vaddr above the bias.
+        let mut candidates: Vec<u64> = Vec::new();
         for entry in &same_path {
-            let bias = bias_of(entry);
-            match buckets
-                .iter_mut()
-                .find(|(kept, _)| bias.abs_diff(*kept) <= 8 * 0x1000)
-            {
-                Some((_, members)) => members.push(entry),
-                None => buckets.push((bias, vec![entry])),
+            for (vaddr, _, _, _, _) in &loads.segments {
+                if let Some(base) = entry.start.checked_sub(vaddr & !0xfff) {
+                    if !candidates.contains(&base) {
+                        candidates.push(base);
+                    }
+                }
             }
         }
-        buckets.sort_by_key(|(bias, _)| *bias);
-        for (bias, members) in buckets {
-            let has_exec = members.iter().any(|entry| entry.executable);
-            let start = members
+        candidates.sort_unstable();
+        for bias in candidates {
+            // The entries that belong to this candidate: their start, read as an
+            // image address, falls inside one of the segments' file-backed pages.
+            let members: Vec<&crate::MapEntry> = same_path
                 .iter()
-                .map(|entry| entry.start)
-                .min()
-                .unwrap_or(bias);
-            let path_end = members.iter().map(|entry| entry.end).max().unwrap_or(start);
-            // Every ELF bucket goes through the PT_LOAD check — including a
-            // lone one: a whole-file private re-map is also a single bucket, and
-            // accepting single buckets by `has_exec` alone let it anchor at a
-            // random address. Non-ELF images (wine PE, scripts) have no PT_LOAD
-            // and fall back to having an executable mapping.
-            let is_image = match &loads {
-                Some(loads) => {
-                    let vaddr_bias = start
-                        - loads
-                            .segments
-                            .first()
-                            .map_or(0, |(vaddr, _, _, _, _)| *vaddr);
-                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)
-                }
-                None => has_exec,
-            };
-            if !is_image {
+                .copied()
+                .filter(|entry| {
+                    let image_addr = entry.start.wrapping_sub(bias);
+                    loads.segments.iter().any(|(vaddr, _, filesz, _, _)| {
+                        let seg_start = vaddr & !0xfff;
+                        let seg_end = (vaddr + filesz + 0xfff) & !0xfff;
+                        image_addr >= seg_start && image_addr < seg_end
+                    })
+                })
+                .collect();
+            if members.is_empty() || !members.iter().any(|entry| entry.executable) {
                 continue;
             }
+            // Every ELF candidate goes through the PT_LOAD check - including a lone
+            // one: a whole-file private re-map is also a lone candidate, and
+            // accepting it on `has_exec` alone let it anchor at a wrong address.
+            if !matches_elf_loads(&loads, &members, bias) {
+                continue;
+            }
+            let start = members.iter().map(|e| e.start).min().unwrap_or(bias);
+            let path_end = members.iter().map(|e| e.end).max().unwrap_or(start);
             // The anchor range reaches to the image's .bss tail: a static in the
-            // anonymous tail is still an anchor, and its offset is relative to
-            // the image base (lowest mapped address), not to the file-backed end.
-            let end = match &loads {
-                Some(loads) => {
-                    let vaddr_bias = start
-                        - loads
-                            .segments
-                            .first()
-                            .map_or(0, |(vaddr, _, _, _, _)| *vaddr);
-                    loads
-                        .segments
-                        .iter()
-                        .map(|(vaddr, _, _, memsz, _)| vaddr_bias + vaddr + memsz)
-                        .max()
-                        .unwrap_or(path_end)
-                        .max(path_end)
-                }
-                None => path_end,
-            };
+            // anonymous tail is still an anchor, and its offset is relative to the
+            // image base (lowest mapped address), not to the file-backed end.
+            let end = loads
+                .segments
+                .iter()
+                .map(|(vaddr, _, _, memsz, _)| bias + vaddr + memsz)
+                .max()
+                .unwrap_or(path_end)
+                .max(path_end);
             out.push(ModuleMapping {
                 start,
                 end,
@@ -676,6 +690,28 @@ pub fn module_mappings_with(
         }
     }
     out
+}
+
+/// Group one path's mappings by near-equal `start - offset`, for images without a
+/// PT_LOAD table to read the bias from.
+#[cfg(target_os = "linux")]
+fn buckets_of<'a>(
+    same_path: &[&'a crate::MapEntry],
+    bias_of: impl Fn(&crate::MapEntry) -> u64,
+) -> Vec<(u64, Vec<&'a crate::MapEntry>)> {
+    let mut buckets: Vec<(u64, Vec<&crate::MapEntry>)> = Vec::new();
+    for entry in same_path {
+        let bias = bias_of(entry);
+        match buckets
+            .iter_mut()
+            .find(|(kept, _)| bias.abs_diff(*kept) <= 8 * 0x1000)
+        {
+            Some((_, members)) => members.push(entry),
+            None => buckets.push((bias, vec![entry])),
+        }
+    }
+    buckets.sort_by_key(|(bias, _)| *bias);
+    buckets
 }
 
 /// 目标进程的指针宽度：Linux 读主映像的 ELF class（1 = 32 位，2 = 64 位）；
@@ -1398,6 +1434,81 @@ mod tests {
             mappings.is_empty(),
             "a monolithic copy must not be an image: {mappings:?}"
         );
+    }
+
+    /// 真进程、真文件、真 `/proc/<pid>/maps`：一个大页对齐的二进制（`-z`
+    /// `max-page-size=0x200000` 的链接产物）必须在映射里被认出来。
+    ///
+    /// 用系统二进制当样本是因为链接器怎么排段决定了这条路径的形状；`cc` 在同
+    /// 一台机器上给的布局不一定带这个特征。样本不在就跳过。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_page_binary_is_recognised_in_a_live_process() {
+        // Candidates that are built with large pages; the first that exists wins.
+        let candidate = ["/usr/bin/gperf", "/usr/bin/mkfontscale", "/usr/bin/xinit"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists());
+        let Some(binary) = candidate else {
+            eprintln!("skip: no large-page binary on this system");
+            return;
+        };
+        let mut child = std::process::Command::new(binary)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the large-page probe");
+        // Give it a moment to map, then read its maps while it is still alive.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let maps =
+            std::fs::read_to_string(format!("/proc/{}/maps", child.id())).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!maps.is_empty(), "the probe published its maps");
+        let mappings = module_mappings_from_maps(&maps);
+        let found = mappings.iter().find(|m| m.path == binary);
+        assert!(
+            found.is_some(),
+            "{binary} is one module in its own maps: {mappings:?}\n{maps}"
+        );
+        let found = found.unwrap();
+        assert!(found.end > found.start, "the module has a range");
+    }
+
+    /// 大页对齐映像的段间 \`p_vaddr - p_offset\` 差数兆字节，按 bias 聚类会把它们拆散，
+    /// 整张映像被静默丢掉——探针路径（\`live_elf\`）早已按 ELF 魔数枚举候选避开这一点，
+    /// 这条路没有。这条测试用一条大页形状的 PT_LOAD 表钉住它。
+    ///
+    /// mutate: M31 (a non-image bucket still anchors) 的反面：大页映像整张消失。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_page_image_is_not_split_into_buckets() {
+        // 大页对齐程序的真实形状，取自一个系统二进制
+        // （`readelf -lW /usr/bin/gperf`）：第一段 vaddr == offset，第二段
+        // vaddr - offset == 0x200000。按 `start - offset` 聚类会把这两条映射
+        // 分到相隔 0x200000 的两个桶里，而两个桶都和完整 PT_LOAD 表不符——模块
+        // 于是整张消失。
+        let loads = ElfLoads {
+            segments: vec![
+                (0x0000_0000, 0x0000_0000, 0x0001_4f81, 0x0001_4f81, 5), // R E
+                (0x0021_55e0, 0x0001_55e0, 0x0000_0b88, 0x0000_10c8, 6), // RW
+            ],
+        };
+        let bias = 0x7f00_0000_0000u64;
+        let maps = maps_for(&loads, "/bigpage", bias);
+        let mappings = module_mappings_with(&maps, &|path| {
+            if path == "/bigpage" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            mappings.len(),
+            1,
+            "the image is one module, not nothing: {mappings:?}\n{maps}"
+        );
+        assert_eq!(mappings[0].base, bias);
     }
 
     /// 拿一个真实映像的 PT_LOAD，合成它应有的 maps 行，matcher 原样接受（单桶也
