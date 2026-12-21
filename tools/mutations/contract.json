@@ -13,8 +13,8 @@
     {
       "name": "M1 an address typed as a number",
       "file": "cfg",
-      "find": "    pub start: String,",
-      "repl": "    pub start: u64,"
+      "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
+      "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[ts(type = \"number\")]\n    pub start: String,"
     },
     {
       "name": "M2 a bounds limit typed as a number",
@@ -35,16 +35,17 @@
       "repl": "    pub blocks: Vec<NodeJson>,"
     },
     {
-      "name": "M5 a re-export dropped",
-      "file": "lib",
-      "find": "    PageJson, SymbolJson, TableSlotJson, TerminatorJson,\n};",
-      "repl": "    SymbolJson, TableSlotJson, TerminatorJson,\n};"
-    },
-    {
       "name": "M6 the serde attribute dropped while the TS one stayed",
       "file": "cfg",
       "find": "    #[serde(skip_serializing_if = \"Option::is_none\")]\n    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,",
       "repl": "    // mutate: M3 (an omitted field rendered as required)\n    #[ts(optional)]\n    pub branch_cond: Option<String>,"
+    },
+    {
+      "name": "M7 an address written to the wire as a number",
+      "file": "cfg",
+      "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
+      "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[serde(serialize_with = \"start_as_number\")]\n    pub start: String,"
     }
-  ]
+  ],
+  "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."
 }

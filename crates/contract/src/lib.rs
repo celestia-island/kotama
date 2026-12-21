@@ -20,7 +20,8 @@
 
 pub mod cfg;
 
-// mutate: M5 (a re-export dropped)
+// A dropped re-export here fails the build: the tests import these names from
+// the crate root. That is the check, and it needs no mutant.
 pub use cfg::{
     BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson, LayoutJson, ModuleJson, NodeJson,
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,

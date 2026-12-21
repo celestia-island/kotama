@@ -4,7 +4,8 @@
 //! fields are optional on both sides of the line.
 
 // Imported from the crate root on purpose: these `pub use`s are the public
-// surface, and a dropped re-export has to fail the build (mutate M5).
+// surface, and a dropped re-export has to fail the build. That is the check:
+// it needs no mutant, and the spec's note says so.
 use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
@@ -41,10 +42,22 @@ fn committed() -> BTreeMap<String, String> {
     read_dir(&default_out_dir())
 }
 
-fn binding(name: &str) -> String {
-    committed()
-        .remove(name)
-        .unwrap_or_else(|| panic!("missing binding {name}"))
+/// The bindings as the Rust emits them right now, not as they were last
+/// committed. Every test that pins a declared shape reads these: a `#[ts]` or
+/// serde attribute changes what is emitted, and a committed file cannot show
+/// that. Only the drift test and the header test read `committed()`: the first
+/// needs both copies to compare, the second is about the committed directory.
+fn exported(tag: &str) -> BTreeMap<String, String> {
+    // The tag keeps parallel tests apart: two callers sharing one directory
+    // would race between one reading and the other deleting it. A caller may
+    // pass a module path, and `:` is not a legal path component on Windows - it
+    // is the drive and alternate-stream separator - so it is replaced.
+    let tag = tag.replace(':', "-");
+    let tmp = fresh_dir(&format!("exported-{tag}"));
+    export_bindings(&tmp).unwrap();
+    let live = read_dir(&tmp);
+    std::fs::remove_dir_all(&tmp).ok();
+    live
 }
 
 /// The committed bindings are what `export_bindings` writes today, byte for byte.
@@ -55,10 +68,7 @@ fn binding(name: &str) -> String {
 /// against a contract that no longer exists.
 #[test]
 fn the_bindings_are_current() {
-    let tmp = fresh_dir("drift");
-    export_bindings(&tmp).unwrap();
-    let fresh = read_dir(&tmp);
-    std::fs::remove_dir_all(&tmp).ok();
+    let fresh = exported(concat!(module_path!(), "::", line!()));
     let committed = committed();
     assert_eq!(
         fresh.keys().collect::<Vec<_>>(),
@@ -89,7 +99,7 @@ fn export_bindings_is_deterministic() {
 }
 
 /// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
-/// fails the build (mutate M5 names them). They are the closure of `CfgJson`;
+/// fails the build; no mutant is needed for that. They are the closure of `CfgJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
 fn the_crate_root_names_all_twelve_types() {
@@ -122,7 +132,17 @@ fn the_crate_root_names_all_twelve_types() {
 /// mutate: M1 (an address typed as a number) / M2 (a bounds limit as a number).
 #[test]
 fn addresses_are_strings_and_never_bigint() {
-    let node = binding("NodeJson.ts");
+    // Exported now, not read from the committed copy: this pins what the Rust
+    // emits today, so a `#[ts]` attribute that turns an address into a number
+    // fails here, in the test that is about addresses, rather than only in
+    // the drift test that is about staleness.
+    let fresh = exported(concat!(module_path!(), "::", line!()));
+    let get = |name: &str| {
+        fresh
+            .get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
+    let node = get("NodeJson.ts");
     assert!(
         node.contains("start: string,"),
         "node start is an address string"
@@ -132,16 +152,16 @@ fn addresses_are_strings_and_never_bigint() {
         "node end is an address string"
     );
     assert!(node.contains("id: string,"), "node id is an address string");
-    let edge = binding("EdgeJson.ts");
+    let edge = get("EdgeJson.ts");
     assert!(edge.contains("from: string,"));
     assert!(edge.contains("to: string,"));
     assert!(edge.contains("insn: string,"));
-    let bounds = binding("BoundsJson.ts");
+    let bounds = get("BoundsJson.ts");
     assert!(
         bounds.contains("limit: string,"),
         "bounds limit is an address string"
     );
-    for (name, text) in committed() {
+    for (name, text) in &fresh {
         assert!(
             !text.contains("bigint"),
             "{name}: JSON never carries a bigint"
@@ -156,6 +176,11 @@ fn addresses_are_strings_and_never_bigint() {
 /// mutate: M4 (the top-level `nodes` renamed).
 #[test]
 fn the_wire_shape_is_the_cfg_document() {
+    let live = exported(concat!(module_path!(), "::", line!()));
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     let cfg = binding("CfgJson.ts");
     for field in [
         "schema: string,",
@@ -194,6 +219,11 @@ fn the_wire_shape_is_the_cfg_document() {
 /// is `string` and not a closed union.
 #[test]
 fn enums_are_open_strings_not_closed_unions() {
+    let live = exported(concat!(module_path!(), "::", line!()));
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     let edge = binding("EdgeJson.ts");
     assert!(
         edge.contains("kind: string,"),
@@ -209,7 +239,7 @@ fn enums_are_open_strings_not_closed_unions() {
     assert!(hole.contains("reason: string,"));
     let symbol = binding("SymbolJson.ts");
     assert!(symbol.contains("kind: string,"));
-    for (name, text) in committed() {
+    for (name, text) in &live {
         assert!(
             !text.contains("\"fallthrough\"") && !text.contains("\"cond-true\""),
             "{name}: an enum was closed into a union"
@@ -223,6 +253,11 @@ fn enums_are_open_strings_not_closed_unions() {
 /// mutate: M3 (an omitted field rendered as required).
 #[test]
 fn omitted_fields_are_optional_properties() {
+    let live = exported(concat!(module_path!(), "::", line!()));
+    let binding = |name: &str| {
+        live.get(name)
+            .unwrap_or_else(|| panic!("missing binding {name}"))
+    };
     assert!(binding("NodeJson.ts").contains("branch_cond?: string,"));
     assert!(binding("TerminatorJson.ts").contains("mnemonic?: string,"));
     assert!(binding("TerminatorJson.ts").contains("target?: string,"));
@@ -230,7 +265,7 @@ fn omitted_fields_are_optional_properties() {
     // Fields that are always present but nullable stay `T | null`: `name` and `next`.
     assert!(binding("FunctionMetaJson.ts").contains("name: string | null,"));
     assert!(binding("PageJson.ts").contains("next: string | null,"));
-    for (name, text) in committed() {
+    for (name, text) in &live {
         let nullable = text.matches("| null").count();
         assert!(
             nullable <= 2,
@@ -265,8 +300,8 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// table in the same commit. A field that changes type (an address becoming
 /// `number`, a byte count becoming `bigint`, an open enum closing into a union)
 /// fails by name, and a field that is added without a row here fails the count.
-/// The drift test catches an unregenerated binding; this catches a regenerated
-/// one that is wrong.
+/// Like the drift test this reads a live export; what it adds is the per-field
+/// table, so a regenerated binding with the wrong type fails here by name.
 ///
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
@@ -379,7 +414,10 @@ fn every_field_has_the_documented_type() {
             &["at: string,", "reason: string,", "insn?: string,"],
         ),
     ];
-    let files = committed();
+    // A live export, for the same reason as the address test: this must see
+    // what the Rust emits now, or a `#[ts]` attribute that changes a field's
+    // declared type passes it untouched.
+    let files = exported(concat!(module_path!(), "::", line!()));
     assert_eq!(
         files.len(),
         expected.len(),
@@ -442,6 +480,17 @@ fn the_json_omits_what_serde_omits() {
         branch_cond: None,
     };
     let json = serde_json::to_string(&node).unwrap();
+    // Addresses on the wire are strings, not numbers: a 64-bit address does
+    // not fit a JavaScript number and `JSON.parse` never yields a bigint. The
+    // Rust field is a `String`, but serde can still write it as a number - that
+    // is the gap this assertion closes, and no TS binding can see it.
+    // mutate: M7 (an address written to the wire as a number)
+    assert!(
+        json.contains(r#""start":"0x10""#),
+        "start must be an address string on the wire: {json}"
+    );
+    assert!(json.contains(r#""end":"0x20""#), "end: {json}");
+    assert!(json.contains(r#""id":"0x10""#), "id: {json}");
     assert!(!json.contains("branch_cond"), "omitted: {json}");
     assert!(!json.contains("mnemonic"));
     assert!(!json.contains("target"));
@@ -457,6 +506,11 @@ fn the_json_omits_what_serde_omits() {
         confidence: None,
     };
     let json = serde_json::to_string(&edge).unwrap();
+    // Same shape on every address-bearing DTO, so a serializer swapped onto
+    // any one of them is caught here rather than only on the node.
+    assert!(json.contains(r#""from":"0x10""#), "from: {json}");
+    assert!(json.contains(r#""to":"0x20""#), "to: {json}");
+    assert!(json.contains(r#""insn":"0x1f""#), "insn: {json}");
     assert!(!json.contains("external"), "false is omitted: {json}");
     assert!(!json.contains("table"));
 
@@ -469,6 +523,7 @@ fn the_json_omits_what_serde_omits() {
         insn: None,
     };
     let json = serde_json::to_string(&hole).unwrap();
+    assert!(json.contains(r#""at":"0x30""#), "at: {json}");
     assert!(!json.contains("insn"), "{json}");
 
     // Always present, nullable: the key is there with `null`.
@@ -480,5 +535,6 @@ fn the_json_omits_what_serde_omits() {
         next: None,
     };
     let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains(r#""cursor":"0x10""#), "cursor: {json}");
     assert!(json.contains("\"next\":null"), "{json}");
 }
