@@ -503,7 +503,14 @@ pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u
     let expected: Vec<(u64, u64)> = loads
         .segments
         .iter()
-        .map(|(vaddr, _offset, filesz, _memsz, _flags)| (bias + vaddr, bias + vaddr + filesz))
+        // Saturating: a malformed header can put p_vaddr+p_filesz past the end of
+        // the address space, and a matcher must reject that rather than panic.
+        .map(|(vaddr, _offset, filesz, _memsz, _flags)| {
+            (
+                bias.saturating_add(*vaddr),
+                bias.saturating_add(*vaddr).saturating_add(*filesz),
+            )
+        })
         .collect();
     let spans: Vec<(u64, u64)> = entries.iter().map(|e| (e.start, e.end)).collect();
     if page_merge(&spans) != page_merge(&expected) {
@@ -537,8 +544,12 @@ pub fn matches_elf_loads(loads: &ElfLoads, entries: &[&crate::MapEntry], bias: u
             };
             let mut matched: Option<(u64, u64, u32)> = None;
             for (vaddr, offset, filesz, _memsz, flags) in &loads.segments {
-                let seg_start = (bias + vaddr) & !0xfff;
-                let seg_end = (bias + vaddr + filesz + 0xfff) & !0xfff;
+                let seg_start = bias.saturating_add(*vaddr) & !0xfff;
+                let seg_end = bias
+                    .saturating_add(*vaddr)
+                    .saturating_add(*filesz)
+                    .saturating_add(0xfff)
+                    & !0xfff;
                 if page >= seg_start && page < seg_end {
                     matched = Some((*vaddr, *offset, *flags));
                     break;
@@ -649,15 +660,15 @@ pub fn module_mappings_with(
                 .binary_search_by_key(&start, |entry| entry.start)
                 .is_ok()
         };
+        // Every mapping could be the start of any segment, so every (mapping,
+        // segment) pair proposes a bias. The set is deduplicated, and a candidate
+        // survives only when the segment it was derived from really starts at that
+        // mapping - that check is what keeps the candidate count small once the
+        // mappings are sorted.
         let mut candidates: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
-        for (_, members) in buckets_of(&same_path, bias_of) {
-            let Some(lowest) = members.iter().map(|entry| entry.start).min() else {
-                continue;
-            };
+        for entry in &same_path {
             for (vaddr, _, _, _, _) in &loads.segments {
-                if let Some(base) = lowest.checked_sub(vaddr & !0xfff) {
-                    // A candidate is worth looking at only when the segment it was
-                    // derived from actually starts where the mapping does.
+                if let Some(base) = entry.start.checked_sub(vaddr & !0xfff) {
                     if base.checked_add(vaddr & !0xfff).is_some_and(mapped) {
                         candidates.insert(base);
                     }
@@ -1205,6 +1216,39 @@ mod tests {
         assert!(scan.chains.iter().all(|c| c.offsets.len() == 2));
     }
 
+    /// 同一文件在**镜像起始地址下方**还映射了一页（同桶，因为 `start - offset`
+    /// 只差 0x1000）：镜像本身仍在。
+    ///
+    /// 桶的「最低映射」不是映像的起点，所以拿它去反推 bias 会算错——真 bias 必须由
+    /// 每一个映射分别提出候选才拿得到。
+    ///
+    /// mutate: M51 (only the lowest mapping of a bucket proposes a bias).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_page_below_the_image_does_not_hide_it() {
+        let loads = ElfLoads {
+            segments: vec![(0x0000_0000, 0x0000_0000, 0x0000_1000, 0x0000_1000, 5)],
+        };
+        let bias = 0x1000_0000u64;
+        let mut maps = format!(
+            "{:08x}-{:08x} r-xp 00000000 00:00 0 /img\n",
+            bias - 0x4000,
+            bias
+        );
+        maps.push_str(&maps_for(&loads, "/img", bias));
+        let mappings = module_mappings_with(&maps, &|path| {
+            if path == "/img" {
+                Some(Some(loads.clone()))
+            } else {
+                None
+            }
+        });
+        assert!(
+            mappings.iter().any(|m| m.base == bias),
+            "the image at {bias:#x} is in the result: {mappings:?}\n{maps}"
+        );
+    }
+
     /// 同一路径有两个 bias 桶时，由文件的 PT_LOAD 决定哪个是映像：真映像的段都被
     /// maps 覆盖；把同一文件逐页重映射（adv 的低地址多页副本）得到的桶对不上，不是模块。
     ///
@@ -1495,7 +1539,9 @@ mod tests {
                 .collect();
             let spread = deltas.iter().max().copied().unwrap_or(0)
                 - deltas.iter().min().copied().unwrap_or(0);
-            if spread >= 0x8000 {
+            // Strictly greater: at exactly the window the old clustering still
+            // held, so such a sample would not exercise the bug.
+            if spread > 8 * 0x1000 {
                 sample = Some(binary);
                 break;
             }

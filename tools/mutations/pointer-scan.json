@@ -213,12 +213,6 @@
       "file": "p",
       "find": "                members.extend_from_slice(&sorted[from..to]);",
       "repl": "                members.extend_from_slice(&sorted[from..]);"
-    },
-    {
-      "name": "M50 the member span runs past the segment end",
-      "file": "p",
-      "find": "                members.extend_from_slice(&sorted[from..to]);",
-      "repl": "                members.extend_from_slice(&sorted[from..]);"
     }
   ]
 }
