@@ -1437,18 +1437,24 @@ mod tests {
         bytes[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
         let ph = 52;
         bytes[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
-        bytes[ph + 0x04..ph + 0x08].copy_from_slice(&0u32.to_le_bytes()); // p_offset
+        bytes[ph + 0x04..ph + 0x08].copy_from_slice(&0x200u32.to_le_bytes()); // p_offset
         bytes[ph + 0x08..ph + 0x0c].copy_from_slice(&0x1000u32.to_le_bytes()); // p_vaddr
         bytes[ph + 0x10..ph + 0x14].copy_from_slice(&0x100u32.to_le_bytes()); // p_filesz
         bytes[ph + 0x14..ph + 0x18].copy_from_slice(&0x300u32.to_le_bytes()); // p_memsz
+        bytes[ph + 0x18..ph + 0x1c].copy_from_slice(&5u32.to_le_bytes()); // p_flags
         let loads = elf_loads(&bytes).expect("a 32-bit ELF with one PT_LOAD");
         assert_eq!(loads.segments.len(), 1);
-        let (_vaddr, _offset, filesz, memsz, _flags) = loads.segments[0];
+        let (vaddr, offset, filesz, memsz, flags) = loads.segments[0];
+        // Every field, at its own 32-bit offset: a swap of any two is a wrong read
+        // the size assertions alone would not see.
+        assert_eq!(vaddr, 0x1000, "p_vaddr at +0x8");
+        assert_eq!(offset, 0x200, "p_offset at +0x4");
         assert_eq!(filesz, 0x100, "the 32-bit size is p_filesz, not p_memsz");
         assert_eq!(
             memsz, 0x300,
             "and the memory size is reported as its own field"
         );
+        assert_eq!(flags, 5, "p_flags at +0x18");
     }
 
     /// 畸形 ELF 头：`e_phoff` 指向几百 MiB 之外——从头部拒绝，不按头部的大小分配。
