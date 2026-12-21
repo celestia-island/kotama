@@ -443,7 +443,7 @@ mod tests {
         let other = dir.join("other");
         std::fs::write(
             dir.join("other.c"),
-            b"int main(void){for(;;)pause();return 0;}\n",
+            b"#include <unistd.h>\nint main(void){for(;;)pause();return 0;}\n",
         )
         .unwrap();
         // The compiler was there for the first build; a second that fails is a

@@ -771,7 +771,7 @@ mod tests {
         let binary = scratch.path().join("probe");
         std::fs::write(
             &source,
-            b"__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;)pause();return 0;}\n",
+            b"#include <unistd.h>\n__attribute__((visibility(\"default\"))) int kotama_probe_export(int x){return x+1;}\nint main(){for(;;)pause();return 0;}\n",
         )
         .unwrap();
         let built = compile(&[
