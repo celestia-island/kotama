@@ -436,11 +436,7 @@ fn open_read_only_registers_a_read_only_session() {
     assert_eq!(reference.id, "live");
     assert_eq!(reference.target.pid(), pid);
     assert!(!reference.target.boot_token().is_empty());
-    assert!(
-        reference.grant.has(Capability::ReadMemory)
-            && !reference.grant.has(Capability::WriteMemory),
-        "read-only, exactly"
-    );
+    assert_eq!(reference.grant, Grant::read_only(), "read-only, exactly");
     assert_eq!(registry.len(), 1);
 }
 
