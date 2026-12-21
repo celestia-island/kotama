@@ -206,13 +206,22 @@ mod tests {
         )
         .await
         .expect("binds");
-        for body in [
-            "not json",
-            "",
-            "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"kotama.health\"]",
+        // Three shapes, three different 400s - the router's extractor answers
+        // none of them with a JSON-RPC envelope the TCP face would produce:
+        // a body that is not JSON is `text/plain`, and a JSON value the request
+        // type cannot decode (a batch, a missing field, a bad id) is a bare
+        // `-32700` object with no `jsonrpc` and no echoed id.
+        for (body, want) in [
+            ("not json", "text/plain"),
+            ("", "text/plain"),
+            (
+                r#"[{"jsonrpc":"2.0","id":1,"method":"kotama.health"}]"#,
+                "-32700",
+            ),
         ] {
             let (status, text) = post_raw(server.local_addr(), body).await;
             assert!(status.contains("400"), "{body:?}: {status} {text}");
+            assert!(text.contains(want), "{body:?}: expected {want} in {text}");
         }
         server.shutdown().await;
     }
