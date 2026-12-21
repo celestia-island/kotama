@@ -47,6 +47,11 @@ ALLOWED = (
     ("Mach-O lane: no ld64.lld", "no standalone ld64.lld on this machine"),
     ("Mach-O lane: no llvm-strip", "no llvm-strip on this machine"),
     ("Cross lane: no llvm-objdump for the reference", "no llvm-objdump that knows this target"),
+    # The module-mapping lane reads a large-page-aligned binary off the system: not
+    # every machine has one, and some of the tools that do exit before their maps
+    # can be read. Both absences are named rather than passed over.
+    ("Mapping lane: no large-page binary", "no large-page binary on this system"),
+    ("Mapping lane: the sample exited", "exited before its maps could be read"),
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 

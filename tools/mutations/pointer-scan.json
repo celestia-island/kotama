@@ -115,14 +115,14 @@
     {
       "name": "M26 the PT_LOAD check is skipped",
       "file": "p",
-      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
-      "repl": "                    let _ = (loads, members, vaddr_bias);\n                    has_exec"
+      "find": "            if !matches_elf_loads(&loads, &members, bias) {",
+      "repl": "            if false {"
     },
     {
       "name": "M31 a non-image bucket still becomes a module",
       "file": "p",
-      "find": "            if !is_image {\n                continue;\n            }",
-      "repl": "            let _ = is_image;"
+      "find": "                if !members.iter().any(|entry| entry.executable) {",
+      "repl": "                if members.is_empty() {"
     },
     {
       "name": "M32 PT_LOAD parsing accepts every header type",
@@ -157,14 +157,14 @@
     {
       "name": "M39 the base subtracts the first segment's vaddr",
       "file": "p",
-      "find": "                base: start,\n                path: path.to_string(),",
-      "repl": "                base: start\n                    - match &loads {\n                        Some(loads) => loads.segments.first().map_or(0, |(vaddr, _, _, _, _)| *vaddr),\n                        None => 0,\n                    },\n                path: path.to_string(),"
+      "find": "            out.push(ModuleMapping {\n                start,\n                end,\n                base: start,",
+      "repl": "            out.push(ModuleMapping {\n                start,\n                end,\n                base: start.wrapping_sub(loads.segments.first().map_or(0, |(vaddr, _, _, _, _)| *vaddr)),"
     },
     {
       "name": "M40 the anchor range stops at the file-backed end",
       "file": "p",
-      "find": "                        .map(|(vaddr, _, _, memsz, _)| vaddr_bias + vaddr + memsz)",
-      "repl": "                        .map(|(vaddr, _, _, _memsz, _)| vaddr_bias + vaddr)"
+      "find": "                .map(|(vaddr, _, _, memsz, _)| bias.saturating_add(*vaddr).saturating_add(*memsz))",
+      "repl": "                .map(|(vaddr, _, _, _memsz, _)| bias.saturating_add(*vaddr))"
     },
     {
       "name": "M43 the phdr table cap is dropped",
@@ -181,14 +181,14 @@
     {
       "name": "M45 the ELF branch accepts a read-only image",
       "file": "p",
-      "find": "                    has_exec && matches_elf_loads(loads, &members, vaddr_bias)",
-      "repl": "                    matches_elf_loads(loads, &members, vaddr_bias)"
+      "find": "            if members.is_empty() || !members.iter().any(|entry| entry.executable) {",
+      "repl": "            if members.is_empty() {"
     },
     {
       "name": "M46 the non-ELF fallback rejects executables",
       "file": "p",
-      "find": "                None => has_exec,",
-      "repl": "                None => false,"
+      "find": "                if !members.iter().any(|entry| entry.executable) {",
+      "repl": "                if members.iter().any(|entry| entry.executable) {"
     },
     {
       "name": "M47 mapping file offsets are not checked",
@@ -207,6 +207,18 @@
       "file": "p",
       "find": "            page += 0x1000;",
       "repl": "            break;"
+    },
+    {
+      "name": "M50 the member span runs past the segment end",
+      "file": "p",
+      "find": "                members.extend_from_slice(&sorted[from..to]);",
+      "repl": "                members.extend_from_slice(&sorted[from..]);"
+    },
+    {
+      "name": "M51 only one mapping of a path proposes a bias",
+      "file": "p",
+      "find": "        for entry in &same_path {\n            for (vaddr, _, _, _, _) in &loads.segments {",
+      "repl": "        for entry in same_path.iter().take(1) {\n            for (vaddr, _, _, _, _) in &loads.segments {"
     }
   ]
 }
