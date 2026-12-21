@@ -45,8 +45,8 @@ fn committed() -> BTreeMap<String, String> {
 /// The bindings as the Rust emits them right now, not as they were last
 /// committed. Every test that pins a declared shape reads these: a `#[ts]` or
 /// serde attribute changes what is emitted, and a committed file cannot show
-/// that. Only the drift test and the two that are about the committed directory
-/// itself read `committed()` - and the module-level `binding` is now unused.
+/// that. Only the drift test and the header test read `committed()`: the first
+/// needs both copies to compare, the second is about the committed directory.
 fn exported(tag: &str) -> BTreeMap<String, String> {
     // The tag keeps parallel tests apart: two callers sharing one directory
     // would race between one reading and the other deleting it.
