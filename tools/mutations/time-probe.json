@@ -13,8 +13,8 @@
     {
       "name": "M2 the GOT slot is not read",
       "file": "t",
-      "find": "        let value = u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]));",
-      "repl": "        let value = 0u64;\n        let _ = raw;"
+      "find": "        let value = decode_slot(&raw);",
+      "repl": "        let value = 0;\n        let _ = &raw;"
     },
     {
       "name": "M3 unimported APIs are listed",
@@ -33,6 +33,18 @@
       "file": "t",
       "find": "    if entry.path == \"[vdso]\" {\n        return (\"vdso\", \"[vdso]\".to_string());\n    }",
       "repl": "    let _ = &entry.path;"
+    },
+    {
+      "name": "M9 the slot is always read as 8 bytes",
+      "file": "t",
+      "find": "    if raw.len() == 4 {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M10 the relocation table is read from disk",
+      "file": "t",
+      "find": "    let bytes = image.file_image(process)?;",
+      "repl": "    let bytes = std::fs::read(&image.path)?;"
     }
   ]
 }

@@ -589,6 +589,251 @@ fn macho_image_base(file: &object::File<'_>) -> u64 {
 /// 归一基址：ELF = 最小 LOAD 段 vaddr（gcc PIE 为 0、zig/lld PIE 为 0x100000、
 /// ET_EXEC 为 0x400000 一类）；PE = OptionalHeader 的 ImageBase（按偏移直读——
 /// `object::File` 没有暴露到 `PeFile` 的下钻口）。解析失败退 0（地址保持原样）。
+/// 只靠程序头与 `PT_DYNAMIC` 读出的 ELF 动态信息：导入的库名、具名动态重定位
+/// `(符号名, 写入位置 RVA)`。
+///
+/// 为什么不用 `object`：活体进程重组出的镜像**没有节头**（节头在文件末尾、不在任何
+/// PT_LOAD 里），而 `object::File::parse` 定位 `.dynamic` 要靠节头。loader 自己只用
+/// 程序头与 `PT_DYNAMIC`，这里照它的办法——读的是目标进程**装载时那份**，不是磁盘上
+/// 可能已被替换的文件。
+///
+/// `bias` 是这份镜像被装载到的基址：loader 会把 `DT_STRTAB`/`DT_SYMTAB`/`DT_*REL`
+/// 重定位成运行时绝对地址，读活体镜像时要减回去；读磁盘文件传 0。
+///
+/// # Errors
+/// 镜像不是 ELF64/ELF32、没有 `PT_DYNAMIC`，或动态段里的指针落在镜像之外。
+pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
+    let malformed = || ImageError::Parse("malformed ELF dynamic section".into());
+    let header = data.get(..0x40).ok_or_else(malformed)?;
+    if &header[..4] != b"\x7fELF" {
+        return Err(malformed());
+    }
+    let class = header[4];
+    let little = header[5] == 1;
+    let u16_at = |at: usize| -> Result<u16, ImageError> {
+        let raw = data.get(at..at + 2).ok_or_else(malformed)?;
+        Ok(if little {
+            u16::from_le_bytes([raw[0], raw[1]])
+        } else {
+            u16::from_be_bytes([raw[0], raw[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Result<u32, ImageError> {
+        let raw = data.get(at..at + 4).ok_or_else(malformed)?;
+        Ok(if little {
+            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
+        } else {
+            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
+        })
+    };
+    let u64_at = |at: usize| -> Result<u64, ImageError> {
+        let raw = data.get(at..at + 8).ok_or_else(malformed)?;
+        let mut array = [0u8; 8];
+        array.copy_from_slice(raw);
+        Ok(if little {
+            u64::from_le_bytes(array)
+        } else {
+            u64::from_be_bytes(array)
+        })
+    };
+    let (phoff, phentsize, phnum) = if class == 1 {
+        (u64::from(u32_at(0x1c)?), u16_at(0x2a)?, u16_at(0x2c)?)
+    } else {
+        (u64_at(0x20)?, u16_at(0x36)?, u16_at(0x38)?)
+    };
+    // Walk PT_LOAD first: vaddr → file offset, for every pointer in PT_DYNAMIC.
+    let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, offset, filesz)
+    let mut dynamic: Option<(u64, u64)> = None; // (vaddr, filesz)
+    for index in 0..u64::from(phnum) {
+        let at = usize::try_from(phoff + index * u64::from(phentsize)).map_err(|_| malformed())?;
+        let kind = u32_at(at)?;
+        let (vaddr, offset, filesz) = if class == 1 {
+            (
+                u64::from(u32_at(at + 0x8)?),
+                u64::from(u32_at(at + 0x4)?),
+                u64::from(u32_at(at + 0x10)?),
+            )
+        } else {
+            (u64_at(at + 0x10)?, u64_at(at + 0x8)?, u64_at(at + 0x20)?)
+        };
+        if kind == 1 {
+            loads.push((vaddr, offset, filesz));
+        } else if kind == 2 {
+            dynamic = Some((vaddr, filesz));
+        }
+    }
+    let Some((dynamic_vaddr, dynamic_size)) = dynamic else {
+        return Err(ImageError::Parse("no PT_DYNAMIC".into()));
+    };
+    // vaddr → file offset via the PT_LOAD that carries it.
+    // A pointer in PT_DYNAMIC is either the link-time vaddr (on disk) or the
+    // runtime address the loader rebased it to (in a live image). Try the raw
+    // value against the PT_LOAD vaddrs first, then the value with the load bias
+    // taken off: an ET_EXEC image has a non-zero bias *and* link-time vaddrs
+    // that already include it, so only one of the two can match.
+    let to_offset = |raw: u64| -> Option<usize> {
+        let lookup = |vaddr: u64| {
+            loads.iter().find_map(|(load_vaddr, offset, filesz)| {
+                (vaddr >= *load_vaddr && vaddr < load_vaddr + filesz)
+                    .then(|| usize::try_from(offset + (vaddr - load_vaddr)).ok())
+                    .flatten()
+            })
+        };
+        lookup(raw).or_else(|| lookup(raw.checked_sub(bias)?))
+    };
+    // PT_DYNAMIC is an array of (tag, value) pairs.
+    let stride = if class == 1 { 8 } else { 16 };
+    let entries = usize::try_from(dynamic_size / u64::try_from(stride).unwrap_or(1)).unwrap_or(0);
+    let dyn_start = to_offset(dynamic_vaddr).ok_or_else(malformed)?;
+    // Two passes: a size tag may precede or follow the table it describes
+    // (`PLTRELSZ` comes before `JMPREL` in this very image), so pair by tag,
+    // not by adjacency.
+    let mut tags: Vec<(u64, u64)> = Vec::with_capacity(entries);
+    for index in 0..entries {
+        let at = dyn_start + index * stride;
+        let (tag, value) = if class == 1 {
+            (u64::from(u32_at(at)?), u64::from(u32_at(at + 4)?))
+        } else {
+            (u64_at(at)?, u64_at(at + 8)?)
+        };
+        if tag == 0 {
+            break; // DT_NULL ends the section
+        }
+        tags.push((tag, value));
+    }
+    let tag_value = |wanted: u64| {
+        tags.iter()
+            .find(|(tag, _)| *tag == wanted)
+            .map(|(_, value)| *value)
+    };
+    let strtab = tag_value(5); // DT_STRTAB
+    let symtab = tag_value(6); // DT_SYMTAB
+    let rela_ent = tag_value(9); // DT_RELAENT
+    let needed: Vec<u64> = tags
+        .iter()
+        .filter(|(tag, _)| *tag == 1) // DT_NEEDED (repeatable)
+        .map(|(_, value)| *value)
+        .collect();
+    // (table vaddr, byte size): DT_RELA + DT_RELASZ, DT_JMPREL + DT_PLTRELSZ.
+    let mut rela_tables: Vec<(u64, u64)> = Vec::new();
+    if let Some(table) = tag_value(7) {
+        rela_tables.push((table, tag_value(8).unwrap_or(0)));
+    }
+    if let Some(table) = tag_value(23) {
+        rela_tables.push((table, tag_value(2).unwrap_or(0)));
+    }
+    let strtab_off = to_offset(strtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
+    let symtab_off = to_offset(symtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
+    let str_at = |offset: u64| -> Option<String> {
+        let start = strtab_off + usize::try_from(offset).ok()?;
+        let rest = data.get(start..)?;
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        Some(String::from_utf8_lossy(&rest[..end]).into_owned())
+    };
+    let sym_name = |index: u64| -> Option<String> {
+        let sym_size = if class == 1 { 16 } else { 24 };
+        let at = symtab_off + usize::try_from(index * sym_size).ok()?;
+        let name_offset = u64::from(u32_at(at).ok()?);
+        str_at(name_offset)
+    };
+    let mut symbol_relocations = Vec::new();
+    for (table_vaddr, size) in &rela_tables {
+        if *size == 0 {
+            continue;
+        }
+        let ent = if rela_ent.unwrap_or(0) == 0 {
+            if class == 1 {
+                8
+            } else {
+                24
+            }
+        } else {
+            rela_ent.unwrap_or(0)
+        };
+        let count = size / ent;
+        let table_off = to_offset(*table_vaddr).ok_or_else(malformed)?;
+        for index in 0..count {
+            let at = table_off + usize::try_from(index * ent).map_err(|_| malformed())?;
+            let (r_offset, r_info) = if class == 1 {
+                (u64::from(u32_at(at)?), u64::from(u32_at(at + 4)?))
+            } else {
+                (u64_at(at)?, u64_at(at + 8)?)
+            };
+            let sym_index = if class == 1 {
+                r_info >> 8
+            } else {
+                r_info >> 32
+            };
+            if sym_index == 0 {
+                continue;
+            }
+            // r_offset is the link-time vaddr of the write site; normalise it to an
+            // RVA from the image base (lowest PT_LOAD vaddr) so a live consumer
+            // adds the runtime base once.
+            let lowest_vaddr = loads.iter().map(|(vaddr, _, _)| *vaddr).min().unwrap_or(0);
+            let r_offset = r_offset.checked_sub(lowest_vaddr).unwrap_or(r_offset);
+            if let Some(name) = sym_name(sym_index) {
+                if !name.is_empty() {
+                    symbol_relocations.push((name, r_offset));
+                }
+            }
+        }
+    }
+    symbol_relocations.sort();
+    symbol_relocations.dedup();
+    let needed = needed.into_iter().filter_map(str_at).collect();
+    Ok(DynamicInfo {
+        needed,
+        symbol_relocations,
+    })
+}
+
+/// [`dynamic_info`] 的结果。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DynamicInfo {
+    /// `DT_NEEDED` 列出的库名（原样，通常是 `libc.so.6`）。
+    pub needed: Vec<String>,
+    /// 具名动态重定位：`(符号名, 写入位置 RVA)`——写入位置就是 GOT 槽。
+    pub symbol_relocations: Vec<(String, u64)>,
+}
+
+/// 具名动态重定位的解析本体：`to_rva` 把绝对地址归一到映像基址。
+fn dynamic_symbol_relocations(
+    file: &object::File<'_>,
+    to_rva: impl Fn(u64) -> u64,
+) -> Vec<(String, u64)> {
+    let mut symbol_relocations = Vec::new();
+    let dynamic_table = file.dynamic_symbol_table();
+    if let Some(iterator) = file.dynamic_relocations() {
+        for (offset, relocation) in iterator {
+            if relocation.kind() == object::RelocationKind::Relative {
+                continue;
+            }
+            let object::RelocationTarget::Symbol(index) = relocation.target() else {
+                continue;
+            };
+            // Index into the dynamic symbol *table*: the iterator form
+            // (`dynamic_symbols`) skips the null entry at index 0, which
+            // shifts every name by one against the relocation's index.
+            let Some(table) = &dynamic_table else {
+                continue;
+            };
+            let Ok(named) = table.symbol_by_index(index) else {
+                continue;
+            };
+            match named.name() {
+                Ok(name) if !name.is_empty() => {
+                    symbol_relocations.push((name.to_string(), to_rva(offset)));
+                }
+                _ => {}
+            }
+        }
+    }
+    symbol_relocations.sort();
+    symbol_relocations.dedup();
+    symbol_relocations
+}
+
 fn image_base(file: &object::File<'_>, data: &[u8], container: Container) -> u64 {
     match container {
         Container::Elf64 | Container::Elf32 => file
@@ -1632,39 +1877,7 @@ impl LoadedModule {
         // kind mapping differs per architecture, while "names a defined symbol and
         // is not relative" is the same on all of them. A relocation may name a
         // symbol by index; the name is what a consumer looks the slot up by.
-        let mut symbol_relocations = Vec::new();
-        // `object` is explicit that a dynamic relocation's symbol index refers to
-        // the *dynamic* symbol table, not the symbol table `symbol_by_index` reads:
-        // asking the latter gives "Invalid ELF symbol index" for every one of them.
-        // Enumerate dynsym in order so index == position.
-        let dynamic_table = file.dynamic_symbol_table();
-        if let Some(iterator) = file.dynamic_relocations() {
-            for (offset, relocation) in iterator {
-                if relocation.kind() == object::RelocationKind::Relative {
-                    continue;
-                }
-                let object::RelocationTarget::Symbol(index) = relocation.target() else {
-                    continue;
-                };
-                // Index into the dynamic symbol *table*: the iterator form
-                // (`dynamic_symbols`) skips the null entry at index 0, which
-                // shifts every name by one against the relocation's index.
-                let Some(table) = &dynamic_table else {
-                    continue;
-                };
-                let Ok(named) = table.symbol_by_index(index) else {
-                    continue;
-                };
-                match named.name() {
-                    Ok(name) if !name.is_empty() => {
-                        symbol_relocations.push((name.to_string(), to_rva(offset)));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        symbol_relocations.sort();
-        symbol_relocations.dedup();
+        let symbol_relocations = dynamic_symbol_relocations(file, to_rva);
         let debug_functions = dwarf_functions(file, base);
         let eh_frame_functions = frame_functions(file, base);
         let macho_function_starts = macho_function_starts::function_start_symbols(data, base);
@@ -1841,7 +2054,7 @@ mod tests {
     /// 索引 0 的空符号——按迭代位置取名会让每个名字错位一条（`nanosleep` 落在
     /// `0xa090` 而不是 `0xa098`）。按表索引取才与 `readelf -r` 逐条一致。
     ///
-    /// mutate: M1 (relocation names are taken by iteration position).
+    /// mutate: M1 (relocation names are taken from the wrong symbol index).
     #[cfg(target_os = "linux")]
     #[test]
     fn symbol_relocations_match_readelf() {
@@ -1853,11 +2066,46 @@ mod tests {
                 .find(|(reloc, _)| reloc == name)
                 .map(|(_, rva)| *rva)
         };
-        // Values from `readelf -rW /bin/sleep` on this image.
-        assert_eq!(slot("nanosleep"), Some(0xa098));
-        assert_eq!(slot("free"), Some(0xa000));
-        assert_eq!(slot("__libc_start_main"), Some(0x9fb8));
+        // Ground truth from `readelf -rW` on this host's image, so the test does
+        // not bake one distro's link addresses in.
+        for name in ["nanosleep", "free", "__libc_start_main"] {
+            let expected = readelf_slot("/bin/sleep", name);
+            assert_eq!(slot(name), expected, "{name} must match readelf");
+        }
     }
+    /// `dynamic_info` 只靠程序头与 `PT_DYNAMIC` 读出导入与具名重定位：活体重组镜像没有
+    /// 节头，`object` 定位 `.dynamic` 要靠节头，所以这条路径必须自己走。
+    ///
+    /// mutate: M1 (relocation names are taken by iteration position).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dynamic_info_agrees_with_readelf() {
+        let bytes = std::fs::read("/bin/sleep").unwrap();
+        let info = super::dynamic_info(&bytes, 0).unwrap();
+        assert_eq!(info.needed, vec!["libc.so.6"]);
+        for name in ["nanosleep", "free", "__libc_start_main"] {
+            let (_, rva) = info
+                .symbol_relocations
+                .iter()
+                .find(|(reloc, _)| reloc == name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(Some(*rva), readelf_slot("/bin/sleep", name), "{name}");
+        }
+    }
+
+    /// `readelf -rW` 给出的某符号重定位写入位置（RVA），没有该符号时 None。
+    #[cfg(target_os = "linux")]
+    fn readelf_slot(path: &str, name: &str) -> Option<u64> {
+        let out = std::process::Command::new("readelf")
+            .args(["-rW", path])
+            .output()
+            .expect("readelf");
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.lines()
+            .find(|line| line.contains(&format!(" {name}@")) || line.ends_with(&format!(" {name}")))
+            .and_then(|line| u64::from_str_radix(line.split_whitespace().next()?, 16).ok())
+    }
+
     #[test]
     fn pe_exports_are_loaded_as_dynamic_symbols() {
         let Some(path) = fixture("x86-windows-gnu/-O2/exports.exe") else {

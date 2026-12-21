@@ -67,9 +67,11 @@ use kotama_image::LoadedModule;
 /// 读 maps / 主映像 / 内存失败，或主映像不是 ELF。
 pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, HostError> {
     let image = crate::live_elf::live_main_elf(process)?;
-    let bytes = std::fs::read(strip_deleted(&image.path))
-        .map_err(|error| HostError::Proc(format!("cannot read {}: {error}", image.path)))?;
-    let module = LoadedModule::parse(&bytes)
+    // The relocation table is read out of the live process, not off disk: a
+    // running image whose file was unlinked or replaced must still report the
+    // table it was loaded with, not whatever replaced it.
+    let bytes = image.file_image(process)?;
+    let info = kotama_image::dynamic_info(&bytes, image.base)
         .map_err(|error| HostError::Inject(format!("{} does not parse: {error}", image.path)))?;
     let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
         .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
@@ -79,15 +81,35 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
         .filter(|entry| entry.path == "[vdso]")
         .map(|entry| (entry.start, entry.end))
         .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)));
-    // IFUNC is a property of the *library* that defines the symbol, not of the
-    // importing image: the main image only names the import. Look the value's
-    // own module up and ask its dynsym whether that name is an IFUNC there.
-    let mut ifunc_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    if let Some(libc) = entries
+    // Which mapped library is "libc" for this image: the one its DT_NEEDED names,
+    // located in maps. Substring matching on a path would mistake an LD_PRELOAD
+    // shim named `libcusttime.so` for it — and that shim exports nanosleep too.
+    eprintln!(
+        "  DBG needed={:?} libc_entries={:?}",
+        info.needed,
+        entries
+            .iter()
+            .filter(|e| e.path.contains("libc"))
+            .map(|e| e.path.clone())
+            .collect::<Vec<_>>()
+    );
+    // Pick the libc dependency by name, not "first library that maps": libm is a
+    // separate library with its own (different) IFUNC table.
+    let libc_path: Option<String> = info
+        .needed
         .iter()
-        .find(|entry| entry.path.contains("libc") && entry.readable)
-    {
-        if let Ok(bytes) = std::fs::read(&libc.path) {
+        .filter(|library| library.starts_with("libc."))
+        .find_map(|library| {
+            entries
+                .iter()
+                .find(|entry| crate::exports::same_module_name(&entry.path, library))
+                .map(|entry| entry.path.clone())
+        });
+    // IFUNC is a property of the *library* that defines the symbol, not of the
+    // importing image: the main image only names the import.
+    let mut ifunc_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    if let Some(libc) = libc_path.as_deref() {
+        if let Ok(bytes) = std::fs::read(libc) {
             if let Ok(libc_module) = LoadedModule::parse(&bytes) {
                 ifunc_names = libc_module
                     .dynamic_ifuncs
@@ -99,19 +121,35 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     }
     let mut found = Vec::new();
     for name in apis {
-        let Some((_, rva)) = module
+        // A name can appear in several relocations (a GLOB_DAT in .got and a data
+        // relocation elsewhere); the GOT slot is the one the loader resolves, and
+        // it is the last one in table order (JMPREL follows RELA).
+        let Some((_, rva)) = info
             .symbol_relocations
             .iter()
+            .rev()
             .find(|(reloc, _)| reloc == name)
         else {
             continue;
         };
         let slot = image.base + rva;
-        let Ok(raw) = process.read_absolute(slot, 8) else {
-            continue;
+        // Slot width follows the container: an ELF32 GOT entry is 4 bytes, and
+        // reading 8 would splice the next slot into the value.
+        let width = if image.container == kotama_image::Container::Elf32 {
+            4
+        } else {
+            8
         };
-        let value = u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]));
-        let (where_, region) = classify(value, &entries, image.base);
+        let raw = process.read_absolute(slot, width).map_err(|error| {
+            // The target exited (or revoked access) between the maps read and now: a
+            // silent empty report would look like "imports nothing".
+            HostError::Proc(format!(
+                "cannot read the GOT slot of {name} at {slot:#x} in pid {}: {error}",
+                process.pid()
+            ))
+        })?;
+        let value = decode_slot(&raw);
+        let (where_, region) = classify(value, &entries, &image.path, libc_path.as_deref());
         found.push(TimeApi {
             name: (*name).to_string(),
             got_slot: slot,
@@ -131,13 +169,28 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     })
 }
 
-/// `/proc/<pid>/exe` 的 readlink 对已 unlink 的映像带 ` (deleted)`；磁盘文件名没有这一段。
-fn strip_deleted(path: &str) -> &str {
-    path.strip_suffix(" (deleted)").unwrap_or(path)
+/// 把 GOT 槽的原始字节解成地址：4 字节（ELF32）按低 32 位，8 字节整体读。
+///
+/// mutate: M9 (the slot is always read as 8 bytes).
+fn decode_slot(raw: &[u8]) -> u64 {
+    if raw.len() == 4 {
+        u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
+    } else {
+        u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]))
+    }
 }
 
 /// 值落在哪张映射里。
-fn classify(value: u64, entries: &[crate::MapEntry], image_base: u64) -> (&'static str, String) {
+///
+/// `main_path` 是主映像的路径——它的**任何**映射都算 `main`（separate-code 下 PLT 桩在
+/// 可执行段，不在载有映像基址的只读段）。`libc_path` 是主映像依赖的那份 libc 的路径，
+/// 按路径而不是子串比对：`LD_PRELOAD` 一个叫 `libcusttime.so` 的库同样导出 `nanosleep`。
+fn classify(
+    value: u64,
+    entries: &[crate::MapEntry],
+    main_path: &str,
+    libc_path: Option<&str>,
+) -> (&'static str, String) {
     let Some(entry) = entries
         .iter()
         .find(|entry| entry.start <= value && value < entry.end)
@@ -147,10 +200,10 @@ fn classify(value: u64, entries: &[crate::MapEntry], image_base: u64) -> (&'stat
     if entry.path == "[vdso]" {
         return ("vdso", "[vdso]".to_string());
     }
-    if entry.start <= image_base && image_base < entry.end {
+    if entry.path == main_path {
         return ("main", entry.path.clone());
     }
-    if entry.path.contains("libc") {
+    if libc_path == Some(entry.path.as_str()) {
         return ("libc", entry.path.clone());
     }
     ("other", entry.path.clone())
@@ -206,8 +259,19 @@ mod tests {
         assert!(nanosleep.region.ends_with("libc.so.6"));
         assert!(!nanosleep.is_ifunc, "nanosleep is an ordinary function");
         assert_ne!(nanosleep.value, 0);
-        // The slot address is the one `readelf -r` names for this image, rebased.
-        assert_eq!(nanosleep.got_slot, probe.image_base + 0xa098);
+        // The slot is the image's own relocation for nanosleep, rebased — not a
+        // constant baked from this host's /bin/sleep (another distro links it
+        // at a different address).
+        let on_disk = kotama_image::LoadedModule::parse(
+            &std::fs::read("/bin/sleep").expect("sleep is on disk"),
+        )
+        .expect("sleep parses");
+        let (_, rva) = on_disk
+            .symbol_relocations
+            .iter()
+            .find(|(name, _)| name == "nanosleep")
+            .expect("sleep imports nanosleep");
+        assert_eq!(nanosleep.got_slot, probe.image_base + rva);
     }
 
     /// 一个用 `time`/`gettimeofday` 的目标：两者在 glibc 里都是 `STT_GNU_IFUNC`。
@@ -290,6 +354,156 @@ mod tests {
         assert!(
             start <= time.value && time.value < end,
             "the slot points inside [vdso]: {time:#x?} vs {start:#x}-{end:#x}"
+        );
+    }
+
+    /// 32 位目标的 GOT 槽是 4 字节：按 8 字节读会把相邻槽拼进来，得到一个不在任何
+    /// 映射里的值。没有 `zig`/multilib 就按名跳过。
+    ///
+    /// mutate: M9 (the slot is always read as 8 bytes).
+    #[test]
+    fn a_32_bit_target_reads_a_four_byte_slot() {
+        let zig = std::env::var_os("KOTAMA_ZIG")
+            .map(std::path::PathBuf::from)
+            .or_else(|| which("zig").map(std::path::PathBuf::from));
+        let Some(zig) = zig else {
+            eprintln!("skip: no zig to build a 32-bit target");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("kotama-tp32-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clocker.c");
+        let binary = dir.join("clocker32");
+        std::fs::write(
+            &source,
+            b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);pause();}return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new(&zig)
+            .args(["cc", "-target", "x86-linux-gnu", "-O0", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: zig cannot build a 32-bit target here");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let child = Spawned::new(binary.to_str().unwrap(), &[]);
+        let process = TargetProcess::open(child.pid()).expect("open clocker32");
+        let probe = time_probe(&process, &["clock_gettime"]).expect("probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = probe.apis.first().expect("clock_gettime is imported");
+        assert_ne!(
+            clock.where_, "unmapped",
+            "a 4-byte slot must resolve into a real mapping: {clock:?}"
+        );
+    }
+
+    /// 运行中被替换的映像仍报**它装载时**的重定位表，而不是替换后那份的：主映像
+    /// 字节从目标内存重组，不读磁盘。
+    ///
+    /// mutate: M10 (the relocation table is read from disk).
+    #[test]
+    fn a_replaced_image_reports_the_table_it_was_loaded_with() {
+        let dir = std::env::temp_dir().join(format!("kotama-tp-replaced-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("clocker.c");
+        let binary = dir.join("clocker");
+        std::fs::write(
+            &source,
+            b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);pause();}return 0;}\n",
+        )
+        .unwrap();
+        let built = std::process::Command::new("cc")
+            .args(["-O0", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !built {
+            eprintln!("skip: no cc to build the replaced-image probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        };
+        let child = Spawned::new(binary.to_str().unwrap(), &[]);
+        let process = TargetProcess::open(child.pid()).expect("open clocker");
+        // Replace the file with one that does not import clock_gettime at all.
+        let other = dir.join("other");
+        std::fs::write(
+            dir.join("other.c"),
+            b"int main(void){for(;;)pause();return 0;}\n",
+        )
+        .unwrap();
+        let ok = std::process::Command::new("cc")
+            .args(["-O0", "-o"])
+            .arg(&other)
+            .arg(dir.join("other.c"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .is_some_and(|out| out.status.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        std::fs::rename(&other, &binary).expect("rename over the running image");
+        let probe = time_probe(&process, &["clock_gettime"]).expect("probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        let clock = probe
+            .apis
+            .first()
+            .expect("the loaded image imported clock_gettime");
+        assert_ne!(clock.where_, "unmapped", "{clock:?}");
+        assert_ne!(clock.value, 0);
+    }
+
+    /// 目标在读 maps 之后、读槽之前退出：报错，而不是一份看起来像「没导入」的空表。
+    ///
+    /// 没有变异钉这条：把读失败改回静默跳过后，死进程在 `live_main_elf` 就先报错，
+    /// 测试照样红——等价变异。
+    #[test]
+    fn a_target_that_exits_mid_probe_is_an_error() {
+        // Open the handle while it lives, then let it die: the probe starts from
+        // the handle and must fail when the maps/slot are gone.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .args(["20"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let process = TargetProcess::open(child.id() as i32).expect("open");
+        let _ = child.kill();
+        let _ = child.wait();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let outcome = time_probe(&process, &["nanosleep"]);
+        assert!(
+            outcome.is_err(),
+            "a dead target must not produce a report: {outcome:?}"
+        );
+    }
+    /// 4 字节槽只取低 32 位：按 8 字节读会把相邻槽拼进来。
+    ///
+    /// mutate: M9 (the slot is always read as 8 bytes).
+    #[test]
+    fn a_four_byte_slot_decodes_its_own_32_bits() {
+        assert_eq!(decode_slot(&[0x10, 0x27, 0x00, 0x00]), 0x2710);
+        assert_eq!(
+            decode_slot(&[0x10, 0x27, 0x00, 0x00, 0xff, 0xff, 0xff, 0x7f]),
+            0x7fffffff00002710
         );
     }
 }
