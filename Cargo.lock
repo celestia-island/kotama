@@ -2334,10 +2334,10 @@ dependencies = [
 name = "kotama-server"
 version = "0.1.0"
 dependencies = [
+ "kotama-host",
  "kotama-proto",
  "kotama-registry",
  "plana",
- "serde",
  "serde_json",
 ]
 

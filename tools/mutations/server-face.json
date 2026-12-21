@@ -52,7 +52,7 @@
       "name": "M9 the grant is reported under a renamed variant",
       "file": "f",
       "find": "                        \"grant\": reference.grant,",
-      "repl": "                        \"grant\": serde_json::to_value(reference.grant.iter().map(|c| format!(\"{c:?}\")).collect::<Vec<_>>()).unwrap(),"
+      "repl": "                        \"grant\": Value::Null,"
     },
     {
       "name": "M10 dropping the server leaves the listener serving",
@@ -71,6 +71,12 @@
       "file": "p",
       "find": "#[serde(alias = \"ListModules\")]\n    ListModules,",
       "repl": "    ListModules,"
+    },
+    {
+      "name": "M13 a notification is answered",
+      "file": "f",
+      "find": "    if is_notification {\n        return None;",
+      "repl": ""
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."

@@ -45,7 +45,12 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # The family crates (plana and what it pulls in) carry the SySL 1.0 text via license-file;
-# the hash pins it so a swapped license would fail loudly. Run cargo-deny from a
+# the hash pins it so a swapped license would fail loudly.
+#
+# Run cargo-deny with `--workspace`, or from a member crate: the root package has no
+# dependencies, so from the root cargo-deny sees only that one crate and reports ok
+# over an empty graph. (`--workspace` today still fails on the lacrymira crates that
+# predate this file's allow entry; that is a separate change.)
 [[licenses.clarify]]
 name = "plana"
 expression = "LicenseRef-SySL-1.0"

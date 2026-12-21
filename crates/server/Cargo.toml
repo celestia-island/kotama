@@ -13,8 +13,11 @@ publish.workspace = true
 kotama-registry.workspace = true
 kotama-proto.workspace = true
 plana.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+# Tests register a real session so `reference` is exercised past its null path.
+kotama-host.workspace = true
