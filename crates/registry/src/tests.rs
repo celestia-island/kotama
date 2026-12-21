@@ -472,8 +472,12 @@ fn the_two_ways_an_open_fails_are_told_apart() {
         "{again:?}"
     );
     assert!(
-        again.to_string().contains("already registered"),
+        again.to_string().starts_with("register: "),
         "the Display names the step: {again}"
+    );
+    assert!(
+        again.to_string().contains("already registered"),
+        "and the cause is in it: {again}"
     );
     assert!(
         std::error::Error::source(&again).is_some(),
