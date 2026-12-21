@@ -83,7 +83,9 @@ def run_tests(root: pathlib.Path, test_args: list[str], env: dict[str, str]) -> 
     # a build failure runs none.
     failed_to_build = (
         re.search(r"^error: could not compile", output, re.MULTILINE) is not None
-        and "test result:" not in output
+        # Match libtest's own line, not the phrase: a compile error echoes the
+        # offending source line, and that line can contain the words.
+        and re.search(r"^test result: (?:ok|FAILED)\.", output, re.MULTILINE) is None
     )
     built = not failed_to_build
     return proc.returncode, ran, built
