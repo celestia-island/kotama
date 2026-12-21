@@ -734,7 +734,8 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
         ));
     }
     if let Some(table) = tag_value(23) {
-        // DT_JMPREL: its entry size is DT_RELAENT when PLTREL is RELA, DT_RELENT (17) otherwise
+        // DT_JMPREL: its entry size is DT_RELAENT (9) when PLTREL is RELA (7), DT_RELENT (19)
+        // when it is REL (17). Tag 17 is the REL table address, not a size.
         let is_rela = tag_value(20).is_none_or(|pltrel| pltrel == 7); // DT_PLTREL: DT_RELA = 7
         tables.push((
             table,
@@ -743,20 +744,20 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             if is_rela {
                 tag_value(9).unwrap_or(0)
             } else {
-                tag_value(17).unwrap_or(0)
+                tag_value(19).unwrap_or(0)
             },
         ));
     }
     if let Some(table) = tag_value(17) {
-        // DT_REL (17) + DT_RELSZ (18) + DT_RELENT (19)
-        if tag_value(20) != Some(17) || tag_value(23).is_none() {
-            tables.push((
-                table,
-                tag_value(18).unwrap_or(0),
-                false,
-                tag_value(19).unwrap_or(0),
-            ));
-        }
+        // DT_REL (17) + DT_RELSZ (18) + DT_RELENT (19). An i386 image with a `.rel.dyn`
+        // keeps its GLOB_DAT imports here; a JMPREL that happens to sit inside this
+        // range only duplicates entries, which the dedup below absorbs.
+        tables.push((
+            table,
+            tag_value(18).unwrap_or(0),
+            false,
+            tag_value(19).unwrap_or(0),
+        ));
     }
     let strtab_off = to_offset(strtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
     let symtab_off = to_offset(symtab.ok_or_else(malformed)?).ok_or_else(malformed)?;
@@ -778,7 +779,11 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
     let sym_size = if class == 1 { 16 } else { 24 };
     if strtab_off > symtab_off {
         for at in (symtab_off..strtab_off).step_by(sym_size) {
-            let info = data.get(at + 4).copied().unwrap_or(0);
+            // Elf32_Sym keeps st_info at +12, Elf64_Sym at +4.
+            let info = data
+                .get(at + if class == 1 { 12 } else { 4 })
+                .copied()
+                .unwrap_or(0);
             if info & 0xf == 10 {
                 if let Some(name) = str_at(u64::from(u32_at(at).unwrap_or(0))) {
                     if !name.is_empty() {
@@ -822,7 +827,17 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             // (6) and JUMP_SLOT (7). A data relocation (a function pointer in
             // `.data`, a COPY, a TLS offset) also carries a symbol name, and
             // picking it would send the consumer to read the wrong address.
-            if kind != 6 && kind != 7 {
+            // Only GOT-shaped relocations name a slot the loader resolves. The kind
+            // numbers differ per architecture (ELF machine: header offset 18).
+            let machine = u16::from_le_bytes([header[18], header[19]]);
+            let (glob_dat, jump_slot) = match machine {
+                40 => (21, 22),      // ARM
+                183 => (1025, 1026), // AArch64
+                243 => (20, 21),     // RISC-V
+                20 | 21 => (20, 21), // PowerPC / PPC64
+                _ => (6, 7),         // i386, x86_64, and the default
+            };
+            if kind != glob_dat && kind != jump_slot {
                 continue;
             }
             // r_offset is the link-time vaddr of the write site; normalise it to an
@@ -2133,6 +2148,74 @@ mod tests {
             let expected = readelf_slot("/bin/sleep", name);
             assert_eq!(slot(name), expected, "{name} must match readelf");
         }
+    }
+    /// 一个手搓的 ELF32 镜像：`DT_REL` 指向 `.rel.dyn`（一个 `R_386_GLOB_DAT`），
+    /// `DT_JMPREL` 指向 `.rel.plt`（一个 `R_386_JUMP_SLOT`），`DT_PLTREL = DT_REL`。
+    /// 两者都必须被读出——JMPREL 的条目大小是 `DT_RELENT`，不是 `DT_REL` 的地址。
+    ///
+    /// mutate: M2 (the REL table is never read) /
+    /// M3 (JMPREL's REL entry size is taken from DT_REL) /
+    /// M4 (st_info is read at the Elf64 offset).
+    #[test]
+    fn a_rel_based_elf32_image_reports_both_tables() {
+        // ELF32 layout, all offsets: header 0x00..0x34; phdr[0] PT_LOAD 0x34..0x54;
+        // phdr[1] PT_DYNAMIC 0x54..0x74; .dynsym 0x74 (two 16-byte entries);
+        // .dynstr 0x94 "\0time\0"; .rel.dyn 0x9a (8 bytes); .rel.plt 0xa2 (8 bytes);
+        // .dynamic 0xaa (nine 8-byte pairs).
+        let total = 0x120u32;
+        let mut image = vec![0u8; total as usize];
+        image[..4].copy_from_slice(b"\x7fELF");
+        image[4] = 1; // ELFCLASS32
+        image[5] = 1; // little endian
+        image[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        image[18..20].copy_from_slice(&3u16.to_le_bytes()); // EM_386
+        image[28..32].copy_from_slice(&0x34u32.to_le_bytes()); // e_phoff
+        image[42..44].copy_from_slice(&32u16.to_le_bytes()); // e_phentsize
+        image[44..46].copy_from_slice(&2u16.to_le_bytes()); // e_phnum
+                                                            // PT_LOAD: whole image at vaddr 0.
+        image[0x34..0x38].copy_from_slice(&1u32.to_le_bytes());
+        image[0x38..0x3c].copy_from_slice(&0u32.to_le_bytes()); // p_offset
+        image[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes()); // p_vaddr
+        image[0x44..0x48].copy_from_slice(&total.to_le_bytes()); // p_filesz
+        image[0x48..0x4c].copy_from_slice(&total.to_le_bytes()); // p_memsz
+                                                                 // PT_DYNAMIC at 0xaa, nine pairs.
+        image[0x54..0x58].copy_from_slice(&2u32.to_le_bytes());
+        image[0x58..0x5c].copy_from_slice(&0xaau32.to_le_bytes()); // p_offset
+        image[0x5c..0x60].copy_from_slice(&0xaau32.to_le_bytes()); // p_vaddr
+        image[0x64..0x68].copy_from_slice(&72u32.to_le_bytes()); // p_filesz
+                                                                 // dynsym[1] at 0x74 + 16 = 0x84: st_name = 1, st_info = GLOBAL|FUNC.
+        image[0x84..0x88].copy_from_slice(&1u32.to_le_bytes());
+        image[0x90] = 0x0a; // st_info at +12: STB_GLOBAL | STT_GNU_IFUNC
+        image[0x94..0x9a].copy_from_slice(b"\0time\0");
+        image[0x9a..0x9e].copy_from_slice(&0x3000u32.to_le_bytes());
+        image[0x9e..0xa2].copy_from_slice(&(6u32 | (1 << 8)).to_le_bytes()); // GLOB_DAT, sym 1
+        image[0xa2..0xa6].copy_from_slice(&0x3004u32.to_le_bytes());
+        image[0xa6..0xaa].copy_from_slice(&(7u32 | (1 << 8)).to_le_bytes()); // JUMP_SLOT, sym 1
+        let mut table = Vec::new();
+        for (tag, value) in [
+            (5u32, 0x94u32), // DT_STRTAB
+            (6, 0x74),       // DT_SYMTAB
+            (17, 0x9a),      // DT_REL
+            (18, 8),         // DT_RELSZ
+            (19, 8),         // DT_RELENT
+            (23, 0xa2),      // DT_JMPREL
+            (2, 8),          // DT_PLTRELSZ
+            (20, 17),        // DT_PLTREL = DT_REL
+            (0, 0),          // DT_NULL
+        ] {
+            table.extend_from_slice(&tag.to_le_bytes());
+            table.extend_from_slice(&value.to_le_bytes());
+        }
+        image[0xaa..0xaa + table.len()].copy_from_slice(&table);
+        let info = super::dynamic_info(&image, 0).unwrap();
+        assert_eq!(
+            info.symbol_relocations,
+            vec![("time".to_string(), 0x3000), ("time".to_string(), 0x3004)],
+            "both the REL and the JMPREL entry must be read"
+        );
+        // st_info sits at +12 in Elf32_Sym; reading it at +4 (the Elf64 offset)
+        // reports no IFUNC on an i386 libc.
+        assert_eq!(info.ifuncs, vec!["time".to_string()]);
     }
     /// `dynamic_info` 只靠程序头与 `PT_DYNAMIC` 读出导入与具名重定位：活体重组镜像没有
     /// 节头，`object` 定位 `.dynamic` 要靠节头，所以这条路径必须自己走。

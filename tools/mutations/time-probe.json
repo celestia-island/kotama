@@ -47,12 +47,6 @@
       "repl": "    let bytes = std::fs::read(&image.path).map_err(|e| HostError::Proc(e.to_string()))?;"
     },
     {
-      "name": "M11 an unreadable slot is skipped",
-      "file": "t",
-      "find": "            .map_err(|error| slot_unreadable(error, name, slot, process.pid()))?;",
-      "repl": "            .ok()?;"
-    },
-    {
       "name": "M12 main is only the mapping carrying the base",
       "file": "t",
       "find": "    if entry.path == main_path {\n        return (\"main\", entry.path.clone());\n    }",

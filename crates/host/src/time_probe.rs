@@ -159,7 +159,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
 /// 读槽失败的错误：点名 API、槽位、pid——目标在读 maps 之后退出或收回访问时，
 /// 一份空的报告看起来会像「没导入」。
 ///
-/// mutate: M11 (an unreadable slot is skipped).
+/// 没有变异钉这条行为（理由见 `an_unreadable_slot_names_the_api_and_the_slot`）。
 fn slot_unreadable(error: HostError, name: &str, slot: u64, pid: i32) -> HostError {
     HostError::Proc(format!(
         "cannot read the GOT slot of {name} at {slot:#x} in pid {pid}: {error}"
@@ -373,7 +373,7 @@ mod tests {
         let binary = dir.join("clocker32");
         std::fs::write(
             &source,
-            b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);pause();}return 0;}\n",
+            b"#include <time.h>\n#include <unistd.h>\nint main(void){struct timespec t;for(;;){clock_gettime(CLOCK_MONOTONIC,&t);nanosleep(&t,0);}}return 0;}\n",
         )
         .unwrap();
         let built = std::process::Command::new(&zig)
@@ -393,13 +393,19 @@ mod tests {
         };
         let child = Spawned::new(binary.to_str().unwrap(), &[]);
         let process = TargetProcess::open(child.pid()).expect("open clocker32");
-        let probe = time_probe(&process, &["clock_gettime"]).expect("probe");
+        let probe = time_probe(&process, &["clock_gettime", "nanosleep"]).expect("probe");
         let _ = std::fs::remove_dir_all(&dir);
-        let clock = probe.apis.first().expect("clock_gettime is imported");
-        assert_ne!(
-            clock.where_, "unmapped",
-            "a 4-byte slot must resolve into a real mapping: {clock:?}"
-        );
+        // Both imports must be reported: an i386 image's PLT table is REL, not
+        // RELA, and a wrong entry size there reads zero entries — which looks
+        // exactly like "imports nothing".
+        let names: Vec<&str> = probe.apis.iter().map(|api| api.name.as_str()).collect();
+        assert_eq!(names, vec!["clock_gettime", "nanosleep"], "{probe:?}");
+        for api in &probe.apis {
+            assert_ne!(
+                api.where_, "unmapped",
+                "a 4-byte slot must resolve into a real mapping: {api:?}"
+            );
+        }
     }
 
     /// 运行中被替换的映像仍报**它装载时**的重定位表，而不是替换后那份的：主映像
@@ -533,9 +539,11 @@ mod tests {
         assert_eq!((where_, region.as_str()), ("other", "/lib/libcusttime.so"));
     }
 
-    /// 读槽失败的错误点名 API 与槽位：静默跳过会让报告看起来像「没导入」。
+    /// 读槽失败的错误点名 API 与槽位。
     ///
-    /// mutate: M11 (an unreadable slot is skipped).
+    /// **没有变异钉这条行为**：`/proc/<pid>/mem` 读不受目标页保护约束（`PROT_NONE`
+    /// 也能读），活体上造不出「进程活着、槽读不到」的样本；把 `map_err` 改回
+    /// `let Ok(raw) = … else { continue; }` 可编译且现有测试不红——如实记为缺口。
     #[test]
     fn an_unreadable_slot_names_the_api_and_the_slot() {
         let error = slot_unreadable(HostError::Proc("io error".into()), "nanosleep", 0x1234, 42);
