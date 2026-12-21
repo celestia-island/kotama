@@ -478,7 +478,9 @@ fn parse_segments(
 fn page_merge(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let mut sorted: Vec<(u64, u64)> = spans
         .iter()
-        .map(|(start, end)| (start & !0xfff, (end + 0xfff) & !0xfff))
+        // Saturating on both ends: a malformed header can put a segment's end past
+        // the address space, and the rounding must not panic on it.
+        .map(|(start, end)| (start & !0xfff, end.saturating_add(0xfff) & !0xfff))
         .collect();
     sorted.sort_by_key(|(start, _)| *start);
     let mut merged: Vec<(u64, u64)> = Vec::new();
@@ -1298,7 +1300,8 @@ mod tests {
     /// `.bss` 在 `p_memsz` 里但不在任何文件映射里：按 filesz 对 maps 才能让带大 `.bss`
     /// 的真实映像在「有第二个同路径桶」时仍被认出来（按 memsz 会把它整块拒掉）。
     ///
-    /// mutate: M33 (segments are read with p_memsz).
+    /// mutate: M33 (segments are read with p_memsz) / M50 (the member span runs past
+    /// the segment end).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_big_bss_image_with_a_second_bucket_is_still_the_image() {
@@ -1513,7 +1516,7 @@ mod tests {
     /// 用系统二进制当样本是因为链接器怎么排段决定了这条路径的形状；`cc` 在同
     /// 一台机器上给的布局不一定带这个特征。样本不在就跳过。
     ///
-    /// mutate: M50 (the member span runs past the segment end).
+    /// mutate: M51 (only one mapping of a path proposes a bias).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_page_binary_is_recognised_in_a_live_process() {
@@ -1594,7 +1597,7 @@ mod tests {
     /// 整张映像被静默丢掉——探针路径（`live_elf`）早已按 ELF 魔数枚举候选避开这一点，
     /// 这条路没有。这条测试用一条大页形状的 PT_LOAD 表钉住它。
     ///
-    /// mutate: M50 (the member span runs past the segment end).
+    /// mutate: M51 (only one mapping of a path proposes a bias).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_large_page_image_is_not_split_into_buckets() {

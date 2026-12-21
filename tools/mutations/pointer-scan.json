@@ -213,6 +213,12 @@
       "file": "p",
       "find": "                members.extend_from_slice(&sorted[from..to]);",
       "repl": "                members.extend_from_slice(&sorted[from..]);"
+    },
+    {
+      "name": "M51 only one mapping of a path proposes a bias",
+      "file": "p",
+      "find": "        for entry in &same_path {\n            for (vaddr, _, _, _, _) in &loads.segments {",
+      "repl": "        for entry in same_path.iter().take(1) {\n            for (vaddr, _, _, _, _) in &loads.segments {"
     }
   ]
 }
