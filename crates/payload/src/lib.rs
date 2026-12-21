@@ -631,7 +631,7 @@ mod tests {
     /// `AllocExec` 给出的内存必须在 `near` 的 rel32 范围内（±2 GiB），否则 trampoline
     /// 跳不回目标函数；且它要真能执行——写一条 `ret` 进去并调用它。
     ///
-    /// mutate: M3 (AllocExec ignores `near`).
+    /// mutate: M13 (the allocator ignores the near hint).
     #[cfg(target_os = "linux")]
     #[test]
     fn alloc_exec_lands_within_rel32_and_is_executable() {

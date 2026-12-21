@@ -5,7 +5,9 @@
 //!
 //! 版本与兼容：**加法**变更（`Request` / `Response` 加变体、`Capability` 加值）**不**递增
 //! `PROTO_VERSION`——能力表就是它的兼容机制：载荷只声明自己能应答的，宿主只发对端声明过的
-//! （[`Handshake::supports`]），旧载荷收到不认识的方法回错误而不是乱执行。
+//! （[`Handshake::supports`]）。加法变体一律**追加在枚举末尾**，既有变体的序号因此不动；
+//! 新宿主要问旧载荷时靠能力表避免发错方法——真发过去，C agent 回错误、Rust 载荷会断连，
+//! 两种都不算「乱执行」。
 //! `PROTO_VERSION` 只在**结构不兼容**时递增（字段改名/改型、帧格式变、语义反转），握手不匹配一律拒绝。
 //! 两者不能混：C agent 与各语言载荷各自硬编码这个数字，递增一次就拒连所有未同步的载荷。
 //!
@@ -35,10 +37,6 @@ pub enum Capability {
     Freeze,
     /// 自抓当前线程的栈帧（载荷内 `RtlCaptureStackBackTrace`；加法能力，默认只授 Windows 载荷）。
     StackSnapshot,
-    /// 在目标进程里分配一块靠近给定地址的可执行内存（载荷内 `mmap`；
-    /// 跳转仍由宿主经 capability 门禁安装）。trampoline 需要住在目标函数
-    /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
-    AllocExec,
     /// 提供一个已声明的钩子体的入口地址（载荷内的 Rust 函数；载荷不写目标内存，
     /// 跳转仍由宿主经 capability 门禁安装）。只在载荷带着非空声明表时声明。
     InstallHook,
@@ -57,6 +55,10 @@ pub enum Capability {
     /// 应答什么），宿主的 Hello 也只发只读集。所以 `handshake.supports(Inject)` 恒为
     /// false，判据只有 [`Grant::has`]。
     Inject,
+    /// 在目标进程里分配一块靠近给定地址的可执行内存（载荷内 `mmap`；
+    /// 跳转仍由宿主经 capability 门禁安装）。trampoline 需要住在目标函数
+    /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
+    AllocExec,
 }
 
 impl Capability {
@@ -186,16 +188,6 @@ pub enum Request {
         /// 最多抓取的帧数（载荷按自身实现上限夹取；0 视为默认）。
         max_frames: u32,
     },
-    /// 在目标进程里分配一块靠近 `near` 的可执行内存（需 `AllocExec` 能力）。
-    ///
-    /// 一条 trampoline 只有几十字节：`size` 只用于把关，1 与 4096 都映射一整页；
-    /// 更小或更大是调用方的错。载荷不回收这些页——生命周期与进程同长。
-    AllocExec {
-        /// 字节数（向上取整到页）。
-        size: u32,
-        /// 选址提示：想靠近的目标地址。
-        near: u64,
-    },
     /// 解析一个已声明的钩子体：返回它在载荷内的入口地址（需 `InstallHook` 能力）。
     ///
     /// 载荷只回答「这段钩子代码在哪」，**不**写目标内存：把跳转写进入口仍由宿主的
@@ -203,6 +195,16 @@ pub enum Request {
     InstallHook {
         /// 声明表里的钩子体名。
         body: String,
+    },
+    /// 在目标进程里分配一块靠近 `near` 的可执行内存（需 `AllocExec` 能力）。
+    ///
+    /// 一条 trampoline 只有几十字节：`size` 只用于把关，1 与 4096 都映射一整页；
+    /// 更小或更大是调用方的错。载荷不回收这些页——生命周期与进程同长。
+    AllocExec {
+        /// 字节数。只用于把关：1..=4096 都映射一整页，更大是调用方的错。
+        size: u32,
+        /// 选址提示：想靠近的目标地址。
+        near: u64,
     },
 }
 
@@ -224,17 +226,17 @@ pub enum Response {
         /// 钩子体在目标进程里的入口地址。
         entry: u64,
     },
-    /// 分配出的可执行内存（目标进程绝对地址）。分配失败走 [`Response::Error`]。
-    ExecMemory {
-        /// 基址。
-        address: u64,
-    },
     /// 错误。
     Error {
         /// 机器可读错误码（负数）。
         code: i32,
         /// 人读消息。
         message: String,
+    },
+    /// 分配出的可执行内存（目标进程绝对地址）。分配失败走 [`Response::Error`]。
+    ExecMemory {
+        /// 基址。
+        address: u64,
     },
 }
 

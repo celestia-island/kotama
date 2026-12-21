@@ -214,6 +214,7 @@ fn accept_with_timeout(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     /// 同进程里的两次 `launch` 必须拿到两个不同路径——测试二进制把测试跑成线程，
     /// PID 相同。只按 PID 命名会让并发 `launch` 抢同一个 socket 文件。
@@ -226,13 +227,71 @@ mod tests {
             "deterministic per serial"
         );
     }
-    use super::*;
 
-    /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 拿一页 trampoline 内存 →
-    /// 解析载荷钩子体 → `plan` → 经授权 `Session` 写入 trampoline 与跳转 →
-    /// 卸载。走的是 `live launch` 的真实链路，不是 mock 流。
+    /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 `lib.rs` 的
+    /// `fixture()` 同一约定）。
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
+    /// own-launch e2e（宿主机 + `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 指向已构建的
+    /// `libkotama_payload.so`）：LD_PRELOAD 注入 → 握手 → 载荷枚举模块 → 经**进程内**
+    /// 通道读回主映像的 ELF 头。
+    #[test]
+    fn live_e2e_own_launch_payload_roundtrip() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let Ok(payload) = std::env::var("KOTAMA_PAYLOAD_SO") else {
+            eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
+            return;
+        };
+        let Some(fixture) = fixture("x86_64-linux-gnu/-O2/spin") else {
+            eprintln!("skip: fixture spin is not built (run build_fixtures.py)");
+            return;
+        };
+        let command = vec![
+            fixture
+                .canonicalize()
+                .unwrap_or(fixture)
+                .to_string_lossy()
+                .into_owned(),
+            "8".into(),
+        ];
+
+        let mut launched = launch(&payload, &command).expect("launch with payload");
+        let report = probe(&mut launched, &command).expect("probe");
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+
+        assert!(report.module_count > 0, "payload saw no modules");
+        let base = report.image_base.expect("main image module found");
+        let magic = report.image_magic.expect("read back image head");
+        assert_eq!(
+            &magic, b"\x7fELF",
+            "in-process read must return the ELF head"
+        );
+        assert!(base > 0);
+    }
+    /// own-launch e2e：拉起目标 → 握手 → `AllocExec` 在**主映像**旁边拿一页，断言它落在
+    /// rel32 内；另一条断言钉住 `near` 取的是目标映像而不是载荷自己。
     ///
-    /// mutate: M4 (trampoline memory is allocated far from the target).
+    /// 后一条是必要的：载荷与目标映像都在同一个 rel32 里（扫描窗 ±64 MiB 两侧都够
+    /// 得着），把 `near` 退回 `modules.first()` 的载荷基址，距离断言照样成立。
+    ///
+    /// 它不装跳转：目标代码页是 `r-xp`，写入需要页保护 RMW，那是下一片的事。
     #[test]
     fn live_e2e_alloc_exec_lands_within_rel32_of_the_main_image() {
         if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
@@ -267,14 +326,14 @@ mod tests {
             distance < 0x8000_0000,
             "trampoline must sit within rel32 of the target: {distance:#x}"
         );
-        // A page the payload `.so` does not own: the allocation has to be its own
-        // `mmap`, not an address inside its code.
-        let inside_payload = read_main_image_base(&mut launched.stream, &payload);
+        // `near` must be the target's image, not the payload's `.so`: the executable
+        // loads low, the payload in the loader's high region, so the two are far
+        // apart even though each is close to its own allocation.
+        let payload_base = read_main_image_base(&mut launched.stream, &payload)
+            .expect("the payload reports its own mapping");
         assert!(
-            inside_payload.is_none_or(|payload_base| {
-                trampoline < payload_base || trampoline >= payload_base.saturating_add(0x1000_0000)
-            }),
-            "the trampoline page must not be inside the payload: {trampoline:#x}"
+            near.abs_diff(payload_base) > 0x4000_0000,
+            "near must be the target image, not the payload: near={near:#x} payload={payload_base:#x}"
         );
         let _ = launched.child.kill();
         let _ = launched.child.wait();

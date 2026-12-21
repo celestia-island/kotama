@@ -138,7 +138,6 @@ where
 {
     match request(stream, &Request::ListModules)? {
         Response::Modules(modules) => Ok(modules),
-        // mutate: M19 (swallows a payload error)
         Response::Error { code, message } => {
             Err(HostError::Proc(format!("list modules: {code} {message}")))
         }
@@ -259,6 +258,7 @@ where
     match request(stream, &Request::AllocExec { size, near })? {
         // mutate: M16 (the allocator answers zero whatever the payload said)
         Response::ExecMemory { address } => Ok(address),
+        // mutate: M19 (swallows a payload error)
         Response::Error { code, message } => {
             Err(HostError::Proc(format!("alloc exec: {code} {message}")))
         }

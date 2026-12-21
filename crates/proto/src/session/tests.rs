@@ -252,9 +252,9 @@ fn alloc_exec_ranks_between_install_hook_and_inject() {
             Capability::ListModules,
             Capability::ReadMemory,
             Capability::InstallHook,
-            Capability::AllocExec,
             Capability::Inject,
+            Capability::AllocExec,
         ],
-        "declaration order: InstallHook, AllocExec, Inject"
+        "declaration order: InstallHook, Inject, AllocExec"
     );
 }
