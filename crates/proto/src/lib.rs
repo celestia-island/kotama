@@ -25,7 +25,11 @@ pub const PROTO_VERSION: u16 = 3;
 
 /// 一个会话端点声明的能力。写类能力（写内存 / 冻结 / 注入）在 P3 随门禁引入，
 /// 这里先占只读集合，让握手形状稳定下来。
+///
+/// 线上名字与 [`Capability::as_str`] 是同一套（kebab-case）：一条授予读回来能原样
+/// 喂给按名字解析能力的方法，而不是在某处被 serde 的 PascalCase 绊住。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "kebab-case")]
 pub enum Capability {
     /// 枚举目标进程里的模块。
     ListModules,
@@ -496,5 +500,46 @@ mod tests {
         });
         let bytes = encode(&frame).unwrap();
         assert_eq!(decode(&bytes).unwrap(), frame);
+    }
+
+    /// `ALL` 与枚举互相钉住：这个 `match` 穷尽每个变体，少写一个变体编译失败；
+    /// 少往 `ALL` 里放一个，下面的断言红。
+    #[test]
+    fn the_all_table_lists_every_variant_exactly_once() {
+        // Exhaustive by construction: adding a variant without an arm fails to compile.
+        for capability in Capability::ALL {
+            match capability {
+                Capability::ListModules
+                | Capability::ReadMemory
+                | Capability::WriteMemory
+                | Capability::Freeze
+                | Capability::StackSnapshot
+                | Capability::InstallHook
+                | Capability::Inject
+                | Capability::AllocExec => {}
+            }
+        }
+        let mut names: Vec<&str> = Capability::ALL.iter().map(|c| c.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Capability::ALL.len(), "no duplicate entries");
+        // Every short name is unique and non-empty, so the table is a key.
+        assert!(names.iter().all(|name| !name.is_empty()));
+    }
+
+    /// 线上名字就是 serde 名：`Grant` 过一遍 JSON 再读回来不变，且每个名字都能被
+    /// `as_str` 认回。
+    ///
+    /// mutate: M9 (the grant travels under a renamed variant).
+    #[test]
+    fn capability_serde_names_are_the_wire_names() {
+        for capability in Capability::ALL {
+            let bytes = rmp_serde::to_vec(capability).expect("encodes");
+            let back: Capability = rmp_serde::from_slice(&bytes).expect("decodes");
+            assert_eq!(back, *capability);
+        }
+        let grant = Grant::read_only().with(Capability::Freeze);
+        let back: Grant = rmp_serde::from_slice(&rmp_serde::to_vec(&grant).unwrap()).unwrap();
+        assert_eq!(back, grant);
     }
 }

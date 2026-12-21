@@ -22,16 +22,7 @@ use serde_json::{json, Value};
 use crate::policy::{BindPolicy, BindRefusal};
 
 /// Every capability the wire accepts, with the name it travels under.
-const CAPABILITIES: &[Capability] = &[
-    Capability::ListModules,
-    Capability::ReadMemory,
-    Capability::WriteMemory,
-    Capability::Freeze,
-    Capability::StackSnapshot,
-    Capability::InstallHook,
-    Capability::Inject,
-    Capability::AllocExec,
-];
+const CAPABILITIES: &[Capability] = Capability::ALL;
 
 /// Why a face could not be started.
 #[derive(Debug)]
@@ -78,9 +69,11 @@ impl Server {
 }
 
 // mutate: M8 (dropping the server leaves the listener serving)
+// mutate: M10 (dropping the server leaves the listener serving)
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        // mutate: M11 (drop stops the loop without waiting for it)
         if let Some(accept) = self.accept.take() {
             let _ = accept.join();
         }
@@ -191,7 +184,8 @@ fn handle(registry: &Registry, line: &str) -> Value {
                         },
                         // Wire names, not serde names: a caller must be able to hand
                         // a granted capability straight back to `authorize`.
-                        "grant": grant_names(&reference.grant),
+                        // mutate: M9 (the grant travels under a renamed variant)
+                        "grant": reference.grant,
                     },
                 }),
                 None => json!({ "ok": true, "result": Value::Null }),
@@ -227,17 +221,6 @@ fn verdict_name(verdict: Verdict) -> &'static str {
         Verdict::Refused => "refused",
         Verdict::Unknown => "unknown",
     }
-}
-
-/// The granted capabilities, in declaration order, under their wire names.
-// mutate: M9 (the grant is reported as the whole list)
-fn grant_names(grant: &kotama_proto::Grant) -> Vec<&'static str> {
-    CAPABILITIES
-        .iter()
-        .copied()
-        .filter(|capability| grant.has(*capability))
-        .map(|capability| capability.as_str())
-        .collect()
 }
 
 /// Parse a capability by its wire name (`read-memory`, not `ReadMemory`).
@@ -470,38 +453,40 @@ mod tests {
         assert!(TcpStream::connect(address).is_err());
     }
 
-    /// `reference` 里的 grant 用**线上名字**，能直接喂回 `authorize`；用 serde 名字
-    /// 会让「读回引用再问一次」这类往返静默失败。
-    ///
-    /// mutate: M9 (the grant is reported under serde names).
-    #[test]
-    fn the_reference_reports_grants_under_wire_names() {
-        let grant = kotama_proto::Grant::read_only().with(Capability::Freeze);
-        let names = grant_names(&grant);
-        assert!(names.contains(&"read-memory"));
-        assert!(names.contains(&"freeze"));
-        for name in &names {
-            assert!(
-                parse_capability(name).is_some(),
-                "{name} must be a name authorize accepts"
-            );
-        }
-        assert!(!names.contains(&"ReadMemory"), "serde names must not leak");
-        assert!(
-            !names.contains(&"inject"),
-            "the grant must be reported, not the whole list"
-        );
-    }
-
     /// `close` 不在面上：它是唯一改 registry 状态的方法，却既不受 `Grant` 门、
     /// 也不留审计。会话生命周期归注册表的所有者，等有鉴权模型再加。
     ///
-    /// mutate: M10 (close is served without a gate).
+    /// 没有变异钉这条：把 `close` 加回 match 是加法变异，spec 的 find/replace 形态表达不了。
     #[test]
     fn close_is_not_on_the_wire() {
         let registry = Registry::new();
         let reply = handle(&registry, r#"{"method":"close","session":"s"}"#);
         assert_eq!(reply["ok"], json!(false));
         assert!(reply["error"].as_str().unwrap().contains("unknown method"));
+    }
+
+    /// 一份授予过一遍 serde 再读回来还是同一份授予：serde 名与线上名字是同一套，
+    /// `reference` 回的 grant 能被原样喂回 `authorize`。
+    ///
+    /// mutate: M9 (the grant travels under serde names the parser refuses).
+    #[test]
+    fn a_grant_survives_the_wire_under_its_wire_names() {
+        let grant = kotama_proto::Grant::read_only().with(Capability::Freeze);
+        let wire = serde_json::to_value(&grant).expect("grant serialises");
+        let names: Vec<String> = wire["capabilities"]
+            .as_array()
+            .expect("capabilities")
+            .iter()
+            .map(|value| value.as_str().expect("name").to_string())
+            .collect();
+        for name in &names {
+            assert!(
+                parse_capability(name).is_some(),
+                "{name} must be a name authorize takes"
+            );
+        }
+        assert!(names.contains(&"freeze".to_string()));
+        let back: kotama_proto::Grant = serde_json::from_value(wire).expect("grant reads back");
+        assert_eq!(back, grant);
     }
 }

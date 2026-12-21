@@ -65,14 +65,25 @@ impl BindPolicy {
         let address = requested.ip();
         // The wildcard is refused even when it is named: it is the one address that
         // listens on every interface, so allowing it would be the "trust everything"
-        // switch this policy exists to not have.
-        if address.is_unspecified() {
+        // switch this policy exists to not have. A v4-mapped wildcard counts: bound
+        // as `::ffff:0.0.0.0` it listens on every v4 interface just the same.
+        if is_unspecified(address) {
             return Err(BindRefusal::PublicAddress(address));
         }
         if self.allowed.contains(&address) || is_local_scope(address) {
             return Ok(requested);
         }
         Err(BindRefusal::PublicAddress(address))
+    }
+}
+
+/// Is this the wildcard, including its v4-mapped spelling?
+fn is_unspecified(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_unspecified())
+        }
     }
 }
 
@@ -180,6 +191,12 @@ mod tests {
         assert!(policy.resolve(socket("[::]:8080")).is_err());
     }
 
+    /// v4-mapped 的通配也是通配：`::ffff:0.0.0.0` 绑上去监听的是所有 v4 接口。
+    #[test]
+    fn a_v4_mapped_wildcard_is_refused_even_when_named() {
+        let policy = BindPolicy::lan_only().allow("::ffff:0.0.0.0".parse().unwrap());
+        assert!(policy.resolve(socket("[::ffff:0.0.0.0]:8080")).is_err());
+    }
     /// 显式准许是逐地址的：放行一个公网地址不会连带放行别的。
     #[test]
     fn an_explicit_allow_covers_only_that_address() {
