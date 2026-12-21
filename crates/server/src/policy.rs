@@ -63,6 +63,12 @@ impl BindPolicy {
     /// the policy does not name it.
     pub fn resolve(&self, requested: SocketAddr) -> Result<SocketAddr, BindRefusal> {
         let address = requested.ip();
+        // The wildcard is refused even when it is named: it is the one address that
+        // listens on every interface, so allowing it would be the "trust everything"
+        // switch this policy exists to not have.
+        if address.is_unspecified() {
+            return Err(BindRefusal::PublicAddress(address));
+        }
         if self.allowed.contains(&address) || is_local_scope(address) {
             return Ok(requested);
         }
@@ -86,6 +92,12 @@ fn is_local_v4(address: Ipv4Addr) -> bool {
 }
 
 fn is_local_v6(address: Ipv6Addr) -> bool {
+    // A v4-mapped address is the same interface as the v4 address it carries: a
+    // socket bound to `::ffff:127.0.0.1` is reachable from loopback, so refusing it
+    // while allowing `127.0.0.1` would be an arbitrary line.
+    if let Some(mapped) = address.to_ipv4_mapped() {
+        return is_local_v4(mapped);
+    }
     address.is_loopback() || is_unique_local(address) || is_link_local_v6(address)
 }
 
@@ -147,6 +159,24 @@ mod tests {
     fn the_wildcard_is_refused_by_default() {
         let policy = BindPolicy::lan_only();
         assert!(policy.resolve(socket("0.0.0.0:8080")).is_err());
+        assert!(policy.resolve(socket("[::]:8080")).is_err());
+    }
+
+    /// v4-mapped 的回环就是回环：`::ffff:127.0.0.1` 与 `127.0.0.1` 是同一块接口。
+    #[test]
+    fn a_v4_mapped_loopback_is_local_scope() {
+        let policy = BindPolicy::lan_only();
+        assert!(policy.resolve(socket("[::ffff:127.0.0.1]:8080")).is_ok());
+        assert!(policy.resolve(socket("[::ffff:10.0.0.5]:8080")).is_ok());
+    }
+
+    /// 通配地址即使被点名也拒绝——它是唯一一个监听所有接口的地址，放行它就等于
+    /// 给了「全部信任」开关。
+    #[test]
+    fn the_wildcard_is_refused_even_when_named() {
+        let policy = BindPolicy::lan_only().allow("0.0.0.0".parse().unwrap());
+        assert!(policy.resolve(socket("0.0.0.0:8080")).is_err());
+        let policy = BindPolicy::lan_only().allow("::".parse().unwrap());
         assert!(policy.resolve(socket("[::]:8080")).is_err());
     }
 

@@ -5,7 +5,8 @@
     "--lib"
   ],
   "files": {
-    "f": "crates/server/src/face.rs"
+    "f": "crates/server/src/face.rs",
+    "p": "crates/server/src/policy.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -26,6 +27,36 @@
       "file": "f",
       "find": "    let address = policy.resolve(requested).map_err(ServeError::Refused)?;",
       "repl": "    let address = requested;\n    let _ = policy;"
+    },
+    {
+      "name": "M4 the verdict names are swapped",
+      "file": "f",
+      "find": "        Verdict::Allowed => \"allowed\",\n        Verdict::Refused => \"refused\",",
+      "repl": "        Verdict::Allowed => \"refused\",\n        Verdict::Refused => \"allowed\","
+    },
+    {
+      "name": "M5 the audit lists only allowed decisions",
+      "file": "f",
+      "find": "                    .map(|entry| json!({",
+      "repl": "                    .filter(|entry| entry.verdict == Verdict::Allowed)\n                    .map(|entry| json!({"
+    },
+    {
+      "name": "M7 a connection answers only its first line",
+      "file": "f",
+      "find": "    for line in BufReader::new(stream).lines() {",
+      "repl": "    for line in BufReader::new(stream).lines().take(1) {"
+    },
+    {
+      "name": "M9 the grant is reported as the whole list",
+      "file": "f",
+      "find": "        .filter(|capability| grant.has(*capability))",
+      "repl": "        .filter(|capability| { let _ = (*capability, grant); true })"
     }
+  ],
+  "note": [
+    "Not in this spec: M6 connections are served one after another, M8 dropping the server leaves the listener serving. Their behaviour is pinned by `two_connections_are_served_independently` and",
+    "`dropping_the_server_stops_accepting`; the mutant shapes block on the accept/join",
+    "path, which hangs the mutation driver itself rather than turning the test red, so",
+    "they are recorded here instead of in the list."
   ]
 }

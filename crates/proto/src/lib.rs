@@ -62,6 +62,23 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// 全部能力的声明顺序表。
+    ///
+    /// 加变体时这张表也跟着加——按 `as_str` 解析能力名的面（如 `kotama-server`）靠它
+    /// 与枚举同步，而不是各自维护一份名单。
+    pub const ALL: &'static [Capability] = &[
+        Self::ListModules,
+        Self::ReadMemory,
+        Self::WriteMemory,
+        Self::Freeze,
+        Self::StackSnapshot,
+        Self::InstallHook,
+        Self::Inject,
+        Self::AllocExec,
+    ];
+}
+
+impl Capability {
     /// manifest / CLI 共用的稳定短名。
     #[must_use]
     pub const fn as_str(self) -> &'static str {
