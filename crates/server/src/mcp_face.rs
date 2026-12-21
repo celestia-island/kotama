@@ -1,6 +1,6 @@
 //! The MCP listing, behind the HTTP face.
 //!
-//! `crates/mcp` declares the tools and owns the gate - [`Tool::registered_for`]
+//! `crates/mcp` declares the tools and owns the gate - [`kotama_mcp::Tool::registered_for`]
 //! answers "does this grant see this tool", and the grant comes from the
 //! registry's record for the session, never from the caller. This module is the
 //! transport half: one method, `tools/list`, which asks the registry what that

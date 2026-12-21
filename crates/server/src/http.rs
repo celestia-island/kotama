@@ -116,18 +116,20 @@ impl HttpServer {
         self.address
     }
 
-    /// Signals the listener and waits for the server task to finish, so a caller
-    /// that returns from here knows nothing is still being served.
+    /// Signals the listener and waits for the server task to finish.
+    ///
+    /// What that covers: the accept loop, and HTTP requests in flight - axum's
+    /// graceful path counts their connection tasks, so this does not return while
+    /// one is being served. What it does not cover: an upgraded WebSocket. axum
+    /// hands that socket to `on_upgrade`'s own task, which the graceful path never
+    /// counts, so this can return while a WebSocket is still live - and still
+    /// answering every method this face serves, not merely open. A caller that
+    /// needs every socket closed must track its own sessions and stop accepting
+    /// first. Both halves are pinned by tests rather than left implicit.
     ///
     /// There is no internal ceiling: a bound would return while requests were
     /// still running, and the caller could not tell. A test that needs to avoid
     /// waiting wraps this in its own timeout instead of changing what it promises.
-    ///
-    /// **What this does not cover**: an upgraded WebSocket. axum hands the socket
-    /// to `on_upgrade`'s own task, which graceful shutdown does not count, so this
-    /// can return while a WebSocket is still live. A caller that needs every
-    /// socket closed must track its own sessions and stop accepting first - the
-    /// limit is pinned by a test rather than left implicit.
     pub async fn shutdown(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
@@ -423,8 +425,13 @@ mod tests {
             head.contains("101"),
             "the handshake must upgrade, or this test asserts nothing: {head}"
         );
+        // Wrapped in a timeout on purpose: a shutdown that *did* wait for the
+        // upgraded socket would hang this test, not fail it, and the doc says
+        // the test is where the bound belongs.
         let started = std::time::Instant::now();
-        server.shutdown().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.shutdown())
+            .await
+            .expect("shutdown must not wait for an upgraded WebSocket");
         assert!(
             started.elapsed() < std::time::Duration::from_secs(2),
             "shutdown waited for the upgraded socket: it must not, and the doc says so"
@@ -476,6 +483,19 @@ mod tests {
         registry
             .register("ro", Session::read_only(process), Grant::read_only())
             .expect("register");
+        // A second session whose grant names a write capability: the route must
+        // tell the two apart. With only the read-only session, a list that ignored
+        // the grant and returned the default set would pass every assertion here.
+        let process =
+            kotama_host::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        registry
+            .register(
+                "rw",
+                Session::read_only(process),
+                Grant::read_only().with(kotama_proto::Capability::WriteMemory),
+            )
+            .expect("register");
         let server = serve_http(
             Arc::clone(&registry),
             "127.0.0.1:0".parse().expect("loopback"),
@@ -495,6 +515,28 @@ mod tests {
             tools.len() < kotama_mcp::tools().len(),
             "the grant trimmed the catalog"
         );
+        // The direction that distinguishes the gate from the default set: the
+        // same call for the session that was granted a write capability sees a
+        // tool the read-only list does not.
+        let rw = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","id":"m","method":"tools/list","params":{"session":"rw"}}"#,
+        )
+        .await;
+        let rw_tools = rw["result"]["tools"].as_array().expect("tools");
+        assert!(
+            rw_tools.len() > tools.len(),
+            "a grant naming a capability must see more: {} vs {}",
+            rw_tools.len(),
+            tools.len()
+        );
+        let has = |list: &[Value], name: &str| list.iter().any(|tool| tool["name"] == name);
+        let extra: Vec<&str> = rw_tools
+            .iter()
+            .filter(|tool| !has(tools, tool["name"].as_str().unwrap_or("")))
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(!extra.is_empty(), "the extra tools must be visible by name");
         // An unknown session is a parameter error, not an empty list.
         let json = post(
             server.local_addr(),
