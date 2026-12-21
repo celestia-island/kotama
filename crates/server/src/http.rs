@@ -90,9 +90,6 @@ pub async fn serve_http(
     })
 }
 
-/// How long `shutdown` waits for the server task before giving up.
-const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// A running HTTP face.
 #[derive(Debug)]
 pub struct HttpServer {
@@ -108,13 +105,15 @@ impl HttpServer {
         self.address
     }
 
-    /// Stop accepting and wait for in-flight requests to finish.
+    /// Signals the listener and waits for the server task to finish, so a caller
+    /// that returns from here knows nothing is still being served. There is no
+    /// internal ceiling: a bound would return while requests were still running,
+    /// and the caller could not tell. A test that needs to avoid waiting wraps
+    /// this in its own timeout instead of changing what it promises.
     pub async fn shutdown(mut self) {
         self.stop.notify_one();
         if let Some(handle) = self.handle.take() {
-            // Bounded: without this a listener that never stops would hang the
-            // caller, and the test that removes graceful serving would hang too.
-            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, handle).await;
+            let _ = handle.await;
         }
     }
 }

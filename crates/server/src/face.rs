@@ -230,6 +230,12 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
 pub(crate) const METHOD_PREFIX: &str = "kotama.";
 
 /// The method names, without the prefix, in the order the face lists them.
+///
+/// Every arm added to `dispatch` below needs its name here: the HTTP face builds its
+/// table from this list, so a route missing here is served over TCP and `-32601`
+/// over HTTP. The reverse is not enforced - Rust has no reflectable arm table, so an
+/// arm added to `dispatch` without a name here compiles and passes every test. The
+/// test below pins this list exactly, in order, and nothing more.
 pub(crate) const METHODS: &[&str] = &["health", "audit", "reference", "authorize"];
 
 /// Route one method to its result or its error.
