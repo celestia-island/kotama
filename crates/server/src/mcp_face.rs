@@ -47,17 +47,13 @@ pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcE
     // The gate is `registered_for`, and the grant it is given is the registry's
     // record for this session. A caller cannot widen it: nothing here reads a
     // grant out of the request.
+    // Serialised through `ToolSpec`, whose serde attributes are the one place
+    // the wire field names live. A hand-built object here would be a second
+    // source that could drift from the catalog's own shape.
     let tools: Vec<Value> = kotama_mcp::tools()
         .iter()
         .filter(|tool| tool.registered_for(&reference.grant))
-        .map(|tool| {
-            let wire = tool.to_wire();
-            json!({
-                "name": wire.name,
-                "description": wire.description,
-                "inputSchema": wire.input_schema,
-            })
-        })
+        .map(|tool| serde_json::to_value(tool.to_wire()).expect("ToolSpec serialises"))
         .collect();
     Ok(json!({ "tools": tools }))
 }
@@ -154,5 +150,44 @@ mod tests {
         assert!(first["name"].is_string());
         assert!(first["description"].is_string());
         assert!(first["inputSchema"].is_object(), "{first}");
+    }
+
+    /// The listed shape is the catalog's own golden: every tool `tools/list`
+    /// returns is byte-for-byte what `crates/mcp` ships in its snapshot. This
+    /// is what stops the transport from inventing a field the catalog lacks, or
+    /// dropping one it has.
+    #[test]
+    fn the_listed_shape_is_the_catalogs_golden() {
+        let golden = include_str!("../../mcp/snapshots/tools-list.json");
+        // The golden is a bare array; the method wraps its tools in an object.
+        let by_name = |tools: &[Value]| -> std::collections::BTreeMap<String, Value> {
+            tools
+                .iter()
+                .map(|tool| {
+                    (
+                        tool["name"].as_str().expect("name").to_string(),
+                        tool.clone(),
+                    )
+                })
+                .collect()
+        };
+        let golden: Vec<Value> = serde_json::from_str(golden).expect("golden parses");
+        let golden = by_name(&golden);
+        // A grant that reaches every tool, so the listed set is the whole catalog.
+        let mut grant = Grant::read_only();
+        for capability in kotama_proto::Capability::ALL {
+            grant = grant.with(*capability);
+        }
+        let registry = registry_with(&[("all", grant)]);
+        let listed = tools_list(&registry, &json!({ "session": "all" })).expect("lists");
+        let listed = by_name(listed["tools"].as_array().expect("tools"));
+        assert_eq!(listed.len(), golden.len(), "every catalog tool is listed");
+        for (name, want) in &golden {
+            assert_eq!(
+                listed.get(name).unwrap_or_else(|| panic!("{name} missing")),
+                want,
+                "{name}: the listed shape must be the golden shape"
+            );
+        }
     }
 }
