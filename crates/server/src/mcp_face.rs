@@ -153,7 +153,8 @@ mod tests {
     }
 
     /// The listed shape is the catalog's own golden: every tool `tools/list`
-    /// returns is byte-for-byte what `crates/mcp` ships in its snapshot. This
+    /// returns is structurally equal to what `crates/mcp` ships in its snapshot
+    /// (`Value` equality - keys and values, not byte layout). This
     /// is what stops the transport from inventing a field the catalog lacks, or
     /// dropping one it has.
     #[test]
@@ -172,6 +173,13 @@ mod tests {
                 .collect()
         };
         let golden: Vec<Value> = serde_json::from_str(golden).expect("golden parses");
+        // Before folding by name: a duplicate would be hidden by the map, and the
+        // catalog's own budget gate is the only thing that would say so.
+        assert_eq!(
+            golden.len(),
+            kotama_mcp::tools().len(),
+            "the golden lists the catalog exactly once each"
+        );
         let golden = by_name(&golden);
         // A grant that reaches every tool, so the listed set is the whole catalog.
         let mut grant = Grant::read_only();
