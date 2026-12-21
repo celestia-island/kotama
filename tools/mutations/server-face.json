@@ -1,0 +1,31 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib"
+  ],
+  "files": {
+    "f": "crates/server/src/face.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an unknown session is answered without an audit entry",
+      "file": "f",
+      "find": "            let verdict = registry.authorize(session, capability);",
+      "repl": "            let verdict = Verdict::Unknown;"
+    },
+    {
+      "name": "M2 an unknown capability falls back to a default",
+      "file": "f",
+      "find": "    CAPABILITIES\n        .iter()\n        .copied()\n        .find(|capability| capability.as_str() == name)",
+      "repl": "    let _ = name;\n    Some(Capability::ReadMemory)"
+    },
+    {
+      "name": "M3 the bind happens before the policy is consulted",
+      "file": "f",
+      "find": "    let address = policy.resolve(requested).map_err(ServeError::Refused)?;",
+      "repl": "    let address = requested;\n    let _ = policy;"
+    }
+  ]
+}
