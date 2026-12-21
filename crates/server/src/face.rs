@@ -201,14 +201,18 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
     let is_notification = request.id.is_none();
     let id = request.id.unwrap_or(Id::Null);
     let Some(method) = request.method.strip_prefix(METHOD_PREFIX) else {
-        return Some(reply_error(
-            id,
-            JsonRpcError::method_not_found(&request.method),
-        ));
+        // Unknown or out of prefix: nothing to act on, so no audit either —
+        // and for a notification, no reply.
+        return is_notification.then_some(None).unwrap_or_else(|| {
+            Some(reply_error(
+                id,
+                JsonRpcError::method_not_found(&request.method),
+            ))
+        });
     };
     let params = request.params.unwrap_or(Value::Null);
     let (result, error) = dispatch(registry, method, &params);
-    // A notification is acted on — the audit records it — but gets no reply.
+    // A notification is acted on — the audit records the decision — but gets no reply.
     // mutate: M13 (a notification is answered)
     if is_notification {
         return None;
