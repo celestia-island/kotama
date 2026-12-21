@@ -5,8 +5,8 @@
 //! "may this id do that", and the audit it keeps is the reason a refusal is
 //! visible rather than silent.
 //!
-//! This is not the HTTP face and not plana's JSON-RPC envelope yet; it is the
-//! smallest wire that lets a shell ask the questions the registry answers.
+//! The envelope is plana's JSON-RPC 2.0; what is not here yet is the HTTP face that
+//! will carry the MCP transport.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -201,14 +201,15 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
     let is_notification = request.id.is_none();
     let id = request.id.unwrap_or(Id::Null);
     let Some(method) = request.method.strip_prefix(METHOD_PREFIX) else {
-        // Unknown or out of prefix: nothing to act on, so no audit either —
-        // and for a notification, no reply.
-        return is_notification.then_some(None).unwrap_or_else(|| {
-            Some(reply_error(
-                id,
-                JsonRpcError::method_not_found(&request.method),
-            ))
-        });
+        // Unknown or out of prefix: nothing to act on, so no audit entry — and
+        // for a notification, no reply.
+        if is_notification {
+            return None;
+        }
+        return Some(reply_error(
+            id,
+            JsonRpcError::method_not_found(&request.method),
+        ));
     };
     let params = request.params.unwrap_or(Value::Null);
     let (result, error) = dispatch(registry, method, &params);
@@ -224,7 +225,6 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
     }
 }
 
-/// Every method this face serves, under [`METHOD_PREFIX`].
 /// Every method this face serves, under [`METHOD_PREFIX`].
 const METHOD_PREFIX: &str = "kotama.";
 
