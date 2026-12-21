@@ -633,6 +633,83 @@ impl AddressSpace for ProcessImage<'_> {
 /// and the test skips; a compiler that fails is a panic with its stderr.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_support {
+    /// A child process a test can open as a target, reaped on drop.
+    ///
+    /// Three modules kept a private copy of this; it lives here now. The spawn
+    /// waits a moment so the child has mapped its libraries before the test reads
+    /// them - not a guarantee, but the same one every copy made.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) struct Spawned(pub std::process::Child);
+
+    #[cfg(all(test, target_os = "linux"))]
+    impl Drop for Spawned {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    impl Spawned {
+        /// Spawn `program` with `args`, with no stdio, and give it a moment.
+        pub(crate) fn new(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Self {
+            let child = std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn the target");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            Self(child)
+        }
+
+        /// The pid, as a target takes it.
+        pub(crate) fn pid(&self) -> i32 {
+            i32::try_from(self.0.id()).expect("pid fits i32")
+        }
+
+        /// A process that calls `nanosleep` in a loop, built here.
+        ///
+        /// The time-API tests need a target that imports `nanosleep` - that is
+        /// what puts libc's clock entries in its maps. `/bin/sleep` was the sample,
+        /// which made every one of those tests a claim about the system's binary.
+        /// This one is built from four lines of C, so the import is the test's own.
+        /// `None` when there is no `cc`; the test skips by name.
+        pub(crate) fn nanosleeper() -> Option<Self> {
+            let path = nanosleeper_path()?;
+            Some(Self::new(&path, &[]))
+        }
+    }
+
+    /// Build the nanosleep probe and return its path; `None` when there is no `cc`.
+    ///
+    /// The directory stays: a caller that spawns the file itself needs it there,
+    /// and a spawned one keeps its mapping after the directory goes.
+    pub(crate) fn nanosleeper_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-nanosleeper-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).ok()?;
+        let source = dir.join("nanosleeper.c");
+        let binary = dir.join("nanosleeper");
+        std::fs::write(
+            &source,
+            b"#include <time.h>\nint main(void){struct timespec t={30,0};for(;;)nanosleep(&t,0);return 0;}\n",
+        )
+        .ok()?;
+        cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])?;
+        Some(binary)
+    }
+
     /// Run `cc` with `args`; `None` when there is no `cc` to run.
     ///
     /// "No `cc`" is whatever the OS reports as `NotFound` - which includes a `cc`

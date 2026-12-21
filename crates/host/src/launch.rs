@@ -329,9 +329,14 @@ mod tests {
             .unwrap_or_else(|err| panic!("KOTAMA_PAYLOAD_SO={payload}: {err}"))
             .to_string_lossy()
             .into_owned();
-        // `/bin/sleep` is the target: it needs no fixture lane, and its main image
-        // is a plain PIE whose base the payload reports like any other.
-        let command = vec!["/bin/sleep".to_string(), "8".into()];
+        // A probe built here is the target: it needs no fixture lane, and its main
+        // image is a plain PIE whose base the payload reports like any other.
+        let Some(probe) = crate::test_support::nanosleeper_path() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let probe = probe.to_string_lossy().into_owned();
+        let command = vec![probe.clone()];
         let mut launched = launch(&payload, &command).expect("launch with payload");
         let handshake = wire::handshake(&mut launched.stream).expect("second handshake");
         // The main image, not the payload's own `.so`: `list_modules` is ordered by

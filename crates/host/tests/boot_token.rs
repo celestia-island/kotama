@@ -75,6 +75,11 @@ mod linux {
 
     /// A freshly spawned child, opened as a target. The `Child` is returned
     /// so the caller can reap it.
+    ///
+    /// `/bin/sleep` is a deliberate dependency here, unlike the time-API tests
+    /// that build their own probe: what this needs is *two distinct live
+    /// processes*, and the test binary is only one. `sleep` is coreutils on
+    /// every Linux this runs on, and it is not asked to import anything.
     fn spawn_child() -> (std::process::Child, TargetProcess) {
         let child = std::process::Command::new("/bin/sleep")
             .arg("30")
