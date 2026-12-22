@@ -3,12 +3,12 @@
 //!
 //! Three tools are wired. `session_open` and `session_status` are the door -
 //! every other tool needs a session id first - and `live_modules` is the first
-//! thing on the other side of it. The other twenty are declared in the catalog,
-//! and a read-only grant is what `tools/list` shows of them - the three that
+//! thing on the other side of it. The other nineteen are declared in the catalog,
+//! and a read-only grant is what `tools/list` shows of them - the four that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! twenty is answered with an error that names it, not with a result invented to
+//! nineteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the twenty on purpose: #240 took it
+//! nothing behind it. `session_close` is among the nineteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -219,12 +219,17 @@ fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
             }
             other => JsonRpcError::invalid_params(&format!("live_read: {other}")),
         })?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
     Ok(json!({
         "module_id": module_id,
         "rva": rva,
         // Hex, lower case, no separator: bytes on a JSON wire have exactly one
         // unambiguous spelling and this is it.
         "bytes": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        // The catalogue promises the digest; a caller that stores the bytes can
+        // check them against it without re-deriving what hex was sent.
+        "sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
     }))
 }
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
@@ -278,14 +283,19 @@ mod tests {
     #[test]
     fn every_unwired_tool_is_refused_by_name_not_answered() {
         let registry = Registry::new();
-        let wired = ["session_open", "session_status", "live_modules"];
+        let wired = [
+            "session_open",
+            "session_status",
+            "live_modules",
+            "live_read",
+        ];
         let refused = kotama_mcp::tools()
             .iter()
             .filter(|tool| !wired.contains(&tool.name))
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 20,
+            refused.len() >= 19,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {

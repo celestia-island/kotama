@@ -369,31 +369,48 @@ impl TargetProcess {
         rva: u64,
         len: usize,
     ) -> Result<Vec<u8>, ReadModuleError> {
-        let table = self.modules().map_err(ReadModuleError::Host)?;
-        for module in &table {
-            if module.path.is_empty() || module.path.starts_with('[') {
-                continue;
-            }
-            let Ok(image) =
-                crate::live_elf::live_elf_preferring(self, &module.path, Some(&module.path))
-            else {
-                continue;
-            };
-            if image.path != module.path || image.module_id().to_hex() != module_id {
-                continue;
-            }
-            let span = image.segments().last().map_or(0, |s| s.rva + s.size);
-            let end = rva
-                .checked_add(len as u64)
-                .ok_or(ReadModuleError::OutOfRange)?;
-            if end > span {
-                return Err(ReadModuleError::OutOfRange);
-            }
-            return self
-                .read_absolute(image.base + rva, len)
-                .map_err(ReadModuleError::Host);
+        // Find the module by its id through the fingerprint cache first: that is
+        // one lookup per module, and only the hit pays for a LiveElf. Without
+        // this every call rebuilt every image - a few hundred milliseconds on a
+        // twenty-module process, seconds on a big one.
+        let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
+        let Some(path) = fingerprints
+            .iter()
+            .find(|(_, id)| id == module_id)
+            .map(|(path, _)| path.as_str())
+        else {
+            return Err(ReadModuleError::UnknownModule);
+        };
+        let image = crate::live_elf::live_elf_preferring(self, path, Some(path))
+            .map_err(|_| ReadModuleError::UnknownModule)?;
+        if image.path != path || image.module_id().to_hex() != module_id {
+            return Err(ReadModuleError::UnknownModule);
         }
-        Err(ReadModuleError::UnknownModule)
+        let span = image.segments().last().map_or(0, |s| s.rva + s.size);
+        let end = rva
+            .checked_add(len as u64)
+            .ok_or(ReadModuleError::OutOfRange)?;
+        if end > span {
+            return Err(ReadModuleError::OutOfRange);
+        }
+        self.read_absolute(image.base + rva, len)
+            .map_err(ReadModuleError::Host)
+    }
+    /// 一个映像的 PT_LOAD 跨度（RVA 0 起算，含 `.bss` 零尾）。
+    ///
+    /// 给测试和调用方一个与 [`read_module`](Self::read_module) 同一口径的上界：
+    /// `ModuleInfo.size` 是可执行段的跨度、从它的起点量，与这里不是一回事。
+    ///
+    /// # Errors
+    /// 映像读不出。
+    #[cfg(target_os = "linux")]
+    pub fn image_span(&self, path: &str) -> Result<u64, HostError> {
+        crate::live_elf::live_elf_preferring(self, path, Some(path))
+            .map(|image| {
+                use kotama::AddressSpace as _;
+                image.segments().last().map_or(0, |s| s.rva + s.size)
+            })
+            .map_err(|_| HostError::Proc(format!("no image at {path}")))
     }
     /// 主映像的路径，**目标打开时的**那一个。
     ///

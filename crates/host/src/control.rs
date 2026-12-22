@@ -184,6 +184,26 @@ impl Session {
         self.process.read_module(module_id, rva, len)
     }
 
+    /// 同 [`read_module`](Self::read_module) 口径的映像跨度，经这个 handle。
+    ///
+    /// # Errors
+    /// 映像读不出。
+    #[cfg(target_os = "linux")]
+    pub fn image_span(&self, path: &str) -> Result<u64, HostError> {
+        self.process.image_span(path)
+    }
+
+    /// 非 Linux 没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 [`HostError::Unsupported`]。
+    #[cfg(not(target_os = "linux"))]
+    pub fn image_span(&self, _path: &str) -> Result<u64, HostError> {
+        Err(HostError::Unsupported(
+            "image spans come from the Linux maps view",
+        ))
+    }
+
     /// 非 Linux 平台没有这条读取路径。
     ///
     /// # Errors

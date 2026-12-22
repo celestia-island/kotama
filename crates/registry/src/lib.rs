@@ -376,6 +376,18 @@ impl Registry {
                 kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
             })
     }
+    /// A module's PT_LOAD span, for a session whose grant names `ReadMemory`.
+    ///
+    /// Same door and same ruler as [`read_memory`](Self::read_memory).
+    ///
+    /// # Errors
+    /// `ReadError::Denied`, `ReadError::Host`.
+    pub fn image_span(&self, id: &str, path: &str) -> Result<u64, ReadError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle.image_span(path).map_err(ReadError::Host)
+    }
+
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {

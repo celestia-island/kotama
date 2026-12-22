@@ -578,12 +578,12 @@ fn a_read_past_the_image_is_out_of_range() {
     assert!(matches!(error, ReadError::OutOfRange), "{error:?}");
 }
 
-/// 边界是**整个** PT_LOAD 跨度，不是首段：`ModuleInfo.size` 只是可执行段的
-/// 跨度，读它**之外**的一字节（`.data`/`.bss` 所在）必须成功——否则 span 被截成
-/// 可执行段大小也看不出来。
+/// 边界是**整个** PT_LOAD 跨度，不是首段：读映像尾部（`.data`/`.bss` 所在）
+/// 必须成功。rva 要用 `image_span` 的口径（从 ELF 头起算）——`ModuleInfo.size`
+/// 从可执行段起点量，直接拿它当 rva 落在代码段里，什么也守不住。
 #[cfg(target_os = "linux")]
 #[test]
-fn a_read_past_the_executable_mappings_still_succeeds() {
+fn a_read_at_the_tail_of_the_image_succeeds() {
     let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
@@ -593,16 +593,14 @@ fn a_read_past_the_executable_mappings_still_succeeds() {
         .iter()
         .find(|(p, _)| p.contains("kotama_registry"))
         .expect("self");
-    let table_size = registry
-        .module_table("s1")
-        .expect("table")
-        .into_iter()
-        .find(|m| &m.path == path)
-        .expect("row")
-        .size;
-    // Just past the executable span, inside the image's PT_LOAD span.
-    let byte = registry
-        .read_memory("s1", id, table_size, 1)
-        .expect("the data segment is inside the image");
-    assert_eq!(byte.len(), 1);
+    let span = registry.image_span("s1", path).expect("the image spans");
+    // The last byte is inside; the read must succeed. One past is not.
+    let tail = registry
+        .read_memory("s1", id, span - 1, 1)
+        .expect("the last byte of the image is readable");
+    assert_eq!(tail.len(), 1);
+    assert!(matches!(
+        registry.read_memory("s1", id, span, 1),
+        Err(ReadError::OutOfRange)
+    ));
 }
