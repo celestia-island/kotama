@@ -227,6 +227,50 @@ pub use kotama_host::scanner::Predicate as ScanPredicate;
 /// 一条链的 uri：模块指纹 + 落在映像跨度内的 rva。缺任一则没有 uri。
 ///
 /// `rva < span` 与 `read_module` 的 `end > span` 是同一把尺的两端。
+/// 把「模块路径 + rva」变成 `kotama://` uri 所需的两份表。
+///
+/// `ptr_scan` 的锚与 `stack` 的帧同一规则：模块有**指纹**（活体内容 id）才有 uri
+/// 的名字；rva 落在映像 **PT_LOAD 跨度**内才给 uri（page-tail 的 rva `live_read`
+/// 会拒，给了也是死链）。没有指纹读取器的平台（Windows）两份表都空——扫/抓照跑，
+/// uri 全 null。
+struct UriTables {
+    fingerprints: HashMap<String, String>,
+    spans: HashMap<String, u64>,
+}
+
+impl UriTables {
+    /// 读指纹表，并对 `paths` 里每个非空路径量一次跨度。
+    ///
+    /// # Errors
+    /// 指纹读失败（`Unsupported` 除外——那是「本平台没有读取器」，不是错）。
+    fn build(handle: &Session, paths: impl Iterator<Item = String>) -> Result<Self, ScanError> {
+        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
+            Err(error) => return Err(ScanError::Host(error)),
+        };
+        let spans: HashMap<String, u64> = paths
+            .filter(|path| !path.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
+            .collect();
+        Ok(Self {
+            fingerprints,
+            spans,
+        })
+    }
+
+    /// 该路径 + rva 的 uri；没有指纹、或 rva 越过跨度，就是 `None`。
+    fn uri_of(&self, path: &str, rva: u64) -> Option<String> {
+        chain_uri(
+            self.fingerprints.get(path),
+            self.spans.get(path).copied(),
+            rva,
+        )
+    }
+}
+
 fn chain_uri(id: Option<&String>, span: Option<u64>, rva: u64) -> Option<String> {
     match (id, span) {
         (Some(id), Some(span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
@@ -658,23 +702,14 @@ impl Registry {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let report = handle.stack().map_err(ScanError::Host)?;
-        // Same two tables ptr_scan builds: the fingerprint names the module in
-        // a uri, and the span says whether live_read would resolve that rva.
-        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
-            Ok(rows) => rows.into_iter().collect(),
-            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
-            Err(error) => return Err(ScanError::Host(error)),
-        };
-        let spans: HashMap<String, u64> = report
-            .threads
-            .iter()
-            .flat_map(|thread| thread.frames.iter())
-            .map(|frame| frame.module_path.clone())
-            .filter(|path| !path.is_empty())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
-            .collect();
+        let tables = UriTables::build(
+            &handle,
+            report
+                .threads
+                .iter()
+                .flat_map(|thread| thread.frames.iter())
+                .map(|frame| frame.module_path.clone()),
+        )?;
         let threads = report
             .threads
             .iter()
@@ -685,11 +720,7 @@ impl Registry {
                     .frames
                     .iter()
                     .map(|frame| StackFrameIdentity {
-                        uri: chain_uri(
-                            fingerprints.get(&frame.module_path),
-                            spans.get(&frame.module_path).copied(),
-                            frame.rva,
-                        ),
+                        uri: tables.uri_of(&frame.module_path, frame.rva),
                         module: frame.module_path.clone(),
                         rva: frame.rva,
                         symbol: frame.symbol.clone(),
@@ -722,40 +753,21 @@ impl Registry {
         let scan = handle
             .pointer_scan(target, depth)
             .map_err(ScanError::Host)?;
-        // The anchor gets the module's fingerprint so the chain is an identity
-        // a restart survives. A module without one (a special mapping) keeps its
-        // path and just has no uri; a platform without a fingerprint reader
-        // (Windows) is the same: the scan runs, the uris are null.
-        //
-        // A plain failure to read is an error, not a table of null uris.
-        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
-            Ok(rows) => rows.into_iter().collect(),
-            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
-            Err(error) => return Err(ScanError::Host(error)),
-        };
-        // A uri is only worth giving when live_read can resolve it: the rva
-        // must fall inside the image's PT_LOAD span. module_mappings_with
-        // rounds a module's end to the page tail, so an anchor in that tail
-        // has an rva past the span - that chain keeps its path, no uri.
-        let spans: HashMap<String, u64> = scan
-            .chains
-            .iter()
-            .map(|chain| chain.anchor.module_path.clone())
-            .filter(|path| !path.is_empty())
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
-            .collect();
+        // A module without a fingerprint keeps its path and has no uri; a
+        // platform without a fingerprint reader (Windows) is the same. A plain
+        // failure to read is an error, not a table of null uris.
+        let tables = UriTables::build(
+            &handle,
+            scan.chains
+                .iter()
+                .map(|chain| chain.anchor.module_path.clone()),
+        )?;
         let chains = scan
             .chains
             .iter()
             .map(|chain| {
                 let rva = chain.anchor.module_offset;
-                let uri = chain_uri(
-                    fingerprints.get(&chain.anchor.module_path),
-                    spans.get(&chain.anchor.module_path).copied(),
-                    rva,
-                );
+                let uri = tables.uri_of(&chain.anchor.module_path, rva);
                 PtrChain {
                     uri,
                     module: chain.anchor.module_path.clone(),
