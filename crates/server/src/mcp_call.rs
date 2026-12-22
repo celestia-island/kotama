@@ -647,6 +647,7 @@ mod tests {
     }
 
     /// 越界与未知模块都被拒，且不泄露 base。
+    #[cfg(target_os = "linux")]
     #[test]
     fn live_read_refuses_what_leaves_the_module() {
         let registry = Registry::new();
