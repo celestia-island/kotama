@@ -124,6 +124,14 @@ pub struct TargetProcess {
     /// 可选：内核线程没有 image（读它是 ENOENT/EACCES），读者本来就对「读不到」有降级路径。
     #[cfg(target_os = "linux")]
     exe: Option<File>,
+    /// 指纹缓存：`(path, base)` → `module_id`。
+    ///
+    /// 算一个指纹要读整个映像（`module_id()` 哈希各可执行段）。实测 python 19 个
+    /// 模块约 21 MB、debug 近 1 秒；`live_modules` 每次调用都重算就是每次都付这个钱
+    /// （seam 实测 774 模块 71.6 秒）。按 base 做键：模块重新映射（换文件、换基址）
+    /// 就是新键，旧值自然失效。
+    #[cfg(target_os = "linux")]
+    fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64), String>>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -215,6 +223,7 @@ impl TargetProcess {
             mem,
             maps,
             exe,
+            fingerprints: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -284,14 +293,33 @@ impl TargetProcess {
     pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
         let table = self.modules()?;
         let mut out = Vec::new();
+        let mut cache = self
+            .fingerprints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for module in table {
             if module.path.is_empty() || module.path.starts_with('[') {
                 continue;
             }
-            let Ok(image) = crate::live_elf::live_elf(self, &module.path) else {
+            let key = (module.path.clone(), module.base);
+            if let Some(id) = cache.get(&key) {
+                out.push((module.path, id.clone()));
+                continue;
+            }
+            // The full path, not the name: two images can share a basename
+            // (a library mapped twice under different directories), and the
+            // name-only lookup would give both whichever it met first.
+            let Ok(image) =
+                crate::live_elf::live_elf_preferring(self, &module.path, Some(&module.path))
+            else {
                 continue;
             };
-            out.push((module.path, image.module_id().to_hex()));
+            if image.path != module.path {
+                continue;
+            }
+            let id = image.module_id().to_hex();
+            cache.insert(key, id.clone());
+            out.push((module.path, id));
         }
         Ok(out)
     }
