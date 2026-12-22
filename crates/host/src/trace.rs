@@ -241,26 +241,65 @@ impl TraceSession {
 
     fn restore_all(&mut self) -> Result<(), HostError> {
         let addresses: Vec<u64> = self.breakpoints.keys().copied().collect();
+        // The first failure that is not "the target is gone" is the answer;
+        // ESRCH on every address means the process exited between the run and
+        // the detach, and there is nothing left to restore. Anything else - a
+        // page unmapped under a breakpoint, a poke refused - leaves 0xCC in the
+        // target, and the next time that byte executes the process dies of
+        // SIGTRAP with no one the wiser. So it is reported, with the address.
+        let mut failure: Option<HostError> = None;
         for address in addresses {
             let Some(breakpoint) = self.breakpoints.get(&address).copied() else {
                 continue;
             };
             let aligned = address & !7;
             let offset = (address & 7) as usize;
-            // 目标已死（ESRCH）= 无字节可恢复，跳过（detach 路径语义）。
-            let Ok(word) = peek_word(self.pid, aligned) else {
-                continue;
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            let word = match peek_word(self.pid, aligned) {
+                Ok(word) => word,
+                Err(error) => {
+                    if Self::errno_is_esrch() {
+                        continue;
+                    }
+                    failure = Some(HostError::Proc(format!("restore {address:#x}: {error}")));
+                    break;
+                }
             };
             let restored = (word as u64 & !(0xffu64 << (8 * offset)))
                 | (u64::from(breakpoint.original) << (8 * offset));
-            if poke_word(self.pid, aligned, restored as libc::c_long).is_err() {
-                continue;
+            unsafe {
+                *libc::__errno_location() = 0;
             }
+            if poke_word(self.pid, aligned, restored as libc::c_long).is_err() {
+                if Self::errno_is_esrch() {
+                    continue;
+                }
+                failure = Some(HostError::Proc(format!(
+                    "restore {address:#x}: poke refused"
+                )));
+                break;
+            }
+            // Only a restored breakpoint leaves the table: an unrecovered one
+            // stays so a later detach can try again.
+            self.breakpoints.remove(&address);
         }
-        self.breakpoints.clear();
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
+
+impl TraceSession {
+    /// 上一次 ptrace 调用的 errno 是不是 ESRCH（目标已不在）。
+    fn errno_is_esrch() -> bool {
+        unsafe { *libc::__errno_location() == libc::ESRCH }
+    }
+}
+
+impl TraceSession {}
 
 impl Drop for TraceSession {
     fn drop(&mut self) {
@@ -352,6 +391,31 @@ fn set_regs_rip(pid: i32, rip: u64) -> Result<(), HostError> {
 mod tests {
     use super::*;
 
+    /// 目标在 run 之前死了：detach 是静默成功（ESRCH 不是恢复失败）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detach_after_the_target_died_is_quietly_ok() {
+        let mut spawned = crate::test_support::spawned_after_exec("/bin/sleep");
+        let pid = spawned.1;
+        let mut trace = TraceSession::attach(pid).expect("attach");
+        // Any mapped address: the first line of maps.
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+        let first = maps
+            .lines()
+            .next()
+            .and_then(|line| line.split('-').next())
+            .and_then(|start| u64::from_str_radix(start, 16).ok())
+            .expect("a mapping start");
+        trace.set_breakpoint(first).expect("set");
+        let _ = spawned.0.kill();
+        let _ = spawned.0.wait();
+        // The breakpoint is still in the table; the target is gone.
+        let detached = trace.detach();
+        assert!(
+            detached.is_ok(),
+            "a dead target is not a restore failure: {detached:?}"
+        );
+    }
     /// 活体 trace e2e（宿主机 + `KOTAMA_LIVE_E2E=1`）：ELF spin(-O0) 的 `tick`
     /// 每秒执行 10 次——断点 3 秒应命中 ≥ 15 次，且分离后目标继续活到自然退出。
     #[test]
