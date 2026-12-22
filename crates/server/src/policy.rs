@@ -9,7 +9,7 @@
 //! `0.0.0.0`: it listens on every interface the host has, public ones included,
 //! which is the thing this policy exists to prevent.
 
-use kirino_config::{ConfigError, ConfigStore, KeySpec, Kind, Schema};
+use kirino_config::{ConfigError, ConfigStore, ConfigStoreBuilder, KeySpec, Kind, Schema};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Why a bind request was refused.
@@ -192,25 +192,26 @@ impl std::error::Error for PolicyConfigError {
 
 /// The policy a deployment asked for.
 ///
-/// The path is kirino's to find: [`CONFIG_FILE`] names it, `file_from_env`
-/// reads it, and the family lint that decides what an unset, empty or non-UTF-8
-/// value means is the facility's, not this face's. Reading the variable here
-/// instead would be the loader-in-a-service shape the facility exists to
-/// replace - and it would quietly disagree with the facility on exactly those
-/// three cases.
+/// The path is for kirino to find: `CONFIG_FILE` names it, `file_from_env` reads
+/// it, and what an unset or non-UTF-8 value means belongs to the facility, not to
+/// this face. Reading the variable here instead would be the
+/// loader-in-a-service shape the facility exists to replace, and it would
+/// disagree with the facility on exactly those cases.
 ///
-/// With no file named the default stands: loopback and the private ranges.
+/// A file that is not there continues to the fallback - the family rule, and the
+/// fallback for this face is the ruling default. A file that is there and cannot
+/// be read or parsed is an error: that is the failure the rule calls a startup
+/// failure, and answering with the default would leave a public address silently
+/// refused while the operator believed the file had been read.
 ///
 /// # Errors
-/// [`PolicyConfigError`] when the named file is unreadable, is not a file, does
-/// not parse, or names a key this face does not declare.
+/// `PolicyConfigError` when the named file exists and is wrong.
 pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
-    let store = ConfigStore::builder()
-        .schema(schema())
-        .file_from_env(CONFIG_FILE)
-        .load()
-        .map_err(PolicyConfigError::Config)?;
-    from_store(&store)
+    load(
+        ConfigStore::builder()
+            .schema(schema())
+            .file_from_env(CONFIG_FILE),
+    )
 }
 
 /// The same, from a file named explicitly rather than through the environment.
@@ -218,20 +219,30 @@ pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
 /// This exists for callers that already know the path - and for the tests, which
 /// cannot set the process environment without racing every other test in the
 /// binary. The discovery above is not duplicated here; both paths end in the same
-/// store and the same [`from_store`].
+/// builder and the same store.
 ///
 /// # Errors
-/// [`PolicyConfigError`] when the file is unreadable, is not a file, does not
-/// parse, or names a key this face does not declare.
+/// `PolicyConfigError` when the file exists and is wrong.
 pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, PolicyConfigError> {
-    let store = ConfigStore::builder()
-        .schema(schema())
-        .file(path)
-        .load()
-        .map_err(PolicyConfigError::Config)?;
-    from_store(&store)
+    load(ConfigStore::builder().schema(schema()).file(path))
 }
 
+/// Resolve a builder into a policy, with the one rule the facility leaves to its
+/// caller: a file that is not there continues to the fallback.
+fn load(builder: ConfigStoreBuilder) -> Result<BindPolicy, PolicyConfigError> {
+    match builder.load() {
+        Ok(store) => from_store(&store),
+        Err(ConfigError::Read { ref source, .. }) if src_kind_is_not_found(source) => {
+            Ok(BindPolicy::lan_only())
+        }
+        Err(error) => Err(PolicyConfigError::Config(error)),
+    }
+}
+
+/// Whether a read failure is the one the family rule calls an absence.
+fn src_kind_is_not_found(source: &std::io::Error) -> bool {
+    source.kind() == std::io::ErrorKind::NotFound
+}
 /// Read the addresses out of an already-resolved store.
 ///
 /// A value that is not a string at all - a TOML array, an integer - reads as the
@@ -240,7 +251,9 @@ pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, Poli
 /// visible rather than silent.
 ///
 /// # Errors
-/// [`PolicyConfigError::Address`] for a value that is not an IP address.
+/// [`PolicyConfigError::Declared`] when the store does not offer the key as a
+/// plain value, and [`PolicyConfigError::Address`] for a value that is not an IP
+/// address.
 pub fn from_store(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> {
     match store.schema().get(ALLOWED_KEY) {
         Some(spec) if spec.kind() == Kind::Plain => {}
@@ -474,7 +487,7 @@ mod tests {
         assert!(policy.resolve(socket("203.0.113.7:1")).is_err());
     }
 
-    /// A path that is not a readable regular file is an error, not a fallback. A
+    /// A path that cannot be read is an error, not a fallback. A
     /// directory named where a configuration belongs is the shape to catch: the
     /// policy would stay at its default while the operator believed it was read.
     ///
@@ -488,27 +501,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A named file that is not there is an error: naming one is a statement that
-    /// it exists, and a silent default would hide a broken deployment.
+    /// A named file that is not there continues to the fallback - the family rule.
+    /// For this face the fallback is the ruling default.
     #[test]
-    fn a_named_file_that_is_absent_is_an_error() {
+    fn a_named_file_that_is_absent_lands_on_the_default() {
         let missing = std::env::temp_dir().join(format!("kotama-absent-{}", std::process::id()));
         let _ = std::fs::remove_file(&missing);
-        let error = from_file(missing).expect_err("naming it says it exists");
-        assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
+        let policy = from_file(missing).expect("absence is the fallback");
+        assert!(policy.resolve(socket("127.0.0.1:1")).is_ok());
+        assert!(policy.resolve(socket("203.0.113.7:1")).is_err());
     }
 
-    /// A symlink that points nowhere is a named file that is not there, and the
-    /// load fails like any other unreadable path. It used to be the one shape that
-    /// fell back to the default, which is the failure this module is about.
+    /// A symlink that points nowhere is a file that is not there, so it continues
+    /// to the fallback like any other absence.
     #[cfg(unix)]
     #[test]
-    fn a_broken_symlink_is_an_error_rather_than_a_default() {
+    fn a_broken_symlink_reads_as_absent() {
         let path = std::env::temp_dir().join(format!("kotama-policy-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         std::os::unix::fs::symlink("/tmp/kotama-not-here-at-all", &path).expect("make the link");
-        let error = from_file(&path).expect_err("a link to nothing is not a configuration");
-        assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
+        let policy = from_file(&path).expect("a link to nothing names nothing");
+        assert!(policy.resolve(socket("203.0.113.7:1")).is_err());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -547,6 +560,22 @@ mod tests {
             matches!(error, PolicyConfigError::Declared { found: None }),
             "{error:?}"
         );
+    }
+
+    /// An empty configuration is the default, not an error: a path that reads as
+    /// nothing names nothing. `/dev/null` is the shape that shows it.
+    #[test]
+    fn an_empty_file_is_an_empty_configuration() {
+        let policy = from_file("/dev/null").expect("empty reads as empty");
+        assert!(policy.resolve(socket("127.0.0.1:1")).is_ok());
+        assert!(policy.resolve(socket("203.0.113.7:1")).is_err());
+    }
+
+    /// The variable a deployment sets is named here; a rename would silently
+    /// orphan every deployment that still sets the old one.
+    #[test]
+    fn the_variable_is_named_as_documented() {
+        assert_eq!(CONFIG_FILE, "KOTAMA_CONFIG");
     }
 
     /// A scratch file that removes itself.

@@ -2048,6 +2048,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "kirino-config"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "485763125f5da5d11f6dbe8ae685b2f16d19833b209bce0de1fc0076a7b65973"
+dependencies = [
+ "base64 0.22.1",
+ "kirino-envelope",
+ "secrecy",
+ "serde",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "tracing",
+ "zeroize",
+]
+
+[[package]]
 name = "kirino-envelope"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2335,7 +2351,7 @@ name = "kotama-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "kirino-config",
+ "kirino-config 0.10.0",
  "kotama-host",
  "kotama-mcp",
  "kotama-proto",
@@ -3068,7 +3084,7 @@ dependencies = [
  "futures",
  "hex",
  "interprocess",
- "kirino-config",
+ "kirino-config 0.9.1",
  "paste",
  "plana-config",
  "schemars 1.2.3",
@@ -3095,7 +3111,7 @@ dependencies = [
  "dirs",
  "dotenvy",
  "include_dir",
- "kirino-config",
+ "kirino-config 0.9.1",
  "notify",
  "parking_lot",
  "serde",

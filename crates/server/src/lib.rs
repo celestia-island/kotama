@@ -38,9 +38,9 @@
 //! the family config file (#259) - but nothing may *bind* one until that model
 //! exists: whatever next wires a listener to this policy has to refuse a public
 //! one while there is no authentication, because the naming is a deployment
-//! statement and the binding is the exposure. `serve_http` is such a listener
-//! today and refuses nothing beyond what the policy says, which is safe only
-//! because nothing starts it from a binary yet.
+//! statement and the binding is the exposure. Both listeners here - `serve_http`
+//! and `face::serve` - refuse nothing beyond what the policy says, which is safe
+//! only because no binary in this repository starts either of them yet.
 
 #![forbid(unsafe_code)]
 
