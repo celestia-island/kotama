@@ -147,6 +147,39 @@ impl std::error::Error for TableError {
     }
 }
 
+/// [`Registry::read_memory`] 的失败。
+#[derive(Debug)]
+pub enum ReadError {
+    /// 会话未知，或它的 grant 没有 `ReadMemory`。
+    Denied(Verdict),
+    /// `module_id` 不是这个目标映射的任何一个。
+    UnknownModule,
+    /// `rva + len` 越过模块边界。
+    OutOfRange,
+    /// 读本身失败（OS 的话）。
+    Host(kotama_host::HostError),
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(verdict) => write!(f, "denied ({verdict:?})"),
+            Self::UnknownModule => f.write_str("no module has that id"),
+            Self::OutOfRange => f.write_str("rva + len leaves the module"),
+            Self::Host(error) => write!(f, "read failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ReadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 /// The registry.
 ///
 /// One lock for sessions and audit together: a decision is made and recorded
@@ -316,6 +349,45 @@ impl Registry {
         let handle = handle.ok_or(TableError::Denied(verdict))?;
         handle.module_fingerprints().map_err(TableError::Host)
     }
+    /// 读一段目标内存，以 `module_id` + RVA 定位。
+    ///
+    /// 门是 `ReadMemory`。地址由 host 解（base 不出门）：`module_id` 反查到映像，
+    /// `rva` 从 ELF 头起算。
+    ///
+    /// # Errors
+    /// `ReadError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ReadError::UnknownModule` when `module_id` is not one this target maps;
+    /// `ReadError::OutOfRange` when `rva + len` leaves the module; `ReadError::Host`
+    /// when the read itself fails.
+    pub fn read_memory(
+        &self,
+        id: &str,
+        module_id: &str,
+        rva: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ReadError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle
+            .read_module(module_id, rva, len)
+            .map_err(|error| match error {
+                kotama_host::ReadModuleError::UnknownModule => ReadError::UnknownModule,
+                kotama_host::ReadModuleError::OutOfRange => ReadError::OutOfRange,
+                kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
+            })
+    }
+    /// A module's PT_LOAD span, for a session whose grant names `ReadMemory`.
+    ///
+    /// Same door and same ruler as [`read_memory`](Self::read_memory).
+    ///
+    /// # Errors
+    /// `ReadError::Denied`, `ReadError::Host`.
+    pub fn image_span(&self, id: &str, path: &str) -> Result<u64, ReadError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle.image_span(path).map_err(ReadError::Host)
+    }
+
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {

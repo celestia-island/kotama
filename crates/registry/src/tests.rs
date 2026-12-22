@@ -555,3 +555,129 @@ fn fingerprints_name_the_images_a_session_maps() {
         Err(TableError::Denied(Verdict::Unknown))
     ));
 }
+
+/// 越过映像的读被拒，且拒的理由是「越界」不是「读失败」——两者在面上
+/// 折叠成同一句，但在 registry 这里分得开，否则一条越界会伪装成 OS 错误。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_past_the_image_is_out_of_range() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (_path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    // Far past any PT_LOAD span: the test binary is megabytes, not terabytes.
+    let size = 1_u64 << 40;
+    let error = registry
+        .read_memory("s1", id, size, 1)
+        .expect_err("one past the end");
+    assert!(matches!(error, ReadError::OutOfRange), "{error:?}");
+}
+
+/// 边界是**整个** PT_LOAD 跨度，不是首段：读映像尾部（`.data`/`.bss` 所在）
+/// 必须成功。rva 要用 `image_span` 的口径（从 ELF 头起算）——`ModuleInfo.size`
+/// 从可执行段起点量，直接拿它当 rva 落在代码段里，什么也守不住。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_at_the_tail_of_the_image_succeeds() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let span = registry.image_span("s1", path).expect("the image spans");
+    // An independent anchor: the image spans past the executable mappings the
+    // module table reports. If both the span and the reader were cut the same
+    // way, this is what would still notice.
+    let table_size = registry
+        .module_table("s1")
+        .expect("table")
+        .into_iter()
+        .find(|m| &m.path == path)
+        .expect("row")
+        .size;
+    assert!(
+        span > table_size,
+        "the PT_LOAD span is wider than the executable span: {span} vs {table_size}"
+    );
+    // The last byte is inside; the read must succeed. One past is not.
+    let tail = registry
+        .read_memory("s1", id, span - 1, 1)
+        .expect("the last byte of the image is readable");
+    assert_eq!(tail.len(), 1);
+    assert!(matches!(
+        registry.read_memory("s1", id, span, 1),
+        Err(ReadError::OutOfRange)
+    ));
+}
+
+/// 两扇新门对不存在的会话都拒。平台无关：Windows 也该钉住这半。
+#[test]
+fn the_read_doors_refuse_a_ghost() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.read_memory("ghost", &"0".repeat(64), 0, 4),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(matches!(
+        registry.image_span("ghost", "/x"),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    let audit = registry.audit();
+    let ghosts: Vec<_> = audit
+        .iter()
+        .filter(|d| d.session == "ghost")
+        .map(|d| (d.capability, d.verdict))
+        .collect();
+    assert_eq!(
+        ghosts,
+        vec![
+            (Capability::ReadMemory, Verdict::Unknown),
+            (Capability::ReadMemory, Verdict::Unknown),
+        ],
+        "a refusal is a decision and leaves its row"
+    );
+}
+
+/// 允许的读也留一行：fingerprints、span、read 各一条。
+///
+/// mutate: allowed-not-audited (pushing no row on an allowed read).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_allowed_read_leaves_its_row() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let before = registry.audit().len();
+    let (path, id) = registry
+        .module_fingerprints("s1")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let span = registry.image_span("s1", &path).expect("span");
+    let _ = registry.read_memory("s1", &id, span - 1, 1).expect("read");
+    let audit = registry.audit();
+    let tail: Vec<_> = audit[before..]
+        .iter()
+        .map(|d| (d.session.as_str(), d.capability, d.verdict))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+        ],
+        "one allowed row per door: fingerprints, span, read"
+    );
+}
