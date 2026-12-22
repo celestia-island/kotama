@@ -3,7 +3,7 @@
 //! 门禁语义（设计案 §1 裁决 4 的落地形态）：
 //! - [`Session::read_only`] = 默认：一切写操作（写内存 / 冻结）返回
 //!   [`HostError::CapabilityDenied`]——负对照测试钉住，不是「文档约定」而是构造保证；
-//! - [`Session::with_write`] 显式授权：`/proc/<pid>/mem` 以读写模式重开（这一步本身就会
+//! - [`Session::with_write`] 显式授权：`/proc/self/fd/N` 在同一 task 上以读写模式重开（这一步本身就会
 //!   因权限失败——PTRACE_MODE_ATTACH 不满足时直接建不出写句柄）。
 //!
 //! 冻结 = host 侧高频重写线程（P3 形态；P4 的进程内冻结随载荷车道接管）。注意冻结线程
@@ -19,6 +19,8 @@ use std::fs::File;
 use std::fs::OpenOptions;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd as _;
 #[cfg(target_os = "windows")]
 use std::os::windows::io::OwnedHandle;
 #[cfg(target_os = "windows")]
@@ -59,18 +61,32 @@ impl Session {
         }
     }
 
-    /// 显式授予写能力的会话：Linux 重开 `/proc/<pid>/mem`，Windows 另开带
-    /// `PROCESS_VM_WRITE|PROCESS_VM_OPERATION` 的进程句柄。
+    /// 显式授予写能力的会话：Linux 在**同一 task** 上再开一个可写的 `mem`，
+    /// Windows 另开带 `PROCESS_VM_WRITE|PROCESS_VM_OPERATION` 的进程句柄。
+    ///
+    /// Linux 侧经 `/proc/self/fd/N` 重开而不是按 pid：按 pid 重开在目标退出、
+    /// pid 被复用之后会把**写落到另一个进程**，而读仍走旧 task——比模块表
+    /// 串进程更坏。经 `/proc/self/fd/N` 重开的描述符绑的是同一 task（目标死后
+    /// 重开报 `ESRCH` 而非 `ENOENT`——那是 reap 之后；已持有的写句柄对死目标是 0 字节短写），
+    /// 僵尸与 exec 过的目标由下面的表检查拒绝。
     ///
     /// # Errors
-    /// 重开失败 = 权限不满足（或进程已消失）。
+    /// 重开失败 = 权限不满足（或进程已消失）；目标没有地址空间可读（僵尸、exec 过）。
     pub fn with_write(process: TargetProcess) -> Result<Self, HostError> {
         #[cfg(target_os = "linux")]
         let writer = OpenOptions::new()
             .read(true)
             .write(true)
-            .open(format!("/proc/{}/mem", process.pid()))
+            .open(format!("/proc/self/fd/{}", process.mem().as_raw_fd()))
             .map_err(|e| HostError::Process(format!("open mem rw pid {}: {e}", process.pid())))?;
+        // A zombie still has a /proc entry, and a reopen through the held
+        // descriptor *succeeds* on it; a write through that writer is a zero-byte
+        // short write that lands nowhere. A target that exec'd is the other half:
+        // the reopen follows the new mm while the reads stay on the old one. Both
+        // have an empty table, so the table is asked once and modules() refuses
+        // it - the same rule at both doors.
+        #[cfg(target_os = "linux")]
+        process.modules()?;
         #[cfg(target_os = "windows")]
         let writer = crate::windows::open_writer(process.pid())?;
         Ok(Self {
@@ -309,6 +325,109 @@ fn encode_value(value: &Value) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 写句柄绑的是会话打开时的那个 task。目标死后往它写必须报 `ESRCH`（No such
+    /// process），而不是按 pid 重开落到另一个进程——按 pid 重开的那一版在 pid 复用后
+    /// 会把写**落到别人身上**，比模块表串进程更坏。
+    ///
+    /// 判别与 `modules()` 相同：描述符读死 task 得 `ESRCH`，路径查得 `ENOENT`。
+    ///
+    /// mutate: writer-by-path (reopening /proc/<pid>/mem reports ENOENT here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_writer_is_bound_to_the_handle_not_to_the_pid() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = crate::TargetProcess::open(pid).expect("open the child");
+        // A live target accepts the writer: the reopen is a real one, not a stub.
+        drop(Session::with_write(target).expect("a live target grants a writer"));
+        let target = crate::TargetProcess::open(pid).expect("open the child again");
+        let _ = child.kill();
+        let _ = child.wait();
+        // Reopening through the held descriptor reaches the task that is gone and
+        // reports that: ESRCH. A path lookup would report ENOENT - and, worse, on
+        // a reused pid it would open somebody else's memory for writing.
+        let error = match Session::with_write(target) {
+            Err(error) => error,
+            Ok(_) => panic!("a dead target grants no writer"),
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("(os error 3)"),
+            "the descriptor fails as ESRCH, which a path reopen would not: {message}"
+        );
+        assert!(
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
+        );
+    }
+
+    /// A zombie is not a target. It still has a /proc entry, and the reopen through
+    /// the held descriptor succeeds on it - a write then reports success and lands
+    /// nowhere. A writer must not be granted to a process with no address space,
+    /// whether or not the write would go anywhere.
+    ///
+    /// mutate: zombie-gets-a-writer (skipping the table check hands a dead target
+    /// a writer that reports success).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_grants_no_writer() {
+        // The session must be bound to the target that will die, not to a fork
+        // copy that has not exec'd yet (posix_spawn shares the parent's mm):
+        // the helper waits for the exec and for the table to settle.
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let target = crate::TargetProcess::open(pid).expect("open the child");
+        let _ = child.kill();
+        // Not reaped. Wait for the state to read 'Z': kill() returns before the
+        // kernel has torn the address space down, and a with_write in that gap
+        // sees a live table and grants (review measured one run in a hundred).
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = std::fs::read_to_string(&stat).ok().and_then(|text| {
+                text.rsplit(')')
+                    .next()
+                    .and_then(|after| after.trim().chars().next())
+            });
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never became a zombie: {state:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let error = match Session::with_write(target) {
+            Err(error) => error,
+            Ok(_) => {
+                // A grant here contradicts the table check: at Z the maps read
+                // empty and modules() refuses. Say what was seen, so a recurrence
+                // names its state instead of leaving a bare panic (review saw
+                // four in twenty-two and could not reproduce them).
+                let state = std::fs::read_to_string(&stat).ok().and_then(|text| {
+                    text.rsplit(')')
+                        .next()
+                        .map(str::trim_start)
+                        .map(str::to_string)
+                });
+                let table = crate::TargetProcess::open(pid).and_then(|fresh| fresh.modules());
+                panic!("a zombie grants no writer: state now {state:?}; table {table:?}");
+            }
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("no address space"),
+            "the empty table is what refuses it: {message}"
+        );
+        let _ = child.wait();
+    }
     use super::*;
 
     /// 门禁负对照（P3 验收判据）：只读会话**必须**拒绝写，且错误类型可判。
