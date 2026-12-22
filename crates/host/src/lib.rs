@@ -107,6 +107,14 @@ pub struct TargetProcess {
     boot_token: String,
     #[cfg(target_os = "linux")]
     mem: File,
+    /// 这**同一进程**的 maps 文件描述符，在 `open` 时一并打开。
+    ///
+    /// 模块表必须来自它、而不是按 pid 再查一次路径：目标退出、pid 被复用后，
+    /// 路径查询会描述**新进程**，而经 `mem` 的请求仍描述旧进程——一张表里两半
+    /// 来自不同进程。描述符绑的是 task，不是 pid 字符串，所以死掉的目标在这里
+    /// 报错（`ESRCH`），而不是替别人回答。
+    #[cfg(target_os = "linux")]
+    maps: File,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -142,6 +150,25 @@ pub fn parse_start_time(stat: &[u8]) -> Option<String> {
     // mutate: M4 (starttime off by one)
     Some(after_comm.split_whitespace().nth(19)?.to_string())
 }
+/// Read a /proc file whole through positional reads, so that concurrent callers
+/// on one descriptor do not share an offset.
+#[cfg(target_os = "linux")]
+fn read_whole_at(file: &File) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    let mut offset = 0_u64;
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file.read_at(&mut buffer, offset)?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buffer[..read]);
+        offset += read as u64;
+    }
+    // A maps file is ASCII; lossy keeps the error out of the signature.
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -161,6 +188,8 @@ impl TargetProcess {
         let before = linux_start_time(pid)?;
         let mem = File::open(format!("/proc/{pid}/mem"))
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
+        let maps = File::open(format!("/proc/{pid}/maps"))
+            .map_err(|e| HostError::Process(format!("pid {pid} maps: {e}")))?;
         let boot_token = linux_start_time(pid)?;
         if before != boot_token {
             return Err(HostError::Process(format!(
@@ -171,6 +200,7 @@ impl TargetProcess {
             pid,
             boot_token,
             mem,
+            maps,
         })
     }
 
@@ -207,11 +237,36 @@ impl TargetProcess {
     /// maps 读取或解析失败。
     #[cfg(target_os = "linux")]
     pub fn modules(&self) -> Result<Vec<ModuleInfo>, HostError> {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
-        Ok(parse_modules(&maps, |address, length| {
-            self.read_absolute(address, length)
-        }))
+        // From the descriptor this handle opened, never from the pid: see its
+        // field comment. Reading the path here would answer about whichever
+        // process holds the pid now.
+        // `read_at` rather than seek-then-read. The handle is shared - the
+        // registry hands one session to every caller of the face - and a shared
+        // file offset is a race: two readers seeking and reading one descriptor
+        // tear each other into empty and short tables. A positional read does not
+        // touch the offset, so the tearing that produced nothing is gone. What it
+        // does not do is make the bytes identical across readers: procfs keeps its
+        // own seq_file cursor, and concurrent reads of one descriptor can still
+        // interleave. The table is stable because parse_modules de-duplicates by
+        // base, not because the text is. Six threads x 400 reads agree with a
+        // reference row for row; that is the property the caller needs.
+        // The distinction outlives the target too: a positional read on a dead
+        // task reports ESRCH every time, where a sequential one would hit end of
+        // file once the seq_file had been consumed and answer with nothing.
+        let maps = read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let modules = parse_modules(&maps, |address, length| self.read_absolute(address, length));
+        // No modules from a target is not an empty table. After an exec the old
+        // address space is gone while the descriptor still opens; every header
+        // read underneath the table fails, and what is left parses to nothing.
+        // A zombie reads empty the same way. Answering with no modules would be
+        // the same silent lie as answering about another process.
+        if modules.is_empty() {
+            return Err(HostError::Proc(
+                "maps: the target has no address space left to read (executed away, or a zombie)"
+                    .to_string(),
+            ));
+        }
+        Ok(modules)
     }
 
     /// 取第一个（或指定基址的）wine PE 模块的活体映像（整像缓存）。
@@ -811,6 +866,201 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
 
+    /// 模块表来自 handle 持有的 maps 描述符，不是按 pid 再查一次路径。
+    ///
+    /// 判别证据是**两种失败味道不同**：描述符绑 task，目标死后读到的是
+    /// `ESRCH`（No such process）；按路径查会得到 `ENOENT`（No such file）。
+    /// 前一种说明这张表不可能在 pid 复用后替别人回答。
+    ///
+    /// mutate: maps-by-path (reading /proc/<pid>/maps again reports ENOENT here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_module_table_is_bound_to_the_handle_not_to_the_pid() {
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        assert!(!target
+            .modules()
+            .expect("a live target has modules")
+            .is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+        // The handle still exists; the process does not.
+        let error = target.modules().expect_err("a dead target has no table");
+        let message = error.to_string();
+        assert!(
+            message.contains("(os error 3)"),
+            "the descriptor fails as ESRCH, which a path read would not: {message}"
+        );
+        assert!(
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
+        );
+    }
+
+    /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
+    /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读不碰
+    /// 游标，那种撕裂消失；procfs 自己的 seq_file 游标仍会让文本交错，表稳是因为
+    /// parse_modules 按基址去重——所以这条比较的是表，不是文本。
+    ///
+    /// mutate: shared-cursor (seek-then-read on one descriptor tears under load).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_module_reads_on_one_handle_agree() {
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        let expected = std::sync::Arc::new(target.modules().expect("a reference table"));
+        assert!(expected.len() > 1, "a real target maps several images");
+        let shared = std::sync::Arc::new(target);
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let shared = std::sync::Arc::clone(&shared);
+            let expected = std::sync::Arc::clone(&expected);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..400 {
+                    let table = shared.modules().expect("every read succeeds");
+                    assert_eq!(table, *expected, "no torn table");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("no panic");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 连续两次调用给同一张表：位置读每次都从头开始，不依赖上次读到的位置。
+    ///
+    /// mutate: no-rewind (a shared offset leaves the second call with nothing).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_consecutive_module_reads_agree() {
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        let first = target.modules().expect("first");
+        let second = target.modules().expect("second");
+        assert_eq!(first, second, "the whole table, not just its length");
+        assert!(
+            second.len() > 1,
+            "the second read is not empty: {}",
+            second.len()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 目标 exec 之后，同一描述符读到的地址空间已经不是打开时那个：mm 换了，maps
+    /// 读出来是空的。这不是「没有模块」，是「这张表描述的东西没了」——必须报错，
+    /// 不能答一张空表（seam 实测：read_absolute 报错而旧写法 modules() 返回 Ok(空)）。
+    ///
+    /// mutate: empty-is-a-table (answering Ok(vec![]) when maps reads empty).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_target_that_executed_away_has_no_module_table() {
+        use std::io::BufRead as _;
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo ready; read line; exec /bin/sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target that will exec");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        // The shell has already exec'd once, into itself; the handle binds to
+        // that address space rather than to a fork copy about to vanish.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the ready line");
+        assert_eq!(line.trim(), "ready");
+        let target = TargetProcess::open(pid).expect("open the shell");
+        assert!(target.modules().expect("the shell has a table").len() > 1);
+        // Tell it to exec; the descriptor now belongs to an address space that is gone.
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(
+                b"go
+",
+            )
+            .expect("tell it to exec");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match target.modules() {
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("no address space"),
+                        "the empty maps is named as such: {message}"
+                    );
+                    break;
+                }
+                Ok(table) if std::time::Instant::now() < deadline => {
+                    assert!(
+                        table.len() > 1,
+                        "a live shell has rows, an exec'd one has none"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(table) => panic!("exec never happened; still {} rows", table.len()),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 一个表已经 **稳定** 的靶子。
+    ///
+    /// `Command::spawn` 返回时子进程常常还没 exec；`/proc/<pid>/exe` 指向约定程序时
+    /// exec 发生了，但**载入器还没装完**——libc 要再过不到一毫秒才进 maps（seam
+    /// 实测空闲与负载各 10 次，0.4–0.9 ms）。取在窗口里的参考表会少一行，而稍后
+    /// 的读不少，于是并发/连续比较红——整套并行时才稳定暴露（空闲 1/32、负载
+    /// 3/20）。所以这里等到 **连续两次模块表相等** 才返回：测试关心的是表，就以表
+    /// 自己为准。
+    #[cfg(target_os = "linux")]
+    fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("exec {program} 30")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let exe = format!("/proc/{pid}/exe");
+        let wanted = program.rsplit('/').next().unwrap_or(program);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_link(&exe)
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name == wanted))
+            .unwrap_or(false)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{program} never showed up as the target image"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Now the loader: two reads of the table in a row that agree.
+        let target = TargetProcess::open(pid).expect("open the settled target");
+        let mut previous = target.modules().expect("a table");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let current = target.modules().expect("a table");
+            if current == previous {
+                break;
+            }
+            previous = current;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the module table never settled: {previous:?}"
+            );
+        }
+        drop(target);
+        (child, pid)
+    }
     /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
