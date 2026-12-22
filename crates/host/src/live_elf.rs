@@ -220,7 +220,7 @@ pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostEr
 }
 
 /// 同 [`live_elf`]，但当 `prefer` 给出时优先选路径与它完全相同的分组。
-fn live_elf_preferring(
+pub(crate) fn live_elf_preferring(
     process: &TargetProcess,
     module: &str,
     prefer: Option<&str>,

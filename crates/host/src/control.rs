@@ -168,6 +168,28 @@ impl Session {
         self.process.modules()
     }
 
+    /// 每个模块的活体内容指纹：`(path, module_id)`。
+    ///
+    /// 同 [`modules`](Self::modules)：读，经这个 handle，决定权在 registry。
+    ///
+    /// # Errors
+    /// 模块表读不出。
+    #[cfg(target_os = "linux")]
+    pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
+        self.process.module_fingerprints()
+    }
+
+    /// 非 Linux 平台没有这条读取路径（模块表来自另一条路）。
+    ///
+    /// # Errors
+    /// 恒 [`HostError::Unsupported`]。
+    #[cfg(not(target_os = "linux"))]
+    pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
+        Err(HostError::Unsupported(
+            "module fingerprints come from the Linux maps view",
+        ))
+    }
+
     /// 在目标进程里分配一块可执行内存，返回基址。
     ///
     /// `near` 是选址提示：rel32 只能跳 ±2 GB，trampoline 必须住在目标函数旁边。

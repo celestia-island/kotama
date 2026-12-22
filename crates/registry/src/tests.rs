@@ -529,3 +529,29 @@ fn a_table_for_an_unknown_session_is_unknown_not_refused() {
         "the refusal is audited too"
     );
 }
+
+/// The fingerprint door is ReadMemory and it opens for a read-only session:
+/// the ids name every image the process maps, in the same 64-hex shape a
+/// kotama:// URI carries.
+#[cfg(target_os = "linux")]
+#[test]
+fn fingerprints_name_the_images_a_session_maps() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry
+        .module_fingerprints("s1")
+        .expect("read-only reaches it");
+    assert!(!rows.is_empty(), "a live process maps images");
+    assert!(
+        rows.iter()
+            .any(|(path, id)| !path.is_empty() && id.len() == 64),
+        "each image gets a 64-hex id: {rows:?}"
+    );
+    // And the door does not open for a session that is not registered.
+    assert!(matches!(
+        registry.module_fingerprints("nope"),
+        Err(TableError::Denied(Verdict::Unknown))
+    ));
+}

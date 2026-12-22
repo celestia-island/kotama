@@ -124,6 +124,17 @@ pub struct TargetProcess {
     /// 可选：内核线程没有 image（读它是 ENOENT/EACCES），读者本来就对「读不到」有降级路径。
     #[cfg(target_os = "linux")]
     exe: Option<File>,
+    /// 指纹缓存：`(path, base, dev:inode)` → `module_id`。
+    ///
+    /// 算一个指纹要读整个映像（`module_id()` 哈希各可执行段）。实测 python 19 个
+    /// 模块约 21 MB、debug 近 1 秒；`live_modules` 每次调用都重算就是每次都付这个钱
+    /// （seam 实测 774 模块 71.6 秒）。按 (path, base, inode) 做键：换文件（新 inode）
+    /// 与换基址（新 base）都是新键。
+    ///
+    /// **同一个 inode 的原地改写不触发失效**：`O_TRUNC` 写回同一路径、或运行期改
+    /// 目标内存（write/hook 车道）都还是同一个键。这类要显式刷新（将来写路径自己清）。
+    #[cfg(target_os = "linux")]
+    fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64, String), String>>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -215,6 +226,7 @@ impl TargetProcess {
             mem,
             maps,
             exe,
+            fingerprints: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -270,6 +282,55 @@ impl TargetProcess {
         read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
     }
 
+    /// 每个模块的活体内容指纹：`(path, hex)`。
+    ///
+    /// 指纹来自**活体映像**（`LiveElf::module_id` 读段内容），不是磁盘上的文件：
+    /// 模块被删、被换掉之后仍能算，算的是内存里跑的那个。
+    ///
+    /// 算不出的模块（没有 ELF 头、读不到）**不出现**在这张表里——`live_modules`
+    /// 的表来自另一条门（`ListModules`），两者不必等长。
+    ///
+    /// # Errors
+    /// 模块表读不出。
+    #[cfg(target_os = "linux")]
+    pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
+        let table = self.modules()?;
+        let inodes = map_inodes(&self.maps_text()?);
+        let mut out = Vec::new();
+        let mut cache = self
+            .fingerprints
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for module in table {
+            if module.path.is_empty() || module.path.starts_with('[') {
+                continue;
+            }
+            let key = (
+                module.path.clone(),
+                module.base,
+                inodes.get(&module.path).cloned().unwrap_or_default(),
+            );
+            if let Some(id) = cache.get(&key) {
+                out.push((module.path, id.clone()));
+                continue;
+            }
+            // The full path, not the name: two images can share a basename
+            // (a library mapped twice under different directories), and the
+            // name-only lookup would give both whichever it met first.
+            let Ok(image) =
+                crate::live_elf::live_elf_preferring(self, &module.path, Some(&module.path))
+            else {
+                continue;
+            };
+            if image.path != module.path {
+                continue;
+            }
+            let id = image.module_id().to_hex();
+            cache.insert(key, id.clone());
+            out.push((module.path, id));
+        }
+        Ok(out)
+    }
     /// 主映像的路径，**目标打开时的**那一个。
     ///
     /// 经 `read_link("/proc/self/fd/N")` 取：它解析的是打开的文件本身，不是 pid。
@@ -381,6 +442,34 @@ pub struct MapEntry {
     pub path: String,
 }
 
+/// 从 maps 文本里取每个路径的 `dev:inode`。
+///
+/// 缓存指纹要用它：同址重载（dlclose 后同路径新文件 dlopen，glibc 复用 vaddr）
+/// 在本进程的 path 与 base 上看起来一模一样，只有 inode 变了。
+#[cfg(target_os = "linux")]
+fn map_inodes(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        // start-end perms offset dev inode path…
+        let _range = fields.next();
+        let _perms = fields.next();
+        let _offset = fields.next();
+        let (Some(dev), Some(inode)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        // The same rule parse_maps uses: the first token is the path. A path with
+        // a space in it is truncated there too, and both must agree or the
+        // lookup misses and the cache goes back to an empty inode.
+        let path = fields.next().unwrap_or_default();
+        if path.is_empty() {
+            continue;
+        }
+        out.entry(path.to_string())
+            .or_insert_with(|| format!("{dev}:{inode}"));
+    }
+    out
+}
 /// 解析 `/proc/<pid>/maps` 文本。
 #[must_use]
 pub fn parse_maps(text: &str) -> Vec<MapEntry> {
@@ -979,6 +1068,63 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 缓存命中也要对：同一 handle 连调两次结果相等，并且与现算一致。
+    ///
+    /// mutate: cache-returns-anything (serving a constant on a hit passes the
+    /// single-call tests).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_fingerprint_pass_agrees_with_the_first() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let first = process.module_fingerprints().expect("first");
+        let second = process.module_fingerprints().expect("second");
+        assert_eq!(first, second, "a cached id is the id it cached");
+        for (path, id) in &first {
+            let fresh = crate::live_elf::live_elf_preferring(&process, path, Some(path))
+                .expect("recompute")
+                .module_id()
+                .to_hex();
+            assert_eq!(
+                *id, fresh,
+                "what the cache served is what the image is: {path}"
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 指纹是**内容**的指纹，不是形状：某个模块的 id 必须等于对同一 path
+    /// 现算的 `live_elf(...).module_id().to_hex()`，且两个不同的镜像 id 不同。
+    ///
+    /// mutate: constant-fingerprint (pushing a constant 64-char id passes shape
+    /// checks only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_fingerprints_are_the_images_own_ids() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let rows = process
+            .module_fingerprints()
+            .expect("a live target has fingerprints");
+        assert!(rows.len() > 1, "several images carry ids: {rows:?}");
+        let (path, id) = rows
+            .iter()
+            .find(|(path, _)| path.contains("sleep"))
+            .expect("the main image is there");
+        let expected = crate::live_elf::live_elf(&process, path)
+            .expect("the image reads")
+            .module_id()
+            .to_hex();
+        assert_eq!(*id, expected, "the id is that image's own fingerprint");
+        let mut ids: Vec<&str> = rows.iter().map(|(_, id)| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), rows.len(), "distinct images have distinct ids");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 
     /// 主映像也绑在 handle 上：目标 reap 之后，两条读者仍指向**打开时**那个
     /// image。按 pid 读会 ENOENT（或描述新进程）。

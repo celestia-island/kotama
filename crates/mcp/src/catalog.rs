@@ -95,7 +95,7 @@ pub fn tools() -> Vec<Tool> {
             "live_modules",
             Group::LiveReadOnly,
             Some(ListModules),
-            "Live module table: path and kind, with size being the span of the module's executable mappings on ELF and the image size on PE - never the file's length. Carries no base address, and takes none: a later tool adds it. Content ids and their uri prefix arrive with the live-image fingerprint, which is not this tool yet.",
+            "Live module table: path and kind, with size being the span of the module's executable mappings on ELF and the image size on PE - never the file's length. Carries no base address, and takes none. Each image also carries module_id, the live content fingerprint (64 hex) of the mapped image, not of the file; it costs a memory read, so it is absent without ReadMemory, and bracketed mappings have none.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
         ),
