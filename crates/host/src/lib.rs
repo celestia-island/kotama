@@ -165,8 +165,9 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
         out.extend_from_slice(&buffer[..read]);
         offset += read as u64;
     }
-    // A maps file is ASCII; lossy keeps the error out of the signature.
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    // Strict, like the read_to_string this replaced: a maps file with a non-UTF-8
+    // byte is an error, not a repaired string.
+    String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 impl TargetProcess {
@@ -245,9 +246,10 @@ impl TargetProcess {
     /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们现在
     /// 都走这里。
     ///
-    /// 还有两处按 pid 读 `/proc/<pid>/exe`（`live_elf.rs` 的 `live_main_elf`、
-    /// `pointer.rs` 的 `detect_slot_width`），未改：它们只拿一个路径名，之后的读
-    /// 都在同一个 handle 上，目标死了先在那里报错——不是数据通道。
+    /// 还有两处按 pid 读 `/proc/<pid>/exe`，未改：`live_elf.rs` 的 `live_main_elf`
+    /// 只取一个路径名，之后的读都在同一个 handle 上；`pointer.rs` 的
+    /// `detect_slot_width` 读前 5 字节判 ELF class、读不到静默按 8 处理——两者都
+    /// 只影响一个标量或一条路径，且目标死后下一次内存访问就失败，不是数据通道。
     ///
     /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
     /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
