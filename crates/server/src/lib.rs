@@ -28,8 +28,8 @@
 //! Both are served by [`http`] under their protocol names; the grant is the
 //! registry's record either way.
 //!
-//! Not here yet: the twenty tools that need the static pipeline or the
-//! host's writers (calling them is the work itself); `session_close`, which #240
+//! Not here yet: the nineteen tools that need the static pipeline or the host's
+//! writers (calling them is the work itself), and `session_close`, which #240
 //! took off every wire until there is an authentication model - it changes the
 //! registry without a grant gate or an audit entry, and a different route does
 //! not change that; a session header on the route (today `session` is a

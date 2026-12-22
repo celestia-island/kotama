@@ -3,11 +3,12 @@
 //!
 //! Three tools are wired. `session_open` and `session_status` are the door -
 //! every other tool needs a session id first - and `live_modules` is the first
-//! thing on the other side of it. The other twenty are
-//! declared in the catalog and listed by `tools/list`; a call to one of them is
-//! answered with an error that names it, not with a result invented to look like
-//! success. A tool that answers without doing the work is a claim with nothing
-//! behind it. `session_close` is among the twenty on purpose: #240 took it
+//! thing on the other side of it. The other twenty are declared in the catalog,
+//! and a read-only grant is what `tools/list` shows of them - the three that
+//! write are listed only once a grant carries the capability. Calling any of the
+//! twenty is answered with an error that names it, not with a result invented to
+//! look like success. A tool that answers without doing the work is a claim with
+//! nothing behind it. `session_close` is among the twenty on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -476,6 +477,20 @@ mod tests {
             "at least one module has a path: {table}"
         );
         for module in modules {
+            // The whole key set, not just the absence of `base`: the fields this
+            // tool does not send are as much of the contract as the ones it does.
+            let mut keys: Vec<&str> = module
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["kind", "path", "size"],
+                "exactly these fields: {module}"
+            );
             assert!(
                 module.get("base").is_none(),
                 "the base must not be on the wire: {module}"
