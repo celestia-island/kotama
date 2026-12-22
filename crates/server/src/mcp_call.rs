@@ -448,10 +448,10 @@ mod tests {
     /// model did not agree to. So the absence is asserted as hard as the
     /// presence.
     ///
-    /// What is *not* here is the content fingerprint. The first cut computed it
-    /// from the module's file on disk, which is not the mapped image: a file
-    /// replaced after mapping would change the id while the memory did not. The
-    /// id `live_read` needs is the live image's, and that is a slice of its own.
+    /// And the content fingerprint *is* here now: module_id, computed from the
+    /// mapped image rather than the file on disk (a file replaced after mapping
+    /// would change the id while the memory did not). It is the id `live_read`
+    /// will take, on Linux; other platforms have no fingerprint reader yet.
     ///
     /// mutate: base-in-the-table (returning `module.base` hands out exactly
     /// what the tool descriptions promise it will not).

@@ -131,7 +131,7 @@ pub struct TargetProcess {
     /// （seam 实测 774 模块 71.6 秒）。按 base 做键：模块重新映射（换文件、换基址）
     /// 就是新键，旧值自然失效。
     #[cfg(target_os = "linux")]
-    fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64), String>>,
+    fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64, String), String>>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -292,6 +292,7 @@ impl TargetProcess {
     #[cfg(target_os = "linux")]
     pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
         let table = self.modules()?;
+        let inodes = map_inodes(&self.maps_text()?);
         let mut out = Vec::new();
         let mut cache = self
             .fingerprints
@@ -301,7 +302,11 @@ impl TargetProcess {
             if module.path.is_empty() || module.path.starts_with('[') {
                 continue;
             }
-            let key = (module.path.clone(), module.base);
+            let key = (
+                module.path.clone(),
+                module.base,
+                inodes.get(&module.path).cloned().unwrap_or_default(),
+            );
             if let Some(id) = cache.get(&key) {
                 out.push((module.path, id.clone()));
                 continue;
@@ -434,6 +439,31 @@ pub struct MapEntry {
     pub path: String,
 }
 
+/// 从 maps 文本里取每个路径的 `dev:inode`。
+///
+/// 缓存指纹要用它：同址重载（dlclose 后同路径新文件 dlopen，glibc 复用 vaddr）
+/// 在本进程的 path 与 base 上看起来一模一样，只有 inode 变了。
+#[cfg(target_os = "linux")]
+fn map_inodes(text: &str) -> std::collections::HashMap<String, String> {
+    let mut out: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        // start-end perms offset dev inode path…
+        let _range = fields.next();
+        let _perms = fields.next();
+        let _offset = fields.next();
+        let (Some(dev), Some(inode)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let path: Vec<&str> = fields.collect();
+        if path.is_empty() {
+            continue;
+        }
+        out.entry(path.join(" "))
+            .or_insert_with(|| format!("{dev}:{inode}"));
+    }
+    out
+}
 /// 解析 `/proc/<pid>/maps` 文本。
 #[must_use]
 pub fn parse_maps(text: &str) -> Vec<MapEntry> {
