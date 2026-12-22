@@ -962,6 +962,40 @@ mod tests {
         );
     }
 
+    /// maps_text 也是从描述符读的：reap 之后读得到 ESRCH，而按 pid 重读会得到
+    /// ENOENT。五处调用方（exports / live_elf / pointer / scanner / time_probe）
+    /// 都走它，所以这一条钉的是它们共用的那条路。
+    ///
+    /// mutate: maps-by-path (a caller reopening /proc/<pid>/maps reports ENOENT).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_maps_text_is_bound_to_the_handle_not_to_the_pid() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        assert!(
+            target
+                .maps_text()
+                .expect("a live target has maps")
+                .contains("/bin/sleep")
+                || target
+                    .maps_text()
+                    .expect("a live target has maps")
+                    .contains("/usr/bin/sleep")
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = target.maps_text().expect_err("a dead target has no maps");
+        let message = error.to_string();
+        assert!(
+            message.contains("(os error 3)"),
+            "the descriptor fails as ESRCH, which a path read would not: {message}"
+        );
+        assert!(
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
+        );
+    }
+
     /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
     /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读不碰
     /// 游标，那种撕裂消失；procfs 自己的 seq_file 游标仍会让文本交错，表稳是因为
