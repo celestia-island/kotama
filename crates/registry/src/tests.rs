@@ -619,10 +619,9 @@ fn a_read_at_the_tail_of_the_image_succeeds() {
     ));
 }
 
-/// 两扇新门对不存在的会话都拒，且留下审计行；允许的读也留一行。
-#[cfg(target_os = "linux")]
+/// 两扇新门对不存在的会话都拒。平台无关：Windows 也该钉住这半。
 #[test]
-fn the_read_doors_refuse_a_ghost_and_leave_a_trace() {
+fn the_read_doors_refuse_a_ghost() {
     let registry = Registry::new();
     assert!(matches!(
         registry.read_memory("ghost", &"0".repeat(64), 0, 4),
@@ -632,6 +631,29 @@ fn the_read_doors_refuse_a_ghost_and_leave_a_trace() {
         registry.image_span("ghost", "/x"),
         Err(ReadError::Denied(Verdict::Unknown))
     ));
+    let audit = registry.audit();
+    let ghosts: Vec<_> = audit
+        .iter()
+        .filter(|d| d.session == "ghost")
+        .map(|d| (d.capability, d.verdict))
+        .collect();
+    assert_eq!(
+        ghosts,
+        vec![
+            (Capability::ReadMemory, Verdict::Unknown),
+            (Capability::ReadMemory, Verdict::Unknown),
+        ],
+        "a refusal is a decision and leaves its row"
+    );
+}
+
+/// 允许的读也留一行：fingerprints、span、read 各一条。
+///
+/// mutate: allowed-not-audited (pushing no row on an allowed read).
+#[cfg(target_os = "linux")]
+#[test]
+fn an_allowed_read_leaves_its_row() {
+    let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
