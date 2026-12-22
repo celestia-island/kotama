@@ -2,7 +2,9 @@
 //! is tested there. These pin that `invoke`'s flat arguments become the same
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
-use crate::params::{functions_path, request_from, ArgError, CfgArgs, FunctionsArgs};
+use crate::params::{
+    functions_path, pseudo_request, request_from, ArgError, CfgArgs, FunctionsArgs, PseudoArgs,
+};
 use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
 /// A real binary the pipeline can read; `None` where the bench has none, so
@@ -361,4 +363,156 @@ fn invoke_reaches_the_functions_command() {
     let rows = json["functions"].as_array().expect("functions array");
     assert!(!rows.is_empty(), "the sample has functions: {json}");
     assert_eq!(json["count"].as_u64(), Some(rows.len() as u64));
+}
+
+/// The shell's `pseudo` path gives the CLI's own document: same projection.
+///
+/// mutate: pseudo-not-the-cli (a shell that reads a different text).
+#[test]
+fn pseudo_for_is_the_cli_projection() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let direct = kotama_cfg::pseudo(&module, None).unwrap();
+    let through = crate::pseudo_for(&PseudoArgs {
+        path: sample.to_string(),
+        function: None,
+    })
+    .unwrap();
+    assert_eq!(through.schema, "kotama.pseudo/1");
+    assert!(!through.text.is_empty());
+    assert_eq!(
+        serde_json::to_string(&direct).unwrap(),
+        serde_json::to_string(&through).unwrap()
+    );
+}
+
+/// `--function` selects: a second discovered function's rva picks that row and
+/// its uri.
+///
+/// mutate: pseudo-function-ignored (always the first function).
+#[test]
+fn pseudo_for_selects_the_named_function() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let table = kotama_cfg::functions(&module);
+    let Some(second) = table.functions.get(1) else {
+        return;
+    };
+    let through = crate::pseudo_for(&PseudoArgs {
+        path: sample.to_string(),
+        function: Some(second.rva.clone()),
+    })
+    .unwrap();
+    assert_eq!(through.function.rva, second.rva);
+    assert_eq!(through.function.name, second.name);
+    assert!(
+        through.uri.ends_with(second.rva.trim_start_matches("0x")),
+        "uri {} vs rva {}",
+        through.uri,
+        second.rva
+    );
+}
+
+/// mutate: pseudo-empty-path-allowed / pseudo-bad-address-passed
+#[test]
+fn pseudo_refuses_an_empty_path_and_a_bad_address() {
+    assert_eq!(
+        pseudo_request(&PseudoArgs::default()),
+        Err(ArgError::EmptyPath)
+    );
+    assert_eq!(
+        pseudo_request(&PseudoArgs {
+            path: "/bin/ls".into(),
+            function: Some("0x1040".into())
+        }),
+        Ok(("/bin/ls", Some(0x1040)))
+    );
+    let err = pseudo_request(&PseudoArgs {
+        path: "/bin/ls".into(),
+        function: Some("nonsense".into()),
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ArgError::Address {
+            field: "function",
+            value: "nonsense".into()
+        }
+    );
+}
+
+/// A missing function keeps the shared CfgError text; a missing path keeps the
+/// loader's text.
+#[test]
+fn pseudo_failures_keep_their_text() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let err = match crate::pseudo_for(&PseudoArgs {
+        path: sample.to_string(),
+        function: Some("0xdeadbeef".into()),
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a function that does not exist must not project"),
+    };
+    assert!(err.contains("no function at 0xdeadbeef"), "{err}");
+    let err = match crate::pseudo_for(&PseudoArgs {
+        path: "/nonexistent/path/kotama-282".into(),
+        function: None,
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a missing path must not project"),
+    };
+    assert!(
+        err.starts_with("cannot read /nonexistent/path/kotama-282"),
+        "{err}"
+    );
+}
+
+/// The `pseudo` command is on the wire under its own name: driving `invoke`
+/// through the registered handler answers a `kotama.pseudo/1` document.
+///
+/// mutate: pseudo-command-unregistered (the handler list loses it).
+#[test]
+fn invoke_reaches_the_pseudo_command() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = InvokeRequest {
+        cmd: "pseudo".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample })),
+    };
+    let body = get_ipc_response(&webview, request).expect("pseudo should resolve");
+    let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+        panic!("pseudo should answer JSON");
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(json["schema"], "kotama.pseudo/1", "{json}");
+    assert!(json["text"].as_str().is_some_and(|text| !text.is_empty()));
+    assert!(
+        json["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("kotama://")),
+        "{json}"
+    );
 }
