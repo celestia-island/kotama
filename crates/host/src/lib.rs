@@ -31,6 +31,11 @@ pub mod scanner;
 #[cfg(target_os = "windows")]
 pub mod stack;
 #[cfg(target_os = "linux")]
+pub mod stack_linux;
+#[cfg(target_os = "linux")]
+pub use stack_linux as stack;
+pub mod stack_types;
+#[cfg(target_os = "linux")]
 pub mod time_probe;
 #[cfg(target_os = "linux")]
 pub mod trace;
