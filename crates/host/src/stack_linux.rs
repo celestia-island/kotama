@@ -36,7 +36,7 @@ use crate::{HostError, TargetProcess};
 /// 回溯目标进程的**全部**线程，每线程一栈。
 ///
 /// # Errors
-/// 线程表 / 模块表枚举失败、找不到主映像、线程表为空，或所有线程都展开失败。
+/// 线程表 / 模块表枚举失败、找不到主映像、线程表为空，或一条线程都抓不到
 pub fn capture_all_threads(
     process: &TargetProcess,
     max_frames: usize,
@@ -285,8 +285,13 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let dir = Dir(std::env::temp_dir().join(format!("kotama-stack-{}", std::process::id())));
-        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "kotama-stack-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        )));
+        std::fs::create_dir(&dir.0).expect("mkdir");
         let source = dir.0.join("stacker.c");
         let binary = dir.0.join("stacker");
         std::fs::write(

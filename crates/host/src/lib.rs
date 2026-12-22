@@ -9,8 +9,8 @@
 //!
 //! 地址约定：RVA = 进程绝对地址 − 映像基址，与静态侧（文件映像归一）同口径——
 //! 内容寻址身份因此跨静态/活体成立。写内存、冻结与远程注入仍由
-//! `control::Session` 的 capability 门禁显式开放；Windows 外部栈回溯（Toolhelp 线程 +
-//! StackWalk64 + dbghelp 符号）见 [`stack`]，它只做短暂挂起、**不是**冻结机制。
+//! `control::Session` 的 capability 门禁显式开放；外部栈回溯见 [`stack`]（Windows：Toolhelp 线程 + StackWalk64 + dbghelp 符号；
+//! Linux：`/proc/<pid>/task` + ptrace + rbp 帧指针链），它只做短暂挂起、**不是**冻结机制。
 //!
 //! Windows 原生车道的传输有两种：命名管道（默认，见 [`pipe`]）与回环 TCP（保留给
 //! wine）。两者与 Linux 的 unix socket 共用 [`wire`] 的帧编解码与只读巡检步骤。
