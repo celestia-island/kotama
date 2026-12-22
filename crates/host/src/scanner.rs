@@ -164,7 +164,7 @@ pub struct Change {
     pub new: u64,
 }
 
-/// 两次快照的 diff：报告值发生变化的 8 字节字（「什么东西在变」的最快路口）。
+/// 两次快照的 diff：报告值发生变化的 8 字节字（「什么东西在变」的最快答案）。
 ///
 /// 与 [`diff_capped`] 同一实现，只是不告诉调用方表有没有被截断；要知
 /// 道就用那个。
@@ -173,7 +173,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
     diff_capped(before, after).0
 }
 
-/// 两次快照的 diff，连同「变化表是否被 `MAX_DIFF_REPORT` 截断」。
+/// 两次快照的 diff，连同「变化表是否被报告上限截断」。
 ///
 /// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
 /// 当成「全部变化」。第二个分量说表被截断了。
@@ -507,7 +507,7 @@ mod tests {
         assert_eq!(changes.len(), 3);
     }
 
-    /// 多区域撞帽：帽后不再收。原实现 \`return\`，改成 \`break\` 后外层区域循环
+    /// 多区域撞帽：帽后不再收。原实现 early return，改成 break 后外层区域循环
     /// 继续跑，每个后续区域还能再 push 一条——表会超出帽。
     #[test]
     fn a_diff_past_the_cap_stops_at_the_cap_across_regions() {
@@ -536,6 +536,40 @@ mod tests {
             changes.len(),
             MAX_DIFF_REPORT,
             "the cap holds across regions, not per region"
+        );
+    }
+
+    /// 排序不是装饰：区域按 BTreeMap 升序来，但一个区域的字若地址交错（这里的
+    /// 夹具让第二区域从第一区域中间开始），收集序不等于地址序——尾排序把它理顺。
+    ///
+    /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
+    #[test]
+    fn diff_sorts_by_address_not_by_collection_order() {
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // Region A spans 0x1000..0x1010; region B starts inside it, at 0x1008.
+        // BTreeMap visits A then B, so collection order is 0x1000, 0x1008 - and
+        // the second word of A (0x1008) is visited after B's word at the same
+        // address only because A's loop runs first. Give each region a change so
+        // the list has something to sort.
+        let mut a_after = vec![1u8; 8];
+        a_after.extend_from_slice(&[0u8; 8]);
+        before.regions.insert(0x1000, vec![0u8; 16]);
+        after.regions.insert(0x1000, a_after);
+        let mut b_after = vec![2u8; 8];
+        b_after.extend_from_slice(&[3u8; 8]);
+        before.regions.insert(0x1008, vec![0u8; 16]);
+        after.regions.insert(0x1008, b_after);
+        let changes = diff(&before, &after);
+        let addresses: Vec<u64> = changes.iter().map(|change| change.address).collect();
+        assert_eq!(
+            addresses,
+            vec![0x1000, 0x1008, 0x1010],
+            "by address, whatever order the regions were visited in"
         );
     }
 
