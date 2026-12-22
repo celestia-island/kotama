@@ -957,3 +957,52 @@ fn ptr_scan_finds_a_chain_to_a_static_slot() {
     drop(target);
     SLOT.store(0, Ordering::SeqCst);
 }
+
+/// page-tail 门：rva 落在跨度内才有 uri，越过就没有；边界在 `span - 1` / `span`。
+#[test]
+fn a_uri_is_given_only_inside_the_span() {
+    let id = "ab".repeat(32);
+    assert_eq!(
+        chain_uri(Some(&id), Some(0x1000), 0x0),
+        Some(format!("kotama://{id}/0"))
+    );
+    assert_eq!(
+        chain_uri(Some(&id), Some(0x1000), 0xfff),
+        Some(format!("kotama://{id}/fff"))
+    );
+    // The page tail: rva == span is past the last byte, so no uri.
+    assert_eq!(chain_uri(Some(&id), Some(0x1000), 0x1000), None);
+    assert_eq!(chain_uri(Some(&id), Some(0x1000), 0x3470), None);
+    // No fingerprint or no span: no uri either way.
+    assert_eq!(chain_uri(None, Some(0x1000), 0), None);
+    assert_eq!(chain_uri(Some(&id), None, 0), None);
+}
+
+/// depth 原样转发：depth=1 的链至多一段偏移（直接指向目标的槽）；
+/// 若 depth 被改成 0 或别的值，这个上界就不成立。
+#[cfg(target_os = "linux")]
+#[test]
+fn ptr_scan_forwards_the_depth_it_was_given() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLOT: AtomicU64 = AtomicU64::new(0);
+    let target = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*target) as u64;
+    SLOT.store(address, Ordering::SeqCst);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    // depth 1: every chain is the slot plus the field offset only.
+    let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
+    assert!(
+        !shallow.chains.is_empty(),
+        "the static slot is reachable at depth 1"
+    );
+    assert!(
+        shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
+        "at depth 1 every chain is the slot plus the field offset only: {:?}",
+        shallow.chains
+    );
+    SLOT.store(0, Ordering::SeqCst);
+    drop(target);
+}

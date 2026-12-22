@@ -224,6 +224,16 @@ pub struct ScanOutcome {
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
 
+/// 一条链的 uri：模块指纹 + 落在映像跨度内的 rva。缺任一则没有 uri。
+///
+/// `rva < span` 与 `read_module` 的 `end > span` 是同一把尺的两端。
+fn chain_uri(id: Option<&String>, span: Option<u64>, rva: u64) -> Option<String> {
+    match (id, span) {
+        (Some(id), Some(span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
+        _ => None,
+    }
+}
+
 /// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
 #[derive(Clone, Debug)]
 pub struct PtrChain {
@@ -648,13 +658,11 @@ impl Registry {
             .iter()
             .map(|chain| {
                 let rva = chain.anchor.module_offset;
-                let uri = match (
+                let uri = chain_uri(
                     fingerprints.get(&chain.anchor.module_path),
-                    spans.get(&chain.anchor.module_path),
-                ) {
-                    (Some(id), Some(&span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
-                    _ => None,
-                };
+                    spans.get(&chain.anchor.module_path).copied(),
+                    rva,
+                );
                 PtrChain {
                     uri,
                     module: chain.anchor.module_path.clone(),
