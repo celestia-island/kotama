@@ -128,11 +128,11 @@ fn functions_emits_the_table_deterministically() {
         "pdata",
         "unwind",
         "eh_frame",
-        "function_starts",
         "entry",
         "call",
         "pointer",
         "immediate",
+        "function_starts",
         "prologue",
     ];
     let mut inferred_rows = 0usize;
