@@ -10,6 +10,8 @@ const good = { schema: PSEUDO_SCHEMA } as PseudoJson;
 
 describe("pseudo", () => {
   it("names the contract the shell answers", () => {
+    // mutate: schema-followed (the literal replaced by the constant) - this
+    // pin catches it.
     // Pinned, never read from the constant: a silent follow of the schema
     // would refuse every document at run time while the tests stay green.
     expect(PSEUDO_SCHEMA).toBe("kotama.pseudo/1");
