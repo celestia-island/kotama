@@ -133,6 +133,7 @@ pub struct TargetProcess {
     ///
     /// **同一个 inode 的原地改写不触发失效**：`O_TRUNC` 写回同一路径、或运行期改
     /// 目标内存（write/hook 车道）都还是同一个键。这类要显式刷新（将来写路径自己清）。
+    #[cfg(target_os = "linux")]
     fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64, String), String>>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
