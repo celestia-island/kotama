@@ -682,7 +682,7 @@ fn an_allowed_read_leaves_its_row() {
     );
 }
 
-/// `scan_start` 找到我们刚放进自己内存的哨兵值，并按 session 存在注册表里。
+/// `scan_start` 找到我们刚放进自己内存的哨兵值。
 #[cfg(target_os = "linux")]
 #[test]
 fn scan_start_finds_a_value_we_put_in_memory() {

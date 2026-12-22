@@ -427,7 +427,7 @@ impl Registry {
         handle.image_span(path).map_err(ReadError::Host)
     }
 
-    /// 首扫：在可写区域里找精确值，命中留在会话里。
+    /// 首扫：在可写区域里找精确值，返回命中。
     ///
     /// 门是 `ReadMemory`。**扫描会话不在这里留**：catalog 的 `scan_next` 要的是
     /// `scan_id`，而 `scan_start` 今天不发它——存储与 id 口径随 `scan_next` 一起定。

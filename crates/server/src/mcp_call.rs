@@ -268,16 +268,23 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                 Value::Number(n) => n
                     .as_u64()
                     .ok_or_else(|| JsonRpcError::invalid_params("scan_start: u64 must be >= 0"))?,
-                Value::String(text) => {
-                    let text = text.strip_prefix("0x").unwrap_or(text);
-                    u64::from_str_radix(text, 16)
-                        .or_else(|_| text.parse::<u64>())
-                        .map_err(|_| {
-                            JsonRpcError::invalid_params(
-                                "scan_start: u64 string must be decimal or 0x hex",
-                            )
+                Value::String(text) => match text.strip_prefix("0x") {
+                    Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                        u64::from_str_radix(hex, 16).map_err(|_| {
+                            JsonRpcError::invalid_params("scan_start: u64 0x hex is out of range")
                         })?
-                }
+                    }
+                    None if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) => {
+                        text.parse::<u64>().map_err(|_| {
+                            JsonRpcError::invalid_params("scan_start: u64 decimal is out of range")
+                        })?
+                    }
+                    _ => {
+                        return Err(JsonRpcError::invalid_params(
+                            "scan_start: u64 string must be decimal digits or 0x hex",
+                        ))
+                    }
+                },
                 _ => {
                     return Err(JsonRpcError::invalid_params(
                         "scan_start: u64 value must be a number or a string",
@@ -323,7 +330,7 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     }))
 }
 
-/// 十六进制字节串（可选 `0x` 前缀，长度须偶数）。
+/// 十六进制字节串（可选 `0x` 前缀，长度须偶数、非空、至多 64 字节、全为 hex 数字）。
 fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
     let body = text.strip_prefix("0x").unwrap_or(text);
     if body.is_empty() {
@@ -344,9 +351,9 @@ fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
             "scan_start: bytes value is at most 64 bytes",
         ));
     }
-    if body.starts_with('+') {
+    if !body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes hex must not start with +",
+            "scan_start: bytes value must be hex digits",
         ));
     }
     let mut out = Vec::with_capacity(body.len() / 2);
@@ -915,5 +922,50 @@ mod tests {
     .expect_err("unknown kind");
         assert!(format!("{bad:?}").contains("unknown kind"), "{bad:?}");
         drop(sentinel);
+    }
+
+    /// `u64` 字符串：十进制与 `0x` hex 分得开，`+` 不收。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_u64_string_is_decimal_or_0x_hex() {
+        let hundred = Box::new(100_u64);
+        let address = std::ptr::from_ref(&*hundred) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        for literal in ["100", "0x64"] {
+            let result = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "scan_start", "arguments": {
+                    "session_id": id, "kind": "u64", "value": literal,
+                } }),
+                )
+                .expect("scans"),
+            );
+            assert!(
+                result["hits"]
+                    .as_array()
+                    .expect("hits")
+                    .iter()
+                    .any(|h| h.as_str() == Some(&format!("0x{address:x}"))),
+                "{literal} means 100: {result}"
+            );
+        }
+        let plus = tools_call(
+            &registry,
+            &json!({ "name": "scan_start", "arguments": {
+            "session_id": id, "kind": "u64", "value": "+100",
+        } }),
+        )
+        .expect_err("+100 is not a u64 literal here");
+        assert!(format!("{plus:?}").contains("u64 string"), "{plus:?}");
+        drop(hundred);
     }
 }

@@ -170,8 +170,8 @@ impl Session {
 
     /// 首扫：在可写区域里找精确值，返回扫描会话（含命中与保险丝标记）。
     ///
-    /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话留在
-    /// registry 里（续扫要它），这里只交出去。
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话本体交回给
+    /// 调用方——registry 不在自己身上留它。
     ///
     /// # Errors
     /// 区域枚举失败。
