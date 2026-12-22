@@ -978,31 +978,37 @@ fn a_uri_is_given_only_inside_the_span() {
     assert_eq!(chain_uri(Some(&id), None, 0), None);
 }
 
-/// depth 原样转发：depth=1 的链至多一段偏移（直接指向目标的槽）；
-/// 若 depth 被改成 0 或别的值，这个上界就不成立。
+/// depth 原样转发：造一条两跳的链（模块静态槽 → 静态槽 → 目标），
+/// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
+    static INDIRECT: AtomicU64 = AtomicU64::new(0);
     let target = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*target) as u64;
+    let slot_addr = std::ptr::from_ref(&SLOT) as u64;
+    // INDIRECT -> SLOT -> target: two hops from a static anchor.
     SLOT.store(address, Ordering::SeqCst);
+    INDIRECT.store(slot_addr, Ordering::SeqCst);
     let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
-    // depth 1: every chain is the slot plus the field offset only.
     let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
-    assert!(
-        !shallow.chains.is_empty(),
-        "the static slot is reachable at depth 1"
-    );
     assert!(
         shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
         "at depth 1 every chain is the slot plus the field offset only: {:?}",
         shallow.chains
     );
+    let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    assert!(
+        deep.chains.iter().any(|chain| chain.offsets.len() == 2),
+        "depth 2 reaches INDIRECT through SLOT: {:?}",
+        deep.chains
+    );
+    INDIRECT.store(0, Ordering::SeqCst);
     SLOT.store(0, Ordering::SeqCst);
     drop(target);
 }
