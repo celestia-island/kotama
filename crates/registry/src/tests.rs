@@ -779,3 +779,66 @@ fn close_drops_the_scans_of_a_session() {
     );
     drop(sentinel);
 }
+
+/// `scan_id` 绑会话身份：close 后同 id 重注册，旧扫描无效。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reregistered_session_does_not_revive_an_old_scan() {
+    let sentinel = Box::new(0x0bad_cafe_dead_beef_u64);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x0bad_cafe_dead_beef),
+        )
+        .expect("first scan");
+    registry.close("s1");
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    assert!(matches!(
+        registry.scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1),
+        Err(ScanError::UnknownScan)
+    ));
+    drop(sentinel);
+}
+
+/// 扫描会话有上限：最旧的被挤掉。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_oldest_scan_is_evicted_at_the_cap() {
+    let sentinel = Box::new(0x1111_2222_3333_4444_u64);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let mut first = String::new();
+    for round in 0..8 {
+        let out = registry
+            .scan_start(
+                "s1",
+                &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+            )
+            .expect("scan");
+        if round == 0 {
+            first = out.scan_id.clone();
+        }
+    }
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+        )
+        .expect("the ninth scan");
+    assert!(matches!(
+        registry.scan_next(&first, &kotama_host::scanner::Predicate::Unchanged, 1),
+        Err(ScanError::UnknownScan)
+    ));
+    assert!(registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1)
+        .is_ok());
+    drop(sentinel);
+}

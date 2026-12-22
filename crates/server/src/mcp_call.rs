@@ -377,7 +377,12 @@ fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         .get("kind")
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("scan_next needs kind"))?;
-    let times = arguments.get("times").and_then(Value::as_u64).unwrap_or(1);
+    let times = match arguments.get("times") {
+        None => 1,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            JsonRpcError::invalid_params("scan_next: times must be an integer in 1..=16")
+        })?,
+    };
     if !(1..=16).contains(&times) {
         return Err(JsonRpcError::invalid_params("scan_next: times is 1..=16"));
     }
@@ -1101,6 +1106,43 @@ mod tests {
             format!("{unknown:?}").contains("no scan has that id"),
             "{unknown:?}"
         );
+        drop(sentinel);
+    }
+
+    /// times 只是缺省 1：写错（字符串 / 0）要报错，不是静默 1。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_next_rejects_a_bad_times() {
+        let sentinel = Box::new(0x1111_2222_3333_4444_u64);
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let session_id = opened["session_id"].as_str().expect("an id").to_string();
+        let started = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": session_id, "kind": "u64", "value": 0x1111_2222_3333_4444_u64,
+            } }),
+            )
+            .expect("starts"),
+        );
+        let scan_id = started["scan_id"].as_str().expect("a scan id").to_string();
+        for bad in [json!("16"), json!(0), json!(-1), json!(1.5), json!(null)] {
+            let error = tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "changed", "times": bad,
+            } }),
+            )
+            .expect_err("bad times");
+            assert!(format!("{error:?}").contains("times"), "{bad}: {error:?}");
+        }
         drop(sentinel);
     }
 }

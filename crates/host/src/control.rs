@@ -181,8 +181,8 @@ impl Session {
 
     /// 首扫：在可写区域里找精确值，返回扫描会话（含命中与保险丝标记）。
     ///
-    /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话本体交回给
-    /// 调用方——registry 不在自己身上留它。
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。
+    /// 扫描会话本体由它返回，registry 存的是 `scan_id` 对应的一份。
     ///
     /// # Errors
     /// 区域枚举失败。
