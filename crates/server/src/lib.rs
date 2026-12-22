@@ -34,7 +34,11 @@
 //! registry without a grant gate or an audit entry, and a different route does
 //! not change that; a session header on the route (today `session` is a
 //! parameter, which stock MCP clients do not send); and that authentication
-//! model, without which no public address should be named.
+//! model. A public address can now be *named* - the policy reads the names from
+//! the family config file (#259) - but nothing may *bind* one until that model
+//! exists: the serve path, when it lands, has to refuse a public policy while
+//! there is no authentication, because the naming is a deployment statement and
+//! the binding is the exposure.
 
 #![forbid(unsafe_code)]
 
