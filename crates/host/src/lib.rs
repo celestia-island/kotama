@@ -1391,7 +1391,7 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
         };
         let text = refused.to_string();
         assert!(
-            text.contains("threads"),
+            text.contains("has 2 threads"),
             "the refusal names the thread count: {text}"
         );
         // Nothing was attached: TracerPid stays 0 and the target still runs.

@@ -129,7 +129,10 @@ impl TraceSession {
     /// RIP−1 定位断点 → 恢复原字节 → 单步 → 重装 INT3 → 继续；其他信号按原信号转发。
     ///
     /// # Errors
-    /// 目标死亡前未产生任何事件不算错误（返回已收集的命中）。
+    /// 目标死亡前未产生任何事件不算错误（返回已收集的命中）；目标在 `run`
+    /// 期间退出也是 `Ok(hits)`。**目标还活着却停不下来**（`hold_with_sigstop`
+    /// 给 `Stuck`）是错误——断点字节可能仍是 `0xCC`，而跑着的 tracee 对
+    /// POKE 答 ESRCH，恢复不了。
     pub fn run(&mut self, duration: std::time::Duration) -> Result<Vec<HitReport>, HostError> {
         let mut hits: BTreeMap<u64, u64> = BTreeMap::new();
         let deadline = std::time::Instant::now() + duration;
@@ -274,9 +277,10 @@ impl TraceSession {
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
-            // ESRCH：目标已退出，或活着但在跑（run() 可能交出这种目标）；
-            // 两种都无字节可恢复，静默成功——后者带着 0xCC 继续跑，这是
-            // run() 吞收停失败的后果，不是这里能修的。
+            // ESRCH：目标已退出，或者还活着但在跑（run() 收停失败时报 Err，
+            // 调用方仍可能接着 detach，trace_module 就无条件这么做）。两种都
+            // 无字节可恢复，静默成功；后者带着 0xCC 继续跑——调用方已从 run
+            // 的 Err 里听到了。
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
             }
@@ -292,11 +296,11 @@ impl TraceSession {
         // address is taken as nothing to restore, which is what it means for an
         // exited target. A live target that is running rather than stopped also
         // answers ESRCH - the kernel refuses a peek at a tracee that is not in
-        // ptrace-stop - and the two cannot be told apart here. detach is meant
-        // to run on a stopped target, but run() answers Ok even when its final
-        // hold fails, so this path does see the live case: the bytes stay armed,
-        // PTRACE_DETACH answers ESRCH too and is taken as a quiet exit, and the
-        // error says nothing. Known, and not this function's to fix.
+        // ptrace-stop - and the two cannot be told apart here. run() reports
+        // that case as an error, but the caller may still go on to detach it
+        // (`trace_module` does), so this path does see the live case: the bytes
+        // stay armed, PTRACE_DETACH answers ESRCH too and is taken as a quiet
+        // exit. The caller was told by run(); nothing more can be done here.
         let mut failure: Option<HostError> = None;
         for address in addresses {
             let Some(breakpoint) = self.breakpoints.get(&address).copied() else {
@@ -563,6 +567,13 @@ mod tests {
         let _ = trace.detach();
         let _ = shell.kill();
         let _ = shell.wait();
+    }
+
+    /// 数不出线程时是错误，不是「当作一个线程」。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_count_of_a_missing_pid_is_an_error() {
+        assert!(thread_count(i32::MAX).is_err());
     }
 
     /// 活体 trace e2e（宿主机 + `KOTAMA_LIVE_E2E=1`）：ELF spin(-O0) 的 `tick`
