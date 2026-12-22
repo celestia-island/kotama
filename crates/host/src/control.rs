@@ -378,19 +378,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_grants_no_writer() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
-        let pid = i32::try_from(child.id()).expect("pid fits");
+        // The session must be bound to the target that will die, not to a fork
+        // copy that has not exec'd yet (posix_spawn shares the parent's mm):
+        // the helper waits for the exec and for the table to settle.
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
         let target = crate::TargetProcess::open(pid).expect("open the child");
         let _ = child.kill();
         // Not reaped. Wait for the state to read 'Z': kill() returns before the
         // kernel has torn the address space down, and a with_write in that gap
-        // sees a live table and grants (review measured ~1% of runs).
+        // sees a live table and grants (review measured one run in a hundred).
         let stat = format!("/proc/{pid}/stat");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {

@@ -696,6 +696,57 @@ impl AddressSpace for ProcessImage<'_> {
 /// and the test skips; a compiler that fails is a panic with its stderr.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod test_support {
+    /// 一个表已经 **稳定** 的靶子。
+    ///
+    /// `Command::spawn` 返回时子进程常常还没 exec；`/proc/<pid>/exe` 指向约定程序时
+    /// exec 发生了，但**载入器还没装完**——libc 要再过不到一毫秒才进 maps（seam
+    /// 实测空闲与负载各 10 次，0.4–0.9 ms）。取在窗口里的参考表会少一行，而稍后
+    /// 的读不少，于是并发/连续比较红——整套并行时才稳定暴露（空闲 1/32、负载
+    /// 3/20）。所以这里等到 **连续两次模块表相等** 才返回：测试关心的是表，就以表
+    /// 自己为准。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("exec {program} 30")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let exe = format!("/proc/{pid}/exe");
+        let wanted = program.rsplit('/').next().unwrap_or(program);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !std::fs::read_link(&exe)
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name == wanted))
+            .unwrap_or(false)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{program} never showed up as the target image"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Now the loader: two reads of the table in a row that agree.
+        let target = crate::TargetProcess::open(pid).expect("open the settled target");
+        let mut previous = target.modules().expect("a table");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let current = target.modules().expect("a table");
+            if current == previous {
+                break;
+            }
+            previous = current;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the module table never settled: {previous:?}"
+            );
+        }
+        drop(target);
+        (child, pid)
+    }
+
     /// A child process a test can open as a target, reaped on drop.
     ///
     /// Three modules kept a private copy of this; it lives here now. The spawn
@@ -884,7 +935,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_module_table_is_bound_to_the_handle_not_to_the_pid() {
-        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
         assert!(!target
             .modules()
@@ -914,7 +965,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_module_reads_on_one_handle_agree() {
-        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
         let expected = std::sync::Arc::new(target.modules().expect("a reference table"));
         assert!(expected.len() > 1, "a real target maps several images");
@@ -943,7 +994,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn two_consecutive_module_reads_agree() {
-        let (mut child, pid) = spawned_after_exec("/bin/sleep");
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
         let first = target.modules().expect("first");
         let second = target.modules().expect("second");
@@ -1019,57 +1070,6 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// 一个表已经 **稳定** 的靶子。
-    ///
-    /// `Command::spawn` 返回时子进程常常还没 exec；`/proc/<pid>/exe` 指向约定程序时
-    /// exec 发生了，但**载入器还没装完**——libc 要再过不到一毫秒才进 maps（seam
-    /// 实测空闲与负载各 10 次，0.4–0.9 ms）。取在窗口里的参考表会少一行，而稍后
-    /// 的读不少，于是并发/连续比较红——整套并行时才稳定暴露（空闲 1/32、负载
-    /// 3/20）。所以这里等到 **连续两次模块表相等** 才返回：测试关心的是表，就以表
-    /// 自己为准。
-    #[cfg(target_os = "linux")]
-    fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
-        let child = std::process::Command::new("/bin/sh")
-            .args(["-c", &format!("exec {program} 30")])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
-        let pid = i32::try_from(child.id()).expect("pid fits");
-        let exe = format!("/proc/{pid}/exe");
-        let wanted = program.rsplit('/').next().unwrap_or(program);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !std::fs::read_link(&exe)
-            .ok()
-            .and_then(|path| path.file_name().map(|name| name == wanted))
-            .unwrap_or(false)
-        {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{program} never showed up as the target image"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        // Now the loader: two reads of the table in a row that agree.
-        let target = TargetProcess::open(pid).expect("open the settled target");
-        let mut previous = target.modules().expect("a table");
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            let current = target.modules().expect("a table");
-            if current == previous {
-                break;
-            }
-            previous = current;
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the module table never settled: {previous:?}"
-            );
-        }
-        drop(target);
-        (child, pid)
-    }
-    /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/generated")
