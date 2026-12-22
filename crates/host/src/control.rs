@@ -168,6 +168,19 @@ impl Session {
         self.process.modules()
     }
 
+    /// 首扫：在可写区域里找精确值，返回扫描会话（含命中与保险丝标记）。
+    ///
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话本体交回给
+    /// 调用方——registry 不在自己身上留它。
+    ///
+    /// # Errors
+    /// 区域枚举失败。
+    pub fn first_scan(
+        &self,
+        value: &crate::scanner::Value,
+    ) -> Result<crate::scanner::ScanSession, HostError> {
+        crate::scanner::first_scan(&self.process, value)
+    }
     /// 以 `module_id` 定位、以 RVA 读目标内存，经这个 handle。
     ///
     /// 同 [`modules`](Self::modules)：读，决定权在 registry。base 在这里解，面拿不到。

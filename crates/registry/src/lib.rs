@@ -180,6 +180,45 @@ impl std::error::Error for ReadError {
     }
 }
 
+/// [`Registry::scan_start`] 的失败。
+#[derive(Debug)]
+pub enum ScanError {
+    /// 会话未知，或它的 grant 没有 `ReadMemory`。
+    Denied(Verdict),
+    /// 区域枚举失败。
+    Host(kotama_host::HostError),
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(verdict) => write!(f, "denied ({verdict:?})"),
+            Self::Host(error) => write!(f, "scan failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            Self::Denied(_) => None,
+        }
+    }
+}
+
+/// 一次首扫的结果。
+#[derive(Clone, Debug)]
+pub struct ScanOutcome {
+    /// 命中集（升序）。
+    pub hits: Vec<kotama_host::scanner::ScanHit>,
+    /// 首扫撞上命中上限——候选集不完整。
+    pub truncated: bool,
+}
+
+/// 扫描值的类型别名（host 的 `scanner::Value`）。
+pub type ScanValue = kotama_host::scanner::Value;
+
 /// The registry.
 ///
 /// One lock for sessions and audit together: a decision is made and recorded
@@ -388,6 +427,23 @@ impl Registry {
         handle.image_span(path).map_err(ReadError::Host)
     }
 
+    /// 首扫：在可写区域里找精确值，返回命中。
+    ///
+    /// 门是 `ReadMemory`。**扫描会话不在这里留**：catalog 的 `scan_next` 要的是
+    /// `scan_id`，而 `scan_start` 今天不发它——存储与 id 口径随 `scan_next` 一起定。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the regions cannot be enumerated.
+    pub fn scan_start(&self, id: &str, value: &ScanValue) -> Result<ScanOutcome, ScanError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let session = handle.first_scan(value).map_err(ScanError::Host)?;
+        Ok(ScanOutcome {
+            hits: session.hits,
+            truncated: session.truncated,
+        })
+    }
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {

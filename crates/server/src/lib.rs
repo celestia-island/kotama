@@ -21,14 +21,14 @@
 //!   that difference is inherited and documented in the module, not papered over.
 //!
 //! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
-//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules` and `live_read` run; the
-//!   other nineteen are refused by name. Results are the protocol's
+//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules`, `live_read` and `scan_start` run; the
+//!   other eighteen are refused by name. Results are the protocol's
 //!   `CallToolResult` - one text block - not a bare object.
 //!
 //! Both are served by [`http`] under their protocol names; the grant is the
 //! registry's record either way.
 //!
-//! Not here yet: the eighteen tools that need the static pipeline or the host's
+//! Not here yet: the seventeen tools that need the static pipeline or the host's
 //! writers (calling them is the work itself), and `session_close`, which #240
 //! took off every wire until there is an authentication model - it changes the
 //! registry without a grant gate or an audit entry, and a different route does
