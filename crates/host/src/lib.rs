@@ -121,7 +121,7 @@ pub struct TargetProcess {
     /// 路径读描述的是新进程的可执行文件。描述符绑的是文件本身，所以它连目标死掉
     /// 之后都还指着**原来那个 image**（探针：`/proc/self/fd/N` 的 link 与头字节死后不变）。
     ///
-    /// 可选：内核线程没有 image，两处读者本来就对「读不到」有降级路径。
+    /// 可选：内核线程没有 image（读它是 ENOENT/EACCES），读者本来就对「读不到」有降级路径。
     #[cfg(target_os = "linux")]
     exe: Option<File>,
     #[cfg(target_os = "windows")]
@@ -200,8 +200,8 @@ impl TargetProcess {
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
         let maps = File::open(format!("/proc/{pid}/maps"))
             .map_err(|e| HostError::Process(format!("pid {pid} maps: {e}")))?;
-        // Optional on purpose: a kernel thread has no image, and both readers of
-        // it already degrade when there is none.
+        // Optional on purpose: a kernel thread has no image to name, and both
+        // readers already degrade when there is none.
         let exe = File::open(format!("/proc/{pid}/exe")).ok();
         let boot_token = linux_start_time(pid)?;
         if before != boot_token {
@@ -256,13 +256,7 @@ impl TargetProcess {
     /// 这**同一进程**的 maps 文本，从 handle 持有的描述符位置读。
     ///
     /// 仓库里六处各自按 pid 重读 `/proc/<pid>/maps`（exports、live_elf、pointer、
-    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们现在
-    /// 都走这里。
-    ///
-    /// 还有两处按 pid 读 `/proc/<pid>/exe`，未改：`live_elf.rs` 的 `live_main_elf`
-    /// 只取一个路径名，之后的读都在同一个 handle 上；`pointer.rs` 的
-    /// `detect_slot_width` 读前 5 字节判 ELF class、读不到静默按 8 处理——两者都
-    /// 只影响一个标量或一条路径，且目标死后下一次内存访问就失败，不是数据通道。
+    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们都走这里。
     ///
     /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
     /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
@@ -272,13 +266,17 @@ impl TargetProcess {
     /// # Errors
     /// 描述符读不出（目标已 reap 时是 `ESRCH`）。
     #[cfg(target_os = "linux")]
+    pub(crate) fn maps_text(&self) -> Result<String, HostError> {
+        read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
+    }
+
     /// 主映像的路径，**目标打开时的**那一个。
     ///
     /// 经 `read_link("/proc/self/fd/N")` 取：它解析的是打开的文件本身，不是 pid。
     /// 目标死去或 exec 之后，按 pid 读会描述新进程；这个不会。
     ///
     /// # Errors
-    /// 没有主映像（内核线程）或链接不可读。
+    /// 没有主映像，或链接不可读。
     #[cfg(target_os = "linux")]
     pub(crate) fn exe_path(&self) -> Result<std::path::PathBuf, HostError> {
         use std::os::unix::io::AsRawFd as _;
@@ -306,9 +304,6 @@ impl TargetProcess {
         file.read_exact_at(&mut header, 0)
             .map_err(|e| HostError::Proc(format!("exe header: {e}")))?;
         Ok(header)
-    }
-    pub(crate) fn maps_text(&self) -> Result<String, HostError> {
-        read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
     }
 
     /// 枚举目标进程里的模块（ELF 映像 + wine 宿主 PE 映像）。
