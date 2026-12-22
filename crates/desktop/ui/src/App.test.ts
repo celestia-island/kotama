@@ -99,4 +99,58 @@ describe("the shell", () => {
     expect(rows[1].text()).toContain("main");
     expect(rows[1].text()).toContain("sym, eh_frame");
   });
+  it("switches to the pseudo-C view and invokes pseudo with the function address", async () => {
+    invoke.mockResolvedValue({
+      schema: "kotama.pseudo/1",
+      module: { id: "0".repeat(64), container: "elf64", arch: "x86_64", bitness: 64, base: "0x0" },
+      function: { rva: "0x1130", name: "main", size: 16, size_inferred: false, evidence: ["sym"] },
+      uri: "kotama://00/1130",
+      text: "int main() { }",
+    });
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Pseudo-C"));
+    expect(tab, "the Pseudo-C tab exists").toBeTruthy();
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    await wrapper.find("input[placeholder=\"0x1040 (optional)\"]").setValue("0x1040");
+    const open = wrapper.find(".kotama-bar-actions [aria-label=Open]");
+    await open.trigger("click");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(invoke).toHaveBeenCalledWith("pseudo", { path: "/bin/ls", function: "0x1040" });
+  });
+  it("refuses a bad function address in the pseudo-C view before invoking", async () => {
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Pseudo-C"));
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    await wrapper.find("input[placeholder=\"0x1040 (optional)\"]").setValue("nonsense");
+    invoke.mockClear();
+    await wrapper.find(".kotama-bar-actions [aria-label=Open]").trigger("click");
+    await nextTick();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(wrapper.find(".kotama-error").text()).toContain("Not an address");
+  });
+  it("renders the pseudo-C text the shell answered", async () => {
+    invoke.mockResolvedValue({
+      schema: "kotama.pseudo/1",
+      module: { id: "0".repeat(64), container: "elf64", arch: "x86_64", bitness: 64, base: "0x0" },
+      function: { rva: "0x1130", name: "main", size: 16, size_inferred: false, evidence: ["sym"] },
+      uri: "kotama://00/1130",
+      text: "int main() { return 0; }",
+    });
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Pseudo-C"));
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    await wrapper.find(".kotama-bar-actions [aria-label=Open]").trigger("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    expect(wrapper.find(".kotama-pseudo-text").text()).toContain("int main()");
+  });
 });

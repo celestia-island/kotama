@@ -19,7 +19,7 @@ pub mod params;
 mod tests;
 
 use kotama_cfg::{load_module, project, PageRequest};
-use kotama_contract::{CfgJson, FunctionsJson};
+use kotama_contract::{CfgJson, FunctionsJson, PseudoJson};
 use params::request_from;
 
 /// Project one function's control-flow graph as a `kotama.cfg/1` document.
@@ -88,13 +88,39 @@ fn functions_command(path: String) -> Result<FunctionsJson, String> {
     functions_for(&params::FunctionsArgs { path })
 }
 
+/// Project one function's pseudo-C as a `kotama.pseudo/1` document.
+///
+/// The frontend calls `invoke("pseudo", { path, function? })` — the same flat
+/// spelling as `cfg`. Load diagnostics are dropped for the same reason.
+///
+/// # Errors
+/// Argument errors, load failures, and the shared `CfgError` text (`no function
+/// at …`), as text.
+pub fn pseudo_for(args: &params::PseudoArgs) -> Result<PseudoJson, String> {
+    let (path, function) = params::pseudo_request(args).map_err(|err| err.to_string())?;
+    let (module, _diagnostics) = load_module(path).map_err(|err| err.to_string())?;
+    kotama_cfg::pseudo(&module, function).map_err(|err| err.to_string())
+}
+
+/// The Tauri command: [`pseudo_for`] behind `invoke("pseudo", …)`.
+///
+/// Private for the same reason as [`cfg_command`]; the wire name is `pseudo`.
+#[tauri::command(rename_all = "snake_case", rename = "pseudo")]
+fn pseudo_command(path: String, function: Option<String>) -> Result<PseudoJson, String> {
+    pseudo_for(&params::PseudoArgs { path, function })
+}
+
 /// Register the commands on any builder. `run` hands it the real runtime's
 /// default builder; the tests hand it Tauri's `mock_builder` and drive
 /// `invoke` through the same handler — so the registration line itself is
 /// under test, not only the functions behind it.
 fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     // mutate: M6 (no command registered)
-    builder.invoke_handler(tauri::generate_handler![cfg_command, functions_command])
+    builder.invoke_handler(tauri::generate_handler![
+        cfg_command,
+        functions_command,
+        pseudo_command
+    ])
 }
 
 /// The one place the binary enters; kept in the lib so mobile entry points

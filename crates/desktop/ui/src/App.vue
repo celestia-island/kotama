@@ -10,6 +10,7 @@ import {
 import type { TabItem } from "@celestia-island/hikari";
 import CfgPage from "./CfgPage.vue";
 import FunctionsPage from "./FunctionsPage.vue";
+import PseudoPage from "./PseudoPage.vue";
 
 // The shell. `provideActionBar` and the page's `useActionBar` MUST live in
 // different components: Vue's `inject` only walks the parent chain, so a
@@ -20,13 +21,14 @@ import FunctionsPage from "./FunctionsPage.vue";
 // level down, registers.
 const bar = provideActionBar();
 
-// Two views in one shell: the CFG page and the function table. `HTabs` is
+// Three views in one shell: CFG, the function table and pseudo-C. `HTabs` is
 // hikari's strip; switching unmounts the other page, and a page's action-bar
 // registration dies with its scope.
 const view = ref("cfg");
 const tabs: TabItem[] = [
   { key: "cfg", label: "CFG" },
   { key: "functions", label: "Functions" },
+  { key: "pseudo", label: "Pseudo-C" },
 ];
 
 // The cluster: every registration's renderer, in slot order. A tiny render
@@ -66,7 +68,8 @@ onUnmounted(() => stop?.());
   <ActionBarCluster />
   <HTabs v-model="view" :tabs="tabs" class="kotama-views" />
   <CfgPage v-if="view === 'cfg'" />
-  <FunctionsPage v-else />
+  <FunctionsPage v-else-if="view === 'functions'" />
+  <PseudoPage v-else />
 </template>
 
 <style>

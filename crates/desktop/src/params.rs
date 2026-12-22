@@ -107,3 +107,35 @@ pub fn functions_path(args: &FunctionsArgs) -> Result<&str, ArgError> {
     }
     Ok(&args.path)
 }
+
+/// The `pseudo` command's arguments as the frontend sends them.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct PseudoArgs {
+    /// Path of the binary to read.
+    pub path: String,
+    /// Function RVA: `0x`-prefixed hex or decimal. Absent = the first discovered.
+    pub function: Option<String>,
+}
+
+/// Build the `pseudo` arguments: a non-empty path and an optional address
+/// parsed the way `cfg` parses `function`.
+///
+/// # Errors
+/// [`ArgError::EmptyPath`] when `path` is empty; [`ArgError::Address`] with
+/// `field = "function"` when the address is neither `0x` hex nor decimal.
+pub fn pseudo_request(args: &PseudoArgs) -> Result<(&str, Option<u64>), ArgError> {
+    // mutate: M10 (an empty path is not refused)
+    if args.path.is_empty() {
+        return Err(ArgError::EmptyPath);
+    }
+    let function = args.function.as_deref().map_or(Ok(None), |text| {
+        // mutate: M11 (the address is passed through unparsed)
+        parse_address(text)
+            .map(Some)
+            .ok_or_else(|| ArgError::Address {
+                field: "function",
+                value: text.to_string(),
+            })
+    })?;
+    Ok((&args.path, function))
+}
