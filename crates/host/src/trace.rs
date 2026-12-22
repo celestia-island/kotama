@@ -241,12 +241,17 @@ impl TraceSession {
 
     fn restore_all(&mut self) -> Result<(), HostError> {
         let addresses: Vec<u64> = self.breakpoints.keys().copied().collect();
-        // The first failure that is not "the target is gone" is the answer;
-        // ESRCH on every address means the process exited between the run and
-        // the detach, and there is nothing left to restore. Anything else - a
-        // page unmapped under a breakpoint, a poke refused - leaves 0xCC in the
-        // target, and the next time that byte executes the process dies of
-        // SIGTRAP with no one the wiser. So it is reported, with the address.
+        // The first failure that is not "the target is gone" is the answer,
+        // but every breakpoint is still tried: giving up at the first one
+        // would leave the rest with 0xCC in them for no reason. ESRCH on an
+        // address is taken as nothing to restore - which is what it means for
+        // an exited target. A live target that is running rather than stopped
+        // also answers ESRCH, and that case is indistinguishable here; detach
+        // is only called on a stopped target, so it does not arise on this path.
+        // Anything else - a page unmapped under a breakpoint, a poke refused -
+        // leaves 0xCC in the target, and the next time that byte runs the
+        // process dies of SIGTRAP with no one the wiser. So it is reported,
+        // with the address.
         let mut failure: Option<HostError> = None;
         for address in addresses {
             let Some(breakpoint) = self.breakpoints.get(&address).copied() else {
@@ -263,8 +268,10 @@ impl TraceSession {
                     if Self::errno_is_esrch() {
                         continue;
                     }
-                    failure = Some(HostError::Proc(format!("restore {address:#x}: {error}")));
-                    break;
+                    failure = failure.or_else(|| {
+                        Some(HostError::Proc(format!("restore {address:#x}: {error}")))
+                    });
+                    continue;
                 }
             };
             let restored = (word as u64 & !(0xffu64 << (8 * offset)))
@@ -276,13 +283,17 @@ impl TraceSession {
                 if Self::errno_is_esrch() {
                     continue;
                 }
-                failure = Some(HostError::Proc(format!(
-                    "restore {address:#x}: poke refused"
-                )));
-                break;
+                failure = failure.or_else(|| {
+                    Some(HostError::Proc(format!(
+                        "restore {address:#x}: poke refused"
+                    )))
+                });
+                continue;
             }
-            // Only a restored breakpoint leaves the table: an unrecovered one
-            // stays so a later detach can try again.
+            // A restored breakpoint leaves the table. One that could not be
+            // stays as a record of what is still armed; nothing comes back for
+            // it, since detach consumes the session and the drop only ever sees
+            // ESRCH.
             self.breakpoints.remove(&address);
         }
         match failure {
@@ -391,6 +402,61 @@ fn set_regs_rip(pid: i32, rip: u64) -> Result<(), HostError> {
 mod tests {
     use super::*;
 
+    /// 非 ESRCH 的恢复失败被报出来、带地址，且不放弃后面的断点。
+    /// 夹具直接往私有表里塞一个未映射地址：peek 得到 EIO，不是 ESRCH。
+    /// 同一个表里另有一个真断点——它必须照样被恢复（字节回到原样）。
+    ///
+    /// mutate: continue-past-failure (swallowing the error keeps every test green).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restore_failure_is_reported_and_the_rest_are_still_tried() {
+        fn byte_at(pid: i32, address: u64) -> u8 {
+            let word = peek_word(pid, address & !7).expect("peek") as u64;
+            (word >> (8 * (address & 7))) as u8
+        }
+        let spawned = crate::test_support::spawned_after_exec("/bin/sleep");
+        let pid = spawned.1;
+        let mut trace = TraceSession::attach(pid).expect("attach");
+        // A real breakpoint on a mapped byte.
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+        let mapped = maps
+            .lines()
+            .next()
+            .and_then(|line| line.split('-').next())
+            .and_then(|start| u64::from_str_radix(start, 16).ok())
+            .expect("a mapping start");
+        trace.set_breakpoint(mapped).expect("set the real one");
+        let original = byte_at(pid, mapped);
+        assert_eq!(original, 0xcc, "the real breakpoint is armed");
+        // Now a ghost: an address no mapping covers. 0x10 is never mapped.
+        trace.breakpoints.insert(
+            0x10,
+            Breakpoint {
+                address: 0x10,
+                original: 0x90,
+            },
+        );
+        // BTreeMap visits 0x10 first: the ghost fails before the real one.
+        let restored = trace.restore_all();
+        let text = restored
+            .expect_err("the ghost cannot be restored")
+            .to_string();
+        assert!(
+            text.contains("restore 0x10"),
+            "the failure names the address: {text}"
+        );
+        // The real one was still restored, despite the ghost coming first.
+        let after = byte_at(pid, mapped);
+        assert_ne!(after, 0xcc, "the real breakpoint byte is back: {after:#x}");
+        // And it left the table; only the ghost stays.
+        assert_eq!(
+            trace.breakpoints.keys().copied().collect::<Vec<_>>(),
+            vec![0x10]
+        );
+        trace.breakpoints.clear();
+        trace.detach().expect("detach");
+        drop(spawned);
+    }
     /// 目标在 run 之前死了：detach 是静默成功（ESRCH 不是恢复失败）。
     #[cfg(target_os = "linux")]
     #[test]
