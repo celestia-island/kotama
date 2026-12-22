@@ -210,6 +210,14 @@ impl TargetProcess {
         self.pid
     }
 
+    /// 这**同一进程**的内存描述符，只读；供同 crate 的写路径在同一 task 上
+    /// 再开一个可写描述符（见 `control.rs` 的 `with_write`）。不对外：别的 crate
+    /// 只能经 `Arc<Session>` 共享句柄，不能自己再开。
+    #[cfg(target_os = "linux")]
+    pub(crate) const fn mem(&self) -> &File {
+        &self.mem
+    }
+
     /// 区分 PID 复用的启动令牌（见字段文档）。`kotama-proto` 的 `TargetRef::new`
     /// 要的非空令牌就从这里来。
     #[must_use]
