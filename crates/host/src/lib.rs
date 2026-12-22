@@ -1291,8 +1291,18 @@ mod tests {
     /// 编一个两线程靶并起起来；无 `cc` 时返回 `None`（调用方打 skip 行）。
     #[cfg(target_os = "linux")]
     fn two_thread_target() -> Option<TwoThread> {
-        let dir = std::env::temp_dir().join(format!("kotama-mt-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Unique per call: two tests share this fixture and run in parallel,
+        // and a shared directory meant they fought over the same binary (cc
+        // writing it while the other test's child was executing it).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-mt-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: a stale directory of the same name
+        // must surface as an error, not be reused.
+        std::fs::create_dir(&dir).expect("make the two-thread fixture directory");
         let source = dir.join("mt.c");
         let binary = dir.join("mt");
         std::fs::write(

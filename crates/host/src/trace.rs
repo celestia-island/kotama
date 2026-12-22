@@ -52,6 +52,15 @@ pub fn thread_count(pid: i32) -> Result<usize, HostError> {
         .map_err(|error| HostError::Proc(format!("pid {pid} task list: {error}")))
 }
 
+/// 收停失败（[`TraceSession::hold_with_sigstop`]）的两种。
+enum HoldFailure {
+    /// 目标已经退出（或已经 wait 不到它）：没有字节要恢复，命中照常返回。
+    Gone,
+    /// 目标还在，但没能把它停住——断点字节可能仍是 `0xCC`，而跑着的 tracee
+    /// 对 POKE 答 ESRCH，恢复不了。这是必须说出去的事。
+    Stuck(HostError),
+}
+
 impl TraceSession {
     /// 附加到目标进程（`PTRACE_ATTACH` + 等待就位）。
     ///
@@ -154,51 +163,56 @@ impl TraceSession {
         // 收停：ptrace 的 DETACH / POKE 要求 tracee 处于停止态；run 结束时它可能在跑
         // 或停在未处理的 trap 上。标准套路：注入 SIGSTOP → 收停（路上把残留 trap
         // 处理掉）→ 之后 detach 才合法（e2e 实踩：目标最后停挂在 SIGTRAP 上）。
-        if !self.alive() {
-            return Ok(collect(hits));
+        match self.hold_with_sigstop(&mut hits) {
+            Ok(()) | Err(HoldFailure::Gone) => Ok(collect(hits)),
+            // The target is still there but would not be put into a stop: the
+            // breakpoint bytes may still be 0xCC, and a running tracee answers
+            // ESRCH to a poke, so they cannot be put back from here. Say so
+            // instead of answering Ok with the hits.
+            Err(HoldFailure::Stuck(error)) => Err(HostError::Proc(format!(
+                "could not put the target into a stop to restore breakpoints; \
+                 breakpoint bytes may still be armed: {error}"
+            ))),
         }
-        if let Err(err) = self.hold_with_sigstop(&mut hits) {
-            // 收停失败分两种：目标已经退出（命中照常返回，无事可做），或者
-            // 目标还活着却停不下来——后者断点字节仍是 0xCC，而跑着的 tracee
-            // 对 PEEK/POKE 答 ESRCH，恢复不了。那是必须说出来的事，不能当成
-            // 「按现状收工」。
-            if self.alive() {
-                return Err(HostError::Proc(format!(
-                    "the target would not stop; breakpoint bytes are still armed: {err}"
-                )));
-            }
-        }
-        Ok(collect(hits))
-    }
-
-    /// tracee 是否仍在（`kill(0)` 探测）。
-    fn alive(&self) -> bool {
-        unsafe { libc::kill(self.pid, 0) == 0 }
     }
 
     /// 注入 SIGSTOP 并等待收停；路上的 SIGTRAP 按断点往返处理。
-    fn hold_with_sigstop(&mut self, hits: &mut BTreeMap<u64, u64>) -> Result<(), HostError> {
+    fn hold_with_sigstop(&mut self, hits: &mut BTreeMap<u64, u64>) -> Result<(), HoldFailure> {
         for _ in 0..32 {
             let rc = unsafe { libc::kill(self.pid, libc::SIGSTOP) };
             if rc == -1 {
-                return Err(HostError::Proc("kill SIGSTOP failed".into()));
+                let error = std::io::Error::last_os_error();
+                return Err(if error.raw_os_error() == Some(libc::ESRCH) {
+                    HoldFailure::Gone
+                } else {
+                    HoldFailure::Stuck(HostError::Proc(format!("kill SIGSTOP: {error}")))
+                });
             }
             let mut status = 0;
             if unsafe { libc::waitpid(self.pid, &mut status, 0) } == -1 {
-                return Err(HostError::Proc("waitpid for SIGSTOP failed".into()));
+                let error = std::io::Error::last_os_error();
+                // ECHILD: the tracee is not ours to wait for any more - it
+                // has exited (or was already reaped), the same as an exit.
+                return Err(if error.raw_os_error() == Some(libc::ECHILD) {
+                    HoldFailure::Gone
+                } else {
+                    HoldFailure::Stuck(HostError::Proc(format!("waitpid for SIGSTOP: {error}")))
+                });
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGSTOP {
                 return Ok(());
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP {
-                let _ = self.handle_trap(hits)?;
+                self.handle_trap(hits).map_err(HoldFailure::Stuck)?;
                 continue;
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                return Err(HostError::Proc("target exited while holding".into()));
+                return Err(HoldFailure::Gone);
             }
         }
-        Err(HostError::Proc("could not reach a SIGSTOP hold".into()))
+        Err(HoldFailure::Stuck(HostError::Proc(
+            "could not reach a SIGSTOP hold".into(),
+        )))
     }
 
     /// 处理一次 SIGTRAP：断点往返（恢复 → 单步 → 重装）。
@@ -517,6 +531,40 @@ mod tests {
             "a dead target is not a restore failure: {detached:?}"
         );
     }
+    /// 非子进程目标（CLI `live trace` / MCP 的常态）在 trace 期间退出：`run`
+    /// 报 `Ok(hits)`，不是「停不下来」的错。僵尸目标 `kill(pid, 0)` 仍答 0，
+    /// 判「还在不在」要读 `/proc/<pid>/stat` 的状态。
+    ///
+    /// mutate: zombie-is-alive (kill(pid, 0) instead of /proc state).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_child_target_that_exits_mid_trace_answers_ok() {
+        use std::io::BufRead as _;
+        // `sleep 1` is a grandchild of this test: not ours to wait for, so
+        // when it exits nothing here reaps it and /proc still lists it.
+        let mut shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1 & echo $!; sleep 3")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the grandchild pid");
+        let pid: i32 = line.trim().parse().expect("pid");
+        let mut trace = TraceSession::attach(pid).expect("attach the grandchild");
+        // It exits after ~1 s; run watches for 2.5 s.
+        let hits = trace
+            .run(std::time::Duration::from_millis(2500))
+            .expect("an exited target is not a hold failure");
+        assert!(hits.is_empty(), "nothing runs the breakpoint: {hits:?}");
+        let _ = trace.detach();
+        let _ = shell.kill();
+        let _ = shell.wait();
+    }
+
     /// 活体 trace e2e（宿主机 + `KOTAMA_LIVE_E2E=1`）：ELF spin(-O0) 的 `tick`
     /// 每秒执行 10 次——断点 3 秒应命中 ≥ 15 次，且分离后目标继续活到自然退出。
     #[test]
