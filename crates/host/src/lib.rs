@@ -728,20 +728,25 @@ pub(crate) mod test_support {
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Now the loader: two reads of the table in a row that agree.
+        // Now the loader. exe naming the program is not the image being mapped:
+        // the first read can still find no table and refuse it. A refused or
+        // changing read is "not settled yet"; only two reads in a row that agree
+        // are.
         let target = crate::TargetProcess::open(pid).expect("open the settled target");
-        let mut previous = target.modules().expect("a table");
+        let mut previous = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            let current = target.modules().expect("a table");
-            if current == previous {
-                break;
+            let current = target.modules().ok();
+            if let (Some(before), Some(now)) = (&previous, &current) {
+                if before == now {
+                    break;
+                }
             }
             previous = current;
             assert!(
                 std::time::Instant::now() < deadline,
                 "the module table never settled: {previous:?}"
             );
+            std::thread::sleep(std::time::Duration::from_millis(15));
         }
         drop(target);
         (child, pid)
