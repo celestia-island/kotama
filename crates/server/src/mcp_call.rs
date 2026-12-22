@@ -67,6 +67,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "session_open" => session_open(registry, &arguments),
         "session_status" => session_status(registry, session_id()?),
         "live_modules" => live_modules(registry, session_id()?),
+        "live_read" => live_read(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -186,6 +187,46 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     Ok(json!({ "modules": modules }))
 }
 
+fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_read needs a session_id"))?;
+    let module_id = arguments
+        .get("module_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_read needs a module_id"))?;
+    let rva = arguments
+        .get("rva")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_read needs rva (integer)"))?;
+    let len = arguments
+        .get("len")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_read needs len (integer)"))?;
+    // The catalogue says 1..=65536; the face checks it again, because the
+    // catalogue is a description and this is the door.
+    if !(1..=65536).contains(&len) {
+        return Err(JsonRpcError::invalid_params("live_read: len is 1..=65536"));
+    }
+    let bytes = registry
+        .read_memory(session_id, module_id, rva, len as usize)
+        .map_err(|error| match error {
+            // The host's words carry the OS's; folded like live_modules does,
+            // so a caller cannot tell an unreadable page from a missing session.
+            kotama_registry::ReadError::Host(_) => {
+                JsonRpcError::invalid_params("live_read: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("live_read: {other}")),
+        })?;
+    Ok(json!({
+        "module_id": module_id,
+        "rva": rva,
+        // Hex, lower case, no separator: bytes on a JSON wire have exactly one
+        // unambiguous spelling and this is it.
+        "bytes": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    }))
+}
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
@@ -545,5 +586,95 @@ mod tests {
         .expect_err("no such session");
         assert_eq!(error.code, -32602, "{error:?}");
         assert!(error.message.contains("no session by that id"), "{error:?}");
+    }
+
+    /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
+    /// 已知量：任何 ELF 模块的 rva 0..4 都是 `\x7fELF`。
+    ///
+    /// mutate: rva-ignored (reading from base regardless of rva gives the header at
+    /// any rva, and the second read below would also say ELF).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_read_returns_the_bytes_at_the_rva() {
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped (self is the target)")["module_id"]
+            .as_str()
+            .expect("it has an id")
+            .to_string();
+        let header = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": 0, "len": 4 } }),
+        )
+        .expect("reads"),
+    );
+        assert_eq!(header["bytes"], "7f454c46", "the ELF magic at rva 0");
+        assert_eq!(header["rva"], 0);
+        assert!(header.get("base").is_none(), "no base on the wire");
+        // Off the header: rva 4 is the class byte, not the magic.
+        let second = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": 4, "len": 1 } }),
+        )
+        .expect("reads"),
+    );
+        assert_eq!(second["bytes"], "02", "64-bit ELF class at rva 4");
+    }
+
+    /// 越界与未知模块都被拒，且不泄露 base。
+    #[test]
+    fn live_read_refuses_what_leaves_the_module() {
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let unknown = tools_call(
+        &registry,
+        &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": "0".repeat(64), "rva": 0, "len": 4 } }),
+    )
+    .expect_err("an id that maps nothing");
+        assert!(
+            format!("{unknown:?}").contains("no module has that id"),
+            "{unknown:?}"
+        );
+        let too_long = tools_call(
+        &registry,
+        &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": "0".repeat(64), "rva": 0, "len": 65537 } }),
+    )
+    .expect_err("over the catalogue ceiling");
+        assert!(
+            format!("{too_long:?}").contains("1..=65536"),
+            "{too_long:?}"
+        );
     }
 }

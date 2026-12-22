@@ -168,6 +168,38 @@ impl Session {
         self.process.modules()
     }
 
+    /// 以 `module_id` 定位、以 RVA 读目标内存，经这个 handle。
+    ///
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。base 在这里解，面拿不到。
+    ///
+    /// # Errors
+    /// 见 [`ReadModuleError`](crate::ReadModuleError)。
+    #[cfg(target_os = "linux")]
+    pub fn read_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, crate::ReadModuleError> {
+        self.process.read_module(module_id, rva, len)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 [`HostError::Unsupported`]。
+    #[cfg(not(target_os = "linux"))]
+    pub fn read_module(
+        &self,
+        _module_id: &str,
+        _rva: u64,
+        _len: usize,
+    ) -> Result<Vec<u8>, crate::ReadModuleError> {
+        Err(crate::ReadModuleError::Host(HostError::Unsupported(
+            "module reads come from the Linux maps view",
+        )))
+    }
+
     /// 每个模块的活体内容指纹：`(path, module_id)`。
     ///
     /// 同 [`modules`](Self::modules)：读，经这个 handle，决定权在 registry。

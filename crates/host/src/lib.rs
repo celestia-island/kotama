@@ -97,6 +97,27 @@ impl std::fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// [`TargetProcess::read_module`] 的失败。
+#[derive(Debug)]
+pub enum ReadModuleError {
+    /// 没有 `module_id` 对应的映像。
+    UnknownModule,
+    /// `rva + len` 越过映像。
+    OutOfRange,
+    /// 模块表或内存读失败（OS 的话）。
+    Host(HostError),
+}
+
+impl std::fmt::Display for ReadModuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownModule => f.write_str("no module has that id"),
+            Self::OutOfRange => f.write_str("rva + len leaves the module"),
+            Self::Host(error) => write!(f, "read failed: {error}"),
+        }
+    }
+}
+
 /// 一个已打开的目标进程（只读句柄）。
 pub struct TargetProcess {
     pid: i32,
@@ -330,6 +351,49 @@ impl TargetProcess {
             out.push((module.path, id));
         }
         Ok(out)
+    }
+    /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。
+    ///
+    /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
+    /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
+    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按映像的
+    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 构造时
+    /// 的快照。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn read_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ReadModuleError> {
+        let table = self.modules().map_err(ReadModuleError::Host)?;
+        for module in &table {
+            if module.path.is_empty() || module.path.starts_with('[') {
+                continue;
+            }
+            let Ok(image) =
+                crate::live_elf::live_elf_preferring(self, &module.path, Some(&module.path))
+            else {
+                continue;
+            };
+            if image.path != module.path || image.module_id().to_hex() != module_id {
+                continue;
+            }
+            let span = image.segments().last().map_or(0, |s| s.rva + s.size);
+            let end = rva
+                .checked_add(len as u64)
+                .ok_or(ReadModuleError::OutOfRange)?;
+            if end > span {
+                return Err(ReadModuleError::OutOfRange);
+            }
+            return self
+                .read_absolute(image.base + rva, len)
+                .map_err(ReadModuleError::Host);
+        }
+        Err(ReadModuleError::UnknownModule)
     }
     /// 主映像的路径，**目标打开时的**那一个。
     ///
