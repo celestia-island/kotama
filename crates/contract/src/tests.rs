@@ -100,8 +100,8 @@ fn export_bindings_is_deterministic() {
 }
 
 /// Every DTO is imported from the crate root here, so dropping a `pub use`
-/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`
-/// and `FunctionsJson`;
+/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`,
+/// `FunctionsJson` and `PseudoJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
 fn the_crate_root_names_every_type() {

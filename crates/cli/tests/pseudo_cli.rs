@@ -172,6 +172,19 @@ fn pseudo_selects_the_named_function_by_address() {
     assert!(out2.status.success());
     let doc2: serde_json::Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(doc2["function"]["rva"], rva.as_str());
+    // A request that names no function is refused in the shared CfgError words.
+    let missing_fn = kotama()
+        .args(["pseudo"])
+        .arg(&tiny.binary)
+        .args(["--function", "0xdeadbeef"])
+        .output()
+        .expect("kotama pseudo runs");
+    assert_eq!(missing_fn.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_fn.stderr).contains("no function at 0xdeadbeef"),
+        "{}",
+        String::from_utf8_lossy(&missing_fn.stderr)
+    );
 }
 
 /// 参数面：无路径/坏地址/多余路径/未知选项退 2 并点名；`-h` 退 0；不存在的路径

@@ -376,8 +376,9 @@ const PSEUDO_SCHEMA: &str = "kotama.pseudo/1";
 
 /// 一个函数的伪 C 文档（`kotama.pseudo/1`）：身份行 + 原文。
 ///
-/// `function` 是函数入口 RVA（`None` = 入口点）；`discover` → 选函数 → 上界，
-/// 再交给 `kotama_decomp` 的伪 C 发射器。
+/// `function` 是函数入口 RVA（`None` = 发现到的第一个函数：`discover` 排序后的
+/// 第一个，通常最低 RVA 的 `_init` / `_start`，不一定是入口点）；`discover` →
+/// 选函数 → 上界，再交给 `kotama_decomp` 的发射器（非 x86 是 lifter 指令清单）。
 ///
 /// # Errors
 /// [`CfgError::NoFunction`]：找不到请求的函数（与 [`project`] 同一句）。

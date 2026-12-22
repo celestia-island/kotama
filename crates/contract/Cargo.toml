@@ -1,6 +1,6 @@
 [package]
 name = "kotama-contract"
-description = "The kotama.cfg/1 and kotama.functions/1 wire contracts: one Rust definition each, and the TypeScript generated from them."
+description = "The kotama.cfg/1, kotama.functions/1 and kotama.pseudo/1 wire contracts: one Rust definition each, and the TypeScript generated from them."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

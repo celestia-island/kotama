@@ -1,10 +1,11 @@
-//! The `kotama.cfg/1` and `kotama.functions/1` wire contracts: one Rust definition
-//! each, and the TypeScript generated from them.
+//! The `kotama.cfg/1`, `kotama.functions/1` and `kotama.pseudo/1` wire contracts: one
+//! Rust definition each, and the TypeScript generated from them.
 //!
 //! These DTOs were moved here from `crates/cli/src/cfg.rs` so that the CLI's
 //! emitter and the frontend's `.ts` come from the same structs. The semantic
-//! homes are `docs/kotama.cfg.md` and `docs/kotama.functions.md` (fields, enum
-//! meanings, ordering); [`cfg`] and [`functions`] carry the shape and this crate
+//! homes are `docs/kotama.cfg.md`, `docs/kotama.functions.md` and `docs/kotama.pseudo.md`
+//! (fields, enum meanings, ordering); [`cfg`], [`functions`] and [`pseudo`] carry the
+//! shape and this crate
 //! writes the TypeScript.
 //!
 //! Why the addresses are `String` and not `bigint`: on the wire they are JSON

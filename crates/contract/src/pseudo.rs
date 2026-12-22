@@ -2,7 +2,8 @@
 //!
 //! 与 `kotama.functions/1` 共用 `FunctionRowJson` 行（身份：rva / name / size /
 //! size_inferred / evidence）和 `ModuleJson`；`text` 是 `emit_text` 的输出原文，
-//! 不裁剪——截断与洞在文本里自己写明。
+//! 不裁剪。不是每个洞都在文本里留记号：结构化洞清单 / `truncated` / `bounds`
+//! 只在 `kotama.cfg/1`；非 x86 的 `text` 是 lifter 指令清单（见 docs）。
 
 use crate::cfg::ModuleJson;
 use crate::functions::FunctionRowJson;
