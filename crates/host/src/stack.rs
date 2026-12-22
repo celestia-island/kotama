@@ -76,58 +76,10 @@ use windows_sys::Win32::System::Threading::THREAD_SUSPEND_RESUME;
 use crate::HostError;
 use crate::TargetProcess;
 
-/// 默认最多回溯的帧数（超过就截断，保证单次 capture 有界）。
-pub const DEFAULT_MAX_FRAMES: usize = 64;
+pub use crate::stack_types::{StackFrame, StackReport, ThreadStack, DEFAULT_MAX_FRAMES};
 
 /// `IMAGE_FILE_MACHINE_AMD64`（`StackWalk64` 的 machinetype 参数；本模块只做 x64）。
 const IMAGE_FILE_MACHINE_AMD64: u32 = 0x8664;
-
-/// 一帧外部栈：模块 + RVA + 符号 + 符号内偏移。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StackFrame {
-    /// 帧的绝对地址（诊断用；确定性比较请用 `module_base + rva`）。
-    pub address: u64,
-    /// 帧所属模块的 Win32 全路径（Toolhelp）；空 = 不在任何已知模块内。
-    pub module_path: String,
-    /// 模块加载基址；0 = 未知模块。
-    pub module_base: u64,
-    /// 模块内偏移（`address - module_base`；未知模块为 0）。
-    pub rva: u64,
-    /// dbghelp 解析出的符号名（`SymFromAddrW` + `SYMOPT_UNDNAME`）；`None` = 无符号信息。
-    pub symbol: Option<String>,
-    /// 符号内偏移（无符号时为 0）。
-    pub displacement: u64,
-}
-
-/// 一个线程的栈：线程标识 + 捕获点 + 帧列表（由内向外）。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ThreadStack {
-    /// 线程 ID（Toolhelp 的 `th32ThreadID`）。
-    pub thread_id: u32,
-    /// 捕获点的指令指针（`CONTEXT::Rip`）。
-    pub rip: u64,
-    /// 捕获点是否落在主 PE 映像内（即该线程此刻在跑目标自己的代码）。
-    pub rip_in_image: bool,
-    /// 帧列表，由内向外；空 = 展开失败（已计入 [`StackReport::skipped_threads`]）。
-    pub frames: Vec<StackFrame>,
-}
-
-/// 一次外部栈回溯的结果。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StackReport {
-    /// 目标 PID。
-    pub pid: i32,
-    /// 做主映像判定的 PE 基址。
-    pub image_base: u64,
-    /// 主映像大小（字节）。
-    pub image_size: u64,
-    /// 主映像路径（Toolhelp 全路径）。
-    pub image_path: String,
-    /// 线程栈，**按 tid 升序**。
-    pub threads: Vec<ThreadStack>,
-    /// 打开 / 挂起 / 取上下文 / 展开失败的线程数（这些线程不出现在 `threads` 里）。
-    pub skipped_threads: u32,
-}
 
 /// 回溯目标进程的**全部**线程，每线程一栈。
 ///
