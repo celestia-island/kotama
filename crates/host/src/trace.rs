@@ -231,8 +231,8 @@ impl TraceSession {
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
-            // ESRCH：目标已退出（或正在跑而非停住——detach 只在停住的 target 上
-            // 被调用，这里不会遇到）：无字节可恢复，静默成功。
+            // ESRCH：目标已退出，无字节可恢复，静默成功。活着但在跑的目标
+            // DETACH 答 rc=0，不进这里。
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
             }
@@ -245,13 +245,13 @@ impl TraceSession {
         // The first failure that is not "the target is gone" is the answer,
         // but every breakpoint is still tried: giving up at the first one
         // would leave the rest with 0xCC in them for no reason. ESRCH on an
-        // address is taken as nothing to restore - which is what it means for
-        // an exited target. A live target that is running rather than stopped
-        // also answers ESRCH, and the two cannot be told apart here. detach is
-        // meant to run on a stopped target, but run() answers Ok even when its
-        // final hold fails, so this path can see the live case: the bytes then
-        // stay armed and the error says nothing. Known, and not this function's
-        // to fix.
+        // address is taken as nothing to restore, which is what it means for an
+        // exited target. A live target that is running rather than stopped is
+        // not ESRCH - the kernel answers EIO to a peek at a running tracee - so
+        // it goes down the failure branch and is reported with its address. The
+        // bytes then stay armed (detach() still sends PTRACE_DETACH, which
+        // succeeds on a running target), and the next time that byte runs the
+        // process dies of SIGTRAP - but the caller was told.
         // Anything else - a page unmapped under a breakpoint, a poke refused -
         // leaves 0xCC in the target, and the next time that byte runs the
         // process dies of SIGTRAP with no one the wiser. So it is reported,
@@ -308,8 +308,8 @@ impl TraceSession {
 }
 
 impl TraceSession {
-    /// 上一次 ptrace 调用的 errno 是不是 ESRCH。目标已退出时是它；目标活着
-    /// 但没停住时也是它——调用方自己知道是哪一种。
+    /// 上一次 ptrace 调用的 errno 是不是 ESRCH——目标已退出。活着但在跑的
+    /// tracee 对 peek 答 EIO，不是它。
     fn errno_is_esrch() -> bool {
         unsafe { *libc::__errno_location() == libc::ESRCH }
     }
