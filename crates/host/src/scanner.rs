@@ -540,8 +540,8 @@ mod tests {
     }
 
     /// 输出按地址升序——这是契约。夹具让区域 A 的第二个变化（0x1010）在
-    /// 区域 B 的变化（0x1008）之后被访问：BTreeMap 先走 A 再走 B，收集序是
-    /// 0x1000, 0x1010, 0x1008，尾排序把它理成地址序。
+    /// 区域 B 的变化（0x1008）**之前**被访问（地址却更大）：BTreeMap 先走 A 再走
+    /// B，收集序是 0x1000, 0x1010, 0x1008，尾排序把它理成地址序。
     ///
     /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
     #[test]
