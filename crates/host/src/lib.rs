@@ -920,16 +920,17 @@ mod tests {
         // reference taken before that differs from later reads for reasons that
         // have nothing to do with concurrency.
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let expected = target.modules().expect("a reference table").len();
-        assert!(expected > 1, "a real target maps several images");
+        let expected = std::sync::Arc::new(target.modules().expect("a reference table"));
+        assert!(expected.len() > 1, "a real target maps several images");
         let shared = std::sync::Arc::new(target);
         let mut handles = Vec::new();
         for _ in 0..6 {
             let shared = std::sync::Arc::clone(&shared);
+            let expected = std::sync::Arc::clone(&expected);
             handles.push(std::thread::spawn(move || {
                 for _ in 0..400 {
                     let table = shared.modules().expect("every read succeeds");
-                    assert_eq!(table.len(), expected, "no torn table");
+                    assert_eq!(table, *expected, "no torn table");
                 }
             }));
         }
@@ -958,7 +959,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(300));
         let first = target.modules().expect("first");
         let second = target.modules().expect("second");
-        assert_eq!(first.len(), second.len());
+        assert_eq!(first, second, "the whole table, not just its length");
         assert!(
             second.len() > 1,
             "the second read is not empty: {}",
