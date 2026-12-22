@@ -224,6 +224,27 @@ pub struct ScanOutcome {
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
 
+/// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
+#[derive(Clone, Debug)]
+pub struct PtrChain {
+    /// `kotama://<module_id>/<rva hex>`；锚模块没有指纹时为 `None`。
+    pub uri: Option<String>,
+    /// 锚所在模块的路径。
+    pub module: String,
+    /// 锚在模块内的 RVA。
+    pub rva: u64,
+    /// 偏移序列（相对），语义同 host 的 PointerChain。
+    pub offsets: Vec<u64>,
+}
+
+/// 一次指针扫描的结果。
+#[derive(Clone, Debug)]
+pub struct PtrScanOutcome {
+    /// 找到的链（已排序）。
+    pub chains: Vec<PtrChain>,
+    /// 候选集不完整（撞了上限或读不进区间）。
+    pub truncated: bool,
+}
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
 pub type ScanValue = kotama_host::scanner::Value;
 
@@ -579,6 +600,49 @@ impl Registry {
             }
         }
         Err(ScanError::UnknownScan)
+    }
+    /// 指针扫描：从 `target` 反推稳定身份链（`kotama://<module_id>/<rva>` + 偏移）。
+    ///
+    /// 门是 `ReadMemory`。`depth` 是链的最大层数（面限 1..=7）。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the regions cannot be enumerated.
+    pub fn ptr_scan(
+        &self,
+        id: &str,
+        target: u64,
+        depth: usize,
+    ) -> Result<PtrScanOutcome, ScanError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let scan = handle
+            .pointer_scan(target, depth)
+            .map_err(ScanError::Host)?;
+        // The anchor gets the module's fingerprint so the chain is an identity
+        // a restart survives. A module without one (Windows today, a special
+        // mapping) keeps its path and just has no uri.
+        let fingerprints: HashMap<String, String> = handle
+            .module_fingerprints()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let chains = scan
+            .chains
+            .iter()
+            .map(|chain| PtrChain {
+                uri: fingerprints
+                    .get(&chain.anchor.module_path)
+                    .map(|id| format!("kotama://{id}/{:x}", chain.anchor.module_offset)),
+                module: chain.anchor.module_path.clone(),
+                rva: chain.anchor.module_offset,
+                offsets: chain.offsets.clone(),
+            })
+            .collect();
+        Ok(PtrScanOutcome {
+            chains,
+            truncated: scan.truncated,
+        })
     }
     /// The reference for a session, if it is registered.
     #[must_use]

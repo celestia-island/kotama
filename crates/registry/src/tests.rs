@@ -910,3 +910,38 @@ fn many_concurrent_scan_next_calls_all_answer() {
     }
     drop(sentinel);
 }
+
+/// 指针扫描：一个 static 槽持有目标地址 → 链的锚在模块里、uri 是稳定身份。
+#[cfg(target_os = "linux")]
+#[test]
+fn ptr_scan_finds_a_chain_to_a_static_slot() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLOT: AtomicU64 = AtomicU64::new(0);
+    let target = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*target) as u64;
+    SLOT.store(address, Ordering::SeqCst);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry.ptr_scan("s1", address, 2).expect("pointer scan");
+    assert!(
+        !out.chains.is_empty(),
+        "the static slot holds the address, so a chain must reach it"
+    );
+    let with_uri = out.chains.iter().find(|c| c.uri.is_some());
+    assert!(
+        with_uri.is_some(),
+        "the anchor is in the test binary, which has a fingerprint: {:?}",
+        out.chains
+    );
+    let uri = with_uri.unwrap().uri.as_ref().unwrap();
+    assert!(uri.starts_with("kotama://"), "{uri}");
+    // A ghost session is refused by the door.
+    assert!(matches!(
+        registry.ptr_scan("ghost", address, 2),
+        Err(ScanError::Denied(Verdict::Unknown))
+    ));
+    drop(target);
+    SLOT.store(0, Ordering::SeqCst);
+}

@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Six tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start` and `scan_next`
-//! are the first things on the other side of it. The other seventeen are declared in the catalog,
+//! Seven tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next` and `ptr_scan`
+//! are the first things on the other side of it. The other sixteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! seventeen is answered with an error that names it, not with a result invented to
+//! sixteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the seventeen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the sixteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -70,6 +70,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "live_read" => live_read(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
+        "ptr_scan" => ptr_scan(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -417,6 +418,74 @@ fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "truncated": outcome.truncated,
     }))
 }
+fn ptr_scan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("ptr_scan needs a session_id"))?;
+    let address_ref = arguments
+        .get("address_ref")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("ptr_scan needs an address_ref"))?;
+    let target = parse_address(address_ref)?;
+    let depth = match arguments.get("depth") {
+        None => 4,
+        Some(value) => value.as_u64().ok_or_else(|| {
+            JsonRpcError::invalid_params("ptr_scan: depth must be an integer in 1..=7")
+        })?,
+    };
+    if !(1..=7).contains(&depth) {
+        return Err(JsonRpcError::invalid_params("ptr_scan: depth is 1..=7"));
+    }
+    let outcome = registry
+        .ptr_scan(session_id, target, depth as usize)
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("ptr_scan: the scan failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("ptr_scan: {other}")),
+        })?;
+    // A chain is a stable identity, not an address: the anchor is a kotama://
+    // uri (or just its module path when the module has no fingerprint) and the
+    // offsets are hex strings - JSON numbers lose the top bits of an address.
+    let chains: Vec<Value> = outcome
+        .chains
+        .iter()
+        .map(|chain| {
+            json!({
+                "uri": chain.uri,
+                "module": chain.module,
+                "rva": format!("0x{:x}", chain.rva),
+                "offsets": chain
+                    .offsets
+                    .iter()
+                    .map(|offset| format!("0x{offset:x}"))
+                    .collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "chains": chains,
+        "count": outcome.chains.len(),
+        "truncated": outcome.truncated,
+    }))
+}
+
+/// 解析一个地址引用：`0x` hex 或纯十进制。
+fn parse_address(text: &str) -> Result<u64, JsonRpcError> {
+    let parsed = match text.strip_prefix("0x") {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            u64::from_str_radix(hex, 16).ok()
+        }
+        None if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) => {
+            text.parse::<u64>().ok()
+        }
+        _ => None,
+    };
+    parsed.ok_or_else(|| {
+        JsonRpcError::invalid_params("ptr_scan: address_ref must be a 0x hex address")
+    })
+}
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
@@ -475,6 +544,7 @@ mod tests {
             "live_read",
             "scan_start",
             "scan_next",
+            "ptr_scan",
         ];
         let refused = kotama_mcp::tools()
             .iter()
@@ -482,7 +552,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 17,
+            refused.len() >= 16,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1275,5 +1345,60 @@ mod tests {
             "round two sees the value it just recorded, so it is not changed: {twice}"
         );
         drop(sentinel);
+    }
+
+    /// ptr_scan 经 tools/call：链的锚是 kotama:// uri，count 一致；坏地址/深度被拒。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ptr_scan_answers_a_stable_chain_through_tools_call() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SLOT: AtomicU64 = AtomicU64::new(0);
+        let target = Box::new(0x1111_2222_3333_4444_u64);
+        let address = std::ptr::from_ref(&*target) as u64;
+        SLOT.store(address, Ordering::SeqCst);
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let session_id = opened["session_id"].as_str().expect("an id").to_string();
+        let out = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "ptr_scan", "arguments": {
+                "session_id": session_id, "address_ref": format!("0x{address:x}"), "depth": 2,
+            } }),
+            )
+            .expect("scans"),
+        );
+        let chains = out["chains"].as_array().expect("chains");
+        assert!(
+            chains.iter().any(|chain| chain["uri"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with("kotama://"))),
+            "the anchor is a stable identity: {out}"
+        );
+        assert_eq!(out["count"].as_u64(), Some(chains.len() as u64));
+        let bad = tools_call(
+            &registry,
+            &json!({ "name": "ptr_scan", "arguments": {
+            "session_id": session_id, "address_ref": "not-an-address",
+        } }),
+        )
+        .expect_err("bad address_ref");
+        assert!(format!("{bad:?}").contains("address_ref"), "{bad:?}");
+        let deep = tools_call(
+            &registry,
+            &json!({ "name": "ptr_scan", "arguments": {
+            "session_id": session_id, "address_ref": format!("0x{address:x}"), "depth": 8,
+        } }),
+        )
+        .expect_err("depth over the cap");
+        assert!(format!("{deep:?}").contains("1..=7"), "{deep:?}");
+        SLOT.store(0, Ordering::SeqCst);
+        drop(target);
     }
 }

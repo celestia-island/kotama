@@ -166,6 +166,23 @@ impl Session {
     ) -> crate::scanner::ScanSession {
         crate::scanner::next_scan(&self.process, session, predicate)
     }
+    /// 指针扫描：从目标地址反推稳定的身份链（锚 + 偏移）。
+    ///
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。`depth` 是链的最大层数。
+    ///
+    /// # Errors
+    /// 区域枚举失败。
+    pub fn pointer_scan(
+        &self,
+        target: u64,
+        depth: usize,
+    ) -> Result<crate::pointer::PointerScan, HostError> {
+        let options = crate::pointer::PointerScanOptions {
+            max_depth: depth,
+            ..crate::pointer::PointerScanOptions::default()
+        };
+        crate::pointer::pointer_scan(&self.process, target, &options)
+    }
     /// The target's module table.
     ///
     /// A read, like any other through this handle: the session's grant is what
