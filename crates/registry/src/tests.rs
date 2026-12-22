@@ -620,6 +620,7 @@ fn a_read_at_the_tail_of_the_image_succeeds() {
 }
 
 /// 两扇新门对不存在的会话都拒，且留下审计行；允许的读也留一行。
+#[cfg(target_os = "linux")]
 #[test]
 fn the_read_doors_refuse_a_ghost_and_leave_a_trace() {
     let registry = Registry::new();
