@@ -10,8 +10,8 @@ const good = { schema: FUNCTIONS_SCHEMA } as FunctionsJson;
 
 describe("functions", () => {
   it("names the contract the shell answers", () => {
-    // Pinned, not read from the constant: a silent follow of the schema would
-    // refuse every document at run time while the tests stay green.
+    // Pinned, never read from the constant: a silent follow of the schema
+    // would refuse every document at run time while the tests stay green.
     expect(FUNCTIONS_SCHEMA).toBe("kotama.functions/1");
   });
   it("returns the document untouched when the schema is ours", async () => {
