@@ -594,6 +594,20 @@ fn a_read_at_the_tail_of_the_image_succeeds() {
         .find(|(p, _)| p.contains("kotama_registry"))
         .expect("self");
     let span = registry.image_span("s1", path).expect("the image spans");
+    // An independent anchor: the image spans past the executable mappings the
+    // module table reports. If both the span and the reader were cut the same
+    // way, this is what would still notice.
+    let table_size = registry
+        .module_table("s1")
+        .expect("table")
+        .into_iter()
+        .find(|m| &m.path == path)
+        .expect("row")
+        .size;
+    assert!(
+        span > table_size,
+        "the PT_LOAD span is wider than the executable span: {span} vs {table_size}"
+    );
     // The last byte is inside; the read must succeed. One past is not.
     let tail = registry
         .read_memory("s1", id, span - 1, 1)
@@ -603,4 +617,44 @@ fn a_read_at_the_tail_of_the_image_succeeds() {
         registry.read_memory("s1", id, span, 1),
         Err(ReadError::OutOfRange)
     ));
+}
+
+/// 两扇新门对不存在的会话都拒，且留下审计行；允许的读也留一行。
+#[test]
+fn the_read_doors_refuse_a_ghost_and_leave_a_trace() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.read_memory("ghost", &"0".repeat(64), 0, 4),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(matches!(
+        registry.image_span("ghost", "/x"),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let before = registry.audit().len();
+    let (path, id) = registry
+        .module_fingerprints("s1")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let span = registry.image_span("s1", &path).expect("span");
+    let _ = registry.read_memory("s1", &id, span - 1, 1).expect("read");
+    let audit = registry.audit();
+    let tail: Vec<_> = audit[before..]
+        .iter()
+        .map(|d| (d.session.as_str(), d.capability, d.verdict))
+        .collect();
+    assert_eq!(
+        tail,
+        vec![
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+            ("s1", Capability::ReadMemory, Verdict::Allowed),
+        ],
+        "one allowed row per door: fingerprints, span, read"
+    );
 }
