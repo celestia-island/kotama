@@ -475,6 +475,20 @@ mod tests {
         assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
     }
 
+    /// A symlink that points nowhere is a named file that is not there, and the
+    /// load fails like any other unreadable path. It used to be the one shape that
+    /// fell back to the default, which is the failure this module is about.
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_symlink_is_an_error_rather_than_a_default() {
+        let path = std::env::temp_dir().join(format!("kotama-policy-link-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::os::unix::fs::symlink("/tmp/kotama-not-here-at-all", &path).expect("make the link");
+        let error = from_file(&path).expect_err("a link to nothing is not a configuration");
+        assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// A scratch file that removes itself.
     struct Scratch {
         path: std::path::PathBuf,
