@@ -432,8 +432,10 @@ fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
         }
         other => JsonRpcError::invalid_params(&format!("live_stacks: {other}")),
     })?;
-    // A frame is a stable identity: module path plus RVA (hex strings - a JSON
-    // number drops the top bits of an address).
+    // A frame is a stable identity - uri, module, rva as a hex string (a JSON
+    // number drops the top bits of an address) - and nothing carries an
+    // absolute address: rip minus the first frame's rva is the module base,
+    // which is exactly what live_modules keeps home.
     let threads: Vec<Value> = report
         .threads
         .iter()
@@ -443,7 +445,8 @@ fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
                 .iter()
                 .map(|frame| {
                     json!({
-                        "module": frame.module_path,
+                        "uri": frame.uri,
+                        "module": frame.module,
                         "rva": format!("0x{:x}", frame.rva),
                         "symbol": frame.symbol,
                         "displacement": frame.displacement,
@@ -452,8 +455,7 @@ fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
                 .collect();
             json!({
                 "thread_id": thread.thread_id,
-                "rip": format!("0x{:x}", thread.rip),
-                "in_image": thread.rip_in_image,
+                "in_image": thread.in_image,
                 "frames": frames,
             })
         })
@@ -461,7 +463,7 @@ fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     Ok(json!({
         "threads": threads,
         "count": threads.len(),
-        "skipped": report.skipped_threads,
+        "skipped": report.skipped,
     }))
 }
 
@@ -961,6 +963,43 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// 抓不到时 host 的话被折成一句：目标 attach 不了、线程表读不到、找不到主映像
+    /// 都是一个答案——调用方分不出目标还在不在。
+    ///
+    /// mutate: host-words-leak (the host's own message reaches the caller).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_stacks_folds_the_host_error_into_one_phrase() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": child.id().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+        )
+        .expect_err("the target is gone");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert_eq!(
+            error.message, "Invalid params: live_stacks: the capture failed",
+            "the host's words do not reach the caller"
+        );
+    }
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
     /// 已知量：任何 ELF 模块的 rva 0..4 都是 `\x7fELF`。
     ///

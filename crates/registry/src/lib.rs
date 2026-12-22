@@ -234,6 +234,43 @@ fn chain_uri(id: Option<&String>, span: Option<u64>, rva: u64) -> Option<String>
     }
 }
 
+/// 一帧栈的稳定身份：`uri` 是 `kotama://<module_id>/<rva>`（与 `ptr_scan` 的锚同一规则：
+/// 模块有指纹且 rva 落在映像跨度内才有），`module` 是路径、`rva` 从映像 RVA 0 起算。
+#[derive(Clone, Debug)]
+pub struct StackFrameIdentity {
+    /// `kotama://<module_id>/<rva hex>`；模块无指纹 / page-tail / Windows 上为 `None`。
+    pub uri: Option<String>,
+    /// 帧所属模块路径；空 = 不在任何已知模块里。
+    pub module: String,
+    /// 模块内偏移（从映像 RVA 0 起算，与 `live_read` 同尺）。
+    pub rva: u64,
+    /// 符号名（Linux 上恒 `None`）。
+    pub symbol: Option<String>,
+    /// 符号内偏移。
+    pub displacement: u64,
+}
+
+/// 一个线程的栈。
+#[derive(Clone, Debug)]
+pub struct ThreadFrames {
+    /// 线程 id。
+    pub thread_id: u32,
+    /// 捕获点是否落在主映像内。
+    pub in_image: bool,
+    /// 帧，由内向外。
+    pub frames: Vec<StackFrameIdentity>,
+}
+
+/// 一次栈回溯的结果——**不带绝对地址**（rip 不上线：`rip - frames[0].rva` 就是模块基址，
+/// 那是 #258 从 `live_modules` 上拿掉的那类值）。
+#[derive(Clone, Debug)]
+pub struct StackOutcome {
+    /// 线程栈，按 tid 升序。
+    pub threads: Vec<ThreadFrames>,
+    /// 没抓到的线程数。
+    pub skipped: u32,
+}
+
 /// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
 #[derive(Clone, Debug)]
 pub struct PtrChain {
@@ -611,16 +648,60 @@ impl Registry {
         }
         Err(ScanError::UnknownScan)
     }
-    /// 线程栈回溯：门是 `ReadMemory`。每帧带 module + RVA（Linux 的
-    /// `module_base` 是 RVA 0，与 `live_read` 同尺）。
+    /// 线程栈回溯：门是 `ReadMemory`。每帧是稳定身份（`uri` + `module` + `rva`），
+    /// 与 `ptr_scan` 的锚同一规则；**不回绝对地址**。
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
-    /// `ScanError::Host` when the capture fails.
-    pub fn stack(&self, id: &str) -> Result<kotama_host::stack_types::StackReport, ScanError> {
+    /// `ScanError::Host` when the capture or the fingerprint read fails.
+    pub fn stack(&self, id: &str) -> Result<StackOutcome, ScanError> {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
-        handle.stack().map_err(ScanError::Host)
+        let report = handle.stack().map_err(ScanError::Host)?;
+        // Same two tables ptr_scan builds: the fingerprint names the module in
+        // a uri, and the span says whether live_read would resolve that rva.
+        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
+            Err(error) => return Err(ScanError::Host(error)),
+        };
+        let spans: HashMap<String, u64> = report
+            .threads
+            .iter()
+            .flat_map(|thread| thread.frames.iter())
+            .map(|frame| frame.module_path.clone())
+            .filter(|path| !path.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
+            .collect();
+        let threads = report
+            .threads
+            .iter()
+            .map(|thread| ThreadFrames {
+                thread_id: thread.thread_id,
+                in_image: thread.rip_in_image,
+                frames: thread
+                    .frames
+                    .iter()
+                    .map(|frame| StackFrameIdentity {
+                        uri: chain_uri(
+                            fingerprints.get(&frame.module_path),
+                            spans.get(&frame.module_path).copied(),
+                            frame.rva,
+                        ),
+                        module: frame.module_path.clone(),
+                        rva: frame.rva,
+                        symbol: frame.symbol.clone(),
+                        displacement: frame.displacement,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(StackOutcome {
+            threads,
+            skipped: report.skipped_threads,
+        })
     }
 
     /// 指针扫描：从 `target` 反推稳定身份链（`kotama://<module_id>/<rva>` + 偏移）。
