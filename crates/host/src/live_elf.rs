@@ -225,8 +225,7 @@ fn live_elf_preferring(
     module: &str,
     prefer: Option<&str>,
 ) -> Result<LiveElf, HostError> {
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-        .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
+    let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
     // Group the matching mappings by their path **as maps writes it** — which ends
     // in ` (deleted)` when the file is gone — and keep each group's lowest start.
@@ -632,6 +631,31 @@ fn arch_from_machine(machine: u16) -> Arch {
 
 #[cfg(test)]
 mod tests {
+
+    /// live_elf 的 maps 也来自 handle 的描述符：reap 之后读得到 ESRCH，按 pid 重读
+    /// 会得到 ENOENT。这条钉的是调用点，不只是 maps_text 本身。
+    ///
+    /// mutate: maps-by-path (reopening /proc/<pid>/maps reports ENOENT here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_live_elf_maps_are_bound_to_the_handle() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = crate::TargetProcess::open(pid).expect("open the child");
+        // A live target resolves the module by the name maps writes.
+        assert!(live_elf(&process, "sleep").is_ok() || live_elf(&process, "bin/sleep").is_ok());
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = live_elf(&process, "sleep").expect_err("a dead target has no image");
+        let message = error.to_string();
+        assert!(
+            message.contains("(os error 3)"),
+            "the descriptor fails as ESRCH, which a path read would not: {message}"
+        );
+        assert!(
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
+        );
+    }
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::test_support::Spawned;

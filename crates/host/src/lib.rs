@@ -165,8 +165,9 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
         out.extend_from_slice(&buffer[..read]);
         offset += read as u64;
     }
-    // A maps file is ASCII; lossy keeps the error out of the signature.
-    Ok(String::from_utf8_lossy(&out).into_owned())
+    // Strict, like the read_to_string this replaced: a maps file with a non-UTF-8
+    // byte is an error, not a repaired string.
+    String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 impl TargetProcess {
@@ -239,29 +240,36 @@ impl TargetProcess {
         Ok(buffer)
     }
 
+    /// 这**同一进程**的 maps 文本，从 handle 持有的描述符位置读。
+    ///
+    /// 仓库里六处各自按 pid 重读 `/proc/<pid>/maps`（exports、live_elf、pointer、
+    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们现在
+    /// 都走这里。
+    ///
+    /// 还有两处按 pid 读 `/proc/<pid>/exe`，未改：`live_elf.rs` 的 `live_main_elf`
+    /// 只取一个路径名，之后的读都在同一个 handle 上；`pointer.rs` 的
+    /// `detect_slot_width` 读前 5 字节判 ELF class、读不到静默按 8 处理——两者都
+    /// 只影响一个标量或一条路径，且目标死后下一次内存访问就失败，不是数据通道。
+    ///
+    /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
+    /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
+    /// 游标），表稳是因为解析侧按基址去重。目标 reap 后位置读每次都报 `ESRCH`，
+    /// 顺序读会在 seq_file 耗尽后答空。
+    ///
+    /// # Errors
+    /// 描述符读不出（目标已 reap 时是 `ESRCH`）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn maps_text(&self) -> Result<String, HostError> {
+        read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
+    }
+
     /// 枚举目标进程里的模块（ELF 映像 + wine 宿主 PE 映像）。
     ///
     /// # Errors
     /// maps 读取或解析失败。
     #[cfg(target_os = "linux")]
     pub fn modules(&self) -> Result<Vec<ModuleInfo>, HostError> {
-        // From the descriptor this handle opened, never from the pid: see its
-        // field comment. Reading the path here would answer about whichever
-        // process holds the pid now.
-        // `read_at` rather than seek-then-read. The handle is shared - the
-        // registry hands one session to every caller of the face - and a shared
-        // file offset is a race: two readers seeking and reading one descriptor
-        // tear each other into empty and short tables. A positional read does not
-        // touch the offset, so the tearing that produced nothing is gone. What it
-        // does not do is make the bytes identical across readers: procfs keeps its
-        // own seq_file cursor, and concurrent reads of one descriptor can still
-        // interleave. The table is stable because parse_modules de-duplicates by
-        // base, not because the text is. Six threads x 400 reads agree with a
-        // reference row for row; that is the property the caller needs.
-        // The distinction outlives the target too: a positional read on a dead
-        // task reports ESRCH every time, where a sequential one would hit end of
-        // file once the seq_file had been consumed and answer with nothing.
-        let maps = read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = self.maps_text()?;
         let modules = parse_modules(&maps, |address, length| self.read_absolute(address, length));
         // No modules from a target is not an empty table. After an exec the old
         // address space is gone while the descriptor still opens; every header
@@ -928,6 +936,25 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 非 UTF-8 的 maps 是错误，不是被修好的字符串：旧 read_to_string 报错，
+    /// 本片换实现后仍然是错误。直接喂 read_whole_at 一个临时文件。
+    ///
+    /// mutate: lossy-maps (from_utf8_lossy keeps the bytes and returns Ok).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_maps_is_an_error() {
+        use std::io::Write as _;
+        let path = std::env::temp_dir().join(format!("kotama-maps-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).expect("create");
+        file.write_all(b"7f00-7f10 r--p 00000000 00:00 0 /tmp/\xff\xfe\n")
+            .expect("write");
+        drop(file);
+        let file = std::fs::File::open(&path).expect("reopen");
+        let error = read_whole_at(&file).expect_err("invalid utf8 is an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
     use super::*;
 
     /// 模块表来自 handle 持有的 maps 描述符，不是按 pid 再查一次路径。
@@ -950,6 +977,40 @@ mod tests {
         let _ = child.wait();
         // The handle still exists; the process does not.
         let error = target.modules().expect_err("a dead target has no table");
+        let message = error.to_string();
+        assert!(
+            message.contains("(os error 3)"),
+            "the descriptor fails as ESRCH, which a path read would not: {message}"
+        );
+        assert!(
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
+        );
+    }
+
+    /// maps_text 也是从描述符读的：reap 之后读得到 ESRCH，而按 pid 重读会得到
+    /// ENOENT。五处调用方（exports / live_elf / pointer / scanner / time_probe）
+    /// 都走它，所以这一条钉的是它们共用的那条路。
+    ///
+    /// mutate: maps-by-path (a caller reopening /proc/<pid>/maps reports ENOENT).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_maps_text_is_bound_to_the_handle_not_to_the_pid() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        assert!(
+            target
+                .maps_text()
+                .expect("a live target has maps")
+                .contains("/bin/sleep")
+                || target
+                    .maps_text()
+                    .expect("a live target has maps")
+                    .contains("/usr/bin/sleep")
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = target.maps_text().expect_err("a dead target has no maps");
         let message = error.to_string();
         assert!(
             message.contains("(os error 3)"),

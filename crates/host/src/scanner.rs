@@ -52,8 +52,13 @@ pub fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
 
     #[cfg(target_os = "linux")]
     {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = process.maps_text()?;
+        if maps.trim().is_empty() {
+            return Err(HostError::Proc(
+                "maps: the target has no address space left to read (executed away, or a zombie)"
+                    .to_string(),
+            ));
+        }
         let mut out: Vec<Region> = crate::parse_maps(&maps)
             .iter()
             .filter(|entry: &&MapEntry| entry.readable && entry.writable)
@@ -88,8 +93,13 @@ pub fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
 
     #[cfg(target_os = "linux")]
     {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = process.maps_text()?;
+        if maps.trim().is_empty() {
+            return Err(HostError::Proc(
+                "maps: the target has no address space left to read (executed away, or a zombie)"
+                    .to_string(),
+            ));
+        }
         // No size filter here: the pointer scan reads in chunks, so a large heap
         // must stay in the list (the scanner's snapshot fuse is the caller's call).
         let mut out: Vec<Region> = crate::parse_maps(&maps)
@@ -441,6 +451,52 @@ pub fn next_scan(
 
 #[cfg(test)]
 mod tests {
+
+    /// 一个没有地址空间的目标不是「没有可扫描区域」。exec 之后或者僵尸状态下，
+    /// 持有描述符读出来是空文本；按旧路径读会被标成「不完整」，现在两块区域提取
+    /// 都直接报错——与 modules() 对同一种状态的处理一致。
+    ///
+    /// mutate: empty-is-a-scan (returning an empty region list for an empty maps).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_target_without_an_address_space_has_no_regions() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = crate::TargetProcess::open(pid).expect("open the child");
+        assert!(!readable_regions(&process)
+            .expect("a live target has regions")
+            .is_empty());
+        let _ = child.kill();
+        // Not reaped: the descriptor still opens, the maps read empty, and the
+        // guard names the reason. (After the reap the read itself says ESRCH.)
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = std::fs::read_to_string(&stat).ok().and_then(|text| {
+                text.rsplit(')')
+                    .next()
+                    .and_then(|after| after.trim().chars().next())
+            });
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never became a zombie: {state:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for error in [
+            readable_regions(&process).expect_err("no regions"),
+            writable_regions(&process).expect_err("no regions"),
+        ] {
+            let message = error.to_string();
+            assert!(
+                message.contains("no address space"),
+                "the empty maps is the reason: {message}"
+            );
+        }
+        let _ = child.wait();
+    }
     use super::*;
 
     #[test]
