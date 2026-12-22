@@ -978,11 +978,12 @@ fn a_uri_is_given_only_inside_the_span() {
     assert_eq!(chain_uri(Some(&id), None, 0), None);
 }
 
-/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的中间槽 → 目标），
+/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的槽 → 目标），
 /// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
 ///
-/// 中间槽在堆上（`Box<Box<u64>>` 的外层），因为 host 把模块内的槽当锚、
-/// 不放进 frontier——两个静态量串不成两跳。
+/// 中间槽在堆上（单层 `Box`，槽里放目标的地址），因为 host 把模块内的槽
+/// 当锚、不放进 frontier——两个静态量串不成两跳。夹具链按「锚槽读出来是
+/// middle_addr」认，不按 rva 猜（rva 从 ELF 头算，模块表的 base 不是它）。
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
@@ -990,7 +991,7 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     static SLOT: AtomicU64 = AtomicU64::new(0);
     let target = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*target) as u64;
-    let middle: Box<Box<u64>> = Box::new(Box::new(address));
+    let middle: Box<u64> = Box::new(address);
     let middle_addr = std::ptr::from_ref(&*middle) as u64;
     // SLOT -> middle (heap) -> target: two hops from a static anchor.
     SLOT.store(middle_addr, Ordering::SeqCst);
@@ -998,16 +999,45 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
+    let exe = registry
+        .module_fingerprints("s1")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .expect("the test binary is mapped")
+        .1;
+    // A chain is this fixture's when the slot its anchor names holds middle_addr.
+    let mine = |chains: &[PtrChain]| -> Vec<Vec<u64>> {
+        chains
+            .iter()
+            .filter(|chain| chain.uri.is_some())
+            .filter(|chain| {
+                registry
+                    .read_memory("s1", &exe, chain.rva, 8)
+                    .map(|bytes| {
+                        bytes.len() == 8
+                            && u64::from_le_bytes(bytes.try_into().unwrap()) == middle_addr
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|chain| chain.offsets.clone())
+            .collect()
+    };
     let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
     assert!(
         shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
         "at depth 1 every chain is the slot plus the field offset only: {:?}",
         shallow.chains
     );
+    assert!(
+        mine(&shallow.chains).is_empty(),
+        "one hop cannot reach the target through the heap slot: {:?}",
+        shallow.chains
+    );
     let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
     assert!(
-        deep.chains.iter().any(|chain| chain.offsets.len() == 2),
-        "depth 2 reaches the target through the heap slot: {:?}",
+        mine(&deep.chains).iter().any(|offsets| offsets.len() == 2),
+        "depth 2 reaches the target from SLOT through the heap slot: {:?}",
         deep.chains
     );
     SLOT.store(0, Ordering::SeqCst);
