@@ -247,8 +247,11 @@ impl TraceSession {
         // would leave the rest with 0xCC in them for no reason. ESRCH on an
         // address is taken as nothing to restore - which is what it means for
         // an exited target. A live target that is running rather than stopped
-        // also answers ESRCH, and that case is indistinguishable here; detach
-        // is only called on a stopped target, so it does not arise on this path.
+        // also answers ESRCH, and the two cannot be told apart here. detach is
+        // meant to run on a stopped target, but run() answers Ok even when its
+        // final hold fails, so this path can see the live case: the bytes then
+        // stay armed and the error says nothing. Known, and not this function's
+        // to fix.
         // Anything else - a page unmapped under a breakpoint, a poke refused -
         // leaves 0xCC in the target, and the next time that byte runs the
         // process dies of SIGTRAP with no one the wiser. So it is reported,
@@ -305,7 +308,8 @@ impl TraceSession {
 }
 
 impl TraceSession {
-    /// 上一次 ptrace 调用的 errno 是不是 ESRCH（目标已不在）。
+    /// 上一次 ptrace 调用的 errno 是不是 ESRCH。目标已退出时是它；目标活着
+    /// 但没停住时也是它——调用方自己知道是哪一种。
     fn errno_is_esrch() -> bool {
         unsafe { *libc::__errno_location() == libc::ESRCH }
     }
