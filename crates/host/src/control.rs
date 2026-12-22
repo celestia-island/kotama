@@ -157,6 +157,17 @@ impl Session {
 
     /// The target's module table.
     ///
+    /// A read, like any other through this handle: the session's grant is what
+    /// decides whether it is allowed, and that decision is the registry's. This
+    /// exists so the registry can offer the operation without handing the
+    /// process out.
+    ///
+    /// # Errors
+    /// The maps could not be read.
+    pub fn modules(&self) -> Result<Vec<kotama_proto::ModuleInfo>, HostError> {
+        self.process.modules()
+    }
+
     /// 首扫：在可写区域里找精确值，返回扫描会话（含命中与保险丝标记）。
     ///
     /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话留在
@@ -170,17 +181,6 @@ impl Session {
     ) -> Result<crate::scanner::ScanSession, HostError> {
         crate::scanner::first_scan(&self.process, value)
     }
-    /// A read, like any other through this handle: the session's grant is what
-    /// decides whether it is allowed, and that decision is the registry's. This
-    /// exists so the registry can offer the operation without handing the
-    /// process out.
-    ///
-    /// # Errors
-    /// The maps could not be read.
-    pub fn modules(&self) -> Result<Vec<kotama_proto::ModuleInfo>, HostError> {
-        self.process.modules()
-    }
-
     /// 以 `module_id` 定位、以 RVA 读目标内存，经这个 handle。
     ///
     /// 同 [`modules`](Self::modules)：读，决定权在 registry。base 在这里解，面拿不到。

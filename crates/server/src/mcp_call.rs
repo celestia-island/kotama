@@ -263,9 +263,27 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                         JsonRpcError::invalid_params("scan_start: i32 value must be -2^31..=2^31-1")
                     })?,
             ),
-            "u64" => kotama_registry::ScanValue::U64(value.as_u64().ok_or_else(|| {
-                JsonRpcError::invalid_params("scan_start: u64 value must be 0..")
-            })?),
+            "u64" => kotama_registry::ScanValue::U64(match value {
+                // A JSON number only carries 53 bits; a string carries all 64.
+                Value::Number(n) => n
+                    .as_u64()
+                    .ok_or_else(|| JsonRpcError::invalid_params("scan_start: u64 must be >= 0"))?,
+                Value::String(text) => {
+                    let text = text.strip_prefix("0x").unwrap_or(text);
+                    u64::from_str_radix(text, 16)
+                        .or_else(|_| text.parse::<u64>())
+                        .map_err(|_| {
+                            JsonRpcError::invalid_params(
+                                "scan_start: u64 string must be decimal or 0x hex",
+                            )
+                        })?
+                }
+                _ => {
+                    return Err(JsonRpcError::invalid_params(
+                        "scan_start: u64 value must be a number or a string",
+                    ))
+                }
+            }),
             "f32" => kotama_registry::ScanValue::F32(value.as_f64().map(|n| n as f32).ok_or_else(
                 || JsonRpcError::invalid_params("scan_start: f32 value must be a number"),
             )?),
@@ -308,9 +326,27 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
 /// 十六进制字节串（可选 `0x` 前缀，长度须偶数）。
 fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
     let body = text.strip_prefix("0x").unwrap_or(text);
+    if body.is_empty() {
+        return Err(JsonRpcError::invalid_params(
+            "scan_start: bytes value must not be empty",
+        ));
+    }
     if !body.len().is_multiple_of(2) {
         return Err(JsonRpcError::invalid_params(
             "scan_start: bytes hex must have an even number of digits",
+        ));
+    }
+    // A pattern wider than 64 bytes would make every hit hold that much: the
+    // hit list is capped at 200000, so an unbounded pattern is gigabytes.
+    const MAX_PATTERN: usize = 64 * 2;
+    if body.len() > MAX_PATTERN {
+        return Err(JsonRpcError::invalid_params(
+            "scan_start: bytes value is at most 64 bytes",
+        ));
+    }
+    if body.starts_with('+') {
+        return Err(JsonRpcError::invalid_params(
+            "scan_start: bytes hex must not start with +",
         ));
     }
     let mut out = Vec::with_capacity(body.len() / 2);
@@ -819,7 +855,58 @@ mod tests {
             "the sentinel at 0x{address:x} is a hit: {result}"
         );
         assert_eq!(result["count"].as_u64(), Some(hits.len() as u64));
-        assert!(result["truncated"].is_boolean());
+        // A distinctive value does not hit the fuse: truncated is a fact, not a
+        // constant.
+        assert_eq!(
+            result["truncated"], false,
+            "no fuse on a few hits: {result}"
+        );
+        // bytes is a hex string; a sentinel pattern is found the same way.
+        let blob = Box::new([0xde_u8, 0xad, 0xbe, 0xef]);
+        let blob_address = std::ptr::from_ref(&*blob) as u64;
+        let bytes = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id,
+                "kind": "bytes",
+                "value": "0xdeadbeef",
+            } }),
+            )
+            .expect("scans bytes"),
+        );
+        assert!(
+            bytes["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|h| h.as_str() == Some(&format!("0x{blob_address:x}"))),
+            "the sentinel blob is a hit: {bytes}"
+        );
+        // An odd or empty hex string is refused before any scan runs.
+        for bad_value in ["abc", ""] {
+            let bad = tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id, "kind": "bytes", "value": bad_value,
+            } }),
+            )
+            .expect_err("bad bytes");
+            assert!(format!("{bad:?}").contains("scan_start: bytes"), "{bad:?}");
+        }
+        // A session that does not exist is refused by the door, not answered.
+        let ghost = tools_call(
+            &registry,
+            &json!({ "name": "scan_start", "arguments": {
+            "session_id": "ghost", "kind": "u64", "value": 1,
+        } }),
+        )
+        .expect_err("ghost session");
+        assert!(
+            format!("{ghost:?}").contains("scan_start: denied"),
+            "{ghost:?}"
+        );
+        drop(blob);
         // A bad kind is refused by name.
         let bad = tools_call(
         &registry,

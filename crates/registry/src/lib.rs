@@ -232,8 +232,6 @@ pub struct Registry {
 struct State {
     sessions: HashMap<String, Registered>,
     audit: Vec<Decision>,
-    /// 扫描会话（按 session id）：续扫要它。
-    scans: HashMap<String, kotama_host::scanner::ScanSession>,
 }
 
 impl Default for Registry {
@@ -250,7 +248,6 @@ impl Registry {
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 audit: Vec::new(),
-                scans: HashMap::new(),
             }),
         }
     }
@@ -432,8 +429,8 @@ impl Registry {
 
     /// 首扫：在可写区域里找精确值，命中留在会话里。
     ///
-    /// 门是 `ReadMemory`。扫描会话按 `session_id` 存在注册表里——续扫（`scan_next`）
-    /// 要它，而扫描可能要几秒，不能返回后丢掉。一次新首扫替换该会话之前那次。
+    /// 门是 `ReadMemory`。**扫描会话不在这里留**：catalog 的 `scan_next` 要的是
+    /// `scan_id`，而 `scan_start` 今天不发它——存储与 id 口径随 `scan_next` 一起定。
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
@@ -442,14 +439,10 @@ impl Registry {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let session = handle.first_scan(value).map_err(ScanError::Host)?;
-        let outcome = ScanOutcome {
-            hits: session.hits.clone(),
+        Ok(ScanOutcome {
+            hits: session.hits,
             truncated: session.truncated,
-        };
-        // Replacing a previous scan is deliberate: one scan per session, the
-        // latest first-scan wins, and a stale one is not silently kept beside it.
-        self.lock().scans.insert(id.to_string(), session);
-        Ok(outcome)
+        })
     }
     /// The reference for a session, if it is registered.
     #[must_use]
