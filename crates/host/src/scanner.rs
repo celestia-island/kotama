@@ -164,10 +164,23 @@ pub struct Change {
     pub new: u64,
 }
 
-/// 两次快照的 diff：报告值发生变化的 8 字节字（「什么东西在变」的最快答案）。
+/// 两次快照的 diff：报告值发生变化的 8 字节字（「什么东西在变」的最快路口）。
+///
+/// 与 [`diff_capped`] 同一实现，只是不告诉调用方表有没有被截断；要知
+/// 道就用那个。
 #[must_use]
 pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
-    let mut out = Vec::new();
+    diff_capped(before, after).0
+}
+
+/// 两次快照的 diff，连同「变化表是否被 `MAX_DIFF_REPORT` 截断」。
+///
+/// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
+/// 当成「全部变化」。第二个分量说表被截断了。
+#[must_use]
+pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
+    let mut out: Vec<Change> = Vec::new();
+    let mut capped = false;
     for (&start, old_bytes) in &before.regions {
         let Some(new_bytes) = after.regions.get(&start) else {
             continue;
@@ -185,14 +198,14 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
                     new: u64::from_le_bytes(new_word),
                 });
                 if out.len() >= MAX_DIFF_REPORT {
-                    out.sort_by_key(|change| change.address);
-                    return out;
+                    capped = true;
+                    break;
                 }
             }
         }
     }
     out.sort_by_key(|change| change.address);
-    out
+    (out, capped)
 }
 
 /// 扫描值的类型与取值。
@@ -451,6 +464,47 @@ pub fn next_scan(
 
 #[cfg(test)]
 mod tests {
+
+    /// `diff_capped` 在撞 `MAX_DIFF_REPORT` 时说被截断了；`diff` 丢掉这个旗。
+    ///
+    /// mutate: capped-never-set (the flag stays false past the cap).
+    #[test]
+    fn a_diff_past_the_report_cap_says_so() {
+        let region_start = 0x10_000;
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // Every word differs: one more than the cap, so the cap is hit.
+        let words = MAX_DIFF_REPORT + 1;
+        let mut old_bytes = Vec::with_capacity(words * 8);
+        let mut new_bytes = Vec::with_capacity(words * 8);
+        for index in 0..words {
+            old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
+            new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
+        }
+        before.regions.insert(region_start, old_bytes);
+        after.regions.insert(region_start, new_bytes);
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(capped, "one past the cap is capped");
+        assert_eq!(changes.len(), MAX_DIFF_REPORT);
+        // Under the cap, the flag is false and nothing is lost.
+        after
+            .regions
+            .get_mut(&region_start)
+            .unwrap()
+            .truncate(8 * 3);
+        before
+            .regions
+            .get_mut(&region_start)
+            .unwrap()
+            .truncate(8 * 3);
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(!capped, "three words are under the cap");
+        assert_eq!(changes.len(), 3);
+    }
 
     /// 一个没有地址空间的目标不是「没有可扫描区域」。exec 之后或者僵尸状态下，
     /// 持有描述符读出来是空文本；按旧路径读会被标成「不完整」，现在两块区域提取
