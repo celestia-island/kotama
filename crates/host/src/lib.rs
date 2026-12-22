@@ -871,14 +871,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_module_table_is_bound_to_the_handle_not_to_the_pid() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
-        let pid = i32::try_from(child.id()).expect("pid fits");
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
         assert!(!target
             .modules()
@@ -907,19 +900,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_module_reads_on_one_handle_agree() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
-        let pid = i32::try_from(child.id()).expect("pid fits");
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
-        // The child adds a mapping or two (the vdso) a moment after exec; a
-        // reference taken before that differs from later reads for reasons that
-        // have nothing to do with concurrency.
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let expected = std::sync::Arc::new(target.modules().expect("a reference table"));
         assert!(expected.len() > 1, "a real target maps several images");
         let shared = std::sync::Arc::new(target);
@@ -947,16 +929,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn two_consecutive_module_reads_agree() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
-        let pid = i32::try_from(child.id()).expect("pid fits");
+        let (mut child, pid) = spawned_after_exec("/bin/sleep");
         let target = TargetProcess::open(pid).expect("open the child");
-        std::thread::sleep(std::time::Duration::from_millis(300));
         let first = target.modules().expect("first");
         let second = target.modules().expect("second");
         assert_eq!(first, second, "the whole table, not just its length");
@@ -977,14 +951,22 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_target_that_executed_away_has_no_module_table() {
+        use std::io::BufRead as _;
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "read line; exec /bin/sleep 30"])
+            .args(["-c", "echo ready; read line; exec /bin/sleep 30"])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn a target that will exec");
         let pid = i32::try_from(child.id()).expect("pid fits");
+        // The shell has already exec'd once, into itself; the handle binds to
+        // that address space rather than to a fork copy about to vanish.
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the ready line");
+        assert_eq!(line.trim(), "ready");
         let target = TargetProcess::open(pid).expect("open the shell");
         assert!(target.modules().expect("the shell has a table").len() > 1);
         // Tell it to exec; the descriptor now belongs to an address space that is gone.
@@ -1023,6 +1005,41 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// 一个已经 **exec 完成** 的靶子，开着 stdin 管道让调用方随时让它退出。
+    ///
+    /// `Command::spawn` 返回时子进程常常还没 exec：此刻 `/proc/<pid>/maps` 描述的是
+    /// fork 出来的 pre-exec 副本——它的表就是测试二进制自己的模块表。handle 若绑在
+    /// 那上面，真正的 exec 一来地址空间就被拆掉，表跟着变（seam 实测全量并行 12 次
+    /// 红 2 次）。所以这里等到 `/proc/<pid>/exe` 指向约定的程序再返回：那是内核
+    /// 报告的事实，exec 一定发生过了，不是时间上的赌。
+    #[cfg(target_os = "linux")]
+    fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("exec {program} 30")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let exe = format!("/proc/{pid}/exe");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let now = std::fs::read_link(&exe).ok();
+            if now.as_deref().is_some_and(|path| {
+                path.file_name()
+                    .is_some_and(|name| name == program.rsplit('/').next().unwrap_or(program))
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{program} never showed up as the target image: {now:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (child, pid)
+    }
     /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
