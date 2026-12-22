@@ -211,6 +211,54 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// trace 路口的错误。分离失败时把已收集的命中带回——丢了它们就是
+/// 把 trace 看见的东西藏起来。
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum TraceError {
+    /// uri 解不出（同 `read_module`）。
+    Resolve(ReadModuleError),
+    /// 多线程目标——车道只附加主线程。带线程数。
+    Refused(usize),
+    /// `PTRACE_ATTACH` 或写断点失败。
+    Attach(HostError),
+    /// 跑的过程中失败。
+    Run(HostError),
+    /// 跑完了、命中在手，但分离失败。命中随错误带回。
+    Detach {
+        /// 跑期间收集到的命中。
+        hits: Box<[crate::trace::HitReport]>,
+        /// 分离的错误。
+        error: HostError,
+    },
+    /// 数不出线程（`/proc/<pid>/task` 读不到）。
+    Host(HostError),
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for TraceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resolve(error) => write!(f, "trace: {error}"),
+            Self::Refused(threads) => write!(
+                f,
+                "trace attaches the main thread only; this target has {threads} threads"
+            ),
+            Self::Attach(error) => write!(f, "trace: attach or breakpoint failed: {error}"),
+            Self::Run(error) => write!(f, "trace: run failed: {error}"),
+            Self::Detach { hits, error } => write!(
+                f,
+                "trace: detach failed after {} hit(s): {error}",
+                hits.len()
+            ),
+            Self::Host(error) => write!(f, "trace: {error}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for TraceError {}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -352,23 +400,20 @@ impl TargetProcess {
         }
         Ok(out)
     }
-    /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。
+    /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
     ///
-    /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
-    /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
-    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按映像的
-    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 构造时
-    /// 的快照。
+    /// [`read_module`](Self::read_module) 与 [`trace_module`](Self::trace_module) 共用：
+    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。
     ///
     /// # Errors
-    /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
+    /// 同 [`read_module`](Self::read_module)。
     #[cfg(target_os = "linux")]
-    pub fn read_module(
+    fn resolve_module(
         &self,
         module_id: &str,
         rva: u64,
         len: usize,
-    ) -> Result<Vec<u8>, ReadModuleError> {
+    ) -> Result<u64, ReadModuleError> {
         // Find the module by its id through the fingerprint cache first: that is
         // one lookup per module, and only the hit pays for a LiveElf. Without
         // this every call rebuilt every image - a few hundred milliseconds on a
@@ -393,7 +438,86 @@ impl TargetProcess {
         if end > span {
             return Err(ReadModuleError::OutOfRange);
         }
-        self.read_absolute(image.base + rva, len)
+        Ok(image.base + rva)
+    }
+
+    /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
+    /// `duration`，返回命中数；到时卸下断点、分离。
+    ///
+    /// 这是本 crate 的第一个侵入式读：目标被 `PTRACE_ATTACH` 停住、一个字节被
+    /// 换成 `0xCC`、跑、再换回来。该由哪个 capability 把门还没裁（今天 catalog
+    /// 把 `live_trace` 标成 `ReadMemory`；见 PLAN）。registry 在接面时定。
+    ///
+    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
+    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
+    /// 这里仍会报 `Ok`。所以多线程目标在 attach 之前就按名拒掉，直到这条
+    /// 车道学会跟 clone。守卫只看检查那一刻：检查与 attach 之间、以及 run
+    /// 期间新建的线程不在守卫内。
+    ///
+    /// # Errors
+    /// 地址解不出（同 [`read_module`](Self::read_module)）；多线程目标
+    /// （`TraceError::Refused`）；附加或写断点失败；分离失败——此时命中
+    /// 随错误带回（`TraceError::Detach`），不丢。
+    #[cfg(target_os = "linux")]
+    pub fn trace_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        duration: std::time::Duration,
+    ) -> Result<Vec<crate::trace::HitReport>, TraceError> {
+        let address = self
+            .resolve_module(module_id, rva, 1)
+            .map_err(TraceError::Resolve)?;
+        // Only the main thread is held: PTRACE_ATTACH does not follow clones,
+        // so a worker that reaches the breakpoint takes a real SIGTRAP and the
+        // process dies while this would answer Ok. A multi-threaded target is
+        // refused by name until the lane follows clones.
+        let threads = std::fs::read_dir(format!("/proc/{}/task", self.pid))
+            .map_err(|error| TraceError::Host(HostError::Proc(error.to_string())))?
+            .count();
+        if threads > 1 {
+            return Err(TraceError::Refused(threads));
+        }
+        let mut trace = crate::trace::TraceSession::attach(self.pid).map_err(TraceError::Attach)?;
+        // Breakpoint on the resolved byte. A failure here leaves the target
+        // stopped, so detach before answering.
+        if let Err(error) = trace.set_breakpoint(address) {
+            let _ = trace.detach();
+            return Err(TraceError::Attach(error));
+        }
+        let result = trace.run(duration);
+        // Detach whatever happened: a target left stopped is not something the
+        // caller could notice, let alone recover from.
+        let detached = trace.detach();
+        match (result, detached) {
+            (Ok(hits), Ok(())) => Ok(hits),
+            (Ok(hits), Err(error)) => Err(TraceError::Detach {
+                hits: hits.into_boxed_slice(),
+                error,
+            }),
+            (Err(error), _) => Err(TraceError::Run(error)),
+        }
+    }
+
+    /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。
+    ///
+    /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
+    /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
+    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按映像的
+    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 构造时
+    /// 的快照。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn read_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ReadModuleError> {
+        let address = self.resolve_module(module_id, rva, len)?;
+        self.read_absolute(address, len)
             .map_err(ReadModuleError::Host)
     }
     /// 一个映像的 PT_LOAD 跨度（RVA 0 起算，含 `.bss` 零尾）。
@@ -1149,6 +1273,135 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。
+    /// 夹具：两个线程都在转；守卫在 attach 之前，目标毫发无损。`Spawned` 在
+    /// 任何退出路径上都 kill + wait，断言红了也不留靶子。
+    ///
+    /// mutate: no-guard (attaching a two-thread target kills it with SIGTRAP).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_refuses_a_multi_threaded_target_by_name() {
+        struct Dir(std::path::PathBuf);
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Dir(std::env::temp_dir().join(format!("kotama-mt-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).expect("mkdir");
+        let source = dir.0.join("mt.c");
+        let binary = dir.0.join("mt");
+        std::fs::write(
+            &source,
+            r#"#include <pthread.h>
+#include <unistd.h>
+static void *spin(void *p) { (void)p; for (;;) usleep(1000); return 0; }
+int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(1000); }
+"#,
+        )
+        .expect("write source");
+        if crate::test_support::cc(&[
+            "-O0".as_ref(),
+            "-pthread".as_ref(),
+            "-o".as_ref(),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            eprintln!("skip: no cc to build the two-thread fixture");
+            return;
+        }
+        let mut spawned = crate::test_support::Spawned::new(&binary, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = i32::try_from(spawned.child.id()).expect("pid fits");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let id = process
+            .module_fingerprints()
+            .expect("fingerprints")
+            .into_iter()
+            .find(|(p, _)| p.ends_with("mt"))
+            .expect("the target is mapped")
+            .1;
+        let refused = process
+            .trace_module(&id, 0, std::time::Duration::from_millis(100))
+            .expect_err("two threads are refused");
+        assert!(
+            matches!(refused, TraceError::Refused(2)),
+            "the refusal carries the thread count: {refused}"
+        );
+        // Refused: no tracer holds the target and it is still running. This
+        // holds the end state, not the order - a guard moved after attach
+        // would also read TracerPid 0 here, since the session's drop detaches
+        // before the refusal is answered. The order is read off the code.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        let tracer = status
+            .lines()
+            .find(|line| line.starts_with("TracerPid:"))
+            .expect("TracerPid line");
+        assert_eq!(tracer.trim(), "TracerPid:\t0", "nothing attached: {tracer}");
+        assert!(
+            spawned.child.try_wait().expect("wait").is_none(),
+            "a refused trace must leave the target running"
+        );
+        drop(spawned);
+    }
+
+    /// uri → 绝对地址 → INT3 → 命中 → 分离：和 trace 自己的 e2e 同一个夹具，
+    /// 但断点地址来自 `module_id` + RVA（`tick` 的符号），不是 /proc/maps 手算。
+    /// 需要 `KOTAMA_LIVE_E2E=1` 和 `fixtures/generated/x86_64-linux-gnu/-O0/spin`。
+    ///
+    /// mutate: wrong-base (resolving through ModuleInfo.base misses the header page).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_resolves_the_uri_and_counts_ticks() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/x86_64-linux-gnu/-O0/spin");
+        if !fixture.exists() {
+            panic!("fixture missing: build fixtures/generated/x86_64-linux-gnu/-O0/spin");
+        }
+        let fixture = fixture.canonicalize().expect("canonicalize fixture");
+        let data = std::fs::read(&fixture).unwrap();
+        let module = kotama_image::LoadedModule::parse(&data).unwrap();
+        let tick = kotama_scan::discover(&module)
+            .into_iter()
+            .find(|f| f.name.as_deref() == Some("tick"))
+            .expect("tick symbol present at -O0");
+        let mut child = std::process::Command::new(&fixture)
+            .arg("20")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn spin");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        let process = TargetProcess::open(pid).expect("open the child");
+        let rows = process.module_fingerprints().expect("fingerprints");
+        let (path, id) = rows
+            .iter()
+            .find(|(p, _)| p.ends_with("spin"))
+            .expect("spin is mapped")
+            .clone();
+        // tick's RVA counts from the ELF header: the file's symtab value minus
+        // its link-time image base, which for this fixture is the first LOAD.
+        let hits = process
+            .trace_module(&id, tick.rva, std::time::Duration::from_secs(2))
+            .expect("trace runs");
+        let total: u64 = hits.iter().map(|hit| hit.hits).sum();
+        assert!(
+            total >= 10,
+            "tick runs 10x/s, traced 2s: {hits:?} (path {path})"
+        );
+        // Detached: the target runs to its natural exit.
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "target died or misbehaved: {status}");
+    }
 
     /// 缓存命中也要对：同一 handle 连调两次结果相等，并且与现算一致。
     ///
