@@ -392,6 +392,10 @@ impl Registry {
         capability: Capability,
     ) -> (Verdict, Option<Arc<Session>>) {
         let mut state = self.lock();
+        eprintln!(
+            "DBG authorize id={id:?} keys={:?}",
+            state.sessions.keys().collect::<Vec<_>>()
+        );
         let verdict = match state.sessions.get(id) {
             // mutate: M1 (authorize answers from anything but the registered grant)
             Some(registered) if registered.reference.grant.has(capability) => Verdict::Allowed,
@@ -611,6 +615,19 @@ impl Registry {
         }
         Err(ScanError::UnknownScan)
     }
+    /// 线程栈回溯：门是 `ReadMemory`。每帧带 module + RVA（Linux 的
+    /// `module_base` 是 RVA 0，与 `live_read` 同尺）。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the capture fails.
+    pub fn stack(&self, id: &str) -> Result<kotama_host::stack_types::StackReport, ScanError> {
+        eprintln!("DBG registry.stack id={id}");
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        handle.stack().map_err(ScanError::Host)
+    }
+
     /// 指针扫描：从 `target` 反推稳定身份链（`kotama://<module_id>/<rva>` + 偏移）。
     ///
     /// 门是 `ReadMemory`。`depth` 是链的最大层数（面限 1..=7）。
