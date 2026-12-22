@@ -9,6 +9,7 @@
 //! `0.0.0.0`: it listens on every interface the host has, public ones included,
 //! which is the thing this policy exists to prevent.
 
+use kirino_config::{ConfigError, ConfigStore, KeySpec, Schema};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Why a bind request was refused.
@@ -123,6 +124,121 @@ fn is_link_local_v6(address: Ipv6Addr) -> bool {
     octets[0] == 0xfe && octets[1] & 0xc0 == 0x80
 }
 
+/// The environment variable naming this face's configuration file.
+///
+/// This is the family's A-class boot root shape (`KOTAMA_CONFIG=/etc/kotama/kotama.toml`):
+/// one explicit file is the entry point for a deployment's parameters, not a
+/// variable per knob.
+pub const CONFIG_FILE: &str = "KOTAMA_CONFIG";
+
+/// The one key this face declares: which public addresses it may bind, comma
+/// separated. Absent means loopback and the private ranges only.
+pub const ALLOWED_KEY: &str = "face.bind.allowed";
+
+/// The key schema this face owns.
+///
+/// A file carrying any other key fails to load. That is the family's rule and it
+/// is load-bearing here: a name mistyped in the file would otherwise leave a
+/// public address silently refused, and the refusal would look like the policy
+/// working.
+#[must_use]
+pub fn schema() -> Schema {
+    Schema::new(vec![KeySpec::plain(ALLOWED_KEY)])
+}
+
+/// Why a policy could not be read from the configuration.
+#[derive(Debug)]
+pub enum PolicyConfigError {
+    /// The file could not be read, parsed, decrypted, or it named a key this face
+    /// does not declare.
+    Config(ConfigError),
+    /// A value of [`ALLOWED_KEY`] is not an IP address.
+    Address(String),
+}
+
+impl std::fmt::Display for PolicyConfigError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Config(error) => write!(formatter, "the configuration file: {error}"),
+            Self::Address(value) => {
+                write!(formatter, "{ALLOWED_KEY}: {value:?} is not an IP address")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PolicyConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::Address(_) => None,
+        }
+    }
+}
+
+/// The policy a deployment asked for, read from the file [`CONFIG_FILE`] names.
+///
+/// Unset names no file; set names one. Either way a file that is not there is
+/// the default, because the family rule is that absence continues to the
+/// fallback - and because there is deliberately no environment variable for the
+/// addresses themselves: a per-knob variable is the shape the family's config
+/// facility exists to replace, and a deployment that needs a public address
+/// should say so in a file that can be reviewed.
+///
+/// # Errors
+/// [`PolicyConfigError`] when the file is there and wrong.
+pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
+    let named = std::env::var_os(CONFIG_FILE).map(std::path::PathBuf::from);
+    match named {
+        Some(path) => from_file(path),
+        None => Ok(BindPolicy::lan_only()),
+    }
+}
+
+/// The same, from a file named explicitly.
+///
+/// The existence check is here rather than in kirino because the two disagree on
+/// an explicitly named path that is missing: kirino reads it and reports
+/// `ConfigError::Read`, while the family rule says a missing file continues to
+/// the fallback. The fallback for this face is the ruling's default.
+///
+/// # Errors
+/// [`PolicyConfigError`] when the file is there and wrong.
+pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, PolicyConfigError> {
+    let path = path.into();
+    if !path.is_file() {
+        return Ok(BindPolicy::lan_only());
+    }
+    let store = ConfigStore::builder()
+        .schema(schema())
+        .file(path)
+        .load()
+        .map_err(PolicyConfigError::Config)?;
+    from_store(&store)
+}
+
+/// Read the addresses out of an already-resolved store.
+///
+/// # Errors
+/// [`PolicyConfigError::Address`] for a value that is not an IP address.
+pub fn from_store(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> {
+    let Some(value) = store.plain(ALLOWED_KEY) else {
+        return Ok(BindPolicy::lan_only());
+    };
+    let mut policy = BindPolicy::lan_only();
+    for piece in value.split(',') {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let address: IpAddr = piece
+            .parse()
+            .map_err(|_| PolicyConfigError::Address(piece.to_string()))?;
+        policy = policy.allow(address);
+    }
+    Ok(policy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +319,114 @@ mod tests {
         let policy = BindPolicy::lan_only().allow("8.8.8.8".parse().unwrap());
         assert!(policy.resolve(socket("8.8.8.8:8080")).is_ok());
         assert!(policy.resolve(socket("1.1.1.1:8080")).is_err());
+    }
+
+    /// A file with one named address: that address binds, and a different public
+    /// one does not.
+    ///
+    /// mutate: config-ignored (reading the file but answering from the default).
+    #[test]
+    fn a_named_address_binds_and_another_public_one_still_does_not() {
+        let file = scratch("face.bind.allowed = \"203.0.113.7\"\n");
+        let policy = from_file(file.path()).expect("reads");
+        assert!(
+            policy.resolve(socket("203.0.113.7:8080")).is_ok(),
+            "the address the file names"
+        );
+        assert!(
+            policy.resolve(socket("198.51.100.9:8080")).is_err(),
+            "and not one it does not"
+        );
+        // The default is still there: naming a public address does not replace
+        // the private ranges, it adds to them.
+        assert!(policy.resolve(socket("127.0.0.1:8080")).is_ok());
+        assert!(policy.resolve(socket("10.0.0.5:8080")).is_ok());
+    }
+
+    /// Several addresses, comma separated, all of them allowed.
+    #[test]
+    fn several_addresses_are_read_in_one_value() {
+        let file = scratch("face.bind.allowed = \"203.0.113.7, 198.51.100.9\"\n");
+        let policy = from_file(file.path()).expect("reads");
+        for address in ["203.0.113.7:1", "198.51.100.9:1"] {
+            assert!(policy.resolve(socket(address)).is_ok(), "{address}");
+        }
+    }
+
+    /// A file that is not there is the default, not an error: absence is the
+    /// common case and the ruling's default.
+    #[test]
+    fn no_file_leaves_the_default_standing() {
+        let missing =
+            std::env::temp_dir().join(format!("kotama-absent-{}-{}.toml", std::process::id(), 0));
+        let _ = std::fs::remove_file(&missing);
+        let policy = from_file(missing).expect("absence is the default");
+        assert!(policy.resolve(socket("127.0.0.1:1")).is_ok());
+        assert!(policy.resolve(socket("203.0.113.7:1")).is_err());
+    }
+
+    /// The family's negative control: a key this face does not declare fails the
+    /// load instead of being skipped. A typo here would otherwise leave a public
+    /// address refused while looking like the policy working.
+    ///
+    /// mutate: unknown-key-tolerated (skipping it makes the typo silent).
+    #[test]
+    fn an_undeclared_key_fails_the_load() {
+        let file = scratch("face.bind.allowd = \"203.0.113.7\"\n");
+        let error = from_file(file.path()).expect_err("a typo is not a skip");
+        assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
+    }
+
+    /// A value that is not an address is an error, not a silently narrower policy.
+    #[test]
+    fn a_value_that_is_not_an_address_fails() {
+        let file = scratch("face.bind.allowed = \"not-an-address\"\n");
+        let error = from_file(file.path()).expect_err("no address");
+        assert!(
+            matches!(error, PolicyConfigError::Address(ref value) if value == "not-an-address"),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("is not an IP address"),
+            "{error}"
+        );
+    }
+
+    /// The wildcard is refused even when the file names it: the one address that
+    /// listens everywhere is the switch this policy exists to not have.
+    #[test]
+    fn naming_the_wildcard_does_not_allow_it() {
+        let file = scratch("face.bind.allowed = \"0.0.0.0\"\n");
+        let policy = from_file(file.path()).expect("reads");
+        assert!(policy.resolve(socket("0.0.0.0:8080")).is_err());
+    }
+
+    /// A scratch file that removes itself.
+    struct Scratch {
+        path: std::path::PathBuf,
+    }
+
+    impl Scratch {
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn scratch(contents: &str) -> Scratch {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kotama-policy-{}-{}.toml",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, contents).expect("write the scratch config");
+        Scratch { path }
     }
 }

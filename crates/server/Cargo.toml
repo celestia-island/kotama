@@ -11,6 +11,7 @@ publish.workspace = true
 
 [dependencies]
 kotama-registry.workspace = true
+kirino-config = "^0.10"
 kotama-mcp.workspace = true
 kotama-proto.workspace = true
 plana.workspace = true
