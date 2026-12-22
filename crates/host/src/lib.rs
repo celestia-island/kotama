@@ -1331,8 +1331,15 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
             matches!(refused, TraceError::Refused(2)),
             "the refusal carries the thread count: {refused}"
         );
-        // Refused before attach: the target never stopped and is still running.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Refused before attach: no tracer holds the target and it is still
+        // running. TracerPid is what pins the order - a guard moved after
+        // attach would leave the main thread held and this would show it.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        let tracer = status
+            .lines()
+            .find(|line| line.starts_with("TracerPid:"))
+            .expect("TracerPid line");
+        assert_eq!(tracer.trim(), "TracerPid:\t0", "nothing attached: {tracer}");
         assert!(
             spawned.child.try_wait().expect("wait").is_none(),
             "a refused trace must leave the target running"
