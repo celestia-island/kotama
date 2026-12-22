@@ -124,13 +124,15 @@ pub struct TargetProcess {
     /// 可选：内核线程没有 image（读它是 ENOENT/EACCES），读者本来就对「读不到」有降级路径。
     #[cfg(target_os = "linux")]
     exe: Option<File>,
-    /// 指纹缓存：`(path, base)` → `module_id`。
+    /// 指纹缓存：`(path, base, dev:inode)` → `module_id`。
     ///
     /// 算一个指纹要读整个映像（`module_id()` 哈希各可执行段）。实测 python 19 个
     /// 模块约 21 MB、debug 近 1 秒；`live_modules` 每次调用都重算就是每次都付这个钱
-    /// （seam 实测 774 模块 71.6 秒）。按 base 做键：模块重新映射（换文件、换基址）
-    /// 就是新键，旧值自然失效。
-    #[cfg(target_os = "linux")]
+    /// （seam 实测 774 模块 71.6 秒）。按 (path, base, inode) 做键：换文件（新 inode）
+    /// 与换基址（新 base）都是新键。
+    ///
+    /// **同一个 inode 的原地改写不触发失效**：`O_TRUNC` 写回同一路径、或运行期改
+    /// 目标内存（write/hook 车道）都还是同一个键。这类要显式刷新（将来写路径自己清）。
     fingerprints: std::sync::Mutex<std::collections::HashMap<(String, u64, String), String>>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
