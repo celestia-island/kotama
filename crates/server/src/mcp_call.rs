@@ -1,10 +1,10 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Three tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules` is the first
-//! thing on the other side of it. The other nineteen are declared in the catalog,
-//! and a read-only grant is what `tools/list` shows of them - the four that
+//! Four tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules` and `live_read`
+//! are the first things on the other side of it. The other nineteen are declared in the catalog,
+//! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
 //! nineteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
@@ -644,6 +644,11 @@ mod tests {
     );
         assert_eq!(header["bytes"], "7f454c46", "the ELF magic at rva 0");
         assert_eq!(header["rva"], 0);
+        // The catalogue promises the digest; these four bytes have a known one.
+        assert_eq!(
+            header["sha256"],
+            "3bdbb4fe8397cd2b842430b39ccff01a8663c751945ef5e9a09e267fb8b1d359"
+        );
         assert!(header.get("base").is_none(), "no base on the wire");
         // Off the header: rva 4 is the class byte, not the magic.
         let second = tool_json(

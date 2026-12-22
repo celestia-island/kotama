@@ -21,7 +21,7 @@
 //!   that difference is inherited and documented in the module, not papered over.
 //!
 //! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
-//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status` and `live_modules` run; the
+//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules` and `live_read` run; the
 //!   other nineteen are refused by name. Results are the protocol's
 //!   `CallToolResult` - one text block - not a bare object.
 //!
