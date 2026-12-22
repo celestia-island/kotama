@@ -982,17 +982,36 @@ fn a_uri_is_given_only_inside_the_span() {
 /// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
 ///
 /// 中间槽在堆上（单层 `Box`，槽里放目标的地址），因为 host 把模块内的槽
-/// 当锚、不放进 frontier——两个静态量串不成两跳。夹具链按「锚槽读出来是
-/// middle_addr」认，不按 rva 猜（rva 从 ELF 头算，模块表的 base 不是它）。
+/// 当锚、不放进 frontier——两个静态量串不成两跳。夹具链按「模块是测试
+/// 二进制 + 锚槽读出来是 middle_addr」认，不按 rva 猜（rva 从 ELF 头算，
+/// 模块表的 base 不是它）。
+///
+/// 几何前提：host 的 `max_offset`（0x1000）允许指针落在目标**之前**的
+/// 4 KiB 内，所以 `middle` 若被分配到 `target` 下方那一段，SLOT 的值本身
+/// 就是一条合法的一跳链——depth=1 的否定断言会假红。不满足就重新分配。
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
+    const MAX_OFFSET: u64 = 0x1000;
     let target = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*target) as u64;
-    let middle: Box<u64> = Box::new(address);
+    // Keep the middle slot out of the window below the target.
+    let mut middle: Box<u64> = Box::new(address);
+    for _ in 0..64 {
+        let middle_addr = std::ptr::from_ref(&*middle) as u64;
+        if middle_addr > address || middle_addr + MAX_OFFSET < address {
+            break;
+        }
+        middle = Box::new(address);
+    }
     let middle_addr = std::ptr::from_ref(&*middle) as u64;
+    assert!(
+        middle_addr > address || middle_addr + MAX_OFFSET < address,
+        "the middle slot landed in the window below the target: \
+         target {address:#x}, middle {middle_addr:#x}"
+    );
     // SLOT -> middle (heap) -> target: two hops from a static anchor.
     SLOT.store(middle_addr, Ordering::SeqCst);
     let registry = Registry::new();
@@ -1005,13 +1024,12 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         .into_iter()
         .find(|(path, _)| path.contains("kotama_registry"))
         .expect("the test binary is mapped");
-    // A chain is this fixture's when the slot its anchor names holds middle_addr.
+    // A chain is this fixture's when it is the test binary's and the slot its
+    // anchor names holds middle_addr.
     let mine = |chains: &[PtrChain]| -> Vec<Vec<u64>> {
         chains
             .iter()
             .filter(|chain| chain.uri.is_some())
-            // Only the test binary's chains: another module's slot at the same
-            // rva would otherwise read as this fixture's.
             .filter(|chain| chain.module == exe_path)
             .filter(|chain| {
                 registry
@@ -1037,20 +1055,23 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         shallow.chains
     );
     let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
-    // The chain cap cuts silently, so the length is the only thing that names
-    // it. `truncated` cannot be used here: on Linux it is always true, since
-    // the unreadable [vvar] page sets it on every scan.
-    assert!(
-        deep.chains.len() < 256,
-        "the chain list was cut at the cap ({} chains), so the fixture's chain \
-         may be missing for that reason alone",
-        deep.chains.len()
-    );
-    assert!(
-        mine(&deep.chains).iter().any(|offsets| offsets.len() == 2),
-        "depth 2 reaches the target from SLOT through the heap slot: {:?}",
-        deep.chains
-    );
+    let mine_deep = mine(&deep.chains);
+    // A cut list cannot be trusted for a negative - but this is a positive
+    // assertion, which a cut can only make red, never green. So the cap is
+    // read only when the positive fails, to say why.
+    if !mine_deep.iter().any(|offsets| offsets.len() == 2) {
+        let cap = kotama_host::pointer::PointerScanOptions::default().max_chains;
+        assert!(
+            deep.chains.len() < cap,
+            "the chain list was cut at the cap ({} chains), so the fixture's \
+             chain may be missing for that reason alone",
+            deep.chains.len()
+        );
+        panic!(
+            "depth 2 does not reach the target from SLOT through the heap slot: {:?}",
+            deep.chains
+        );
+    }
     SLOT.store(0, Ordering::SeqCst);
     drop(middle);
     drop(target);
