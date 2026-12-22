@@ -936,6 +936,25 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 非 UTF-8 的 maps 是错误，不是被修好的字符串：旧 read_to_string 报错，
+    /// 本片换实现后仍然是错误。直接喂 read_whole_at 一个临时文件。
+    ///
+    /// mutate: lossy-maps (from_utf8_lossy keeps the bytes and returns Ok).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_utf8_maps_is_an_error() {
+        use std::io::Write as _;
+        let path = std::env::temp_dir().join(format!("kotama-maps-{}", std::process::id()));
+        let mut file = std::fs::File::create(&path).expect("create");
+        file.write_all(b"7f00-7f10 r--p 00000000 00:00 0 /tmp/\xff\xfe\n")
+            .expect("write");
+        drop(file);
+        let file = std::fs::File::open(&path).expect("reopen");
+        let error = read_whole_at(&file).expect_err("invalid utf8 is an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+        let _ = std::fs::remove_file(&path);
+    }
     use super::*;
 
     /// 模块表来自 handle 持有的 maps 描述符，不是按 pid 再查一次路径。
