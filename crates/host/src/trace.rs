@@ -42,12 +42,33 @@ pub struct TraceSession {
     breakpoints: BTreeMap<u64, Breakpoint>,
 }
 
+/// 目标进程的线程数（`/proc/<pid>/task` 的条目数）。
+///
+/// # Errors
+/// 任务表读不到（进程不存在、无权）。
+pub fn thread_count(pid: i32) -> Result<usize, HostError> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|entries| entries.count())
+        .map_err(|error| HostError::Proc(format!("pid {pid} task list: {error}")))
+}
+
 impl TraceSession {
     /// 附加到目标进程（`PTRACE_ATTACH` + 等待就位）。
     ///
+    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
+    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀。
+    /// 所以多线程目标在 attach 之前就按名拒掉（这一步放在 `attach` 里，
+    /// 而不是只在某个调用方，CLI 与测试也走同一道门）。
+    ///
     /// # Errors
-    /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）。
+    /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）；多线程目标。
     pub fn attach(pid: i32) -> Result<Self, HostError> {
+        let threads = thread_count(pid)?;
+        if threads > 1 {
+            return Err(HostError::Process(format!(
+                "trace attaches the main thread only; this target has {threads} threads"
+            )));
+        }
         let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
         if rc == -1 {
             return Err(HostError::Process(format!(
@@ -137,7 +158,15 @@ impl TraceSession {
             return Ok(collect(hits));
         }
         if let Err(err) = self.hold_with_sigstop(&mut hits) {
-            let _ = err; // 收停失败（目标恰好在退出）：按现状收工。
+            // 收停失败分两种：目标已经退出（命中照常返回，无事可做），或者
+            // 目标还活着却停不下来——后者断点字节仍是 0xCC，而跑着的 tracee
+            // 对 PEEK/POKE 答 ESRCH，恢复不了。那是必须说出来的事，不能当成
+            // 「按现状收工」。
+            if self.alive() {
+                return Err(HostError::Proc(format!(
+                    "the target would not stop; breakpoint bytes are still armed: {err}"
+                )));
+            }
         }
         Ok(collect(hits))
     }
