@@ -999,18 +999,20 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
-    let exe = registry
+    let (exe_path, exe) = registry
         .module_fingerprints("s1")
         .expect("fingerprints")
         .into_iter()
         .find(|(path, _)| path.contains("kotama_registry"))
-        .expect("the test binary is mapped")
-        .1;
+        .expect("the test binary is mapped");
     // A chain is this fixture's when the slot its anchor names holds middle_addr.
     let mine = |chains: &[PtrChain]| -> Vec<Vec<u64>> {
         chains
             .iter()
             .filter(|chain| chain.uri.is_some())
+            // Only the test binary's chains: another module's slot at the same
+            // rva would otherwise read as this fixture's.
+            .filter(|chain| chain.module == exe_path)
             .filter(|chain| {
                 registry
                     .read_memory("s1", &exe, chain.rva, 8)
@@ -1035,6 +1037,11 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         shallow.chains
     );
     let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    assert!(
+        deep.chains.len() < 256,
+        "the chain list was cut at the cap, so the fixture's chain may be          missing for that reason alone: {} chains",
+        deep.chains.len()
+    );
     assert!(
         mine(&deep.chains).iter().any(|offsets| offsets.len() == 2),
         "depth 2 reaches the target from SLOT through the heap slot: {:?}",
