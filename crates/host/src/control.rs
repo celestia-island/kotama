@@ -3,7 +3,7 @@
 //! 门禁语义（设计案 §1 裁决 4 的落地形态）：
 //! - [`Session::read_only`] = 默认：一切写操作（写内存 / 冻结）返回
 //!   [`HostError::CapabilityDenied`]——负对照测试钉住，不是「文档约定」而是构造保证；
-//! - [`Session::with_write`] 显式授权：`/proc/<pid>/mem` 以读写模式重开（这一步本身就会
+//! - [`Session::with_write`] 显式授权：`/proc/self/fd/N` 在同一 task 上以读写模式重开（这一步本身就会
 //!   因权限失败——PTRACE_MODE_ATTACH 不满足时直接建不出写句柄）。
 //!
 //! 冻结 = host 侧高频重写线程（P3 形态；P4 的进程内冻结随载荷车道接管）。注意冻结线程
@@ -78,6 +78,12 @@ impl Session {
             .write(true)
             .open(format!("/proc/self/fd/{}", process.mem().as_raw_fd()))
             .map_err(|e| HostError::Process(format!("open mem rw pid {}: {e}", process.pid())))?;
+        // A zombie still has a /proc entry, and a reopen through the held
+        // descriptor *succeeds* on it - a write then reports success and lands
+        // nowhere. Granting a writer to a target with no address space is wrong
+        // whether or not the write goes anywhere, so the table is asked once:
+        // modules() refuses an empty one, and that refusal is the same rule.
+        process.modules()?;
         #[cfg(target_os = "windows")]
         let writer = crate::windows::open_writer(process.pid())?;
         Ok(Self {
@@ -357,6 +363,39 @@ mod tests {
             !message.contains("(os error 2)"),
             "a path lookup leaked through with ENOENT: {message}"
         );
+    }
+
+    /// A zombie is not a target. It still has a /proc entry, and the reopen through
+    /// the held descriptor succeeds on it - a write then reports success and lands
+    /// nowhere. A writer must not be granted to a process with no address space,
+    /// whether or not the write would go anywhere.
+    ///
+    /// mutate: zombie-gets-a-writer (skipping the table check hands a dead target
+    /// a writer that reports success).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zombie_grants_no_writer() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = crate::TargetProcess::open(pid).expect("open the child");
+        let _ = child.kill();
+        // Not reaped: /proc/<pid>/stat reads 'Z', the maps read empty.
+        let error = match Session::with_write(target) {
+            Err(error) => error,
+            Ok(_) => panic!("a zombie grants no writer"),
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("no address space"),
+            "the empty table is what refuses it: {message}"
+        );
+        let _ = child.wait();
     }
     use super::*;
 
