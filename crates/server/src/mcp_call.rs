@@ -937,6 +937,13 @@ mod tests {
         let threads = report["threads"].as_array().expect("threads");
         assert!(!threads.is_empty(), "at least one thread: {report}");
         assert_eq!(report["count"].as_u64(), Some(threads.len() as u64));
+        // No absolute address on the wire: rip minus the first frame's rva is
+        // the module base, which is live_modules' to keep home.
+        assert!(
+            !threads.iter().any(|thread| thread.get("rip").is_some()),
+            "no absolute address on the wire: {report}"
+        );
+        let mut saw_uri = false;
         for thread in threads {
             let frames = thread["frames"].as_array().expect("frames");
             assert!(!frames.is_empty(), "a thread has frames: {thread}");
@@ -947,9 +954,19 @@ mod tests {
                         .is_some_and(|rva| rva.starts_with("0x")),
                     "rva is a hex string: {frame}"
                 );
-                assert!(frame["module"].is_string(), "module is a path: {frame}");
+                let module = frame["module"].as_str().expect("module is a path");
+                if !module.is_empty() {
+                    assert!(
+                        frame["uri"]
+                            .as_str()
+                            .is_some_and(|uri| uri.starts_with("kotama://")),
+                        "a frame in a fingerprinted module carries a uri: {frame}"
+                    );
+                    saw_uri = true;
+                }
             }
         }
+        assert!(saw_uri, "sleep's own frames carry uris: {report}");
         let error = tools_call(
             &registry,
             &json!({ "name": "live_stacks", "arguments": { "session_id": "ghost" } }),
