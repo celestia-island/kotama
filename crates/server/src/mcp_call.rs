@@ -462,7 +462,12 @@ mod tests {
             .expect("reads the table"),
         );
         let modules = table["modules"].as_array().expect("a list");
-        assert!(!modules.is_empty(), "a live process has modules");
+        // More than one: a table cut to a single row would still look like a
+        // table, and nothing downstream would notice.
+        assert!(
+            modules.len() > 1,
+            "a live process maps more than one image: {table}"
+        );
         assert!(
             modules
                 .iter()
