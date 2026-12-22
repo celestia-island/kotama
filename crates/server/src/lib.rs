@@ -36,9 +36,11 @@
 //! parameter, which stock MCP clients do not send); and that authentication
 //! model. A public address can now be *named* - the policy reads the names from
 //! the family config file (#259) - but nothing may *bind* one until that model
-//! exists: the serve path, when it lands, has to refuse a public policy while
-//! there is no authentication, because the naming is a deployment statement and
-//! the binding is the exposure.
+//! exists: whatever next wires a listener to this policy has to refuse a public
+//! one while there is no authentication, because the naming is a deployment
+//! statement and the binding is the exposure. `serve_http` is such a listener
+//! today and refuses nothing beyond what the policy says, which is safe only
+//! because nothing starts it from a binary yet.
 
 #![forbid(unsafe_code)]
 

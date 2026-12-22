@@ -9,7 +9,7 @@
 //! `0.0.0.0`: it listens on every interface the host has, public ones included,
 //! which is the thing this policy exists to prevent.
 
-use kirino_config::{ConfigError, ConfigStore, KeySpec, Schema};
+use kirino_config::{ConfigError, ConfigStore, KeySpec, Kind, Schema};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Why a bind request was refused.
@@ -154,6 +154,13 @@ pub enum PolicyConfigError {
     Config(ConfigError),
     /// A value of [`ALLOWED_KEY`] is not an IP address.
     Address(String),
+    /// The store passed in does not declare [`ALLOWED_KEY`], or declares it as a
+    /// secret. Either way there is no plain value to read, and answering with the
+    /// default would turn a mistyped schema into a policy that looks read.
+    Declared {
+        /// The kind the store declared, or `None` when it declared nothing.
+        found: Option<Kind>,
+    },
 }
 
 impl std::fmt::Display for PolicyConfigError {
@@ -163,6 +170,13 @@ impl std::fmt::Display for PolicyConfigError {
             Self::Address(value) => {
                 write!(formatter, "{ALLOWED_KEY}: {value:?} is not an IP address")
             }
+            Self::Declared { found: Some(kind) } => write!(
+                formatter,
+                "{ALLOWED_KEY} is declared as {kind:?}; it has to be plain"
+            ),
+            Self::Declared { found: None } => {
+                write!(formatter, "the schema does not declare {ALLOWED_KEY}")
+            }
         }
     }
 }
@@ -171,7 +185,7 @@ impl std::error::Error for PolicyConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
-            Self::Address(_) => None,
+            Self::Address(_) | Self::Declared { .. } => None,
         }
     }
 }
@@ -228,6 +242,15 @@ pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, Poli
 /// # Errors
 /// [`PolicyConfigError::Address`] for a value that is not an IP address.
 pub fn from_store(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> {
+    match store.schema().get(ALLOWED_KEY) {
+        Some(spec) if spec.kind() == Kind::Plain => {}
+        Some(spec) => {
+            return Err(PolicyConfigError::Declared {
+                found: Some(spec.kind()),
+            })
+        }
+        None => return Err(PolicyConfigError::Declared { found: None }),
+    }
     let Some(value) = store.plain(ALLOWED_KEY) else {
         return Ok(BindPolicy::lan_only());
     };
@@ -487,6 +510,43 @@ mod tests {
         let error = from_file(&path).expect_err("a link to nothing is not a configuration");
         assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A store that declares the key as a secret has no plain value to read.
+    /// Answering with the default would turn a mistyped schema into a policy that
+    /// looks read, which is the failure this module exists to prevent.
+    #[test]
+    fn a_store_that_declares_the_key_as_secret_is_refused() {
+        let store = ConfigStore::builder()
+            .schema(Schema::new(vec![KeySpec::secret(ALLOWED_KEY)]))
+            .load()
+            .expect("a store with no file");
+        let error = from_store(&store).expect_err("a secret is not a plain value");
+        assert!(
+            matches!(
+                error,
+                PolicyConfigError::Declared {
+                    found: Some(Kind::Secret)
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("has to be plain"), "{error}");
+    }
+
+    /// A store that does not declare the key at all is refused for the same
+    /// reason: there is nothing to read, and the default is not the answer.
+    #[test]
+    fn a_store_without_the_key_is_refused() {
+        let store = ConfigStore::builder()
+            .schema(Schema::new(vec![KeySpec::plain("other.key")]))
+            .load()
+            .expect("a store with no file");
+        let error = from_store(&store).expect_err("nothing to read");
+        assert!(
+            matches!(error, PolicyConfigError::Declared { found: None }),
+            "{error:?}"
+        );
     }
 
     /// A scratch file that removes itself.
