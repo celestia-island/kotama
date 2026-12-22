@@ -539,12 +539,13 @@ mod tests {
         );
     }
 
-    /// 排序不是装饰：区域按 BTreeMap 升序来，但一个区域的字若地址交错（这里的
-    /// 夹具让第二区域从第一区域中间开始），收集序不等于地址序——尾排序把它理顺。
-    ///
-    /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
+    /// 输出按地址升序——这是契约。今天它靠数据结构自然成立（BTreeMap 按区域起点
+    /// 升序、区域内按偏移升序，收集序就是地址序），尾排序是防御；所以这条测试
+    /// 钉的是契约而不是排序本身：把尾排序删掉它仍绿，换一种区域存储它才说话。
+    /// 夹具用重叠区域（B 从 A 中间开始）把「起点升序 ≠ 字地址升序」的形状摆出来。
     #[test]
-    fn diff_sorts_by_address_not_by_collection_order() {
+    #[test]
+    fn diff_answers_in_address_order() {
         let mut before = Snapshot {
             regions: std::collections::BTreeMap::new(),
         };
