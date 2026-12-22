@@ -41,6 +41,8 @@ pub mod wire;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
+use std::io::{Read as _, Seek as _};
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 
 use kotama::AddressSpace;
@@ -107,6 +109,14 @@ pub struct TargetProcess {
     boot_token: String,
     #[cfg(target_os = "linux")]
     mem: File,
+    /// 这**同一进程**的 maps 文件描述符，在 `open` 时一并打开。
+    ///
+    /// 模块表必须来自它、而不是按 pid 再查一次路径：目标退出、pid 被复用后，
+    /// 路径查询会描述**新进程**，而经 `mem` 的请求仍描述旧进程——一张表里两半
+    /// 来自不同进程。描述符绑的是 task，不是 pid 字符串，所以死掉的目标在这里
+    /// 报错（`ESRCH`），而不是替别人回答。
+    #[cfg(target_os = "linux")]
+    maps: File,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -161,6 +171,8 @@ impl TargetProcess {
         let before = linux_start_time(pid)?;
         let mem = File::open(format!("/proc/{pid}/mem"))
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
+        let maps = File::open(format!("/proc/{pid}/maps"))
+            .map_err(|e| HostError::Process(format!("pid {pid} maps: {e}")))?;
         let boot_token = linux_start_time(pid)?;
         if before != boot_token {
             return Err(HostError::Process(format!(
@@ -171,6 +183,7 @@ impl TargetProcess {
             pid,
             boot_token,
             mem,
+            maps,
         })
     }
 
@@ -207,7 +220,14 @@ impl TargetProcess {
     /// maps 读取或解析失败。
     #[cfg(target_os = "linux")]
     pub fn modules(&self) -> Result<Vec<ModuleInfo>, HostError> {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", self.pid))
+        // From the descriptor this handle opened, never from the pid: see its
+        // field comment. Reading the path here would answer about whichever
+        // process holds the pid now.
+        let mut file = &self.maps;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|e| HostError::Proc(format!("maps: rewind: {e}")))?;
+        let mut maps = String::new();
+        file.read_to_string(&mut maps)
             .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
         Ok(parse_modules(&maps, |address, length| {
             self.read_absolute(address, length)
@@ -810,6 +830,44 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 模块表来自 handle 持有的 maps 描述符，不是按 pid 再查一次路径。
+    ///
+    /// 判别证据是**两种失败味道不同**：描述符绑 task，目标死后读到的是
+    /// `ESRCH`（No such process）；按路径查会得到 `ENOENT`（No such file）。
+    /// 前一种说明这张表不可能在 pid 复用后替别人回答。
+    ///
+    /// mutate: maps-by-path (reading /proc/<pid>/maps again reports ENOENT here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_module_table_is_bound_to_the_handle_not_to_the_pid() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = TargetProcess::open(pid).expect("open the child");
+        assert!(!target
+            .modules()
+            .expect("a live target has modules")
+            .is_empty());
+        let _ = child.kill();
+        let _ = child.wait();
+        // The handle still exists; the process does not.
+        let error = target.modules().expect_err("a dead target has no table");
+        let message = error.to_string();
+        assert!(
+            message.contains("No such process"),
+            "the descriptor fails as ESRCH, which a path read would not: {message}"
+        );
+        assert!(
+            !message.contains("No such file"),
+            "a path lookup leaked through: {message}"
+        );
+    }
 
     /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
