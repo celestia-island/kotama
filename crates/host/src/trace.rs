@@ -231,7 +231,9 @@ impl TraceSession {
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
-            // ESRCH = 目标已退出：恢复无意义，静默成功。
+            // ESRCH：目标已退出，或活着但在跑（run() 可能交出这种目标）；
+            // 两种都无字节可恢复，静默成功——后者带着 0xCC 继续跑，这是
+            // run() 吞收停失败的后果，不是这里能修的。
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
             }
@@ -241,26 +243,77 @@ impl TraceSession {
 
     fn restore_all(&mut self) -> Result<(), HostError> {
         let addresses: Vec<u64> = self.breakpoints.keys().copied().collect();
+        // The first failure that is not "the target is gone" is the answer,
+        // but every breakpoint is still tried: giving up at the first one
+        // would leave the rest with 0xCC in them for no reason. ESRCH on an
+        // address is taken as nothing to restore, which is what it means for an
+        // exited target. A live target that is running rather than stopped also
+        // answers ESRCH - the kernel refuses a peek at a tracee that is not in
+        // ptrace-stop - and the two cannot be told apart here. detach is meant
+        // to run on a stopped target, but run() answers Ok even when its final
+        // hold fails, so this path does see the live case: the bytes stay armed,
+        // PTRACE_DETACH answers ESRCH too and is taken as a quiet exit, and the
+        // error says nothing. Known, and not this function's to fix.
+        let mut failure: Option<HostError> = None;
         for address in addresses {
             let Some(breakpoint) = self.breakpoints.get(&address).copied() else {
                 continue;
             };
             let aligned = address & !7;
             let offset = (address & 7) as usize;
-            // 目标已死（ESRCH）= 无字节可恢复，跳过（detach 路径语义）。
-            let Ok(word) = peek_word(self.pid, aligned) else {
-                continue;
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            let word = match peek_word(self.pid, aligned) {
+                Ok(word) => word,
+                Err(error) => {
+                    if Self::errno_is_esrch() {
+                        continue;
+                    }
+                    failure = failure.or_else(|| {
+                        Some(HostError::Proc(format!("restore {address:#x}: {error}")))
+                    });
+                    continue;
+                }
             };
             let restored = (word as u64 & !(0xffu64 << (8 * offset)))
                 | (u64::from(breakpoint.original) << (8 * offset));
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
             if poke_word(self.pid, aligned, restored as libc::c_long).is_err() {
+                if Self::errno_is_esrch() {
+                    continue;
+                }
+                failure = failure.or_else(|| {
+                    Some(HostError::Proc(format!(
+                        "restore {address:#x}: poke refused"
+                    )))
+                });
                 continue;
             }
+            // A restored breakpoint leaves the table. One that could not be
+            // stays as a record of what is still armed; nothing comes back for
+            // it, since detach consumes the session and the drop only ever sees
+            // ESRCH.
+            self.breakpoints.remove(&address);
         }
-        self.breakpoints.clear();
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
+
+impl TraceSession {
+    /// 上一次 ptrace 调用的 errno 是不是 ESRCH。目标已退出时是它；目标活着
+    /// 但没停住时也是它——调用方自己知道是哪一种。
+    fn errno_is_esrch() -> bool {
+        unsafe { *libc::__errno_location() == libc::ESRCH }
+    }
+}
+
+impl TraceSession {}
 
 impl Drop for TraceSession {
     fn drop(&mut self) {
@@ -352,6 +405,89 @@ fn set_regs_rip(pid: i32, rip: u64) -> Result<(), HostError> {
 mod tests {
     use super::*;
 
+    /// 非 ESRCH 的恢复失败被报出来、带地址，且不放弃后面的断点。
+    /// 夹具直接往私有表里塞两个未映射地址：peek 得到 EIO，不是 ESRCH。
+    /// 同一个表里另有一个真断点——它必须照样被恢复（字节回到原样）。
+    /// 报的是**第一个**失败的地址（BTreeMap 升序），后面的失败不覆盖它。
+    ///
+    /// mutate: continue-past-failure, last-failure-wins (both keep the tests green before this one).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_restore_failure_is_reported_and_the_rest_are_still_tried() {
+        fn byte_at(pid: i32, address: u64) -> u8 {
+            let word = peek_word(pid, address & !7).expect("peek") as u64;
+            (word >> (8 * (address & 7))) as u8
+        }
+        let mut spawned = crate::test_support::spawned_after_exec("/bin/sleep");
+        let pid = spawned.1;
+        let mut trace = TraceSession::attach(pid).expect("attach");
+        // A real breakpoint on a mapped byte.
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+        let mapped = maps
+            .lines()
+            .next()
+            .and_then(|line| line.split('-').next())
+            .and_then(|start| u64::from_str_radix(start, 16).ok())
+            .expect("a mapping start");
+        trace.set_breakpoint(mapped).expect("set the real one");
+        let armed = byte_at(pid, mapped);
+        assert_eq!(armed, 0xcc, "the real breakpoint is armed");
+        // Two ghosts at addresses no mapping covers; both below the real one
+        // in BTreeMap order, so both fail before it.
+        for ghost in [0x10_u64, 0x20] {
+            trace.breakpoints.insert(
+                ghost,
+                Breakpoint {
+                    address: ghost,
+                    original: 0x90,
+                },
+            );
+        }
+        let restored = trace.restore_all();
+        let text = restored
+            .expect_err("the ghosts cannot be restored")
+            .to_string();
+        assert!(
+            text.contains("restore 0x10") && !text.contains("0x20"),
+            "the first failure is the answer and later ones do not replace it: {text}"
+        );
+        // The real one was still restored, despite the ghosts coming first.
+        let after = byte_at(pid, mapped);
+        assert_ne!(after, 0xcc, "the real breakpoint byte is back: {after:#x}");
+        // And it left the table; only the ghosts stay.
+        let mut left = trace.breakpoints.keys().copied().collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, vec![0x10, 0x20]);
+        trace.breakpoints.clear();
+        trace.detach().expect("detach");
+        let _ = spawned.0.kill();
+        let _ = spawned.0.wait();
+    }
+    /// 目标在 run 之前死了：detach 是静默成功（ESRCH 不是恢复失败）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn detach_after_the_target_died_is_quietly_ok() {
+        let mut spawned = crate::test_support::spawned_after_exec("/bin/sleep");
+        let pid = spawned.1;
+        let mut trace = TraceSession::attach(pid).expect("attach");
+        // Any mapped address: the first line of maps.
+        let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).expect("maps");
+        let first = maps
+            .lines()
+            .next()
+            .and_then(|line| line.split('-').next())
+            .and_then(|start| u64::from_str_radix(start, 16).ok())
+            .expect("a mapping start");
+        trace.set_breakpoint(first).expect("set");
+        let _ = spawned.0.kill();
+        let _ = spawned.0.wait();
+        // The breakpoint is still in the table; the target is gone.
+        let detached = trace.detach();
+        assert!(
+            detached.is_ok(),
+            "a dead target is not a restore failure: {detached:?}"
+        );
+    }
     /// 活体 trace e2e（宿主机 + `KOTAMA_LIVE_E2E=1`）：ELF spin(-O0) 的 `tick`
     /// 每秒执行 10 次——断点 3 秒应命中 ≥ 15 次，且分离后目标继续活到自然退出。
     #[test]
