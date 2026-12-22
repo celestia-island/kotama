@@ -235,6 +235,8 @@ pub type ScanValue = kotama_host::scanner::Value;
 /// its decision recorded after a later one's.
 pub struct Registry {
     state: Mutex<State>,
+    /// `scan_next` 的读-算-写串行化：版本重试不是给高并发用的，排队比抢着重试好。
+    scan_guard: Mutex<()>,
 }
 
 struct State {
@@ -267,6 +269,7 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            scan_guard: Mutex::new(()),
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 audit: Vec::new(),
@@ -524,6 +527,14 @@ impl Registry {
         predicate: &kotama_host::scanner::Predicate,
         times: u32,
     ) -> Result<ScanOutcome, ScanError> {
+        // Serialise the read-compute-write. The version check below still covers
+        // a close or an eviction landing mid-scan; with the guard, concurrent
+        // scan_next calls queue instead of burning the retry budget and
+        // reporting a live scan as unknown.
+        let _scanning = self
+            .scan_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rounds = times.max(1);
         // Read-compute-write is not atomic across the lock; a version tells
         // whether somebody else moved the scan in the meantime. When they did,

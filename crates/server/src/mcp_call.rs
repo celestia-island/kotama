@@ -1145,4 +1145,88 @@ mod tests {
         }
         drop(sentinel);
     }
+
+    /// 其余谓词与 times 的边界：increased / decreased 判定与 1..=16 闸。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_other_predicates_and_times_limits_hold() {
+        let mut sentinel = Box::new(100_u64);
+        let address = std::ptr::from_ref(&*sentinel) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let session_id = opened["session_id"].as_str().expect("an id").to_string();
+        let started = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": session_id, "kind": "u64", "value": 100_u64,
+            } }),
+            )
+            .expect("starts"),
+        );
+        let scan_id = started["scan_id"].as_str().expect("a scan id").to_string();
+        *sentinel = 200;
+        let up = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "increased",
+            } }),
+            )
+            .expect("increased"),
+        );
+        assert!(up["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .any(|h| h.as_str() == Some(&format!("0x{address:x}"))));
+        *sentinel = 50;
+        let down = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "decreased",
+            } }),
+            )
+            .expect("decreased"),
+        );
+        assert!(
+            down["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|h| h.as_str() == Some(&format!("0x{address:x}"))),
+            "the value fell from 200 to 50"
+        );
+        // times repeats without waiting: two rounds on a static value keep it.
+        let twice = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "unchanged", "times": 2,
+            } }),
+            )
+            .expect("twice"),
+        );
+        assert!(twice["hits"]
+            .as_array()
+            .expect("hits")
+            .iter()
+            .any(|h| h.as_str() == Some(&format!("0x{address:x}"))));
+        let over = tools_call(
+            &registry,
+            &json!({ "name": "scan_next", "arguments": {
+            "scan_id": scan_id, "kind": "unchanged", "times": 17,
+        } }),
+        )
+        .expect_err("17 is over the cap");
+        assert!(format!("{over:?}").contains("1..=16"), "{over:?}");
+        drop(sentinel);
+    }
 }
