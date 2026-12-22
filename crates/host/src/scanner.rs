@@ -539,11 +539,11 @@ mod tests {
         );
     }
 
-    /// 输出按地址升序——这是契约。今天它靠数据结构自然成立（BTreeMap 按区域起点
-    /// 升序、区域内按偏移升序，收集序就是地址序），尾排序是防御；所以这条测试
-    /// 钉的是契约而不是排序本身：把尾排序删掉它仍绿，换一种区域存储它才说话。
-    /// 夹具用重叠区域（B 从 A 中间开始）把「起点升序 ≠ 字地址升序」的形状摆出来。
-    #[test]
+    /// 输出按地址升序——这是契约。夹具让区域 A 的第二个变化（0x1010）在
+    /// 区域 B 的变化（0x1008）之后被访问：BTreeMap 先走 A 再走 B，收集序是
+    /// 0x1000, 0x1010, 0x1008，尾排序把它理成地址序。
+    ///
+    /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
     #[test]
     fn diff_answers_in_address_order() {
         let mut before = Snapshot {
@@ -552,17 +552,15 @@ mod tests {
         let mut after = Snapshot {
             regions: std::collections::BTreeMap::new(),
         };
-        // Region A spans 0x1000..0x1010; region B starts inside it, at 0x1008.
-        // BTreeMap visits A then B, so collection order is 0x1000, 0x1008 - and
-        // the second word of A (0x1008) is visited after B's word at the same
-        // address only because A's loop runs first. Give each region a change so
-        // the list has something to sort.
+        // A spans 0x1000..0x1018 (three words); its first and third word change.
         let mut a_after = vec![1u8; 8];
         a_after.extend_from_slice(&[0u8; 8]);
-        before.regions.insert(0x1000, vec![0u8; 16]);
+        a_after.extend_from_slice(&[4u8; 8]);
+        before.regions.insert(0x1000, vec![0u8; 24]);
         after.regions.insert(0x1000, a_after);
+        // B starts inside A at 0x1008; its first word changes.
         let mut b_after = vec![2u8; 8];
-        b_after.extend_from_slice(&[3u8; 8]);
+        b_after.extend_from_slice(&[0u8; 8]);
         before.regions.insert(0x1008, vec![0u8; 16]);
         after.regions.insert(0x1008, b_after);
         let changes = diff(&before, &after);
