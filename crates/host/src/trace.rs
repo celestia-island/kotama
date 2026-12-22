@@ -231,7 +231,8 @@ impl TraceSession {
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
-            // ESRCH = 目标已退出：恢复无意义，静默成功。
+            // ESRCH：目标已退出（或正在跑而非停住——detach 只在停住的 target 上
+            // 被调用，这里不会遇到）：无字节可恢复，静默成功。
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
             }
@@ -403,10 +404,11 @@ mod tests {
     use super::*;
 
     /// 非 ESRCH 的恢复失败被报出来、带地址，且不放弃后面的断点。
-    /// 夹具直接往私有表里塞一个未映射地址：peek 得到 EIO，不是 ESRCH。
+    /// 夹具直接往私有表里塞两个未映射地址：peek 得到 EIO，不是 ESRCH。
     /// 同一个表里另有一个真断点——它必须照样被恢复（字节回到原样）。
+    /// 报的是**第一个**失败的地址（BTreeMap 升序），后面的失败不覆盖它。
     ///
-    /// mutate: continue-past-failure (swallowing the error keeps every test green).
+    /// mutate: continue-past-failure, last-failure-wins (both keep the tests green before this one).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_restore_failure_is_reported_and_the_rest_are_still_tried() {
@@ -414,7 +416,7 @@ mod tests {
             let word = peek_word(pid, address & !7).expect("peek") as u64;
             (word >> (8 * (address & 7))) as u8
         }
-        let spawned = crate::test_support::spawned_after_exec("/bin/sleep");
+        let mut spawned = crate::test_support::spawned_after_exec("/bin/sleep");
         let pid = spawned.1;
         let mut trace = TraceSession::attach(pid).expect("attach");
         // A real breakpoint on a mapped byte.
@@ -426,36 +428,38 @@ mod tests {
             .and_then(|start| u64::from_str_radix(start, 16).ok())
             .expect("a mapping start");
         trace.set_breakpoint(mapped).expect("set the real one");
-        let original = byte_at(pid, mapped);
-        assert_eq!(original, 0xcc, "the real breakpoint is armed");
-        // Now a ghost: an address no mapping covers. 0x10 is never mapped.
-        trace.breakpoints.insert(
-            0x10,
-            Breakpoint {
-                address: 0x10,
-                original: 0x90,
-            },
-        );
-        // BTreeMap visits 0x10 first: the ghost fails before the real one.
+        let armed = byte_at(pid, mapped);
+        assert_eq!(armed, 0xcc, "the real breakpoint is armed");
+        // Two ghosts at addresses no mapping covers; both below the real one
+        // in BTreeMap order, so both fail before it.
+        for ghost in [0x10_u64, 0x20] {
+            trace.breakpoints.insert(
+                ghost,
+                Breakpoint {
+                    address: ghost,
+                    original: 0x90,
+                },
+            );
+        }
         let restored = trace.restore_all();
         let text = restored
-            .expect_err("the ghost cannot be restored")
+            .expect_err("the ghosts cannot be restored")
             .to_string();
         assert!(
-            text.contains("restore 0x10"),
-            "the failure names the address: {text}"
+            text.contains("restore 0x10") && !text.contains("0x20"),
+            "the first failure is the answer and later ones do not replace it: {text}"
         );
-        // The real one was still restored, despite the ghost coming first.
+        // The real one was still restored, despite the ghosts coming first.
         let after = byte_at(pid, mapped);
         assert_ne!(after, 0xcc, "the real breakpoint byte is back: {after:#x}");
-        // And it left the table; only the ghost stays.
-        assert_eq!(
-            trace.breakpoints.keys().copied().collect::<Vec<_>>(),
-            vec![0x10]
-        );
+        // And it left the table; only the ghosts stay.
+        let mut left = trace.breakpoints.keys().copied().collect::<Vec<_>>();
+        left.sort();
+        assert_eq!(left, vec![0x10, 0x20]);
         trace.breakpoints.clear();
         trace.detach().expect("detach");
-        drop(spawned);
+        let _ = spawned.0.kill();
+        let _ = spawned.0.wait();
     }
     /// 目标在 run 之前死了：detach 是静默成功（ESRCH 不是恢复失败）。
     #[cfg(target_os = "linux")]
