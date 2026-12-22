@@ -80,6 +80,7 @@ use kotama_contract::cfg::{
     BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson, LayoutJson, ModuleJson, NodeJson,
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
+use kotama_contract::functions::{FunctionRowJson, FunctionsJson};
 use kotama_decomp::build_cfg;
 use kotama_decomp::Block;
 use kotama_decomp::Edge;
@@ -90,6 +91,8 @@ use kotama_decomp::Table;
 
 /// 契约版本串。结构不兼容才加一（照 `PROTO_VERSION` 先例，不用 `v` 前缀）。
 const SCHEMA: &str = "kotama.cfg/1";
+/// 函数表的契约版本串（`kotama.functions/1`）。结构不兼容才加一。
+const FUNCTIONS_SCHEMA: &str = "kotama.functions/1";
 /// 一页默认返回多少个块；桌面壳与 CLI 共用。
 pub const DEFAULT_PAGE_SIZE: usize = 256;
 
@@ -231,6 +234,17 @@ pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, 
     Ok(self::project_json(module, &cfg, function, request))
 }
 
+/// 模块身份与容器信息（`kotama.cfg/1` 与 `kotama.functions/1` 共用这份形状）。
+fn module_json(module: &LoadedModule) -> ModuleJson {
+    ModuleJson {
+        id: module.module_id().to_hex(),
+        container: module.container.short(),
+        arch: module.arch.short(),
+        bitness: module.arch.bitness(),
+        base: hex(module.image_base),
+    }
+}
+
 /// 入口。
 pub fn run(args: &[String]) -> ExitCode {
     // `-h` / `--help` 是**成功**路径：打到 stdout、退出 0（与顶层 `kotama -h` 一致）。
@@ -277,6 +291,71 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// 一个模块的函数表：`discover` 的条目按入口 RVA 升序（`discover` 本身已升序）。
+///
+/// 不建 CFG——只列 `FunctionEntry` 的证据（入口 / 名字 / 长度 / 证据短名），
+/// 上千函数也就一表。要看某个函数的块与边，用 `project`。
+#[must_use]
+pub fn functions(module: &LoadedModule) -> FunctionsJson {
+    let rows: Vec<FunctionRowJson> = kotama_scan::discover(module)
+        .into_iter()
+        .map(|entry| FunctionRowJson {
+            rva: hex(entry.rva),
+            name: entry.name,
+            size: entry.size,
+            size_inferred: entry.size_inferred,
+            evidence: entry
+                .evidence
+                .iter()
+                .map(|evidence| evidence.short().to_string())
+                .collect(),
+        })
+        .collect();
+    FunctionsJson {
+        schema: FUNCTIONS_SCHEMA,
+        module: module_json(module),
+        count: rows.len(),
+        functions: rows,
+    }
+}
+
+/// `kotama functions <path>`：把模块的函数表按 `kotama.functions/1` 打出。
+pub fn run_functions(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("Usage: kotama functions <path>");
+        println!("Emit the module's function table as kotama.functions/1 JSON.");
+        return ExitCode::SUCCESS;
+    }
+    let Some(path) = args.first() else {
+        eprintln!("kotama: functions needs a path; try `kotama functions -h`");
+        return ExitCode::from(2);
+    };
+    if let Some(extra) = args.get(1) {
+        eprintln!("kotama: functions takes one path (got `{extra}`)");
+        return ExitCode::from(2);
+    }
+    let (module, diagnostics) = match load_module(path) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    let document = functions(&module);
+    match serde_json::to_string_pretty(&document) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("kotama: functions serialization failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
 fn parse(args: &[String]) -> Option<Options> {
     let mut path: Option<String> = None;
     let mut function: Option<u64> = None;
@@ -423,13 +502,7 @@ fn project_json(
     let complete = last >= blocks_total;
     CfgJson {
         schema: SCHEMA,
-        module: ModuleJson {
-            id: module.module_id().to_hex(),
-            container: module.container.short(),
-            arch: module.arch.short(),
-            bitness: module.arch.bitness(),
-            base: hex(module.image_base),
-        },
+        module: module_json(module),
         function: FunctionMetaJson {
             uri: cfg.uri.clone(),
             rva: hex(cfg.rva),

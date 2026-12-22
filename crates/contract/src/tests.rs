@@ -10,6 +10,7 @@ use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
+use crate::{FunctionRowJson, FunctionsJson};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -98,11 +99,12 @@ fn export_bindings_is_deterministic() {
     assert_eq!(left, right);
 }
 
-/// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
-/// fails the build; no mutant is needed for that. They are the closure of `CfgJson`;
+/// Every DTO is imported from the crate root here, so dropping a `pub use`
+/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`
+/// and `FunctionsJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
-fn the_crate_root_names_all_twelve_types() {
+fn the_crate_root_names_every_type() {
     let names = [
         std::any::type_name::<CfgJson>(),
         std::any::type_name::<ModuleJson>(),
@@ -116,10 +118,13 @@ fn the_crate_root_names_all_twelve_types() {
         std::any::type_name::<SymbolJson>(),
         std::any::type_name::<LayoutJson>(),
         std::any::type_name::<HoleJson>(),
+        std::any::type_name::<FunctionsJson>(),
+        std::any::type_name::<FunctionRowJson>(),
     ];
     for name in names {
         assert!(
-            name.starts_with("kotama_contract::cfg::"),
+            name.starts_with("kotama_contract::cfg::")
+                || name.starts_with("kotama_contract::functions::"),
             "{name}: the DTOs live in this crate's cfg module"
         );
     }
@@ -306,7 +311,7 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
 fn every_field_has_the_documented_type() {
-    let expected: [(&str, &[&str]); 12] = [
+    let expected: [(&str, &[&str]); 14] = [
         (
             "CfgJson.ts",
             &[
@@ -412,6 +417,25 @@ fn every_field_has_the_documented_type() {
         (
             "HoleJson.ts",
             &["at: string,", "reason: string,", "insn?: string,"],
+        ),
+        (
+            "FunctionsJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "count: number,",
+                "functions: Array<FunctionRowJson>,",
+            ],
+        ),
+        (
+            "FunctionRowJson.ts",
+            &[
+                "rva: string,",
+                "name: string | null,",
+                "size: number,",
+                "size_inferred: boolean,",
+                "evidence: Array<string>,",
+            ],
         ),
     ];
     // A live export, for the same reason as the address test: this must see
@@ -537,4 +561,54 @@ fn the_json_omits_what_serde_omits() {
     let json = serde_json::to_string(&page).unwrap();
     assert!(json.contains(r#""cursor":"0x10""#), "cursor: {json}");
     assert!(json.contains("\"next\":null"), "{json}");
+}
+
+/// The JSON the Rust actually writes has the types the bindings promise:
+/// `count` and `size` are numbers, `name` is present (null when unknown), and
+/// `evidence` is an array of strings. The TS table cannot see serde's output,
+/// so this pins the wire side of the same structs.
+///
+/// mutate: M5 (count as a string), M6 (name skipped when null).
+#[test]
+fn functions_json_serialises_with_the_documented_types() {
+    let document = FunctionsJson {
+        schema: "kotama.functions/1",
+        module: ModuleJson {
+            id: "ab".repeat(32),
+            container: "elf64",
+            arch: "x86_64",
+            bitness: 64,
+            base: "0x0".to_string(),
+        },
+        count: 1,
+        functions: vec![FunctionRowJson {
+            rva: "0x1130".to_string(),
+            name: None,
+            size: 16,
+            size_inferred: false,
+            evidence: vec!["sym".to_string(), "eh_frame".to_string()],
+        }],
+    };
+    let json: serde_json::Value = serde_json::to_value(&document).expect("serialises");
+    assert_eq!(json["schema"], "kotama.functions/1");
+    assert!(json["count"].is_number(), "count is a JSON number: {json}");
+    assert_eq!(json["count"], 1);
+    assert!(json["module"]["bitness"].is_number());
+    let row = &json["functions"][0];
+    assert!(
+        row.as_object().expect("a row").contains_key("name"),
+        "name is present even when null: {row}"
+    );
+    assert!(row["name"].is_null());
+    assert_eq!(row["rva"], "0x1130");
+    assert!(row["size"].is_number(), "size is a JSON number: {row}");
+    assert!(row["size_inferred"].is_boolean());
+    assert!(
+        row["evidence"]
+            .as_array()
+            .expect("evidence array")
+            .iter()
+            .all(|name| name.is_string()),
+        "evidence is an array of strings: {row}"
+    );
 }
