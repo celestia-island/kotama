@@ -10,7 +10,7 @@ use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
-use crate::{FunctionRowJson, FunctionsJson};
+use crate::{FunctionRowJson, FunctionsJson, PseudoJson};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -100,8 +100,8 @@ fn export_bindings_is_deterministic() {
 }
 
 /// Every DTO is imported from the crate root here, so dropping a `pub use`
-/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`
-/// and `FunctionsJson`;
+/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`,
+/// `FunctionsJson` and `PseudoJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
 fn the_crate_root_names_every_type() {
@@ -120,12 +120,14 @@ fn the_crate_root_names_every_type() {
         std::any::type_name::<HoleJson>(),
         std::any::type_name::<FunctionsJson>(),
         std::any::type_name::<FunctionRowJson>(),
+        std::any::type_name::<PseudoJson>(),
     ];
     for name in names {
         assert!(
             name.starts_with("kotama_contract::cfg::")
-                || name.starts_with("kotama_contract::functions::"),
-            "{name}: the DTOs live in this crate's cfg module"
+                || name.starts_with("kotama_contract::functions::")
+                || name.starts_with("kotama_contract::pseudo::"),
+            "{name}: the DTOs live in this crate's cfg / functions / pseudo module"
         );
     }
 }
@@ -311,7 +313,7 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
 fn every_field_has_the_documented_type() {
-    let expected: [(&str, &[&str]); 14] = [
+    let expected: [(&str, &[&str]); 15] = [
         (
             "CfgJson.ts",
             &[
@@ -435,6 +437,16 @@ fn every_field_has_the_documented_type() {
                 "size: number,",
                 "size_inferred: boolean,",
                 "evidence: Array<string>,",
+            ],
+        ),
+        (
+            "PseudoJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "function: FunctionRowJson,",
+                "uri: string,",
+                "text: string,",
             ],
         ),
     ];
