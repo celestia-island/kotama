@@ -1037,9 +1037,13 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         shallow.chains
     );
     let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    // The chain cap cuts silently, so the length is the only thing that names
+    // it. `truncated` cannot be used here: on Linux it is always true, since
+    // the unreadable [vvar] page sets it on every scan.
     assert!(
         deep.chains.len() < 256,
-        "the chain list was cut at the cap, so the fixture's chain may be          missing for that reason alone: {} chains",
+        "the chain list was cut at the cap ({} chains), so the fixture's chain \
+         may be missing for that reason alone",
         deep.chains.len()
     );
     assert!(
