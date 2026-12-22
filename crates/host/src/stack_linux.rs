@@ -15,7 +15,10 @@
 //!   活体只剩 `.dynsym`，而已知函数表靠 `kotama_scan::discover` 从文件镜像
 //!   拿——活体内存里没有它。帧的稳定身份是 `module + rva`。
 //! - 只走**帧指针链**（`[rbp]` = 上一帧 rbp，`[rbp+8]` = 返回地址）。`-O2`
-//!   之类省略帧指针的映像会少帧；不读 `.eh_frame` 做 CFI 展开。
+//!   之类省略帧指针的映像会**少帧也可能出假帧**（rbp 被当通用寄存器时链会
+//!   走到别处）；链上只校验 rbp 非零 / 8 对齐 / 严格递增，不校验返回地址
+//!   是否可执行、是否属于已知模块——不在模块里的帧是「未知模块」，不会
+//!   被当成别的模块。不读 `.eh_frame` 做 CFI 展开。
 //! - `PTRACE_ATTACH` **不能附加自己的线程组**：对自身进程调用会一条线程都抓不到
 //!   并返回错误（与 Windows 侧「跳过当前线程、抓其余」不同）。
 //! - 逐线程 attach 会短暂停住每一条线程；别的线程照跑，所以快照不是同一瞬间的
@@ -27,7 +30,7 @@ use std::collections::BTreeMap;
 
 use kotama_proto::ModuleInfo;
 
-use crate::stack_types::{StackFrame, StackReport, ThreadStack};
+pub use crate::stack_types::{StackFrame, StackReport, ThreadStack, DEFAULT_MAX_FRAMES};
 use crate::{HostError, TargetProcess};
 
 /// 回溯目标进程的**全部**线程，每线程一栈。
@@ -71,12 +74,6 @@ pub fn capture_all_threads(
     if threads.is_empty() {
         return Err(HostError::Stack(format!(
             "pid {pid}: no thread could be captured ({skipped} skipped)"
-        )));
-    }
-    if threads.iter().all(|thread| thread.frames.is_empty()) {
-        return Err(HostError::Stack(format!(
-            "pid {pid}: the frame pointer walk produced no frames for {} thread(s)",
-            threads.len()
         )));
     }
     Ok(StackReport {
@@ -136,9 +133,17 @@ fn capture_stopped(
     image_base: u64,
     image_end: u64,
 ) -> Option<ThreadStack> {
+    // waitpid 会被信号打断（EINTR）: 那不是「线程没停」，重试就是。
     let mut status = 0;
-    if unsafe { libc::waitpid(tid, &mut status, 0) } == -1 || !libc::WIFSTOPPED(status) {
-        return None;
+    loop {
+        let rc = unsafe { libc::waitpid(tid, &mut status, 0) };
+        if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if rc == -1 || !libc::WIFSTOPPED(status) {
+            return None;
+        }
+        break;
     }
     let mut regs: libc::user_regs_struct = unsafe { std::mem::zeroed() };
     if unsafe { libc::ptrace(libc::PTRACE_GETREGS, tid, 0, &mut regs) } == -1 {
@@ -201,12 +206,28 @@ fn frame_for(
             ..StackFrame::default()
         };
     };
-    let base = bases.base_of(process, &module.path).unwrap_or(module.base);
+    // The RVA 0 base has to come from the live ELF. ModuleInfo.base is the
+    // executable segment's start - a page later - and a frame measured from it
+    // is not a kotama:// rva. When the image cannot be pinned down (not an ELF,
+    // a second copy under the same name, a failed read) the frame is an unknown
+    // module rather than a wrong one.
+    let Some((base, span)) = bases.image_of(process, &module.path) else {
+        return StackFrame {
+            address,
+            ..StackFrame::default()
+        };
+    };
+    if address < base || address >= base.saturating_add(span) {
+        return StackFrame {
+            address,
+            ..StackFrame::default()
+        };
+    }
     StackFrame {
         address,
         module_path: module.path.clone(),
         module_base: base,
-        rva: address.saturating_sub(base),
+        rva: address - base,
         symbol: None,
         displacement: 0,
     }
@@ -218,23 +239,33 @@ fn frame_for(
 /// `LiveElf.base` 量，才能与 `live_read` / `kotama://` 对齐。
 #[derive(Default)]
 struct BaseCache {
-    by_path: BTreeMap<String, Option<u64>>,
+    by_path: BTreeMap<String, Option<(u64, u64)>>,
 }
 
 impl BaseCache {
-    fn base_of(&mut self, process: &TargetProcess, path: &str) -> Option<u64> {
+    /// `(RVA 0 的绝对地址, PT_LOAD 总跨度)`；解析不出就是 `None`。
+    fn image_of(&mut self, process: &TargetProcess, path: &str) -> Option<(u64, u64)> {
         *self
             .by_path
             .entry(path.to_string())
-            .or_insert_with(|| live_base(process, path))
+            .or_insert_with(|| live_image(process, path))
     }
 }
 
-fn live_base(process: &TargetProcess, path: &str) -> Option<u64> {
+fn live_image(process: &TargetProcess, path: &str) -> Option<(u64, u64)> {
     let file_name = std::path::Path::new(path).file_name()?.to_str()?;
     let name = file_name.strip_suffix(" (deleted)").unwrap_or(file_name);
-    let image = crate::live_elf::live_elf(process, name).ok()?;
-    (image.path == path).then_some(image.base)
+    // Prefer the exact path: two images with the same file name in different
+    // directories are both loaded, and a name-only match can return the other one.
+    let image = crate::live_elf::live_elf_preferring(process, name, Some(path)).ok()?;
+    if image.path != path {
+        return None;
+    }
+    let span = image
+        .segments_table()
+        .last()
+        .map_or(0, |segment| segment.rva.saturating_add(segment.size));
+    Some((image.base, span))
 }
 
 #[cfg(test)]
