@@ -363,12 +363,20 @@ impl TargetProcess {
     /// # Errors
     /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
     #[cfg(target_os = "linux")]
-    pub fn read_module(
+    /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
+    ///
+    /// [`read_module`](Self::read_module) 与 [`trace_module`](Self::trace_module) 共用：
+    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。
+    ///
+    /// # Errors
+    /// 同 [`read_module`](Self::read_module)。
+    #[cfg(target_os = "linux")]
+    fn resolve_module(
         &self,
         module_id: &str,
         rva: u64,
         len: usize,
-    ) -> Result<Vec<u8>, ReadModuleError> {
+    ) -> Result<u64, ReadModuleError> {
         // Find the module by its id through the fingerprint cache first: that is
         // one lookup per module, and only the hit pays for a LiveElf. Without
         // this every call rebuilt every image - a few hundred milliseconds on a
@@ -393,7 +401,62 @@ impl TargetProcess {
         if end > span {
             return Err(ReadModuleError::OutOfRange);
         }
-        self.read_absolute(image.base + rva, len)
+        Ok(image.base + rva)
+    }
+
+    /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
+    /// `duration`，返回命中数；到时卸下断点、分离。
+    ///
+    /// 这是本 crate 的第一个侵入式读：目标被 `PTRACE_ATTACH` 停住、一个字节被
+    /// 换成 `0xCC`、跑、再换回来。门是 `Trace`（见 registry），不是 `ReadMemory`。
+    ///
+    /// # Errors
+    /// 地址解不出（同 [`read_module`](Self::read_module)）；附加、附加后写断点
+    /// 或分离失败。
+    #[cfg(target_os = "linux")]
+    pub fn trace_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        duration: std::time::Duration,
+    ) -> Result<Vec<crate::trace::HitReport>, ReadModuleError> {
+        let address = self.resolve_module(module_id, rva, 1)?;
+        let mut trace =
+            crate::trace::TraceSession::attach(self.pid).map_err(ReadModuleError::Host)?;
+        // Breakpoint on the resolved byte. A failure here leaves the target
+        // stopped, so detach before answering.
+        if let Err(error) = trace.set_breakpoint(address) {
+            let _ = trace.detach();
+            return Err(ReadModuleError::Host(error));
+        }
+        let result = trace.run(duration);
+        // Detach whatever happened: a target left stopped is not something the
+        // caller could notice, let alone recover from.
+        let detached = trace.detach();
+        let hits = result.map_err(ReadModuleError::Host)?;
+        detached.map_err(ReadModuleError::Host)?;
+        Ok(hits)
+    }
+
+    /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。
+    ///
+    /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
+    /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
+    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按
+    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 读
+    /// 的快照。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn read_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, ReadModuleError> {
+        let address = self.resolve_module(module_id, rva, len)?;
+        self.read_absolute(address, len)
             .map_err(ReadModuleError::Host)
     }
     /// 一个映像的 PT_LOAD 跨度（RVA 0 起算，含 `.bss` 零尾）。
@@ -1149,6 +1212,61 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// uri → 绝对地址 → INT3 → 命中 → 分离：和 trace 自己的 e2e 同一个夹具，
+    /// 但断点地址来自 `module_id` + RVA（`tick` 的符号），不是 /proc/maps 手算。
+    /// 需要 `KOTAMA_LIVE_E2E=1` 和 `fixtures/generated/x86_64-linux-gnu/-O0/spin`。
+    ///
+    /// mutate: wrong-base (resolving through ModuleInfo.base misses the header page).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_resolves_the_uri_and_counts_ticks() {
+        if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
+            eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
+            return;
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated/x86_64-linux-gnu/-O0/spin");
+        if !fixture.exists() {
+            panic!("fixture missing: build fixtures/generated/x86_64-linux-gnu/-O0/spin");
+        }
+        let fixture = fixture.canonicalize().expect("canonicalize fixture");
+        let data = std::fs::read(&fixture).unwrap();
+        let module = kotama_image::LoadedModule::parse(&data).unwrap();
+        let tick = kotama_scan::discover(&module)
+            .into_iter()
+            .find(|f| f.name.as_deref() == Some("tick"))
+            .expect("tick symbol present at -O0");
+        let mut child = std::process::Command::new(&fixture)
+            .arg("20")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn spin");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+
+        let process = TargetProcess::open(pid).expect("open the child");
+        let rows = process.module_fingerprints().expect("fingerprints");
+        let (path, id) = rows
+            .iter()
+            .find(|(p, _)| p.ends_with("spin"))
+            .expect("spin is mapped")
+            .clone();
+        // tick's RVA counts from the ELF header: the file's symtab value minus
+        // its link-time image base, which for this fixture is the first LOAD.
+        let hits = process
+            .trace_module(&id, tick.rva, std::time::Duration::from_secs(2))
+            .expect("trace runs");
+        let total: u64 = hits.iter().map(|hit| hit.hits).sum();
+        assert!(
+            total >= 10,
+            "tick runs 10x/s, traced 2s: {hits:?} (path {path})"
+        );
+        // Detached: the target runs to its natural exit.
+        let status = child.wait().expect("wait");
+        assert!(status.success(), "target died or misbehaved: {status}");
+    }
 
     /// 缓存命中也要对：同一 handle 连调两次结果相等，并且与现算一致。
     ///
