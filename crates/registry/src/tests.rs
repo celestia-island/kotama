@@ -555,3 +555,25 @@ fn fingerprints_name_the_images_a_session_maps() {
         Err(TableError::Denied(Verdict::Unknown))
     ));
 }
+
+/// 越过映像的读被拒，且拒的理由是「越界」不是「读失败」——两者在面上
+/// 折叠成同一句，但在 registry 这里分得开，否则一条越界会伪装成 OS 错误。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_past_the_image_is_out_of_range() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (_path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    // Far past any PT_LOAD span: the test binary is megabytes, not terabytes.
+    let size = 1_u64 << 40;
+    let error = registry
+        .read_memory("s1", id, size, 1)
+        .expect_err("one past the end");
+    assert!(matches!(error, ReadError::OutOfRange), "{error:?}");
+}
