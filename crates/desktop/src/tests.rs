@@ -2,7 +2,7 @@
 //! is tested there. These pin that `invoke`'s flat arguments become the same
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
-use crate::params::{request_from, ArgError, CfgArgs};
+use crate::params::{functions_path, request_from, ArgError, CfgArgs, FunctionsArgs};
 use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
 /// A real binary the pipeline can read; `None` where the bench has none, so
@@ -266,4 +266,99 @@ fn the_capability_grants_exactly_what_the_view_drives() {
         granted, expected,
         "the capability drifted from the view's needs"
     );
+}
+
+/// The shell's `functions` path gives the CLI's own document: the two are the
+/// same projection over the same module.
+///
+/// mutate: functions-not-the-cli (a shell that reads a different table) —
+/// the serialisation equality catches it.
+#[test]
+fn functions_for_is_the_cli_projection() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let direct = kotama_cfg::functions(&module);
+    let through = crate::functions_for(&FunctionsArgs {
+        path: sample.to_string(),
+    })
+    .unwrap();
+    assert_eq!(through.schema, "kotama.functions/1");
+    assert_eq!(through.count, through.functions.len());
+    assert_eq!(
+        serde_json::to_string(&direct).unwrap(),
+        serde_json::to_string(&through).unwrap()
+    );
+}
+
+/// mutate: functions-empty-path-allowed — the empty path equality catches it.
+#[test]
+fn functions_refuses_an_empty_path() {
+    assert_eq!(
+        functions_path(&FunctionsArgs::default()),
+        Err(ArgError::EmptyPath)
+    );
+    assert_eq!(
+        functions_path(&FunctionsArgs {
+            path: "/bin/ls".into()
+        }),
+        Ok("/bin/ls")
+    );
+}
+
+/// A failure from the CLI arrives as its own text for `functions` too.
+#[test]
+fn functions_failures_keep_their_text() {
+    let err = match crate::functions_for(&FunctionsArgs {
+        path: "/nonexistent/path/kotama-280".into(),
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a missing path must not project"),
+    };
+    assert!(
+        err.starts_with("cannot read /nonexistent/path/kotama-280"),
+        "{err}"
+    );
+}
+
+/// The `functions` command is on the wire under its own name: driving `invoke`
+/// through the registered handler answers a `kotama.functions/1` document.
+///
+/// mutate: functions-command-unregistered (the handler list loses it) — the
+/// invoke test catches it.
+#[test]
+fn invoke_reaches_the_functions_command() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = InvokeRequest {
+        cmd: "functions".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample })),
+    };
+    let body = get_ipc_response(&webview, request).expect("functions should resolve");
+    let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+        panic!("functions should answer JSON");
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(json["schema"], "kotama.functions/1", "{json}");
+    let rows = json["functions"].as_array().expect("functions array");
+    assert!(!rows.is_empty(), "the sample has functions: {json}");
+    assert_eq!(json["count"].as_u64(), Some(rows.len() as u64));
 }

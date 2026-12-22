@@ -53,4 +53,50 @@ describe("the shell", () => {
   it("keeps a submit control so Enter in the form opens too", () => {
     expect(mountShell().find("button[type=submit]").exists()).toBe(true);
   });
+  it("switches to the functions view and invokes functions on Open", async () => {
+    invoke.mockResolvedValue({
+      schema: "kotama.functions/1",
+      module: { id: "0".repeat(64), container: "elf64", arch: "x86_64", bitness: 64, base: "0x0" },
+      count: 0,
+      functions: [],
+    });
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Functions"));
+    expect(tab, "the Functions tab exists").toBeTruthy();
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    const open = wrapper.find(".kotama-bar-actions [aria-label=Open]");
+    expect(open.attributes("disabled")).toBeUndefined();
+    await open.trigger("click");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(invoke).toHaveBeenCalledWith("functions", { path: "/bin/ls" });
+  });
+  it("renders the function table rows the shell answered", async () => {
+    invoke.mockResolvedValue({
+      schema: "kotama.functions/1",
+      module: { id: "0".repeat(64), container: "elf64", arch: "x86_64", bitness: 64, base: "0x0" },
+      count: 2,
+      functions: [
+        { rva: "0x1000", name: null, size: 16, size_inferred: true, evidence: ["sym"] },
+        { rva: "0x1130", name: "main", size: 8, size_inferred: false, evidence: ["sym", "eh_frame"] },
+      ],
+    });
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Functions"));
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    await wrapper.find(".kotama-bar-actions [aria-label=Open]").trigger("click");
+    await new Promise((r) => setTimeout(r, 0));
+    await nextTick();
+    const rows = wrapper.findAll(".kotama-table tbody tr");
+    expect(rows).toHaveLength(2);
+    expect(rows[0].text()).toContain("0x1000");
+    expect(rows[0].text()).toContain("16 (inferred)");
+    expect(rows[1].text()).toContain("main");
+    expect(rows[1].text()).toContain("sym, eh_frame");
+  });
 });

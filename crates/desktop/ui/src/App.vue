@@ -1,12 +1,15 @@
 <script setup lang="ts">
 import { defineComponent, h, onMounted, onUnmounted, ref } from "vue";
 import {
+  HTabs,
   HTitleBar,
   provideActionBar,
   resolveWindowApi,
   watchMaximizedState,
 } from "@celestia-island/hikari";
+import type { TabItem } from "@celestia-island/hikari";
 import CfgPage from "./CfgPage.vue";
+import FunctionsPage from "./FunctionsPage.vue";
 
 // The shell. `provideActionBar` and the page's `useActionBar` MUST live in
 // different components: Vue's `inject` only walks the parent chain, so a
@@ -16,6 +19,15 @@ import CfgPage from "./CfgPage.vue";
 // the title bar and the cluster the registrations flow into; the page, one
 // level down, registers.
 const bar = provideActionBar();
+
+// Two views in one shell: the CFG page and the function table. `HTabs` is
+// hikari's strip; switching unmounts the other page, and a page's action-bar
+// registration dies with its scope.
+const view = ref("cfg");
+const tabs: TabItem[] = [
+  { key: "cfg", label: "CFG" },
+  { key: "functions", label: "Functions" },
+];
 
 // The cluster: every registration's renderer, in slot order. A tiny render
 // component is the honest minimum — chest has whole layouts for this; the
@@ -52,7 +64,9 @@ onUnmounted(() => stop?.());
     @close="api?.close()"
   />
   <ActionBarCluster />
-  <CfgPage />
+  <HTabs v-model="view" :tabs="tabs" class="kotama-views" />
+  <CfgPage v-if="view === 'cfg'" />
+  <FunctionsPage v-else />
 </template>
 
 <style>
@@ -69,6 +83,9 @@ body,
    * the bar, not on an ancestor, so it never inherits down to here. */
   padding-top: 32px;
   box-sizing: border-box;
+}
+.kotama-views {
+  padding: 8px 16px 0;
 }
 .kotama-bar {
   display: flex;

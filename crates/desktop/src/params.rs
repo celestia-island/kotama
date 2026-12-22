@@ -36,7 +36,7 @@ pub enum ArgError {
 impl std::fmt::Display for ArgError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyPath => write!(f, "cfg needs a path"),
+            Self::EmptyPath => write!(f, "a path is required"),
             Self::Address { field, value } => {
                 write!(
                     f,
@@ -86,4 +86,24 @@ pub fn request_from(args: &CfgArgs) -> Result<PageRequest, ArgError> {
         // mutate: M7 (the cursor is dropped)
         cursor,
     })
+}
+
+/// The `functions` command's arguments as the frontend sends them.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct FunctionsArgs {
+    /// Path of the binary to read.
+    pub path: String,
+}
+
+/// Check the `functions` arguments: a path is required and nothing else is
+/// interpreted (the table takes no options).
+///
+/// # Errors
+/// [`ArgError::EmptyPath`] when `path` is empty.
+pub fn functions_path(args: &FunctionsArgs) -> Result<&str, ArgError> {
+    // mutate: M9 (an empty path is not refused)
+    if args.path.is_empty() {
+        return Err(ArgError::EmptyPath);
+    }
+    Ok(&args.path)
 }
