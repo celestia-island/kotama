@@ -165,10 +165,23 @@ pub struct Change {
 }
 
 /// 两次快照的 diff：报告值发生变化的 8 字节字（「什么东西在变」的最快答案）。
+///
+/// 与 [`diff_capped`] 同一实现，只是不告诉调用方表有没有被截断；要知
+/// 道就用那个。
 #[must_use]
 pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
-    let mut out = Vec::new();
-    for (&start, old_bytes) in &before.regions {
+    diff_capped(before, after).0
+}
+
+/// 两次快照的 diff，连同「变化表是否被报告上限截断」。
+///
+/// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
+/// 当成「全部变化」。第二个分量说表被截断了。
+#[must_use]
+pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
+    let mut out: Vec<Change> = Vec::new();
+    let mut capped = false;
+    'regions: for (&start, old_bytes) in &before.regions {
         let Some(new_bytes) = after.regions.get(&start) else {
             continue;
         };
@@ -185,14 +198,15 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
                     new: u64::from_le_bytes(new_word),
                 });
                 if out.len() >= MAX_DIFF_REPORT {
-                    out.sort_by_key(|change| change.address);
-                    return out;
+                    capped = true;
+                    // Both loops: the cap is on the list, not on each region.
+                    break 'regions;
                 }
             }
         }
     }
     out.sort_by_key(|change| change.address);
-    out
+    (out, capped)
 }
 
 /// 扫描值的类型与取值。
@@ -451,6 +465,112 @@ pub fn next_scan(
 
 #[cfg(test)]
 mod tests {
+
+    /// `diff_capped` 在撞 `MAX_DIFF_REPORT` 时说被截断了；`diff` 丢掉这个旗。
+    ///
+    /// mutate: capped-never-set (the flag stays false past the cap).
+    #[test]
+    fn a_diff_past_the_report_cap_says_so() {
+        let region_start = 0x10_000;
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // Every word differs: one more than the cap, so the cap is hit.
+        let words = MAX_DIFF_REPORT + 1;
+        let mut old_bytes = Vec::with_capacity(words * 8);
+        let mut new_bytes = Vec::with_capacity(words * 8);
+        for index in 0..words {
+            old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
+            new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
+        }
+        before.regions.insert(region_start, old_bytes);
+        after.regions.insert(region_start, new_bytes);
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(capped, "one past the cap is capped");
+        assert_eq!(changes.len(), MAX_DIFF_REPORT);
+        // Under the cap, the flag is false and nothing is lost.
+        after
+            .regions
+            .get_mut(&region_start)
+            .unwrap()
+            .truncate(8 * 3);
+        before
+            .regions
+            .get_mut(&region_start)
+            .unwrap()
+            .truncate(8 * 3);
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(!capped, "three words are under the cap");
+        assert_eq!(changes.len(), 3);
+    }
+
+    /// 多区域撞帽：帽后不再收。原实现 early return，改成 break 后外层区域循环
+    /// 继续跑，每个后续区域还能再 push 一条——表会超出帽。
+    #[test]
+    fn a_diff_past_the_cap_stops_at_the_cap_across_regions() {
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // Three regions, each with more changes than the cap on its own.
+        for region in 0..3u64 {
+            let start = 0x10_000 + region * 0x100_000;
+            let words = MAX_DIFF_REPORT + 1;
+            let mut old_bytes = Vec::with_capacity(words * 8);
+            let mut new_bytes = Vec::with_capacity(words * 8);
+            for index in 0..words {
+                old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
+                new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
+            }
+            before.regions.insert(start, old_bytes);
+            after.regions.insert(start, new_bytes);
+        }
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(capped);
+        assert_eq!(
+            changes.len(),
+            MAX_DIFF_REPORT,
+            "the cap holds across regions, not per region"
+        );
+    }
+
+    /// 输出按地址升序——这是契约。夹具让区域 A 的第二个变化（0x1010）在
+    /// 区域 B 的变化（0x1008）**之前**被访问（地址却更大）：BTreeMap 先走 A 再走
+    /// B，收集序是 0x1000, 0x1010, 0x1008，尾排序把它理成地址序。
+    ///
+    /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
+    #[test]
+    fn diff_answers_in_address_order() {
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // A spans 0x1000..0x1018 (three words); its first and third word change.
+        let mut a_after = vec![1u8; 8];
+        a_after.extend_from_slice(&[0u8; 8]);
+        a_after.extend_from_slice(&[4u8; 8]);
+        before.regions.insert(0x1000, vec![0u8; 24]);
+        after.regions.insert(0x1000, a_after);
+        // B starts inside A at 0x1008; its first word changes.
+        let mut b_after = vec![2u8; 8];
+        b_after.extend_from_slice(&[0u8; 8]);
+        before.regions.insert(0x1008, vec![0u8; 16]);
+        after.regions.insert(0x1008, b_after);
+        let changes = diff(&before, &after);
+        let addresses: Vec<u64> = changes.iter().map(|change| change.address).collect();
+        assert_eq!(
+            addresses,
+            vec![0x1000, 0x1008, 0x1010],
+            "by address, whatever order the regions were visited in"
+        );
+    }
 
     /// 一个没有地址空间的目标不是「没有可扫描区域」。exec 之后或者僵尸状态下，
     /// 持有描述符读出来是空文本；按旧路径读会被标成「不完整」，现在两块区域提取
