@@ -425,8 +425,10 @@ fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("live_stacks needs a session_id"))?;
     let report = registry.stack(session_id).map_err(|error| match error {
-        // The host's words carry the OS's, folded like live_read does, so a
-        // caller cannot tell an unattachable target from a missing session.
+        // The host's words carry the OS's - which target, which page - and
+        // are folded like live_read does. An unknown session is a different
+        // answer (the registry's own words); what is folded is why a known
+        // one could not be captured.
         kotama_registry::ScanError::Host(_) => {
             JsonRpcError::invalid_params("live_stacks: the capture failed")
         }
