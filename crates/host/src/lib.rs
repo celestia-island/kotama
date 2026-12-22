@@ -352,17 +352,6 @@ impl TargetProcess {
         }
         Ok(out)
     }
-    /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。
-    ///
-    /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
-    /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
-    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按映像的
-    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 构造时
-    /// 的快照。
-    ///
-    /// # Errors
-    /// 没有 `module_id` 对应的映像；`rva + len` 越过映像；读失败。
-    #[cfg(target_os = "linux")]
     /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
     ///
     /// [`read_module`](Self::read_module) 与 [`trace_module`](Self::trace_module) 共用：
@@ -408,7 +397,12 @@ impl TargetProcess {
     /// `duration`，返回命中数；到时卸下断点、分离。
     ///
     /// 这是本 crate 的第一个侵入式读：目标被 `PTRACE_ATTACH` 停住、一个字节被
-    /// 换成 `0xCC`、跑、再换回来。门是 `Trace`（见 registry），不是 `ReadMemory`。
+    /// 换成 `0xCC`、跑、再换回来。该由哪个 capability 把门还没裁（今天 catalog
+    /// 把 `live_trace` 标成 `ReadMemory`；见 PLAN）。registry 在接面时定。
+    ///
+    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
+    /// 照常跑。worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
+    /// 这里仍报 `Ok`。多线程目标今天不能用这条路口。
     ///
     /// # Errors
     /// 地址解不出（同 [`read_module`](Self::read_module)）；附加、附加后写断点
@@ -442,8 +436,8 @@ impl TargetProcess {
     ///
     /// `module_id` 反查到映像（指纹就是从它算出来的）。RVA 0 是 ELF 头——
     /// **不是** [`modules`](Self::modules) 的 `base`：那个是可执行段的最小起始，
-    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按
-    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 读
+    /// 比 ELF 头晚一个页面；拿它当基址，`rva=0` 会读到别的字节。边界按映像的
+    /// PT_LOAD 跨度算，但字节是从目标**现在**的内存读的，不是 `LiveElf` 构造时
     /// 的快照。
     ///
     /// # Errors
