@@ -10,7 +10,7 @@ use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
-use crate::{FunctionRowJson, FunctionsJson, PseudoJson};
+use crate::{FunctionRowJson, FunctionsJson, HexJson, PseudoJson, SegmentJson};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -121,13 +121,16 @@ fn the_crate_root_names_every_type() {
         std::any::type_name::<FunctionsJson>(),
         std::any::type_name::<FunctionRowJson>(),
         std::any::type_name::<PseudoJson>(),
+        std::any::type_name::<HexJson>(),
+        std::any::type_name::<SegmentJson>(),
     ];
     for name in names {
         assert!(
             name.starts_with("kotama_contract::cfg::")
                 || name.starts_with("kotama_contract::functions::")
-                || name.starts_with("kotama_contract::pseudo::"),
-            "{name}: the DTOs live in this crate's cfg / functions / pseudo module"
+                || name.starts_with("kotama_contract::pseudo::")
+                || name.starts_with("kotama_contract::hex::"),
+            "{name}: the DTOs live in this crate's cfg / functions / pseudo / hex module"
         );
     }
 }
@@ -313,7 +316,7 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
 fn every_field_has_the_documented_type() {
-    let expected: [(&str, &[&str]); 15] = [
+    let expected: [(&str, &[&str]); 17] = [
         (
             "CfgJson.ts",
             &[
@@ -447,6 +450,27 @@ fn every_field_has_the_documented_type() {
                 "function: FunctionRowJson,",
                 "uri: string,",
                 "text: string,",
+            ],
+        ),
+        (
+            "HexJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "rva: string,",
+                "len: number,",
+                "bytes: string,",
+                "segment: SegmentJson | null,",
+            ],
+        ),
+        (
+            "SegmentJson.ts",
+            &[
+                "rva: string,",
+                "size: number,",
+                "read: boolean,",
+                "write: boolean,",
+                "execute: boolean,",
             ],
         ),
     ];

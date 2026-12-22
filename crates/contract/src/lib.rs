@@ -1,5 +1,5 @@
-//! The `kotama.cfg/1`, `kotama.functions/1` and `kotama.pseudo/1` wire contracts: one
-//! Rust definition each, and the TypeScript generated from them.
+//! The `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1` and `kotama.hex/1`
+//! wire contracts: one Rust definition each, and the TypeScript generated from them.
 //!
 //! These DTOs were moved here from `crates/cli/src/cfg.rs` so that the CLI's
 //! emitter and the frontend's `.ts` come from the same structs. The semantic
@@ -22,6 +22,7 @@
 
 pub mod cfg;
 pub mod functions;
+pub mod hex;
 pub mod pseudo;
 
 // A dropped re-export here fails the build: the tests import these names from
@@ -31,6 +32,7 @@ pub use cfg::{
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
 pub use functions::{FunctionRowJson, FunctionsJson};
+pub use hex::{HexJson, SegmentJson};
 pub use pseudo::PseudoJson;
 
 use std::path::Path;
@@ -42,7 +44,8 @@ pub fn default_out_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings")
 }
 
-/// Export the `kotama.cfg/1`, `kotama.functions/1` and `kotama.pseudo/1` closures
+/// Export the `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1` and
+/// `kotama.hex/1` closures
 /// to `out_dir`.
 ///
 /// The one function both the generator (`examples/regen.rs`) and the drift
@@ -55,7 +58,8 @@ pub fn export_bindings(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
     let config = ts_rs::Config::default().with_out_dir(out_dir);
     CfgJson::export_all(&config)?;
     FunctionsJson::export_all(&config)?;
-    PseudoJson::export_all(&config)
+    PseudoJson::export_all(&config)?;
+    HexJson::export_all(&config)
 }
 
 #[cfg(test)]
