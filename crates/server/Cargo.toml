@@ -11,10 +11,10 @@ publish.workspace = true
 
 [dependencies]
 kotama-registry.workspace = true
-kirino-config.workspace = true
 kotama-mcp.workspace = true
 kotama-proto.workspace = true
 plana.workspace = true
+kirino-config.workspace = true
 axum.workspace = true
 tokio.workspace = true
 serde_json.workspace = true

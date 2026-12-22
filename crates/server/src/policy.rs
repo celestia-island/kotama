@@ -149,11 +149,17 @@ pub fn schema() -> Schema {
 /// Why a policy could not be read from the configuration.
 #[derive(Debug)]
 pub enum PolicyConfigError {
-    /// The file could not be read, parsed, decrypted, or it named a key this face
-    /// does not declare.
+    /// The file could not be parsed, decrypted, or it named a key this face does
+    /// not declare.
     Config(ConfigError),
     /// A value of [`ALLOWED_KEY`] is not an IP address.
     Address(String),
+    /// The path exists and is not a regular file: a directory, a fifo, a device.
+    /// Falling back to the default here would be the failure this face is trying
+    /// to avoid - a policy that looks like it worked.
+    NotAFile(std::path::PathBuf),
+    /// The path could not even be inspected.
+    Stat(std::path::PathBuf, std::io::Error),
 }
 
 impl std::fmt::Display for PolicyConfigError {
@@ -163,6 +169,12 @@ impl std::fmt::Display for PolicyConfigError {
             Self::Address(value) => {
                 write!(formatter, "{ALLOWED_KEY}: {value:?} is not an IP address")
             }
+            Self::NotAFile(path) => {
+                write!(formatter, "{} is not a regular file", path.display())
+            }
+            Self::Stat(path, error) => {
+                write!(formatter, "cannot inspect {}: {error}", path.display())
+            }
         }
     }
 }
@@ -171,24 +183,33 @@ impl std::error::Error for PolicyConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
-            Self::Address(_) => None,
+            Self::Stat(_, error) => Some(error),
+            Self::Address(_) | Self::NotAFile(_) => None,
         }
     }
 }
 
 /// The policy a deployment asked for, read from the file [`CONFIG_FILE`] names.
 ///
-/// Unset names no file; set names one. Either way a file that is not there is
-/// the default, because the family rule is that absence continues to the
-/// fallback - and because there is deliberately no environment variable for the
-/// addresses themselves: a per-knob variable is the shape the family's config
-/// facility exists to replace, and a deployment that needs a public address
-/// should say so in a file that can be reviewed.
+/// Unset names no file and the default stands. There is deliberately no
+/// environment variable for the addresses themselves: one variable per knob is
+/// the shape the family config facility exists to replace, and a deployment that
+/// needs a public address should say so in a file that can be reviewed.
 ///
 /// # Errors
 /// [`PolicyConfigError`] when the file is there and wrong.
 pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
-    let named = std::env::var_os(CONFIG_FILE).map(std::path::PathBuf::from);
+    from_named(std::env::var_os(CONFIG_FILE).map(std::path::PathBuf::from))
+}
+
+/// The branch [`from_config`] takes once the environment has been read.
+///
+/// Split out so both branches are testable without a test mutating the process
+/// environment, which would race every other test in the binary.
+///
+/// # Errors
+/// [`PolicyConfigError`] when the named file is there and wrong.
+fn from_named(named: Option<std::path::PathBuf>) -> Result<BindPolicy, PolicyConfigError> {
     match named {
         Some(path) => from_file(path),
         None => Ok(BindPolicy::lan_only()),
@@ -197,17 +218,23 @@ pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
 
 /// The same, from a file named explicitly.
 ///
-/// The existence check is here rather than in kirino because the two disagree on
-/// an explicitly named path that is missing: kirino reads it and reports
-/// `ConfigError::Read`, while the family rule says a missing file continues to
-/// the fallback. The fallback for this face is the ruling's default.
+/// A file that is not there is the default: the family rule is that absence
+/// continues to the fallback, and this face's fallback is the ruling's default.
+/// A path that is there but is not a regular file is an error instead - a
+/// directory named where a config belongs would otherwise leave the policy at
+/// its default while the operator believed it had been read.
 ///
 /// # Errors
-/// [`PolicyConfigError`] when the file is there and wrong.
+/// [`PolicyConfigError`] when the file is there and wrong, or is not a file.
 pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, PolicyConfigError> {
     let path = path.into();
-    if !path.is_file() {
-        return Ok(BindPolicy::lan_only());
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(PolicyConfigError::NotAFile(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BindPolicy::lan_only());
+        }
+        Err(error) => return Err(PolicyConfigError::Stat(path, error)),
     }
     let store = ConfigStore::builder()
         .schema(schema())
@@ -218,6 +245,11 @@ pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, Poli
 }
 
 /// Read the addresses out of an already-resolved store.
+///
+/// A value that is not a string at all - a TOML array, an integer - reads as the
+/// key being absent and the policy stays at its default. That is kirino's typing
+/// rule, not a choice made here, and it is pinned by a test so that a change to
+/// it is visible rather than silent.
 ///
 /// # Errors
 /// [`PolicyConfigError::Address`] for a value that is not an IP address.
@@ -374,7 +406,14 @@ mod tests {
     fn an_undeclared_key_fails_the_load() {
         let file = scratch("face.bind.allowd = \"203.0.113.7\"\n");
         let error = from_file(file.path()).expect_err("a typo is not a skip");
-        assert!(matches!(error, PolicyConfigError::Config(_)), "{error:?}");
+        assert!(
+            matches!(
+                error,
+                PolicyConfigError::Config(ConfigError::UnknownKey { ref key, .. })
+                    if key == "face.bind.allowd"
+            ),
+            "the offending key is named: {error:?}"
+        );
     }
 
     /// A value that is not an address is an error, not a silently narrower policy.
@@ -401,6 +440,76 @@ mod tests {
         assert!(policy.resolve(socket("0.0.0.0:8080")).is_err());
     }
 
+    /// The policy a deployment asked for by naming no file at all, and by naming
+    /// one that is there: the two branches `from_config` chooses between, without
+    /// a test touching the process environment.
+    ///
+    /// mutate: from-config-forgets-the-name (dropping the name lands on the
+    /// default, and the named address is silently refused).
+    #[test]
+    fn the_named_branch_and_the_unnamed_branch_differ() {
+        let unnamed = from_named(None).expect("no name is the default");
+        assert!(unnamed.resolve(socket("203.0.113.7:1")).is_err());
+
+        let file = scratch("face.bind.allowed = \"203.0.113.7\"\n");
+        let named = from_named(Some(file.path().to_path_buf())).expect("reads");
+        assert!(named.resolve(socket("203.0.113.7:1")).is_ok());
+    }
+
+    /// A path that exists and is not a regular file is an error. Falling back to
+    /// the default here would leave the operator with a policy that looks read
+    /// and is not.
+    ///
+    /// mutate: any-path-counts-as-missing (a directory then reads as the default).
+    #[test]
+    fn a_directory_where_a_configuration_belongs_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("kotama-policy-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("make the directory");
+        let error = from_file(&dir).expect_err("a directory is not a file");
+        assert!(matches!(error, PolicyConfigError::NotAFile(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// This face declares exactly one key, and it is the one the file has to
+    /// spell. Declaring a second would quietly widen what the file may carry.
+    #[test]
+    fn the_schema_declares_one_key() {
+        let schema = schema();
+        assert_eq!(schema.keys().len(), 1, "one key, not a bag of them");
+        assert_eq!(schema.keys()[0].path(), ALLOWED_KEY);
+    }
+
+    /// A TOML array or integer reads as the key being absent, and the policy
+    /// stays at its default. That is kirino typing, not a rule chosen here; this
+    /// pins it so a change upstream shows up as a red test rather than a policy
+    /// that silently narrowed.
+    #[test]
+    fn a_value_that_is_not_a_string_reads_as_absent() {
+        for body in [
+            "face.bind.allowed = [\"203.0.113.7\"]\n",
+            "face.bind.allowed = 7\n",
+        ] {
+            let file = scratch(body);
+            let policy = from_file(file.path()).expect("typing is not an error here");
+            assert!(
+                policy.resolve(socket("203.0.113.7:1")).is_err(),
+                "a non-string value names nothing: {body:?}"
+            );
+        }
+    }
+
+    /// Empty pieces between commas are skipped rather than rejected: a trailing
+    /// comma is a typo, not a request for the empty address.
+    #[test]
+    fn empty_fragments_are_skipped() {
+        let file = scratch("face.bind.allowed = \"203.0.113.7,,\"\n");
+        let policy = from_file(file.path()).expect("reads");
+        assert!(policy.resolve(socket("203.0.113.7:1")).is_ok());
+    }
     /// A scratch file that removes itself.
     struct Scratch {
         path: std::path::PathBuf,
