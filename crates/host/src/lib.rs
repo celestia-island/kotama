@@ -455,11 +455,14 @@ fn map_inodes(text: &str) -> std::collections::HashMap<String, String> {
         let (Some(dev), Some(inode)) = (fields.next(), fields.next()) else {
             continue;
         };
-        let path: Vec<&str> = fields.collect();
+        // The same rule parse_maps uses: the first token is the path. A path with
+        // a space in it is truncated there too, and both must agree or the
+        // lookup misses and the cache goes back to an empty inode.
+        let path = fields.next().unwrap_or_default();
         if path.is_empty() {
             continue;
         }
-        out.entry(path.join(" "))
+        out.entry(path.to_string())
             .or_insert_with(|| format!("{dev}:{inode}"));
     }
     out
