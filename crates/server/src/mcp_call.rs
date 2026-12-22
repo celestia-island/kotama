@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Seven tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next` and `ptr_scan`
-//! are the first things on the other side of it. The other sixteen are declared in the catalog,
+//! Eight tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `ptr_scan` and `live_stacks`
+//! are the first things on the other side of it. The other fifteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! sixteen is answered with an error that names it, not with a result invented to
+//! fifteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the sixteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the fifteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -71,6 +71,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
+        "live_stacks" => live_stacks(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -418,6 +419,56 @@ fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "truncated": outcome.truncated,
     }))
 }
+fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_stacks needs a session_id"))?;
+    let report = registry.stack(session_id).map_err(|error| match error {
+        // The host's words carry the OS's - which target, which page - and
+        // are folded like live_read does. An unknown session is a different
+        // answer (the registry's own words); what is folded is why a known
+        // one could not be captured.
+        kotama_registry::ScanError::Host(_) => {
+            JsonRpcError::invalid_params("live_stacks: the capture failed")
+        }
+        other => JsonRpcError::invalid_params(&format!("live_stacks: {other}")),
+    })?;
+    // A frame is a stable identity - uri, module, rva as a hex string (a JSON
+    // number drops the top bits of an address) - and nothing carries an
+    // absolute address: rip minus the first frame's rva is the module base,
+    // which is exactly what live_modules keeps home.
+    let threads: Vec<Value> = report
+        .threads
+        .iter()
+        .map(|thread| {
+            let frames: Vec<Value> = thread
+                .frames
+                .iter()
+                .map(|frame| {
+                    json!({
+                        "uri": frame.uri,
+                        "module": frame.module,
+                        "rva": format!("0x{:x}", frame.rva),
+                        "symbol": frame.symbol,
+                        "displacement": frame.displacement,
+                    })
+                })
+                .collect();
+            json!({
+                "thread_id": thread.thread_id,
+                "in_image": thread.in_image,
+                "frames": frames,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "threads": threads,
+        "count": threads.len(),
+        "skipped": report.skipped,
+    }))
+}
+
 fn ptr_scan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -545,6 +596,7 @@ mod tests {
             "scan_start",
             "scan_next",
             "ptr_scan",
+            "live_stacks",
         ];
         let refused = kotama_mcp::tools()
             .iter()
@@ -552,7 +604,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 16,
+            refused.len() >= 15,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -855,6 +907,118 @@ mod tests {
         assert!(error.message.contains("no session by that id"), "{error:?}");
     }
 
+    /// `live_stacks` 回线程栈：一条线程一个条目、帧带 module + rva；
+    /// 未知会话按名拒。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_stacks_answers_thread_stacks_with_module_and_rva() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": child.id().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let report = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+            )
+            .expect("stacks"),
+        );
+        let threads = report["threads"].as_array().expect("threads");
+        assert!(!threads.is_empty(), "at least one thread: {report}");
+        assert_eq!(report["count"].as_u64(), Some(threads.len() as u64));
+        // No absolute address on the wire: rip minus the first frame's rva is
+        // the module base, which is live_modules' to keep home.
+        assert!(
+            !threads.iter().any(|thread| thread.get("rip").is_some()),
+            "no absolute address on the wire: {report}"
+        );
+        let mut saw_uri = false;
+        for thread in threads {
+            let frames = thread["frames"].as_array().expect("frames");
+            assert!(!frames.is_empty(), "a thread has frames: {thread}");
+            for frame in frames {
+                assert!(
+                    frame["rva"]
+                        .as_str()
+                        .is_some_and(|rva| rva.starts_with("0x")),
+                    "rva is a hex string: {frame}"
+                );
+                let module = frame["module"].as_str().expect("module is a path");
+                if !module.is_empty() {
+                    assert!(
+                        frame["uri"]
+                            .as_str()
+                            .is_some_and(|uri| uri.starts_with("kotama://")),
+                        "a frame in a fingerprinted module carries a uri: {frame}"
+                    );
+                    saw_uri = true;
+                }
+            }
+        }
+        assert!(saw_uri, "sleep's own frames carry uris: {report}");
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "live_stacks", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("no such session");
+        assert_eq!(error.code, -32602, "{error:?}");
+        // The registry's own words for an unknown id (the scan lane's
+        // wording, same as ptr_scan): refused by name, not answered.
+        assert!(error.message.contains("denied (Unknown)"), "{error:?}");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 抓不到时 host 的话被折成一句：目标 attach 不了、线程表读不到、找不到主映像
+    /// 都是一个答案——调用方分不出目标还在不在。
+    ///
+    /// mutate: host-words-leak (the host's own message reaches the caller).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_stacks_folds_the_host_error_into_one_phrase() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": child.id().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+        )
+        .expect_err("the target is gone");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert_eq!(
+            error.message, "Invalid params: live_stacks: the capture failed",
+            "the host's words do not reach the caller"
+        );
+    }
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
     /// 已知量：任何 ELF 模块的 rva 0..4 都是 `\x7fELF`。
     ///

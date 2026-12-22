@@ -116,7 +116,7 @@ pub fn tools() -> Vec<Tool> {
             "live_stacks",
             Group::LiveReadOnly,
             Some(ReadMemory),
-            "Thread stacks; frames carry module and RVA, so a frame can be followed up without an address.",
+            "Thread stacks; frames carry a kotama:// uri, module and RVA, so a frame can be followed up without an address. Invasive but read-only: each thread is stopped briefly. No symbols on Linux; an -O2 image may yield few or spurious frames.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
         ),

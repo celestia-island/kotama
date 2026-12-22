@@ -209,6 +209,16 @@ impl Session {
     ) -> Result<crate::scanner::ScanSession, HostError> {
         crate::scanner::first_scan(&self.process, value)
     }
+
+    /// 线程栈回溯：每线程一条栈，帧带 module + RVA。
+    ///
+    /// 短暂停住目标的线程（ptrace attach）——**不是**冻结机制。
+    ///
+    /// # Errors
+    /// 线程表 / 模块表枚举失败、找不到主映像，或一条线程都抓不到。
+    pub fn stack(&self) -> Result<crate::stack_types::StackReport, HostError> {
+        crate::stack::capture_all_threads(&self.process, crate::stack_types::DEFAULT_MAX_FRAMES)
+    }
     /// 以 `module_id` 定位、以 RVA 读目标内存，经这个 handle。
     ///
     /// 同 [`modules`](Self::modules)：读，决定权在 registry。base 在这里解，面拿不到。
