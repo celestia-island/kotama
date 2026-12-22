@@ -149,7 +149,7 @@ pub fn tools() -> Vec<Tool> {
             "scan_next",
             Group::Scan,
             Some(ReadMemory),
-            "Narrow a scan. kind: unchanged | changed | increased | decreased; times repeats it. Returns the count trajectory.",
+            "Narrow a scan. kind: unchanged | changed | increased | decreased; times repeats it with no pause. Returns the hits, the count and the truncation flag.",
             json!({
                 "scan_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["unchanged", "changed", "increased", "decreased"]},

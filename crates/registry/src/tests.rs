@@ -710,3 +710,203 @@ fn scan_start_finds_a_value_we_put_in_memory() {
     ));
     drop(sentinel);
 }
+
+/// 续扫：值变了 → Changed 保留；Unchanged 丢；未知 scan_id 报 UnknownScan。
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_next_narrows_by_predicate() {
+    let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*sentinel) as u64;
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+        )
+        .expect("first scan");
+    assert!(!out.scan_id.is_empty(), "a scan has an id");
+    assert!(out.hits.iter().any(|h| h.address == address));
+    *sentinel = 0x5555_6666_7777_8888;
+    let changed = registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Changed, 1)
+        .expect("changed");
+    assert!(
+        changed.hits.iter().any(|h| h.address == address),
+        "the value changed, Changed keeps the address"
+    );
+    // next_scan refreshes the history, so change the value again before asking
+    // for Unchanged - the refreshed one becomes the old one.
+    *sentinel = 0x9999_aaaa_bbbb_cccc;
+    let unchanged = registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1)
+        .expect("unchanged");
+    assert!(
+        !unchanged.hits.iter().any(|h| h.address == address),
+        "its value is no longer its old one, Unchanged drops it"
+    );
+    assert!(matches!(
+        registry.scan_next("scan-999", &kotama_host::scanner::Predicate::Unchanged, 1),
+        Err(ScanError::UnknownScan)
+    ));
+    drop(sentinel);
+}
+
+/// 关闭会话把它的扫描一起清掉：scan_next 报 UnknownScan，不留孤儿。
+#[cfg(target_os = "linux")]
+#[test]
+fn close_drops_the_scans_of_a_session() {
+    let sentinel = Box::new(0x0bad_cafe_dead_beef_u64);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x0bad_cafe_dead_beef),
+        )
+        .expect("first scan");
+    assert!(registry.close("s1"));
+    assert!(
+        matches!(
+            registry.scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1),
+            Err(ScanError::UnknownScan)
+        ),
+        "a closed session leaves no scan behind"
+    );
+    drop(sentinel);
+}
+
+/// `scan_id` 绑会话身份：close 后同 id 重注册，旧扫描无效。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reregistered_session_does_not_revive_an_old_scan() {
+    let sentinel = Box::new(0x0bad_cafe_dead_beef_u64);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x0bad_cafe_dead_beef),
+        )
+        .expect("first scan");
+    registry.close("s1");
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    assert!(matches!(
+        registry.scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1),
+        Err(ScanError::UnknownScan)
+    ));
+    drop(sentinel);
+}
+
+/// 扫描会话有上限：最旧的被挤掉。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_oldest_scan_is_evicted_at_the_cap() {
+    let sentinel = Box::new(0x1111_2222_3333_4444_u64);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let mut first = String::new();
+    for round in 0..8 {
+        let out = registry
+            .scan_start(
+                "s1",
+                &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+            )
+            .expect("scan");
+        if round == 0 {
+            first = out.scan_id.clone();
+        }
+    }
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+        )
+        .expect("the ninth scan");
+    assert!(matches!(
+        registry.scan_next(&first, &kotama_host::scanner::Predicate::Unchanged, 1),
+        Err(ScanError::UnknownScan)
+    ));
+    assert!(registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1)
+        .is_ok());
+    drop(sentinel);
+}
+
+/// 写回：Changed 之后的那一轮就是新的「上一轮」——同值再 Unchanged 仍保留。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_changed_scan_writes_its_history_back() {
+    let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*sentinel) as u64;
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+        )
+        .expect("first scan");
+    *sentinel = 0x5555_6666_7777_8888;
+    let changed = registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Changed, 1)
+        .expect("changed");
+    assert!(changed.hits.iter().any(|h| h.address == address));
+    // No further change: if Changed wrote back, Unchanged now keeps it (it did
+    // not move since); without the write-back the old value is still the
+    // history and Unchanged would drop it.
+    let kept = registry
+        .scan_next(&out.scan_id, &kotama_host::scanner::Predicate::Unchanged, 1)
+        .expect("unchanged");
+    assert!(
+        kept.hits.iter().any(|h| h.address == address),
+        "the value did not move since Changed, so Unchanged keeps it"
+    );
+    drop(sentinel);
+}
+
+/// 16 路并发 scan_next 全都要答（串行化后不烧重试预算）。
+#[cfg(target_os = "linux")]
+#[test]
+fn many_concurrent_scan_next_calls_all_answer() {
+    let sentinel = Box::new(0x1111_2222_3333_4444_u64);
+    let registry = std::sync::Arc::new(Registry::new());
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1111_2222_3333_4444),
+        )
+        .expect("first scan");
+    let scan_id = out.scan_id.clone();
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let registry = std::sync::Arc::clone(&registry);
+        let scan_id = scan_id.clone();
+        handles.push(std::thread::spawn(move || {
+            registry.scan_next(&scan_id, &kotama_host::scanner::Predicate::Unchanged, 1)
+        }));
+    }
+    for handle in handles {
+        let result = handle.join().expect("no panic");
+        assert!(
+            result.is_ok(),
+            "a live scan never answers UnknownScan: {result:?}"
+        );
+    }
+    drop(sentinel);
+}

@@ -185,6 +185,8 @@ impl std::error::Error for ReadError {
 pub enum ScanError {
     /// 会话未知，或它的 grant 没有 `ReadMemory`。
     Denied(Verdict),
+    /// 没有这个 `scan_id`（或它属于的会话已经关闭）。
+    UnknownScan,
     /// 区域枚举失败。
     Host(kotama_host::HostError),
 }
@@ -193,6 +195,7 @@ impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Denied(verdict) => write!(f, "denied ({verdict:?})"),
+            Self::UnknownScan => f.write_str("no scan has that id"),
             Self::Host(error) => write!(f, "scan failed: {error}"),
         }
     }
@@ -202,7 +205,7 @@ impl std::error::Error for ScanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Host(error) => Some(error),
-            Self::Denied(_) => None,
+            Self::Denied(_) | Self::UnknownScan => None,
         }
     }
 }
@@ -210,11 +213,16 @@ impl std::error::Error for ScanError {
 /// 一次首扫的结果。
 #[derive(Clone, Debug)]
 pub struct ScanOutcome {
+    /// 这次扫描的 id；`scan_next` 要它。
+    pub scan_id: String,
     /// 命中集（升序）。
     pub hits: Vec<kotama_host::scanner::ScanHit>,
-    /// 首扫撞上命中上限——候选集不完整。
+    /// 撞上命中上限——候选集不完整。
     pub truncated: bool,
 }
+
+/// 扫描谓词的别名（host 的 `scanner::Predicate`）。
+pub use kotama_host::scanner::Predicate as ScanPredicate;
 
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
 pub type ScanValue = kotama_host::scanner::Value;
@@ -227,11 +235,27 @@ pub type ScanValue = kotama_host::scanner::Value;
 /// its decision recorded after a later one's.
 pub struct Registry {
     state: Mutex<State>,
+    /// `scan_next` 的读-算-写串行化：版本重试不是给高并发用的，排队比抢着重试好。
+    scan_guard: Mutex<()>,
 }
 
 struct State {
     sessions: HashMap<String, Registered>,
     audit: Vec<Decision>,
+    /// 扫描会话：键是 `scan_id`（`scan_next` 只拿得到它）。
+    scans: HashMap<String, StoredScan>,
+    /// 下一个 `scan_id` 的号。
+    next_scan_id: u64,
+}
+
+/// 存在注册表里的一个扫描会话，连同它属于哪个 session。
+struct StoredScan {
+    session_id: String,
+    /// 注册的 `Session` 的身份——用来认出「同一个会话」与「同 id 的新会话」。
+    session_arc: usize,
+    /// 版本：并发写回时谁先谁后靠它，读-改-写不会丢更新。
+    version: u64,
+    session: kotama_host::scanner::ScanSession,
 }
 
 impl Default for Registry {
@@ -245,9 +269,12 @@ impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            scan_guard: Mutex::new(()),
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 audit: Vec::new(),
+                scans: HashMap::new(),
+                next_scan_id: 0,
             }),
         }
     }
@@ -429,8 +456,8 @@ impl Registry {
 
     /// 首扫：在可写区域里找精确值，返回命中。
     ///
-    /// 门是 `ReadMemory`。**扫描会话不在这里留**：catalog 的 `scan_next` 要的是
-    /// `scan_id`，而 `scan_start` 今天不发它——存储与 id 口径随 `scan_next` 一起定。
+    /// 门是 `ReadMemory`。扫描会话存在这里、键是它的 `scan_id`（`scan_next` 只
+    /// 拿得到它）；连同它所属的 `session_id`。上限 8 个，最旧的被挤掉。
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
@@ -439,10 +466,119 @@ impl Registry {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let session = handle.first_scan(value).map_err(ScanError::Host)?;
-        Ok(ScanOutcome {
-            hits: session.hits,
+        let outcome = ScanOutcome {
+            scan_id: String::new(),
+            hits: session.hits.clone(),
             truncated: session.truncated,
-        })
+        };
+        // The scan lives in the registry, keyed by a scan id: scan_next takes
+        // no session id, so the id has to carry its own lookup. The session id
+        // rides along for the grant check.
+        let arc_id = std::sync::Arc::as_ptr(&handle) as usize;
+        let mut state = self.lock();
+        // The scan ran outside the lock: the session must still be the one
+        // that granted it - not closed, not replaced by a re-registration.
+        match state.sessions.get(id) {
+            Some(registered) if std::sync::Arc::ptr_eq(&registered.session, &handle) => {}
+            _ => return Err(ScanError::Denied(Verdict::Unknown)),
+        }
+        // Bounded: an unbounded map of scans is a slow leak with no release
+        // channel on the wire. The oldest is dropped to make room.
+        const MAX_SCANS: usize = 8;
+        while state.scans.len() >= MAX_SCANS {
+            let Some(oldest) = state
+                .scans
+                .keys()
+                .min_by_key(|key| {
+                    key.strip_prefix("scan-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .cloned()
+            else {
+                break;
+            };
+            state.scans.remove(&oldest);
+        }
+        let scan_id = format!("scan-{}", state.next_scan_id);
+        state.next_scan_id += 1;
+        state.scans.insert(
+            scan_id.clone(),
+            StoredScan {
+                session_id: id.to_string(),
+                session_arc: arc_id,
+                version: 0,
+                session,
+            },
+        );
+        Ok(ScanOutcome { scan_id, ..outcome })
+    }
+
+    /// 续扫：按谓词筛上一轮命中，`times` 次（立即重复，无停顿——等待由调用方决定）。
+    ///
+    /// 门是 `ReadMemory`，按扫描会话所属的 `session_id` 查 grant —— `scan_next`
+    /// 只拿得到 `scan_id`，所以扫描会话随身带着它的 session。
+    ///
+    /// # Errors
+    /// `ScanError::UnknownScan` when `scan_id` names nothing; `ScanError::Denied`
+    /// when the owning session is gone or lacks `ReadMemory`.
+    pub fn scan_next(
+        &self,
+        scan_id: &str,
+        predicate: &kotama_host::scanner::Predicate,
+        times: u32,
+    ) -> Result<ScanOutcome, ScanError> {
+        // Serialise the read-compute-write. The version check below still covers
+        // a close or an eviction landing mid-scan; with the guard, concurrent
+        // scan_next calls queue instead of burning the retry budget and
+        // reporting a live scan as unknown.
+        let _scanning = self
+            .scan_guard
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rounds = times.max(1);
+        // Read-compute-write is not atomic across the lock; a version tells
+        // whether somebody else moved the scan in the meantime. When they did,
+        // run it again on what they left - the loss would be a hit the caller
+        // asked for and did not see.
+        for _attempt in 0..8 {
+            let (session_id, session_arc, version, mut session) = {
+                let state = self.lock();
+                let Some(stored) = state.scans.get(scan_id) else {
+                    return Err(ScanError::UnknownScan);
+                };
+                (
+                    stored.session_id.clone(),
+                    stored.session_arc,
+                    stored.version,
+                    stored.session.clone(),
+                )
+            };
+            let (verdict, handle) = self.authorize_handle(&session_id, Capability::ReadMemory);
+            let handle = handle.ok_or(ScanError::Denied(verdict))?;
+            // The session that granted the scan must still be the registered
+            // one: a close and a re-registration under the same id is not it.
+            if std::sync::Arc::as_ptr(&handle) as usize != session_arc {
+                return Err(ScanError::UnknownScan);
+            }
+            for _ in 0..rounds {
+                session = handle.next_scan(&session, predicate);
+            }
+            let outcome = ScanOutcome {
+                scan_id: scan_id.to_string(),
+                hits: session.hits.clone(),
+                truncated: session.truncated,
+            };
+            let mut state = self.lock();
+            let Some(stored) = state.scans.get_mut(scan_id) else {
+                return Err(ScanError::UnknownScan);
+            };
+            if stored.version == version && stored.session_arc == session_arc {
+                stored.session = session;
+                stored.version += 1;
+                return Ok(outcome);
+            }
+        }
+        Err(ScanError::UnknownScan)
     }
     /// The reference for a session, if it is registered.
     #[must_use]
@@ -472,7 +608,9 @@ impl Registry {
     /// session's history is still history.
     pub fn close(&self, id: &str) -> bool {
         // mutate: M6 (close keeps the handle)
-        self.lock().sessions.remove(id).is_some()
+        let mut state = self.lock();
+        state.scans.retain(|_, scan| scan.session_id != id);
+        state.sessions.remove(id).is_some()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
