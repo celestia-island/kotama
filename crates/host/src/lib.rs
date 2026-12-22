@@ -41,8 +41,6 @@ pub mod wire;
 #[cfg(target_os = "linux")]
 use std::fs::File;
 #[cfg(target_os = "linux")]
-use std::io::{Read as _, Seek as _};
-#[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 
 use kotama::AddressSpace;
@@ -152,6 +150,25 @@ pub fn parse_start_time(stat: &[u8]) -> Option<String> {
     // mutate: M4 (starttime off by one)
     Some(after_comm.split_whitespace().nth(19)?.to_string())
 }
+/// Read a /proc file whole through positional reads, so that concurrent callers
+/// on one descriptor do not share an offset.
+#[cfg(target_os = "linux")]
+fn read_whole_at(file: &File) -> std::io::Result<String> {
+    let mut out = Vec::new();
+    let mut offset = 0_u64;
+    let mut buffer = [0_u8; 16 * 1024];
+    loop {
+        let read = file.read_at(&mut buffer, offset)?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buffer[..read]);
+        offset += read as u64;
+    }
+    // A maps file is ASCII; lossy keeps the error out of the signature.
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -223,15 +240,28 @@ impl TargetProcess {
         // From the descriptor this handle opened, never from the pid: see its
         // field comment. Reading the path here would answer about whichever
         // process holds the pid now.
-        let mut file = &self.maps;
-        file.seek(std::io::SeekFrom::Start(0))
-            .map_err(|e| HostError::Proc(format!("maps: rewind: {e}")))?;
-        let mut maps = String::new();
-        file.read_to_string(&mut maps)
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
-        Ok(parse_modules(&maps, |address, length| {
-            self.read_absolute(address, length)
-        }))
+        //
+        // `read_at` rather than seek-then-read: the handle is shared - the
+        // registry hands the same session to every caller of the face - and a
+        // shared file offset is a race. Two readers seeking and reading the same
+        // descriptor tear each other; a positional read has no offset to share.
+        // The distinction outlives the target too: a positional read on a dead
+        // task reports ESRCH every time, where a sequential one would hit end of
+        // file once the seq_file had been consumed and answer with nothing.
+        let maps = read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let modules = parse_modules(&maps, |address, length| self.read_absolute(address, length));
+        // No modules from a target is not an empty table. After an exec the old
+        // address space is gone while the descriptor still opens; every header
+        // read underneath the table fails, and what is left parses to nothing.
+        // A zombie reads empty the same way. Answering with no modules would be
+        // the same silent lie as answering about another process.
+        if modules.is_empty() {
+            return Err(HostError::Proc(
+                "maps: the target has no address space left to read (executed away, or a zombie)"
+                    .to_string(),
+            ));
+        }
+        Ok(modules)
     }
 
     /// 取第一个（或指定基址的）wine PE 模块的活体映像（整像缓存）。
@@ -860,13 +890,136 @@ mod tests {
         let error = target.modules().expect_err("a dead target has no table");
         let message = error.to_string();
         assert!(
-            message.contains("No such process"),
+            message.contains("(os error 3)"),
             "the descriptor fails as ESRCH, which a path read would not: {message}"
         );
         assert!(
-            !message.contains("No such file"),
-            "a path lookup leaked through: {message}"
+            !message.contains("(os error 2)"),
+            "a path lookup leaked through with ENOENT: {message}"
         );
+    }
+
+    /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
+    /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读没有
+    /// 游标可分享。
+    ///
+    /// mutate: shared-cursor (seek-then-read on one descriptor tears under load).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn concurrent_module_reads_on_one_handle_agree() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = TargetProcess::open(pid).expect("open the child");
+        // The child adds a mapping or two (the vdso) a moment after exec; a
+        // reference taken before that differs from later reads for reasons that
+        // have nothing to do with concurrency.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let expected = target.modules().expect("a reference table").len();
+        assert!(expected > 1, "a real target maps several images");
+        let shared = std::sync::Arc::new(target);
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let shared = std::sync::Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..400 {
+                    let table = shared.modules().expect("every read succeeds");
+                    assert_eq!(table.len(), expected, "no torn table");
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().expect("no panic");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 连续两次调用给同一张表：位置读每次都从头开始，不依赖上次读到的位置。
+    ///
+    /// mutate: no-rewind (a shared offset leaves the second call with nothing).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_consecutive_module_reads_agree() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = TargetProcess::open(pid).expect("open the child");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let first = target.modules().expect("first");
+        let second = target.modules().expect("second");
+        assert_eq!(first.len(), second.len());
+        assert!(
+            second.len() > 1,
+            "the second read is not empty: {}",
+            second.len()
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// 目标 exec 之后，同一描述符读到的地址空间已经不是打开时那个：mm 换了，maps
+    /// 读出来是空的。这不是「没有模块」，是「这张表描述的东西没了」——必须报错，
+    /// 不能答一张空表（seam 实测：read_absolute 报错而旧写法 modules() 返回 Ok(空)）。
+    ///
+    /// mutate: empty-is-a-table (answering Ok(vec![]) when maps reads empty).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_target_that_executed_away_has_no_module_table() {
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "read line; exec /bin/sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn a target that will exec");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        let target = TargetProcess::open(pid).expect("open the shell");
+        assert!(target.modules().expect("the shell has a table").len() > 1);
+        // Tell it to exec; the descriptor now belongs to an address space that is gone.
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(
+                b"go
+",
+            )
+            .expect("tell it to exec");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match target.modules() {
+                Err(error) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.contains("no address space"),
+                        "the empty maps is named as such: {message}"
+                    );
+                    break;
+                }
+                Ok(table) if std::time::Instant::now() < deadline => {
+                    assert!(
+                        table.len() > 1,
+                        "a live shell has rows, an exec'd one has none"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(table) => panic!("exec never happened; still {} rows", table.len()),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
