@@ -271,7 +271,8 @@ fn the_capability_grants_exactly_what_the_view_drives() {
 /// The shell's `functions` path gives the CLI's own document: the two are the
 /// same projection over the same module.
 ///
-/// mutate: functions-not-the-cli (a shell that reads a different table).
+/// mutate: functions-not-the-cli (a shell that reads a different table) —
+/// the serialisation equality catches it.
 #[test]
 fn functions_for_is_the_cli_projection() {
     let Some(sample) = host_sample() else {
@@ -291,7 +292,7 @@ fn functions_for_is_the_cli_projection() {
     );
 }
 
-/// mutate: functions-empty-path-allowed
+/// mutate: functions-empty-path-allowed — the empty path equality catches it.
 #[test]
 fn functions_refuses_an_empty_path() {
     assert_eq!(
@@ -324,7 +325,8 @@ fn functions_failures_keep_their_text() {
 /// The `functions` command is on the wire under its own name: driving `invoke`
 /// through the registered handler answers a `kotama.functions/1` document.
 ///
-/// mutate: functions-command-unregistered (the handler list loses it).
+/// mutate: functions-command-unregistered (the handler list loses it) — the
+/// invoke test catches it.
 #[test]
 fn invoke_reaches_the_functions_command() {
     use tauri::ipc::InvokeBody;
