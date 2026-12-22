@@ -487,6 +487,13 @@ fn invoke_reaches_the_pseudo_command() {
     let Some(sample) = host_sample() else {
         return;
     };
+    // Pick a real second function so the wire's `function` key is proven to
+    // arrive: the answer must name it, not the first function.
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let table = kotama_cfg::functions(&module);
+    let Some(second) = table.functions.get(1) else {
+        return;
+    };
     let app = crate::register(mock_builder())
         .build(mock_context(noop_assets()))
         .expect("mock app should build");
@@ -500,7 +507,7 @@ fn invoke_reaches_the_pseudo_command() {
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
         url: "tauri://localhost".parse().unwrap(),
         headers: Default::default(),
-        body: InvokeBody::Json(serde_json::json!({ "path": sample })),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample, "function": second.rva })),
     };
     let body = get_ipc_response(&webview, request).expect("pseudo should resolve");
     let tauri::ipc::InvokeResponseBody::Json(text) = body else {
@@ -508,6 +515,11 @@ fn invoke_reaches_the_pseudo_command() {
     };
     let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
     assert_eq!(json["schema"], "kotama.pseudo/1", "{json}");
+    assert_eq!(
+        json["function"]["rva"],
+        second.rva.as_str(),
+        "the wire's `function` key reached the projection: {json}"
+    );
     assert!(json["text"].as_str().is_some_and(|text| !text.is_empty()));
     assert!(
         json["uri"]

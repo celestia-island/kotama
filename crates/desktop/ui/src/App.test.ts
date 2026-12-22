@@ -120,6 +120,20 @@ describe("the shell", () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(invoke).toHaveBeenCalledWith("pseudo", { path: "/bin/ls", function: "0x1040" });
   });
+  it("refuses a bad function address in the pseudo-C view before invoking", async () => {
+    const wrapper = mountShell();
+    await nextTick();
+    const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text().includes("Pseudo-C"));
+    await tab!.trigger("click");
+    await nextTick();
+    await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+    await wrapper.find("input[placeholder=\"0x1040 (optional)\"]").setValue("nonsense");
+    invoke.mockClear();
+    await wrapper.find(".kotama-bar-actions [aria-label=Open]").trigger("click");
+    await nextTick();
+    expect(invoke).not.toHaveBeenCalled();
+    expect(wrapper.find(".kotama-error").text()).toContain("Not an address");
+  });
   it("renders the pseudo-C text the shell answered", async () => {
     invoke.mockResolvedValue({
       schema: "kotama.pseudo/1",
