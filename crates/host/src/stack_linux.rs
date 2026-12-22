@@ -272,6 +272,69 @@ fn live_image(process: &TargetProcess, path: &str) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
 
+    /// 夹具：一份 C 源编成二进制，放在自己的唯一目录里；drop 时删目录。
+    struct Fixture {
+        dir: std::path::PathBuf,
+        binary: std::path::PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn build_fixture(source: &str) -> Option<Fixture> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-stack-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).expect("make the stack fixture directory");
+        let source_path = dir.join("stacker.c");
+        let binary = dir.join("stacker");
+        std::fs::write(&source_path, source).expect("write the stack fixture source");
+        if crate::test_support::cc(&[
+            "-O0".as_ref(),
+            "-pthread".as_ref(),
+            "-o".as_ref(),
+            binary.as_os_str(),
+            source_path.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skip: no cc to build the stack fixture");
+            return None;
+        }
+        Some(Fixture { dir, binary })
+    }
+
+    /// 起夹具、让它跑进忙循环、打开目标。`Spawned` 在 drop 时 kill+wait。
+    fn start(fixture: &Fixture) -> (crate::test_support::Spawned, i32, TargetProcess) {
+        let spawned = crate::test_support::Spawned::new(&fixture.binary, &[]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let pid = i32::try_from(spawned.child.id()).expect("pid fits");
+        let process = TargetProcess::open(pid).expect("open the child");
+        (spawned, pid, process)
+    }
+
+    /// on-disk 的 symtab 里的函数条目（活体内存里没有 .symtab）。
+    fn functions_of(fixture: &Fixture) -> Vec<kotama::FunctionEntry> {
+        let bytes = std::fs::read(&fixture.binary).expect("read the fixture");
+        let module = kotama_image::LoadedModule::parse(&bytes).expect("parse the fixture");
+        kotama_scan::discover(&module)
+    }
+
+    fn named(functions: &[kotama::FunctionEntry], name: &str) -> kotama::FunctionEntry {
+        functions
+            .iter()
+            .find(|function| function.name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("no function named {name} in the fixture"))
+            .clone()
+    }
+
     /// 抓自己的 C 夹具：`leaf → middle → main` 的帧链按栈序出现；帧的
     /// `module_base` 是 RVA 0（`LiveElf.base`），`rva` 落在 `leaf` / `middle`
     /// 的区间里（函数区间来自 on-disk 的 symtab——活体内存里没有 .symtab）。
@@ -279,60 +342,19 @@ mod tests {
     /// mutate: no-frame-walk (only the rip frame), rva-from-module-info-base.
     #[test]
     fn a_running_target_shows_its_frames() {
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = Dir(std::env::temp_dir().join(format!(
-            "kotama-stack-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        )));
-        std::fs::create_dir(&dir.0).expect("mkdir");
-        let source = dir.0.join("stacker.c");
-        let binary = dir.0.join("stacker");
-        std::fs::write(
-            &source,
+        let Some(fixture) = build_fixture(
             r#"volatile unsigned long kotama_spin = 0;
 __attribute__((noinline)) void leaf(void) { for (;;) { kotama_spin++; } }
 __attribute__((noinline)) void middle(void) { leaf(); }
 int main(void) { middle(); return 0; }
 "#,
-        )
-        .expect("write source");
-        if crate::test_support::cc(&[
-            "-O0".as_ref(),
-            "-o".as_ref(),
-            binary.as_os_str(),
-            source.as_os_str(),
-        ])
-        .is_none()
-        {
-            eprintln!("skip: no cc to build the stack fixture");
+        ) else {
             return;
-        }
-        // The function ranges come from the file's symtab: nothing in the live
-        // image carries it (section headers are not mapped).
-        let bytes = std::fs::read(&binary).expect("read the fixture");
-        let module = kotama_image::LoadedModule::parse(&bytes).expect("parse the fixture");
-        let functions = kotama_scan::discover(&module);
-        let entry = |name: &str| {
-            functions
-                .iter()
-                .find(|function| function.name.as_deref() == Some(name))
-                .unwrap_or_else(|| panic!("no function named {name} in the fixture"))
-                .clone()
         };
-        let leaf = entry("leaf");
-        let middle = entry("middle");
-
-        let spawned = crate::test_support::Spawned::new(&binary, &[]);
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let pid = i32::try_from(spawned.child.id()).expect("pid fits");
-        let process = TargetProcess::open(pid).expect("open the child");
+        let functions = functions_of(&fixture);
+        let leaf = named(&functions, "leaf");
+        let middle = named(&functions, "middle");
+        let (_spawned, pid, process) = start(&fixture);
         let report = capture_all_threads(&process, 16).expect("capture stacks");
         assert_eq!(report.pid, pid);
         assert_eq!(report.threads.len(), 1, "one thread: {report:?}");
@@ -375,5 +397,94 @@ int main(void) { middle(); return 0; }
             )
         });
         assert!(leaf_index < middle_index, "leaf is the inner frame");
+    }
+
+    /// 两线程靶：两条线程都抓到、tid 升序、skipped 0；一条的帧在 `work` 里，
+    /// 另一条在 `main` 里。
+    ///
+    /// mutate: first-thread-only (attach only one tid).
+    #[test]
+    fn both_threads_are_captured() {
+        let Some(fixture) = build_fixture(
+            r#"#include <pthread.h>
+volatile unsigned long kotama_a = 0;
+volatile unsigned long kotama_b = 0;
+__attribute__((noinline)) void work(void) { for (;;) { kotama_b++; } }
+static void *runner(void *p) { (void)p; work(); return 0; }
+int main(void) {
+    pthread_t t;
+    pthread_create(&t, 0, runner, 0);
+    for (;;) { kotama_a++; }
+}
+"#,
+        ) else {
+            return;
+        };
+        let functions = functions_of(&fixture);
+        let work = named(&functions, "work");
+        let main = named(&functions, "main");
+        let (_spawned, pid, process) = start(&fixture);
+        let report = capture_all_threads(&process, 16).expect("capture stacks");
+        assert_eq!(report.pid, pid);
+        assert_eq!(report.threads.len(), 2, "two threads: {report:?}");
+        assert_eq!(report.skipped_threads, 0);
+        let ids: Vec<u32> = report
+            .threads
+            .iter()
+            .map(|thread| thread.thread_id)
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "threads are ordered by tid");
+        let in_range = |thread: &ThreadStack, entry: &kotama::FunctionEntry| -> bool {
+            thread.frames.iter().any(|frame| {
+                frame.module_path.ends_with("stacker")
+                    && frame.rva >= entry.rva
+                    && frame.rva < entry.rva + entry.size
+            })
+        };
+        let work_thread = report
+            .threads
+            .iter()
+            .position(|thread| in_range(thread, &work));
+        let main_thread = report
+            .threads
+            .iter()
+            .position(|thread| in_range(thread, &main));
+        assert!(work_thread.is_some(), "a thread is in work: {report:?}");
+        assert!(main_thread.is_some(), "a thread is in main: {report:?}");
+        assert_ne!(
+            work_thread, main_thread,
+            "the two frames are on two threads"
+        );
+    }
+
+    /// 模块路径解析不出活体 ELF（这儿是一个不存在的文件）→ 该帧是**未知模块**：
+    /// `module_path` 空、`module_base` 0、`rva` 0；不拿 `ModuleInfo.base` 凑。
+    ///
+    /// mutate: unknown-is-fallback (ModuleInfo.base becomes module_base).
+    #[test]
+    fn a_frame_in_an_unresolvable_module_is_unknown() {
+        let Some(fixture) = build_fixture(
+            r#"volatile unsigned long kotama_spin = 0;
+int main(void) { for (;;) { kotama_spin++; } }
+"#,
+        ) else {
+            return;
+        };
+        let (_spawned, _pid, process) = start(&fixture);
+        let modules = vec![kotama_proto::ModuleInfo {
+            base: 0x1000_0000,
+            size: 0x1000,
+            kind: kotama_proto::ModuleKind::Elf,
+            path: "/nonexistent/kotama-missing.so".to_string(),
+        }];
+        let mut cache = BaseCache::default();
+        let frame = frame_for(&process, 0x1000_0100, &modules, &mut cache);
+        assert_eq!(frame.address, 0x1000_0100);
+        assert!(frame.module_path.is_empty(), "unknown module: {frame:?}");
+        assert_eq!(frame.module_base, 0, "unknown module: {frame:?}");
+        assert_eq!(frame.rva, 0, "unknown module: {frame:?}");
+        assert!(frame.symbol.is_none());
     }
 }
