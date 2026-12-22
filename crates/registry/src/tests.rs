@@ -1062,3 +1062,89 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     SLOT.store(0, Ordering::SeqCst);
     drop(region);
 }
+
+/// `Registry::stack`：外部靶（本进程不能 attach 自己的线程组）→ 每帧带 `uri`
+/// （与 `ptr_scan` 同一把尺），uri 里的 rva 能经 `read_memory` 读到——「followed
+/// up without an address」在 registry 层就通。ghost 按 registry 原话拒。
+///
+/// mutate: uri-rule-ignored (chain_uri hands a uri for any module).
+#[cfg(target_os = "linux")]
+#[test]
+fn stack_hands_uris_that_read_back() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let registry = Registry::new();
+    let pid = i32::try_from(child.id()).expect("pid fits");
+    registry
+        .open_read_only("s1", pid)
+        .expect("open the sleeper read-only");
+    let out = registry.stack("s1").expect("stacks");
+    assert!(!out.threads.is_empty(), "at least one thread: {out:?}");
+    let mut seen_uri = false;
+    for thread in &out.threads {
+        for frame in &thread.frames {
+            let Some(uri) = frame.uri.as_deref() else {
+                // A frame outside any fingerprinted module has no uri; its
+                // module is empty too - it is not a module with a failed uri.
+                assert!(
+                    frame.module.is_empty() || !frame.module.starts_with('/'),
+                    "a module path without a uri: {frame:?}"
+                );
+                continue;
+            };
+            seen_uri = true;
+            assert!(uri.starts_with("kotama://"), "{uri}");
+            let (id, rva) = uri
+                .strip_prefix("kotama://")
+                .and_then(|rest| rest.split_once('/'))
+                .expect("uri shape");
+            let rva = u64::from_str_radix(rva, 16).expect("hex rva");
+            assert_eq!(rva, frame.rva, "the uri carries the frame's rva");
+            // The uri resolves through the same session: one byte at that rva.
+            let byte = registry
+                .read_memory("s1", id, rva, 1)
+                .unwrap_or_else(|error| panic!("{uri} does not read back: {error:?}"));
+            assert_eq!(byte.len(), 1);
+        }
+    }
+    assert!(seen_uri, "sleep's own frames carry uris: {out:?}");
+    // Unknown id: refused in the registry's words, and the refusal is audited.
+    match registry.stack("ghost") {
+        Err(ScanError::Denied(Verdict::Unknown)) => {}
+        other => panic!("ghost is refused by name: {other:?}"),
+    }
+    assert!(
+        registry
+            .audit()
+            .iter()
+            .any(|decision| decision.session == "ghost"),
+        "the refusal is on the audit"
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// 本进程不能 attach 自己的线程组：`stack` 报 host 错，不是空报告。
+#[cfg(target_os = "linux")]
+#[test]
+fn stack_on_self_is_a_host_error_not_an_empty_report() {
+    let registry = Registry::new();
+    registry
+        .register("self", live_session(), Grant::read_only())
+        .unwrap();
+    let error = match registry.stack("self") {
+        Err(ScanError::Host(error)) => error,
+        other => panic!("attaching self must fail: {other:?}"),
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("no thread could be captured") || text.contains("skipped"),
+        "the host says why: {text}"
+    );
+}
