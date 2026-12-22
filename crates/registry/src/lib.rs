@@ -207,7 +207,7 @@ impl std::error::Error for ScanError {
     }
 }
 
-/// 一次首扫的结果（不含会话本体：会话留在注册表里）。
+/// 一次首扫的结果。
 #[derive(Clone, Debug)]
 pub struct ScanOutcome {
     /// 命中集（升序）。

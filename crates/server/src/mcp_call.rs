@@ -891,7 +891,7 @@ mod tests {
             "the sentinel blob is a hit: {bytes}"
         );
         // An odd or empty hex string is refused before any scan runs.
-        for bad_value in ["abc", ""] {
+        for bad_value in ["abc", "", "zz", "00+a", &"ab".repeat(65)] {
             let bad = tools_call(
                 &registry,
                 &json!({ "name": "scan_start", "arguments": {
