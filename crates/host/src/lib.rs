@@ -241,8 +241,13 @@ impl TargetProcess {
 
     /// 这**同一进程**的 maps 文本，从 handle 持有的描述符位置读。
     ///
-    /// 仓库里五处各自按 pid 重读 `/proc/<pid>/maps`——exports / live_elf / pointer /
-    /// scanner / time_probe——目标退出、pid 复用后描述的就是新进程。它们现在都走这里。
+    /// 仓库里六处各自按 pid 重读 `/proc/<pid>/maps`（exports、live_elf、pointer、
+    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们现在
+    /// 都走这里。
+    ///
+    /// 还有两处按 pid 读 `/proc/<pid>/exe`（`live_elf.rs` 的 `live_main_elf`、
+    /// `pointer.rs` 的 `detect_slot_width`），未改：它们只拿一个路径名，之后的读
+    /// 都在同一个 handle 上，目标死了先在那里报错——不是数据通道。
     ///
     /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
     /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
@@ -252,7 +257,7 @@ impl TargetProcess {
     /// # Errors
     /// 描述符读不出（目标已 reap 时是 `ESRCH`）。
     #[cfg(target_os = "linux")]
-    pub fn maps_text(&self) -> Result<String, HostError> {
+    pub(crate) fn maps_text(&self) -> Result<String, HostError> {
         read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
     }
 
