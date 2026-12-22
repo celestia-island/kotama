@@ -410,7 +410,20 @@ mod tests {
         }
         let error = match Session::with_write(target) {
             Err(error) => error,
-            Ok(_) => panic!("a zombie grants no writer"),
+            Ok(_) => {
+                // A grant here contradicts the table check: at Z the maps read
+                // empty and modules() refuses. Say what was seen, so a recurrence
+                // names its state instead of leaving a bare panic (review saw
+                // four in twenty-two and could not reproduce them).
+                let state = std::fs::read_to_string(&stat).ok().and_then(|text| {
+                    text.rsplit(')')
+                        .next()
+                        .map(str::trim_start)
+                        .map(str::to_string)
+                });
+                let table = crate::TargetProcess::open(pid).and_then(|fresh| fresh.modules());
+                panic!("a zombie grants no writer: state now {state:?}; table {table:?}");
+            }
         };
         let message = error.to_string();
         assert!(
