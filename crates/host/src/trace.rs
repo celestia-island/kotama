@@ -536,10 +536,11 @@ mod tests {
         );
     }
     /// 非子进程目标（CLI `live trace` / MCP 的常态）在 trace 期间退出：`run`
-    /// 报 `Ok(hits)`，不是「停不下来」的错。僵尸目标 `kill(pid, 0)` 仍答 0，
-    /// 判「还在不在」要读 `/proc/<pid>/stat` 的状态。
+    /// 报 `Ok(hits)`，不是「停不下来」的错。目标没了的一侧是 `HoldFailure::Gone`
+    /// （kill 的 ESRCH / waitpid 的 ECHILD / WIFEXITED），不是 `kill(pid, 0)`
+    /// 的 alive 判断——僵尸对 kill 答 0。
     ///
-    /// mutate: zombie-is-alive (kill(pid, 0) instead of /proc state).
+    /// mutate: gone-is-stuck (ECHILD → Stuck).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_non_child_target_that_exits_mid_trace_answers_ok() {
