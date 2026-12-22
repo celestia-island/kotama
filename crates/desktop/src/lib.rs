@@ -19,7 +19,7 @@ pub mod params;
 mod tests;
 
 use kotama_cfg::{load_module, project, PageRequest};
-use kotama_contract::CfgJson;
+use kotama_contract::{CfgJson, FunctionsJson};
 use params::request_from;
 
 /// Project one function's control-flow graph as a `kotama.cfg/1` document.
@@ -66,13 +66,35 @@ fn cfg_command(
     })
 }
 
+/// Project the module's function table as a `kotama.functions/1` document.
+///
+/// The frontend calls `invoke("functions", { path })` — one flat argument, the
+/// wire's own spelling. Load diagnostics (companion PDB notes) are dropped for
+/// the same reason [`cfg_for`] drops them.
+///
+/// # Errors
+/// An empty path, or every failure `kotama functions` reports, as text.
+pub fn functions_for(args: &params::FunctionsArgs) -> Result<FunctionsJson, String> {
+    let path = params::functions_path(args).map_err(|err| err.to_string())?;
+    let (module, _diagnostics) = load_module(path).map_err(|err| err.to_string())?;
+    Ok(kotama_cfg::functions(&module))
+}
+
+/// The Tauri command: [`functions_for`] behind `invoke("functions", …)`.
+///
+/// Private for the same reason as [`cfg_command`]; the wire name is `functions`.
+#[tauri::command(rename_all = "snake_case", rename = "functions")]
+fn functions_command(path: String) -> Result<FunctionsJson, String> {
+    functions_for(&params::FunctionsArgs { path })
+}
+
 /// Register the commands on any builder. `run` hands it the real runtime's
 /// default builder; the tests hand it Tauri's `mock_builder` and drive
 /// `invoke` through the same handler — so the registration line itself is
 /// under test, not only the functions behind it.
 fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     // mutate: M6 (no command registered)
-    builder.invoke_handler(tauri::generate_handler![cfg_command])
+    builder.invoke_handler(tauri::generate_handler![cfg_command, functions_command])
 }
 
 /// The one place the binary enters; kept in the lib so mobile entry points
