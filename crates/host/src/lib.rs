@@ -1331,9 +1331,10 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
             matches!(refused, TraceError::Refused(2)),
             "the refusal carries the thread count: {refused}"
         );
-        // Refused before attach: no tracer holds the target and it is still
-        // running. TracerPid is what pins the order - a guard moved after
-        // attach would leave the main thread held and this would show it.
+        // Refused: no tracer holds the target and it is still running. This
+        // holds the end state, not the order - a guard moved after attach
+        // would also read TracerPid 0 here, since the session's drop detaches
+        // before the refusal is answered. The order is read off the code.
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
         let tracer = status
             .lines()
