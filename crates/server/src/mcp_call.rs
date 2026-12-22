@@ -1229,4 +1229,51 @@ mod tests {
         assert!(format!("{over:?}").contains("1..=16"), "{over:?}");
         drop(sentinel);
     }
+
+    /// `times` 真的跑两轮：Changed 第一轮收进并刷新历史，第二轮同值就不再算 changed。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn times_runs_the_rounds_it_says() {
+        let mut sentinel = Box::new(100_u64);
+        let address = std::ptr::from_ref(&*sentinel) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let session_id = opened["session_id"].as_str().expect("an id").to_string();
+        let started = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": session_id, "kind": "u64", "value": 100_u64,
+            } }),
+            )
+            .expect("starts"),
+        );
+        let scan_id = started["scan_id"].as_str().expect("a scan id").to_string();
+        *sentinel = 200;
+        // Two rounds: first keeps it and records 200, second sees 200 == 200 and drops it.
+        let twice = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "changed", "times": 2,
+            } }),
+            )
+            .expect("twice"),
+        );
+        assert!(
+            !twice["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|h| h.as_str() == Some(&format!("0x{address:x}"))),
+            "round two sees the value it just recorded, so it is not changed: {twice}"
+        );
+        drop(sentinel);
+    }
 }
