@@ -155,6 +155,17 @@ impl Session {
         self.writer.is_some()
     }
 
+    /// 续扫：按谓词筛上一轮命中并刷新历史值。
+    ///
+    /// 同 [`first_scan`](Self::first_scan)：读，经这个 handle，决定权在 registry。
+    #[must_use]
+    pub fn next_scan(
+        &self,
+        session: &crate::scanner::ScanSession,
+        predicate: &crate::scanner::Predicate,
+    ) -> crate::scanner::ScanSession {
+        crate::scanner::next_scan(&self.process, session, predicate)
+    }
     /// The target's module table.
     ///
     /// A read, like any other through this handle: the session's grant is what

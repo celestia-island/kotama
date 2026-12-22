@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Five tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read` and `scan_start`
-//! are the first things on the other side of it. The other eighteen are declared in the catalog,
+//! Six tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start` and `scan_next`
+//! are the first things on the other side of it. The other seventeen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! eighteen is answered with an error that names it, not with a result invented to
+//! seventeen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the eighteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the seventeen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -69,6 +69,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "live_modules" => live_modules(registry, session_id()?),
         "live_read" => live_read(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
+        "scan_next" => scan_next(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -324,6 +325,7 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
         .map(|hit| format!("0x{:x}", hit.address))
         .collect();
     Ok(json!({
+        "scan_id": outcome.scan_id,
         "hits": hits,
         "count": outcome.hits.len(),
         "truncated": outcome.truncated,
@@ -365,6 +367,50 @@ fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
         out.push(byte);
     }
     Ok(out)
+}
+fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let scan_id = arguments
+        .get("scan_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("scan_next needs a scan_id"))?;
+    let kind = arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("scan_next needs kind"))?;
+    let times = arguments.get("times").and_then(Value::as_u64).unwrap_or(1);
+    if !(1..=16).contains(&times) {
+        return Err(JsonRpcError::invalid_params("scan_next: times is 1..=16"));
+    }
+    let predicate = match kind {
+        "unchanged" => kotama_registry::ScanPredicate::Unchanged,
+        "changed" => kotama_registry::ScanPredicate::Changed,
+        "increased" => kotama_registry::ScanPredicate::Increased,
+        "decreased" => kotama_registry::ScanPredicate::Decreased,
+        other => {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "scan_next: unknown kind {other:?} (unchanged | changed | increased | decreased)"
+            )))
+        }
+    };
+    let outcome = registry
+        .scan_next(scan_id, &predicate, times as u32)
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("scan_next: the scan failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("scan_next: {other}")),
+        })?;
+    let hits: Vec<String> = outcome
+        .hits
+        .iter()
+        .map(|hit| format!("0x{:x}", hit.address))
+        .collect();
+    Ok(json!({
+        "scan_id": outcome.scan_id,
+        "hits": hits,
+        "count": outcome.hits.len(),
+        "truncated": outcome.truncated,
+    }))
 }
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
@@ -423,6 +469,7 @@ mod tests {
             "live_modules",
             "live_read",
             "scan_start",
+            "scan_next",
         ];
         let refused = kotama_mcp::tools()
             .iter()
@@ -430,7 +477,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 18,
+            refused.len() >= 17,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -998,5 +1045,62 @@ mod tests {
             result["count"]
         );
         assert_eq!(result["hits"].as_array().expect("hits").len(), 200000);
+    }
+
+    /// `scan_next` 经 tools/call：改掉哨兵值后 Changed 仍命中它的地址。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_next_narrows_through_tools_call() {
+        let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
+        let address = std::ptr::from_ref(&*sentinel) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let session_id = opened["session_id"].as_str().expect("an id").to_string();
+        let started = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": session_id, "kind": "u64", "value": 0x1111_2222_3333_4444_u64,
+            } }),
+            )
+            .expect("starts"),
+        );
+        let scan_id = started["scan_id"].as_str().expect("a scan id").to_string();
+        assert!(!scan_id.is_empty());
+        *sentinel = 0x5555_6666_7777_8888;
+        let changed = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_next", "arguments": {
+                "scan_id": scan_id, "kind": "changed",
+            } }),
+            )
+            .expect("narrows"),
+        );
+        assert!(
+            changed["hits"]
+                .as_array()
+                .expect("hits")
+                .iter()
+                .any(|h| h.as_str() == Some(&format!("0x{address:x}"))),
+            "the changed slot is still a hit: {changed}"
+        );
+        assert_eq!(changed["scan_id"].as_str(), Some(scan_id.as_str()));
+        let unknown = tools_call(
+        &registry,
+        &json!({ "name": "scan_next", "arguments": { "scan_id": "scan-999", "kind": "changed" } }),
+    )
+    .expect_err("unknown scan");
+        assert!(
+            format!("{unknown:?}").contains("no scan has that id"),
+            "{unknown:?}"
+        );
+        drop(sentinel);
     }
 }
