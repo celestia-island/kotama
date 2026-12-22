@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Four tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules` and `live_read`
-//! are the first things on the other side of it. The other nineteen are declared in the catalog,
+//! Five tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read` and `scan_start`
+//! are the first things on the other side of it. The other eighteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! nineteen is answered with an error that names it, not with a result invented to
+//! eighteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the nineteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the eighteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -68,6 +68,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "session_status" => session_status(registry, session_id()?),
         "live_modules" => live_modules(registry, session_id()?),
         "live_read" => live_read(registry, &arguments),
+        "scan_start" => scan_start(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -232,6 +233,96 @@ fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "sha256": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
     }))
 }
+fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("scan_start needs a session_id"))?;
+    let kind = arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("scan_start needs kind"))?;
+    let value = arguments
+        .get("value")
+        .ok_or_else(|| JsonRpcError::invalid_params("scan_start needs a value"))?;
+    let scan_value =
+        match kind {
+            "u32" => kotama_registry::ScanValue::U32(
+                value
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        JsonRpcError::invalid_params("scan_start: u32 value must be 0..=4294967295")
+                    })?,
+            ),
+            "i32" => kotama_registry::ScanValue::I32(
+                value
+                    .as_i64()
+                    .and_then(|n| i32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        JsonRpcError::invalid_params("scan_start: i32 value must be -2^31..=2^31-1")
+                    })?,
+            ),
+            "u64" => kotama_registry::ScanValue::U64(value.as_u64().ok_or_else(|| {
+                JsonRpcError::invalid_params("scan_start: u64 value must be 0..")
+            })?),
+            "f32" => kotama_registry::ScanValue::F32(value.as_f64().map(|n| n as f32).ok_or_else(
+                || JsonRpcError::invalid_params("scan_start: f32 value must be a number"),
+            )?),
+            "bytes" => kotama_registry::ScanValue::Bytes(
+                value
+                    .as_str()
+                    .ok_or_else(|| {
+                        JsonRpcError::invalid_params("scan_start: bytes value must be a hex string")
+                    })
+                    .and_then(parse_hex_bytes)?,
+            ),
+            other => {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "scan_start: unknown kind {other:?} (u32 | i32 | u64 | f32 | bytes)"
+                )))
+            }
+        };
+    let outcome = registry
+        .scan_start(session_id, &scan_value)
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("scan_start: the scan failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("scan_start: {other}")),
+        })?;
+    // Same shape the CLI prints: the addresses are hex strings (JSON has no
+    // bigint), and the count and the fuse flag travel beside them.
+    let hits: Vec<String> = outcome
+        .hits
+        .iter()
+        .map(|hit| format!("0x{:x}", hit.address))
+        .collect();
+    Ok(json!({
+        "hits": hits,
+        "count": outcome.hits.len(),
+        "truncated": outcome.truncated,
+    }))
+}
+
+/// 十六进制字节串（可选 `0x` 前缀，长度须偶数）。
+fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
+    let body = text.strip_prefix("0x").unwrap_or(text);
+    if !body.len().is_multiple_of(2) {
+        return Err(JsonRpcError::invalid_params(
+            "scan_start: bytes hex must have an even number of digits",
+        ));
+    }
+    let mut out = Vec::with_capacity(body.len() / 2);
+    for pair in body.as_bytes().chunks(2) {
+        let pair = std::str::from_utf8(pair)
+            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex must be ASCII"))?;
+        let byte = u8::from_str_radix(pair, 16)
+            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex has a bad digit"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
@@ -288,6 +379,7 @@ mod tests {
             "session_status",
             "live_modules",
             "live_read",
+            "scan_start",
         ];
         let refused = kotama_mcp::tools()
             .iter()
@@ -295,7 +387,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 19,
+            refused.len() >= 18,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -692,5 +784,49 @@ mod tests {
             format!("{too_long:?}").contains("1..=65536"),
             "{too_long:?}"
         );
+    }
+
+    /// `scan_start` 经 tools/call：命中是 `0x%x` 字符串，count 与 truncated 同来。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_start_returns_hits_as_hex_strings() {
+        let sentinel = Box::new(0x0123_4567_89ab_cdef_u64);
+        let address = std::ptr::from_ref(&*sentinel) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let result = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id,
+                "kind": "u64",
+                "value": 0x0123_4567_89ab_cdef_u64,
+            } }),
+            )
+            .expect("scans"),
+        );
+        let hits = result["hits"].as_array().expect("hits");
+        assert!(
+            hits.iter()
+                .any(|h| h.as_str() == Some(&format!("0x{address:x}"))),
+            "the sentinel at 0x{address:x} is a hit: {result}"
+        );
+        assert_eq!(result["count"].as_u64(), Some(hits.len() as u64));
+        assert!(result["truncated"].is_boolean());
+        // A bad kind is refused by name.
+        let bad = tools_call(
+        &registry,
+        &json!({ "name": "scan_start", "arguments": { "session_id": id, "kind": "i16", "value": 1 } }),
+    )
+    .expect_err("unknown kind");
+        assert!(format!("{bad:?}").contains("unknown kind"), "{bad:?}");
+        drop(sentinel);
     }
 }

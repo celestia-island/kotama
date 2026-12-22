@@ -157,6 +157,19 @@ impl Session {
 
     /// The target's module table.
     ///
+    /// 首扫：在可写区域里找精确值，返回扫描会话（含命中与保险丝标记）。
+    ///
+    /// 同 [`modules`](Self::modules)：读，决定权在 registry。扫描会话留在
+    /// registry 里（续扫要它），这里只交出去。
+    ///
+    /// # Errors
+    /// 区域枚举失败。
+    pub fn first_scan(
+        &self,
+        value: &crate::scanner::Value,
+    ) -> Result<crate::scanner::ScanSession, HostError> {
+        crate::scanner::first_scan(&self.process, value)
+    }
     /// A read, like any other through this handle: the session's grant is what
     /// decides whether it is allowed, and that decision is the registry's. This
     /// exists so the registry can offer the operation without handing the

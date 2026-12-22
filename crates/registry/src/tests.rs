@@ -681,3 +681,32 @@ fn an_allowed_read_leaves_its_row() {
         "one allowed row per door: fingerprints, span, read"
     );
 }
+
+/// `scan_start` 找到我们刚放进自己内存的哨兵值，并按 session 存在注册表里。
+#[cfg(target_os = "linux")]
+#[test]
+fn scan_start_finds_a_value_we_put_in_memory() {
+    let sentinel = Box::new(0x0123_4567_89ab_cdef_u64);
+    let address = std::ptr::from_ref(&*sentinel) as u64;
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x0123_4567_89ab_cdef),
+        )
+        .expect("the scan runs");
+    assert!(
+        out.hits.iter().any(|hit| hit.address == address),
+        "the sentinel at {address:#x} is a hit ({} hits)",
+        out.hits.len()
+    );
+    // A ghost session is refused by the same door.
+    assert!(matches!(
+        registry.scan_start("ghost", &kotama_host::scanner::Value::U64(1)),
+        Err(ScanError::Denied(Verdict::Unknown))
+    ));
+    drop(sentinel);
+}
