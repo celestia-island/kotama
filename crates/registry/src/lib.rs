@@ -112,6 +112,41 @@ impl std::fmt::Display for RegisterError {
 
 impl std::error::Error for RegisterError {}
 
+/// Why a module table could not be produced.
+#[derive(Debug)]
+pub enum TableError {
+    /// The grant does not name `ListModules`, or no session by that id exists.
+    ///
+    /// The first half is unreachable today: every `Grant` is built from
+    /// `read_only()`, which always names `ListModules`, and a payload cannot
+    /// remove it. `Denied(Verdict::Refused)` is kept because the decision
+    /// being asked for already answers it - dropping the arm would make this
+    /// the one place in the registry that assumes a capability is always
+    /// present.
+    Denied(Verdict),
+    /// The session's handle could not read the target's maps.
+    Host(kotama_host::HostError),
+}
+
+impl std::fmt::Display for TableError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(Verdict::Unknown) => write!(f, "no session by that id"),
+            Self::Denied(_) => write!(f, "the session's grant does not name ListModules"),
+            Self::Host(error) => write!(f, "read the module table: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for TableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Denied(_) => None,
+            Self::Host(error) => Some(error),
+        }
+    }
+}
+
 /// The registry.
 ///
 /// One lock for sessions and audit together: a decision is made and recorded
@@ -250,6 +285,22 @@ impl Registry {
             None
         };
         (verdict, handle)
+    }
+
+    /// The target's module table, for a session whose grant names \`ListModules\`.
+    ///
+    /// This is the registry's own \`authorize_handle\` doing the deciding, so the
+    /// call leaves an audit entry like every other decision, and the handle is
+    /// only ever in scope on an allowed one. The face does not link the host;
+    /// this is why the operation lives here rather than there.
+    ///
+    /// # Errors
+    /// \`TableError::Denied\` when the session is unknown or its grant does not
+    /// name \`ListModules\`; \`TableError::Host\` when the maps cannot be read.
+    pub fn module_table(&self, id: &str) -> Result<Vec<kotama_proto::ModuleInfo>, TableError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ListModules);
+        let handle = handle.ok_or(TableError::Denied(verdict))?;
+        handle.modules().map_err(TableError::Host)
     }
 
     /// The reference for a session, if it is registered.

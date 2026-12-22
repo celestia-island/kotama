@@ -139,6 +139,19 @@ impl Session {
         self.writer.is_some()
     }
 
+    /// The target's module table.
+    ///
+    /// A read, like any other through this handle: the session's grant is what
+    /// decides whether it is allowed, and that decision is the registry's. This
+    /// exists so the registry can offer the operation without handing the
+    /// process out.
+    ///
+    /// # Errors
+    /// The maps could not be read.
+    pub fn modules(&self) -> Result<Vec<kotama_proto::ModuleInfo>, HostError> {
+        self.process.modules()
+    }
+
     /// 在目标进程里分配一块可执行内存，返回基址。
     ///
     /// `near` 是选址提示：rel32 只能跳 ±2 GB，trampoline 必须住在目标函数旁边。

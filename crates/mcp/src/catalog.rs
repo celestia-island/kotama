@@ -95,7 +95,7 @@ pub fn tools() -> Vec<Tool> {
             "live_modules",
             Group::LiveReadOnly,
             Some(ListModules),
-            "Live module table; each entry carries its content fingerprint and uri prefix.",
+            "Live module table: path and kind, with size being the span of the module's executable mappings on ELF and the image size on PE - never the file's length. Carries no base address, and takes none: a later tool adds it. Content ids and their uri prefix arrive with the live-image fingerprint, which is not this tool yet.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
         ),

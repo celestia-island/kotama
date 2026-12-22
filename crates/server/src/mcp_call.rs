@@ -1,12 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Two tools are wired - `session_open` and `session_status` - because they are
-//! the door: every other tool needs a session id first. The other twenty-one are
-//! declared in the catalog and listed by `tools/list`; a call to one of them is
-//! answered with an error that names it, not with a result invented to look like
-//! success. A tool that answers without doing the work is a claim with nothing
-//! behind it. `session_close` is among the twenty-one on purpose: #240 took it
+//! Three tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules` is the first
+//! thing on the other side of it. The other twenty are declared in the catalog,
+//! and a read-only grant is what `tools/list` shows of them - the three that
+//! write are listed only once a grant carries the capability. Calling any of the
+//! twenty is answered with an error that names it, not with a result invented to
+//! look like success. A tool that answers without doing the work is a claim with
+//! nothing behind it. `session_close` is among the twenty on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -64,6 +66,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
     match name {
         "session_open" => session_open(registry, &arguments),
         "session_status" => session_status(registry, session_id()?),
+        "live_modules" => live_modules(registry, session_id()?),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -134,6 +137,45 @@ fn grant_of(reference: &kotama_proto::SessionRef) -> Value {
         .collect::<Vec<_>>())
 }
 
+fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
+    // The registry decides and audits; the face never holds the handle past the
+    // call, and never links the host to get it.
+    let table = registry
+        .module_table(session_id)
+        .map_err(|error| match error {
+            // The host's words carry the OS's, and #254 folded those on this face so
+            // a caller cannot tell a missing session from an unreadable one by the
+            // errno in the answer.
+            kotama_registry::TableError::Host(_) => {
+                JsonRpcError::invalid_params("live_modules: cannot read the target's module table")
+            }
+            other => JsonRpcError::invalid_params(&format!("live_modules: {other}")),
+        })?;
+    // The base stays home: an agent that has not seen one cannot compute an
+    // address the grant model never agreed to. Nothing here reads the file or
+    // the memory behind a module - a content fingerprint is a slice of its own,
+    // and the id it buys is what `live_read` will need, not this one.
+    let modules: Vec<Value> = table
+        .into_iter()
+        .map(|module| {
+            json!({
+                // Kebab on this wire, like the CLI prints and like Capability
+                // reads: ModuleKind keeps its own spelling in proto because the
+                // agent protocol carries it, and this face is not the place to
+                // change that.
+                "kind": match module.kind {
+                    kotama_proto::ModuleKind::Elf => "elf",
+                    kotama_proto::ModuleKind::WinePe => "wine-pe",
+                    kotama_proto::ModuleKind::NativePe => "native-pe",
+                },
+                "size": module.size,
+                "path": module.path,
+            })
+        })
+        .collect();
+    Ok(json!({ "modules": modules }))
+}
+
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
@@ -185,7 +227,7 @@ mod tests {
     #[test]
     fn every_unwired_tool_is_refused_by_name_not_answered() {
         let registry = Registry::new();
-        let wired = ["session_open", "session_status"];
+        let wired = ["session_open", "session_status", "live_modules"];
         let refused = kotama_mcp::tools()
             .iter()
             .filter(|tool| !wired.contains(&tool.name))
@@ -386,5 +428,95 @@ mod tests {
         );
         let _ = opened;
         assert_eq!(registry.len(), 1, "one session, not two");
+    }
+
+    /// The module table the face returns, and **no base**.
+    ///
+    /// The contract (`crates/mcp/src/catalog.rs` 的 `live_read` 描述与
+    /// `AGENTS.md` 的 kotama-mcp 条) is that the server adds the base and an
+    /// agent does not: an agent holding one can compute addresses the grant
+    /// model did not agree to. So the absence is asserted as hard as the
+    /// presence.
+    ///
+    /// What is *not* here is the content fingerprint. The first cut computed it
+    /// from the module's file on disk, which is not the mapped image: a file
+    /// replaced after mapping would change the id while the memory did not. The
+    /// id `live_read` needs is the live image's, and that is a slice of its own.
+    ///
+    /// mutate: base-in-the-table (returning `module.base` hands out exactly
+    /// what the tool descriptions promise it will not).
+    #[test]
+    fn the_module_table_carries_no_base() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("reads the table"),
+        );
+        let modules = table["modules"].as_array().expect("a list");
+        // More than one: a table cut to a single row would still look like a
+        // table, and nothing downstream would notice.
+        assert!(
+            modules.len() > 1,
+            "a live process maps more than one image: {table}"
+        );
+        assert!(
+            modules
+                .iter()
+                .any(|module| module["path"].as_str().is_some_and(|p| !p.is_empty())),
+            "at least one module has a path: {table}"
+        );
+        for module in modules {
+            // The whole key set, not just the absence of `base`: the fields this
+            // tool does not send are as much of the contract as the ones it does.
+            let mut keys: Vec<&str> = module
+                .as_object()
+                .expect("an object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                ["kind", "path", "size"],
+                "exactly these fields: {module}"
+            );
+            assert!(
+                module.get("base").is_none(),
+                "the base must not be on the wire: {module}"
+            );
+            assert!(module["size"].is_number(), "size travels: {module}");
+            // Kebab, like the CLI prints and like Capability reads - not the
+            // PascalCase ModuleKind keeps inside proto.
+            assert!(
+                matches!(
+                    module["kind"].as_str(),
+                    Some("elf" | "wine-pe" | "native-pe")
+                ),
+                "kind is kebab on this wire: {module}"
+            );
+        }
+    }
+    /// A session nobody opened has no table, and the refusal is the registry's.
+    #[test]
+    fn a_table_for_an_unknown_session_is_refused() {
+        let registry = Registry::new();
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "live_modules", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("no such session");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("no session by that id"), "{error:?}");
     }
 }
