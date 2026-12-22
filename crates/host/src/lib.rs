@@ -898,10 +898,11 @@ mod tests {
     }
 
     /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
-    /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
     /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读不碰
     /// 游标，那种撕裂消失；procfs 自己的 seq_file 游标仍会让文本交错，表稳是因为
     /// parse_modules 按基址去重——所以这条比较的是表，不是文本。
+    ///
+    /// mutate: shared-cursor (seek-then-read on one descriptor tears under load).
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_module_reads_on_one_handle_agree() {
