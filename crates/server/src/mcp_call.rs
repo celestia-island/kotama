@@ -141,32 +141,18 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     let table = registry
         .module_table(session_id)
         .map_err(|error| JsonRpcError::invalid_params(&format!("live_modules: {error}")))?;
+    // The base stays home: an agent that has not seen one cannot compute an
+    // address the grant model never agreed to. Nothing here reads the file or
+    // the memory behind a module - a content fingerprint is a slice of its own,
+    // and the id it buys is what `live_read` will need, not this one.
     let modules: Vec<Value> = table
         .into_iter()
         .map(|module| {
-            // The fingerprint is the mapped file's, parsed here: a static read of
-            // a local file, not another look at the target. What it buys is the
-            // id every later tool takes, and the reason the base stays home -
-            // an agent that never sees a base cannot compute one.
-            let (module_id, reason) = match std::fs::read(&module.path) {
-                Ok(bytes) => match kotama_image::LoadedModule::parse(&bytes) {
-                    Ok(loaded) => (Some(loaded.module_id().to_hex()), None),
-                    Err(error) => (None, Some(format!("the file did not parse: {error}"))),
-                },
-                Err(error) => (None, Some(format!("the file could not be read: {error}"))),
-            };
-            let uri = module_id.as_ref().map(|id| format!("kotama://{id}"));
-            let mut entry = json!({
-                "module_id": module_id,
-                "uri": uri,
+            json!({
                 "kind": module.kind,
                 "size": module.size,
                 "path": module.path,
-            });
-            if let Some(reason) = reason {
-                entry["why_no_id"] = Value::String(reason);
-            }
-            entry
+            })
         })
         .collect();
     Ok(json!({ "modules": modules }))
@@ -426,17 +412,23 @@ mod tests {
         assert_eq!(registry.len(), 1, "one session, not two");
     }
 
-    /// The module table the face returns: ids and uris, and **no base**.
+    /// The module table the face returns, and **no base**.
     ///
-    /// The contract is that an agent holds `session_id`, `module_id` and a
-    /// `kotama://` uri - never a base address, because an agent with a base can
-    /// compute addresses the capability model never agreed to. So the absence is
-    /// asserted as hard as the presence.
+    /// The contract (`crates/mcp/src/catalog.rs` 的 `live_read` 描述与
+    /// `AGENTS.md` 的 kotama-mcp 条) is that the server adds the base and an
+    /// agent does not: an agent holding one can compute addresses the grant
+    /// model did not agree to. So the absence is asserted as hard as the
+    /// presence.
+    ///
+    /// What is *not* here is the content fingerprint. The first cut computed it
+    /// from the module's file on disk, which is not the mapped image: a file
+    /// replaced after mapping would change the id while the memory did not. The
+    /// id `live_read` needs is the live image's, and that is a slice of its own.
     ///
     /// mutate: base-in-the-table (returning `module.base` hands out exactly
     /// what the tool descriptions promise it will not).
     #[test]
-    fn the_module_table_carries_ids_and_no_base() {
+    fn the_module_table_carries_no_base() {
         let registry = Registry::new();
         let opened = tool_json(
             &tools_call(
@@ -456,30 +448,20 @@ mod tests {
         let modules = table["modules"].as_array().expect("a list");
         assert!(!modules.is_empty(), "a live process has modules");
         assert!(
-            modules.iter().any(|module| module["module_id"].is_string()),
-            "at least one module carries an id: {table}"
+            modules
+                .iter()
+                .any(|module| module["path"].as_str().is_some_and(|p| !p.is_empty())),
+            "at least one module has a path: {table}"
         );
         for module in modules {
             assert!(
                 module.get("base").is_none(),
                 "the base must not be on the wire: {module}"
             );
-            // The id and the uri travel together or not at all.
-            match module["module_id"].as_str() {
-                Some(id) => {
-                    assert_eq!(module["uri"], json!(format!("kotama://{id}")), "{module}");
-                }
-                None => {
-                    assert!(module["uri"].is_null(), "no id, no uri: {module}");
-                    assert!(
-                        module["why_no_id"].is_string(),
-                        "and the reason is named: {module}"
-                    );
-                }
-            }
+            assert!(module["size"].is_number(), "size travels: {module}");
+            assert!(module["kind"].is_string(), "kind travels: {module}");
         }
     }
-
     /// A session nobody opened has no table, and the refusal is the registry's.
     #[test]
     fn a_table_for_an_unknown_session_is_refused() {

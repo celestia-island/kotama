@@ -352,8 +352,8 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 8543, "all 23 tools on the wire");
-    assert_eq!(report.default_bytes, 7426, "the 20 a fresh session sees");
+    assert_eq!(report.total_bytes, 8676, "all 23 tools on the wire");
+    assert_eq!(report.default_bytes, 7559, "the 20 a fresh session sees");
 }
 
 /// A golden snapshot of the whole wire list. One file pins every schema: a
