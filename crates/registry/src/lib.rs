@@ -116,6 +116,13 @@ impl std::error::Error for RegisterError {}
 #[derive(Debug)]
 pub enum TableError {
     /// The grant does not name `ListModules`, or no session by that id exists.
+    ///
+    /// The first half is unreachable today: every `Grant` is built from
+    /// `read_only()`, which always names `ListModules`, and a payload cannot
+    /// remove it. `Denied(Verdict::Refused)` is kept because the decision
+    /// being asked for already answers it - dropping the arm would make this
+    /// the one place in the registry that assumes a capability is always
+    /// present.
     Denied(Verdict),
     /// The session's handle could not read the target's maps.
     Host(kotama_host::HostError),

@@ -1,12 +1,12 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Two tools are wired - `session_open` and `session_status` - because they are
-//! the door: every other tool needs a session id first. The other twenty-one are
+//! Three tools are wired - `session_open`, `session_status` and `live_modules` - because they are
+//! the door: every other tool needs a session id first. The other twenty are
 //! declared in the catalog and listed by `tools/list`; a call to one of them is
 //! answered with an error that names it, not with a result invented to look like
 //! success. A tool that answers without doing the work is a claim with nothing
-//! behind it. `session_close` is among the twenty-one on purpose: #240 took it
+//! behind it. `session_close` is among the twenty on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -140,7 +140,15 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     // call, and never links the host to get it.
     let table = registry
         .module_table(session_id)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("live_modules: {error}")))?;
+        .map_err(|error| match error {
+            // The host's words carry the OS's, and #254 folded those on this face so
+            // a caller cannot tell a missing session from an unreadable one by the
+            // errno in the answer.
+            kotama_registry::TableError::Host(_) => {
+                JsonRpcError::invalid_params("live_modules: cannot read the target's module table")
+            }
+            other => JsonRpcError::invalid_params(&format!("live_modules: {other}")),
+        })?;
     // The base stays home: an agent that has not seen one cannot compute an
     // address the grant model never agreed to. Nothing here reads the file or
     // the memory behind a module - a content fingerprint is a slice of its own,
@@ -149,7 +157,15 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
         .into_iter()
         .map(|module| {
             json!({
-                "kind": module.kind,
+                // Kebab on this wire, like the CLI prints and like Capability
+                // reads: ModuleKind keeps its own spelling in proto because the
+                // agent protocol carries it, and this face is not the place to
+                // change that.
+                "kind": match module.kind {
+                    kotama_proto::ModuleKind::Elf => "elf",
+                    kotama_proto::ModuleKind::WinePe => "wine-pe",
+                    kotama_proto::ModuleKind::NativePe => "native-pe",
+                },
                 "size": module.size,
                 "path": module.path,
             })
@@ -459,7 +475,15 @@ mod tests {
                 "the base must not be on the wire: {module}"
             );
             assert!(module["size"].is_number(), "size travels: {module}");
-            assert!(module["kind"].is_string(), "kind travels: {module}");
+            // Kebab, like the CLI prints and like Capability reads - not the
+            // PascalCase ModuleKind keeps inside proto.
+            assert!(
+                matches!(
+                    module["kind"].as_str(),
+                    Some("elf" | "wine-pe" | "native-pe")
+                ),
+                "kind is kebab on this wire: {module}"
+            );
         }
     }
     /// A session nobody opened has no table, and the refusal is the registry's.
