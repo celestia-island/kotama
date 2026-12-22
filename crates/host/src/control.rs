@@ -67,10 +67,11 @@ impl Session {
     /// Linux 侧经 `/proc/self/fd/N` 重开而不是按 pid：按 pid 重开在目标退出、
     /// pid 被复用之后会把**写落到另一个进程**，而读仍走旧 task——比模块表
     /// 串进程更坏。经 `/proc/self/fd/N` 重开的描述符绑的是同一 task（目标死后
-    /// 读得到 `ESRCH` 而非 `ENOENT`，与 `modules()` 同一判据）。
+    /// 重开报 `ESRCH` 而非 `ENOENT`——那是 reap 之后；已持有的写句柄对死目标是 0 字节短写），
+    /// 僵尸与 exec 过的目标由下面的表检查拒绝。
     ///
     /// # Errors
-    /// 重开失败 = 权限不满足（或进程已消失）。
+    /// 重开失败 = 权限不满足（或进程已消失）；目标没有地址空间可读（僵尸、exec 过）。
     pub fn with_write(process: TargetProcess) -> Result<Self, HostError> {
         #[cfg(target_os = "linux")]
         let writer = OpenOptions::new()
@@ -79,10 +80,12 @@ impl Session {
             .open(format!("/proc/self/fd/{}", process.mem().as_raw_fd()))
             .map_err(|e| HostError::Process(format!("open mem rw pid {}: {e}", process.pid())))?;
         // A zombie still has a /proc entry, and a reopen through the held
-        // descriptor *succeeds* on it - a write then reports success and lands
-        // nowhere. Granting a writer to a target with no address space is wrong
-        // whether or not the write goes anywhere, so the table is asked once:
-        // modules() refuses an empty one, and that refusal is the same rule.
+        // descriptor *succeeds* on it; a write through that writer is a zero-byte
+        // short write that lands nowhere. A target that exec'd is the other half:
+        // the reopen follows the new mm while the reads stay on the old one. Both
+        // have an empty table, so the table is asked once and modules() refuses
+        // it - the same rule at both doors.
+        #[cfg(target_os = "linux")]
         process.modules()?;
         #[cfg(target_os = "windows")]
         let writer = crate::windows::open_writer(process.pid())?;
@@ -385,7 +388,26 @@ mod tests {
         let pid = i32::try_from(child.id()).expect("pid fits");
         let target = crate::TargetProcess::open(pid).expect("open the child");
         let _ = child.kill();
-        // Not reaped: /proc/<pid>/stat reads 'Z', the maps read empty.
+        // Not reaped. Wait for the state to read 'Z': kill() returns before the
+        // kernel has torn the address space down, and a with_write in that gap
+        // sees a live table and grants (review measured ~1% of runs).
+        let stat = format!("/proc/{pid}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let state = std::fs::read_to_string(&stat).ok().and_then(|text| {
+                text.rsplit(')')
+                    .next()
+                    .and_then(|after| after.trim().chars().next())
+            });
+            if state == Some('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never became a zombie: {state:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let error = match Session::with_write(target) {
             Err(error) => error,
             Ok(_) => panic!("a zombie grants no writer"),
