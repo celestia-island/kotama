@@ -240,11 +240,16 @@ impl TargetProcess {
         // From the descriptor this handle opened, never from the pid: see its
         // field comment. Reading the path here would answer about whichever
         // process holds the pid now.
-        //
-        // `read_at` rather than seek-then-read: the handle is shared - the
-        // registry hands the same session to every caller of the face - and a
-        // shared file offset is a race. Two readers seeking and reading the same
-        // descriptor tear each other; a positional read has no offset to share.
+        // `read_at` rather than seek-then-read. The handle is shared - the
+        // registry hands one session to every caller of the face - and a shared
+        // file offset is a race: two readers seeking and reading one descriptor
+        // tear each other into empty and short tables. A positional read does not
+        // touch the offset, so the tearing that produced nothing is gone. What it
+        // does not do is make the bytes identical across readers: procfs keeps its
+        // own seq_file cursor, and concurrent reads of one descriptor can still
+        // interleave. The table is stable because parse_modules de-duplicates by
+        // base, not because the text is. Six threads x 400 reads agree with a
+        // reference row for row; that is the property the caller needs.
         // The distinction outlives the target too: a positional read on a dead
         // task reports ESRCH every time, where a sequential one would hit end of
         // file once the seq_file had been consumed and answer with nothing.
