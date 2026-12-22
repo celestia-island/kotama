@@ -181,7 +181,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
     let mut capped = false;
-    for (&start, old_bytes) in &before.regions {
+    'regions: for (&start, old_bytes) in &before.regions {
         let Some(new_bytes) = after.regions.get(&start) else {
             continue;
         };
@@ -199,7 +199,8 @@ pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
                 });
                 if out.len() >= MAX_DIFF_REPORT {
                     capped = true;
-                    break;
+                    // Both loops: the cap is on the list, not on each region.
+                    break 'regions;
                 }
             }
         }
@@ -504,6 +505,38 @@ mod tests {
         let (changes, capped) = diff_capped(&before, &after);
         assert!(!capped, "three words are under the cap");
         assert_eq!(changes.len(), 3);
+    }
+
+    /// 多区域撞帽：帽后不再收。原实现 \`return\`，改成 \`break\` 后外层区域循环
+    /// 继续跑，每个后续区域还能再 push 一条——表会超出帽。
+    #[test]
+    fn a_diff_past_the_cap_stops_at_the_cap_across_regions() {
+        let mut before = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        let mut after = Snapshot {
+            regions: std::collections::BTreeMap::new(),
+        };
+        // Three regions, each with more changes than the cap on its own.
+        for region in 0..3u64 {
+            let start = 0x10_000 + region * 0x100_000;
+            let words = MAX_DIFF_REPORT + 1;
+            let mut old_bytes = Vec::with_capacity(words * 8);
+            let mut new_bytes = Vec::with_capacity(words * 8);
+            for index in 0..words {
+                old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
+                new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
+            }
+            before.regions.insert(start, old_bytes);
+            after.regions.insert(start, new_bytes);
+        }
+        let (changes, capped) = diff_capped(&before, &after);
+        assert!(capped);
+        assert_eq!(
+            changes.len(),
+            MAX_DIFF_REPORT,
+            "the cap holds across regions, not per region"
+        );
     }
 
     /// 一个没有地址空间的目标不是「没有可扫描区域」。exec 之后或者僵尸状态下，
