@@ -3,6 +3,8 @@
 //! 测试自己用 `cc` 编一个两函数的小夹具，不依赖 `fixtures/generated`（那要
 //! `tools/build_fixtures.py`）；没有 `cc` 的机器按名跳过。
 
+#![cfg(target_os = "linux")]
+
 use std::process::Command;
 
 fn kotama() -> Command {
@@ -117,6 +119,24 @@ fn functions_emits_the_table_deterministically() {
     let mut sorted = rvas.clone();
     sorted.sort_unstable();
     assert_eq!(rvas, sorted, "rows are by ascending RVA");
+    // The thirteen short names of Evidence::short(), in enum order.
+    const SHORT_NAMES: [&str; 13] = [
+        "sym",
+        "dynsym",
+        "dwarf",
+        "pdb",
+        "pdata",
+        "unwind",
+        "eh_frame",
+        "function_starts",
+        "entry",
+        "call",
+        "pointer",
+        "immediate",
+        "prologue",
+    ];
+    let mut inferred_rows = 0usize;
+    let mut exact_rows = 0usize;
     for row in rows {
         let object = row.as_object().expect("a row is an object");
         assert!(
@@ -143,16 +163,42 @@ fn functions_emits_the_table_deterministically() {
                 && !name.contains(' ')),
             "evidence is lowercase short names: {row}"
         );
+        // Every short name is one of the thirteen, and the list is in enum
+        // order (the set is a BTreeSet over Evidence's declaration order).
+        let indices: Vec<usize> = short_names
+            .iter()
+            .map(|name| {
+                SHORT_NAMES
+                    .iter()
+                    .position(|known| known == name)
+                    .unwrap_or_else(|| panic!("unknown evidence short name {name:?}: {row}"))
+            })
+            .collect();
+        assert!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "evidence is in enum order: {row}"
+        );
         // A size that is not inferred has to come from an exact-boundary
         // source (a sym with size 0 leaves the row inferred).
         const EXACT: [&str; 6] = ["sym", "dynsym", "dwarf", "pdb", "pdata", "eh_frame"];
-        if !size_inferred {
+        if size_inferred {
+            inferred_rows += 1;
+        } else {
+            exact_rows += 1;
             assert!(
                 short_names.iter().any(|name| EXACT.contains(name)),
                 "a non-inferred size comes from an exact-boundary source: {row}"
             );
         }
     }
+    assert!(
+        inferred_rows > 0,
+        "the fixture has at least one inferred size: {rows:?}"
+    );
+    assert!(
+        exact_rows > 0,
+        "the fixture has at least one exact size: {rows:?}"
+    );
     let main_row = rows
         .iter()
         .find(|row| row["name"] == "main")
