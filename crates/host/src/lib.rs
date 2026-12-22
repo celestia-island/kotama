@@ -1063,6 +1063,32 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
 
+    /// 缓存命中也要对：同一 handle 连调两次结果相等，并且与现算一致。
+    ///
+    /// mutate: cache-returns-anything (serving a constant on a hit passes the
+    /// single-call tests).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_fingerprint_pass_agrees_with_the_first() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let first = process.module_fingerprints().expect("first");
+        let second = process.module_fingerprints().expect("second");
+        assert_eq!(first, second, "a cached id is the id it cached");
+        for (path, id) in &first {
+            let fresh = crate::live_elf::live_elf_preferring(&process, path, Some(path))
+                .expect("recompute")
+                .module_id()
+                .to_hex();
+            assert_eq!(
+                *id, fresh,
+                "what the cache served is what the image is: {path}"
+            );
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// 指纹是**内容**的指纹，不是形状：某个模块的 id 必须等于对同一 path
     /// 现算的 `live_elf(...).module_id().to_hex()`，且两个不同的镜像 id 不同。
     ///
