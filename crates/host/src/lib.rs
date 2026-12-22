@@ -898,10 +898,10 @@ mod tests {
     }
 
     /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
-    /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读没有
-    /// 游标可分享。
-    ///
-    /// mutate: shared-cursor (seek-then-read on one descriptor tears under load).
+    /// 同一 handle 上的并发读取：registry 经 Arc<Session> 把同一会话交给面的每个
+    /// 调用方，共享游标的 seek+read 会互相撕裂（实测 20% 返回空/短表）。位置读不碰
+    /// 游标，那种撕裂消失；procfs 自己的 seq_file 游标仍会让文本交错，表稳是因为
+    /// parse_modules 按基址去重——所以这条比较的是表，不是文本。
     #[cfg(target_os = "linux")]
     #[test]
     fn concurrent_module_reads_on_one_handle_agree() {
@@ -1010,13 +1010,14 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// 一个已经 **exec 完成** 的靶子，开着 stdin 管道让调用方随时让它退出。
+    /// 一个表已经 **稳定** 的靶子。
     ///
-    /// `Command::spawn` 返回时子进程常常还没 exec：此刻 `/proc/<pid>/maps` 描述的是
-    /// fork 出来的 pre-exec 副本——它的表就是测试二进制自己的模块表。handle 若绑在
-    /// 那上面，真正的 exec 一来地址空间就被拆掉，表跟着变（seam 实测全量并行 12 次
-    /// 红 2 次）。所以这里等到 `/proc/<pid>/exe` 指向约定的程序再返回：那是内核
-    /// 报告的事实，exec 一定发生过了，不是时间上的赌。
+    /// `Command::spawn` 返回时子进程常常还没 exec；`/proc/<pid>/exe` 指向约定程序时
+    /// exec 发生了，但**载入器还没装完**——libc 要再过不到一毫秒才进 maps（seam
+    /// 实测空闲与负载各 10 次，0.4–0.9 ms）。取在窗口里的参考表会少一行，而稍后
+    /// 的读不少，于是并发/连续比较红——整套并行时才稳定暴露（空闲 1/32、负载
+    /// 3/20）。所以这里等到 **连续两次模块表相等** 才返回：测试关心的是表，就以表
+    /// 自己为准。
     #[cfg(target_os = "linux")]
     fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
         let child = std::process::Command::new("/bin/sh")
@@ -1028,21 +1029,35 @@ mod tests {
             .expect("spawn a target");
         let pid = i32::try_from(child.id()).expect("pid fits");
         let exe = format!("/proc/{pid}/exe");
+        let wanted = program.rsplit('/').next().unwrap_or(program);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let now = std::fs::read_link(&exe).ok();
-            if now.as_deref().is_some_and(|path| {
-                path.file_name()
-                    .is_some_and(|name| name == program.rsplit('/').next().unwrap_or(program))
-            }) {
-                break;
-            }
+        while !std::fs::read_link(&exe)
+            .ok()
+            .and_then(|path| path.file_name().map(|name| name == wanted))
+            .unwrap_or(false)
+        {
             assert!(
                 std::time::Instant::now() < deadline,
-                "{program} never showed up as the target image: {now:?}"
+                "{program} never showed up as the target image"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // Now the loader: two reads of the table in a row that agree.
+        let target = TargetProcess::open(pid).expect("open the settled target");
+        let mut previous = target.modules().expect("a table");
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let current = target.modules().expect("a table");
+            if current == previous {
+                break;
+            }
+            previous = current;
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the module table never settled: {previous:?}"
+            );
+        }
+        drop(target);
         (child, pid)
     }
     /// 夹具定位：缺失时按 `KOTAMA_REQUIRE_FIXTURES` 决定跳过还是失败（与 scan 同一约定）。
