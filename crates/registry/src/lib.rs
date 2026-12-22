@@ -224,15 +224,13 @@ pub struct ScanOutcome {
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
 
-/// 一条链的 uri：模块指纹 + 落在映像跨度内的 rva。缺任一则没有 uri。
-///
-/// `rva < span` 与 `read_module` 的 `end > span` 是同一把尺的两端。
 /// 把「模块路径 + rva」变成 `kotama://` uri 所需的两份表。
 ///
 /// `ptr_scan` 的锚与 `stack` 的帧同一规则：模块有**指纹**（活体内容 id）才有 uri
 /// 的名字；rva 落在映像 **PT_LOAD 跨度**内才给 uri（page-tail 的 rva `live_read`
 /// 会拒，给了也是死链）。没有指纹读取器的平台（Windows）两份表都空——扫/抓照跑，
-/// uri 全 null。
+/// uri 全 null。`module_mappings_with` 把模块尾按页对齐，所以尾页里的锚 rva
+/// 会越过跨度——`image_span` 是末段的 `rva + size`，不取整。
 struct UriTables {
     fingerprints: HashMap<String, String>,
     spans: HashMap<String, u64>,
@@ -271,6 +269,9 @@ impl UriTables {
     }
 }
 
+/// 一条链的 uri：模块指纹 + 落在映像跨度内的 rva。缺任一则没有 uri。
+///
+/// `rva < span` 与 `read_module` 的 `end > span` 是同一把尺的两端。
 fn chain_uri(id: Option<&String>, span: Option<u64>, rva: u64) -> Option<String> {
     match (id, span) {
         (Some(id), Some(span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
