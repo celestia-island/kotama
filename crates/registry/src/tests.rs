@@ -1084,6 +1084,11 @@ fn stack_hands_uris_that_read_back() {
     registry
         .open_read_only("s1", pid)
         .expect("open the sleeper read-only");
+    let fingerprints: HashMap<String, String> = registry
+        .module_fingerprints("s1")
+        .expect("fingerprints")
+        .into_iter()
+        .collect();
     let out = registry.stack("s1").expect("stacks");
     assert!(!out.threads.is_empty(), "at least one thread: {out:?}");
     let mut seen_uri = false;
@@ -1106,6 +1111,13 @@ fn stack_hands_uris_that_read_back() {
                 .expect("uri shape");
             let rva = u64::from_str_radix(rva, 16).expect("hex rva");
             assert_eq!(rva, frame.rva, "the uri carries the frame's rva");
+            // The id in the uri is the frame's own module's fingerprint, not
+            // some other module's that happens to read back.
+            assert_eq!(
+                fingerprints.get(&frame.module).map(String::as_str),
+                Some(id),
+                "the uri names the frame's module: {frame:?}"
+            );
             // The uri resolves through the same session: one byte at that rva.
             let byte = registry
                 .read_memory("s1", id, rva, 1)
@@ -1138,13 +1150,8 @@ fn stack_on_self_is_a_host_error_not_an_empty_report() {
     registry
         .register("self", live_session(), Grant::read_only())
         .unwrap();
-    let error = match registry.stack("self") {
-        Err(ScanError::Host(error)) => error,
-        other => panic!("attaching self must fail: {other:?}"),
-    };
-    let text = error.to_string();
-    assert!(
-        text.contains("no thread could be captured") || text.contains("skipped"),
-        "the host says why: {text}"
-    );
+    match registry.stack("self") {
+        Err(ScanError::Host(kotama_host::HostError::Stack(_))) => {}
+        other => panic!("attaching self is a stack error: {other:?}"),
+    }
 }
