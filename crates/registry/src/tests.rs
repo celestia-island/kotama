@@ -937,6 +937,18 @@ fn ptr_scan_finds_a_chain_to_a_static_slot() {
     );
     let uri = with_uri.unwrap().uri.as_ref().unwrap();
     assert!(uri.starts_with("kotama://"), "{uri}");
+    // Every uri in the answer must resolve: same live module id, rva inside
+    // the image - exactly what live_read will accept.
+    for chain in out.chains.iter().filter(|chain| chain.uri.is_some()) {
+        let uri = chain.uri.as_ref().unwrap();
+        let rest = uri.strip_prefix("kotama://").expect("prefix");
+        let (id, rva) = rest.split_once('/').expect("id/rva");
+        let rva = u64::from_str_radix(rva, 16).expect("hex rva");
+        let byte = registry
+            .read_memory("s1", id, rva, 1)
+            .unwrap_or_else(|error| panic!("{uri} does not resolve: {error:?}"));
+        assert_eq!(byte.len(), 1);
+    }
     // A ghost session is refused by the door.
     assert!(matches!(
         registry.ptr_scan("ghost", address, 2),

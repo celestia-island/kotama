@@ -620,26 +620,47 @@ impl Registry {
             .pointer_scan(target, depth)
             .map_err(ScanError::Host)?;
         // The anchor gets the module's fingerprint so the chain is an identity
-        // a restart survives. A module without one (Windows today, a special
-        // mapping) keeps its path and just has no uri.
-        // A failure to fingerprint is an error, not a table of `null` uris:
-        // "this platform has no fingerprint reader" and "this module has none"
-        // are two different answers and the caller can see only this one.
-        let fingerprints: HashMap<String, String> = handle
-            .module_fingerprints()
-            .map_err(ScanError::Host)?
+        // a restart survives. A module without one (a special mapping) keeps its
+        // path and just has no uri; a platform without a fingerprint reader
+        // (Windows) is the same: the scan runs, the uris are null.
+        //
+        // A plain failure to read is an error, not a table of null uris.
+        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
+            Err(error) => return Err(ScanError::Host(error)),
+        };
+        // A uri is only worth giving when live_read can resolve it: the rva
+        // must fall inside the image's PT_LOAD span. module_mappings_with
+        // rounds a module's end to the page tail, so an anchor in that tail
+        // has an rva past the span - that chain keeps its path, no uri.
+        let spans: HashMap<String, u64> = scan
+            .chains
+            .iter()
+            .map(|chain| chain.anchor.module_path.clone())
+            .filter(|path| !path.is_empty())
+            .collect::<std::collections::HashSet<_>>()
             .into_iter()
+            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
             .collect();
         let chains = scan
             .chains
             .iter()
-            .map(|chain| PtrChain {
-                uri: fingerprints
-                    .get(&chain.anchor.module_path)
-                    .map(|id| format!("kotama://{id}/{:x}", chain.anchor.module_offset)),
-                module: chain.anchor.module_path.clone(),
-                rva: chain.anchor.module_offset,
-                offsets: chain.offsets.clone(),
+            .map(|chain| {
+                let rva = chain.anchor.module_offset;
+                let uri = match (
+                    fingerprints.get(&chain.anchor.module_path),
+                    spans.get(&chain.anchor.module_path),
+                ) {
+                    (Some(id), Some(&span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
+                    _ => None,
+                };
+                PtrChain {
+                    uri,
+                    module: chain.anchor.module_path.clone(),
+                    rva,
+                    offsets: chain.offsets.clone(),
+                }
             })
             .collect();
         Ok(PtrScanOutcome {
