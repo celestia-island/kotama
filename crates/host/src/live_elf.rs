@@ -421,8 +421,7 @@ fn covers(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 /// # Errors
 /// 读不到主映像路径，或与 [`live_elf`] 相同。
 pub fn live_main_elf(process: &TargetProcess) -> Result<LiveElf, HostError> {
-    let exe = std::fs::read_link(format!("/proc/{}/exe", process.pid()))
-        .map_err(|error| HostError::Proc(format!("exe link: {error}")))?;
+    let exe = process.exe_path()?;
     let raw = exe.to_string_lossy().into_owned();
     // /proc/<pid>/exe keeps the " (deleted)" marker for an unlinked image; strip it so
     // the name matching is the same one maps uses.

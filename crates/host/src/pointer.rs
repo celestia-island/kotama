@@ -758,12 +758,10 @@ fn buckets_of<'a>(
 /// 读不到或者 Windows 一律 8。
 #[cfg(target_os = "linux")]
 fn detect_slot_width(process: &TargetProcess) -> usize {
-    use std::io::Read;
-    let mut header = [0u8; 5];
-    let Ok(mut file) = std::fs::File::open(format!("/proc/{}/exe", process.pid())) else {
+    let Ok(header) = process.exe_header(5) else {
         return 8;
     };
-    if file.read_exact(&mut header).is_err() || &header[..4] != b"\x7fELF" {
+    if header.get(..4) != Some(b"\x7fELF") {
         return 8;
     }
     if header[4] == 1 {
