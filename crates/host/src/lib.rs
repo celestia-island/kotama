@@ -401,8 +401,9 @@ impl TargetProcess {
     /// 把 `live_trace` 标成 `ReadMemory`；见 PLAN）。registry 在接面时定。
     ///
     /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
-    /// 照常跑。worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
-    /// 这里仍报 `Ok`。多线程目标今天不能用这条路口。
+    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
+    /// 这里仍会报 `Ok`。所以多线程目标在 attach 之前就按名拒掉，直到这条
+    /// 车道学会跟 clone。
     ///
     /// # Errors
     /// 地址解不出（同 [`read_module`](Self::read_module)）；附加、附加后写断点
@@ -415,6 +416,18 @@ impl TargetProcess {
         duration: std::time::Duration,
     ) -> Result<Vec<crate::trace::HitReport>, ReadModuleError> {
         let address = self.resolve_module(module_id, rva, 1)?;
+        // Only the main thread is held: PTRACE_ATTACH does not follow clones,
+        // so a worker that reaches the breakpoint takes a real SIGTRAP and the
+        // process dies while this would answer Ok. A multi-threaded target is
+        // refused by name until the lane follows clones.
+        let threads = std::fs::read_dir(format!("/proc/{}/task", self.pid))
+            .map_err(|error| ReadModuleError::Host(HostError::Proc(error.to_string())))?
+            .count();
+        if threads > 1 {
+            return Err(ReadModuleError::Host(HostError::Process(format!(
+                "trace attaches the main thread only; this target has {threads} threads"
+            ))));
+        }
         let mut trace =
             crate::trace::TraceSession::attach(self.pid).map_err(ReadModuleError::Host)?;
         // Breakpoint on the resolved byte. A failure here leaves the target
@@ -425,7 +438,10 @@ impl TargetProcess {
         }
         let result = trace.run(duration);
         // Detach whatever happened: a target left stopped is not something the
-        // caller could notice, let alone recover from.
+        // caller could notice, let alone recover from. Detach runs before the
+        // run's answer is read so that a run error does not skip it; and a
+        // detach failure is reported even when the run succeeded, with the
+        // hits still in hand - losing them would hide what the trace saw.
         let detached = trace.detach();
         let hits = result.map_err(ReadModuleError::Host)?;
         detached.map_err(ReadModuleError::Host)?;
@@ -1206,6 +1222,73 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。
+    /// 夹具：两个线程都在转同一个循环；守卫在 attach 之前，目标毫发无损。
+    ///
+    /// mutate: no-guard (attaching a two-thread target kills it with SIGTRAP).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_refuses_a_multi_threaded_target_by_name() {
+        let dir = std::env::temp_dir().join(format!("kotama-mt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let source = dir.join("mt.c");
+        let binary = dir.join("mt");
+        std::fs::write(
+            &source,
+            r#"#include <pthread.h>
+#include <unistd.h>
+static void *spin(void *p) { (void)p; for (;;) usleep(1000); return 0; }
+int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(1000); }
+"#,
+        )
+        .expect("write source");
+        if crate::test_support::cc(&[
+            "-O0".as_ref(),
+            "-pthread".as_ref(),
+            "-o".as_ref(),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // no cc: the skip is named, not silent
+        }
+        let mut child = std::process::Command::new(&binary)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the two-thread target");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let process = TargetProcess::open(pid).expect("open the child");
+        let id = process
+            .module_fingerprints()
+            .expect("fingerprints")
+            .into_iter()
+            .find(|(p, _)| p.ends_with("mt"))
+            .expect("the target is mapped")
+            .1;
+        let refused = process
+            .trace_module(&id, 0, std::time::Duration::from_millis(100))
+            .expect_err("two threads are refused");
+        let text = refused.to_string();
+        assert!(
+            text.contains("threads"),
+            "the refusal names the thread count: {text}"
+        );
+        // Refused before attach: the target never stopped and is still running.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            child.try_wait().expect("wait").is_none(),
+            "a refused trace must leave the target running"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// uri → 绝对地址 → INT3 → 命中 → 分离：和 trace 自己的 e2e 同一个夹具，
     /// 但断点地址来自 `module_id` + RVA（`tick` 的符号），不是 /proc/maps 手算。
