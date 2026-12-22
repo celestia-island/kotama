@@ -978,20 +978,22 @@ fn a_uri_is_given_only_inside_the_span() {
     assert_eq!(chain_uri(Some(&id), None, 0), None);
 }
 
-/// depth 原样转发：造一条两跳的链（模块静态槽 → 静态槽 → 目标），
+/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的中间槽 → 目标），
 /// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
+///
+/// 中间槽在堆上（`Box<Box<u64>>` 的外层），因为 host 把模块内的槽当锚、
+/// 不放进 frontier——两个静态量串不成两跳。
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
-    static INDIRECT: AtomicU64 = AtomicU64::new(0);
     let target = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*target) as u64;
-    let slot_addr = std::ptr::from_ref(&SLOT) as u64;
-    // INDIRECT -> SLOT -> target: two hops from a static anchor.
-    SLOT.store(address, Ordering::SeqCst);
-    INDIRECT.store(slot_addr, Ordering::SeqCst);
+    let middle: Box<Box<u64>> = Box::new(Box::new(address));
+    let middle_addr = std::ptr::from_ref(&*middle) as u64;
+    // SLOT -> middle (heap) -> target: two hops from a static anchor.
+    SLOT.store(middle_addr, Ordering::SeqCst);
     let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
@@ -1005,10 +1007,10 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
     assert!(
         deep.chains.iter().any(|chain| chain.offsets.len() == 2),
-        "depth 2 reaches INDIRECT through SLOT: {:?}",
+        "depth 2 reaches the target through the heap slot: {:?}",
         deep.chains
     );
-    INDIRECT.store(0, Ordering::SeqCst);
     SLOT.store(0, Ordering::SeqCst);
+    drop(middle);
     drop(target);
 }
