@@ -472,9 +472,7 @@ impl TargetProcess {
         // so a worker that reaches the breakpoint takes a real SIGTRAP and the
         // process dies while this would answer Ok. A multi-threaded target is
         // refused by name until the lane follows clones.
-        let threads = std::fs::read_dir(format!("/proc/{}/task", self.pid))
-            .map_err(|error| TraceError::Host(HostError::Proc(error.to_string())))?
-            .count();
+        let threads = crate::trace::thread_count(self.pid).map_err(TraceError::Host)?;
         if threads > 1 {
             return Err(TraceError::Refused(threads));
         }
@@ -1274,24 +1272,39 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
 
-    /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。
-    /// 夹具：两个线程都在转；守卫在 attach 之前，目标毫发无损。`Spawned` 在
-    /// 任何退出路径上都 kill + wait，断言红了也不留靶子。
-    ///
-    /// mutate: no-guard (attaching a two-thread target kills it with SIGTRAP).
+    /// 两线程靶：主线程与一个 worker 都在睡。`Spawned` 在任何退出路径上
+    /// kill + wait，`TwoThread` 的 drop 删目录——断言红了也不留靶子。
     #[cfg(target_os = "linux")]
-    #[test]
-    fn trace_module_refuses_a_multi_threaded_target_by_name() {
-        struct Dir(std::path::PathBuf);
-        impl Drop for Dir {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
+    struct TwoThread {
+        spawned: crate::test_support::Spawned,
+        dir: std::path::PathBuf,
+        pid: i32,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TwoThread {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
-        let dir = Dir(std::env::temp_dir().join(format!("kotama-mt-{}", std::process::id())));
-        std::fs::create_dir_all(&dir.0).expect("mkdir");
-        let source = dir.0.join("mt.c");
-        let binary = dir.0.join("mt");
+    }
+
+    /// 编一个两线程靶并起起来；无 `cc` 时返回 `None`（调用方打 skip 行）。
+    #[cfg(target_os = "linux")]
+    fn two_thread_target() -> Option<TwoThread> {
+        // Unique per call: two tests share this fixture and run in parallel,
+        // and a shared directory meant they fought over the same binary (cc
+        // writing it while the other test's child was executing it).
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-mt-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // `create_dir`, not `create_dir_all`: a stale directory of the same name
+        // must surface as an error, not be reused.
+        std::fs::create_dir(&dir).expect("make the two-thread fixture directory");
+        let source = dir.join("mt.c");
+        let binary = dir.join("mt");
         std::fs::write(
             &source,
             r#"#include <pthread.h>
@@ -1310,12 +1323,26 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
         ])
         .is_none()
         {
+            let _ = std::fs::remove_dir_all(&dir);
             eprintln!("skip: no cc to build the two-thread fixture");
-            return;
+            return None;
         }
-        let mut spawned = crate::test_support::Spawned::new(&binary, &[]);
+        let spawned = crate::test_support::Spawned::new(&binary, &[]);
         std::thread::sleep(std::time::Duration::from_millis(200));
         let pid = i32::try_from(spawned.child.id()).expect("pid fits");
+        Some(TwoThread { spawned, dir, pid })
+    }
+
+    /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。
+    ///
+    /// mutate: no-guard (attaching a two-thread target kills it with SIGTRAP).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_refuses_a_multi_threaded_target_by_name() {
+        let Some(mut target) = two_thread_target() else {
+            return;
+        };
+        let pid = target.pid;
         let process = TargetProcess::open(pid).expect("open the child");
         let id = process
             .module_fingerprints()
@@ -1342,10 +1369,42 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
             .expect("TracerPid line");
         assert_eq!(tracer.trim(), "TracerPid:\t0", "nothing attached: {tracer}");
         assert!(
-            spawned.child.try_wait().expect("wait").is_none(),
+            target.spawned.child.try_wait().expect("wait").is_none(),
             "a refused trace must leave the target running"
         );
-        drop(spawned);
+    }
+
+    /// 门在 `attach` 里：任何调用方（CLI `live trace` 直调它）对多线程目标
+    /// 都拿到同一个拒绝，而不是只护住 MCP 那条路。
+    ///
+    /// mutate: guard-only-in-trace_module (attach accepts a two-thread target).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attach_refuses_a_multi_threaded_target_by_name() {
+        let Some(mut target) = two_thread_target() else {
+            return;
+        };
+        let pid = target.pid;
+        let refused = match crate::trace::TraceSession::attach(pid) {
+            Ok(_) => panic!("two threads are refused"),
+            Err(error) => error,
+        };
+        let text = refused.to_string();
+        assert!(
+            text.contains("has 2 threads"),
+            "the refusal names the thread count: {text}"
+        );
+        // Nothing was attached: TracerPid stays 0 and the target still runs.
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("status");
+        let tracer = status
+            .lines()
+            .find(|line| line.starts_with("TracerPid:"))
+            .expect("TracerPid line");
+        assert_eq!(tracer.trim(), "TracerPid:\t0", "nothing attached: {tracer}");
+        assert!(
+            target.spawned.child.try_wait().expect("wait").is_none(),
+            "a refused attach must leave the target running"
+        );
     }
 
     /// uri → 绝对地址 → INT3 → 命中 → 分离：和 trace 自己的 e2e 同一个夹具，

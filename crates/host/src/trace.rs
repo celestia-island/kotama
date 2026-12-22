@@ -42,12 +42,42 @@ pub struct TraceSession {
     breakpoints: BTreeMap<u64, Breakpoint>,
 }
 
+/// 目标进程的线程数（`/proc/<pid>/task` 的条目数）。
+///
+/// # Errors
+/// 任务表读不到（进程不存在、无权）。
+pub fn thread_count(pid: i32) -> Result<usize, HostError> {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|entries| entries.count())
+        .map_err(|error| HostError::Proc(format!("pid {pid} task list: {error}")))
+}
+
+/// 收停失败（[`TraceSession::hold_with_sigstop`]）的两种。
+enum HoldFailure {
+    /// 目标已经退出（或已经 wait 不到它）：没有字节要恢复，命中照常返回。
+    Gone,
+    /// 目标还在，但没能把它停住——断点字节可能仍是 `0xCC`，而跑着的 tracee
+    /// 对 POKE 答 ESRCH，恢复不了。这是必须说出去的事。
+    Stuck(HostError),
+}
+
 impl TraceSession {
     /// 附加到目标进程（`PTRACE_ATTACH` + 等待就位）。
     ///
+    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
+    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀。
+    /// 所以多线程目标在 attach 之前就按名拒掉（这一步放在 `attach` 里，
+    /// 而不是只在某个调用方，CLI 与测试也走同一道门）。
+    ///
     /// # Errors
-    /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）。
+    /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）；多线程目标。
     pub fn attach(pid: i32) -> Result<Self, HostError> {
+        let threads = thread_count(pid)?;
+        if threads > 1 {
+            return Err(HostError::Process(format!(
+                "trace attaches the main thread only; this target has {threads} threads"
+            )));
+        }
         let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
         if rc == -1 {
             return Err(HostError::Process(format!(
@@ -99,7 +129,10 @@ impl TraceSession {
     /// RIP−1 定位断点 → 恢复原字节 → 单步 → 重装 INT3 → 继续；其他信号按原信号转发。
     ///
     /// # Errors
-    /// 目标死亡前未产生任何事件不算错误（返回已收集的命中）。
+    /// 目标死亡前未产生任何事件不算错误（返回已收集的命中）；目标在 `run`
+    /// 期间退出也是 `Ok(hits)`。**目标还活着却停不下来**（`hold_with_sigstop`
+    /// 给 `Stuck`）是错误——断点字节可能仍是 `0xCC`，而跑着的 tracee 对
+    /// POKE 答 ESRCH，恢复不了。
     pub fn run(&mut self, duration: std::time::Duration) -> Result<Vec<HitReport>, HostError> {
         let mut hits: BTreeMap<u64, u64> = BTreeMap::new();
         let deadline = std::time::Instant::now() + duration;
@@ -133,43 +166,56 @@ impl TraceSession {
         // 收停：ptrace 的 DETACH / POKE 要求 tracee 处于停止态；run 结束时它可能在跑
         // 或停在未处理的 trap 上。标准套路：注入 SIGSTOP → 收停（路上把残留 trap
         // 处理掉）→ 之后 detach 才合法（e2e 实踩：目标最后停挂在 SIGTRAP 上）。
-        if !self.alive() {
-            return Ok(collect(hits));
+        match self.hold_with_sigstop(&mut hits) {
+            Ok(()) | Err(HoldFailure::Gone) => Ok(collect(hits)),
+            // The target is still there but would not be put into a stop: the
+            // breakpoint bytes may still be 0xCC, and a running tracee answers
+            // ESRCH to a poke, so they cannot be put back from here. Say so
+            // instead of answering Ok with the hits.
+            Err(HoldFailure::Stuck(error)) => Err(HostError::Proc(format!(
+                "could not put the target into a stop to restore breakpoints; \
+                 breakpoint bytes may still be armed: {error}"
+            ))),
         }
-        if let Err(err) = self.hold_with_sigstop(&mut hits) {
-            let _ = err; // 收停失败（目标恰好在退出）：按现状收工。
-        }
-        Ok(collect(hits))
-    }
-
-    /// tracee 是否仍在（`kill(0)` 探测）。
-    fn alive(&self) -> bool {
-        unsafe { libc::kill(self.pid, 0) == 0 }
     }
 
     /// 注入 SIGSTOP 并等待收停；路上的 SIGTRAP 按断点往返处理。
-    fn hold_with_sigstop(&mut self, hits: &mut BTreeMap<u64, u64>) -> Result<(), HostError> {
+    fn hold_with_sigstop(&mut self, hits: &mut BTreeMap<u64, u64>) -> Result<(), HoldFailure> {
         for _ in 0..32 {
             let rc = unsafe { libc::kill(self.pid, libc::SIGSTOP) };
             if rc == -1 {
-                return Err(HostError::Proc("kill SIGSTOP failed".into()));
+                let error = std::io::Error::last_os_error();
+                return Err(if error.raw_os_error() == Some(libc::ESRCH) {
+                    HoldFailure::Gone
+                } else {
+                    HoldFailure::Stuck(HostError::Proc(format!("kill SIGSTOP: {error}")))
+                });
             }
             let mut status = 0;
             if unsafe { libc::waitpid(self.pid, &mut status, 0) } == -1 {
-                return Err(HostError::Proc("waitpid for SIGSTOP failed".into()));
+                let error = std::io::Error::last_os_error();
+                // ECHILD: the tracee is not ours to wait for any more - it
+                // has exited (or was already reaped), the same as an exit.
+                return Err(if error.raw_os_error() == Some(libc::ECHILD) {
+                    HoldFailure::Gone
+                } else {
+                    HoldFailure::Stuck(HostError::Proc(format!("waitpid for SIGSTOP: {error}")))
+                });
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGSTOP {
                 return Ok(());
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP {
-                let _ = self.handle_trap(hits)?;
+                self.handle_trap(hits).map_err(HoldFailure::Stuck)?;
                 continue;
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                return Err(HostError::Proc("target exited while holding".into()));
+                return Err(HoldFailure::Gone);
             }
         }
-        Err(HostError::Proc("could not reach a SIGSTOP hold".into()))
+        Err(HoldFailure::Stuck(HostError::Proc(
+            "could not reach a SIGSTOP hold".into(),
+        )))
     }
 
     /// 处理一次 SIGTRAP：断点往返（恢复 → 单步 → 重装）。
@@ -231,9 +277,10 @@ impl TraceSession {
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
-            // ESRCH：目标已退出，或活着但在跑（run() 可能交出这种目标）；
-            // 两种都无字节可恢复，静默成功——后者带着 0xCC 继续跑，这是
-            // run() 吞收停失败的后果，不是这里能修的。
+            // ESRCH：目标已退出，或者还活着但在跑（run() 收停失败时报 Err，
+            // 调用方仍可能接着 detach，trace_module 就无条件这么做）。两种都
+            // 无字节可恢复，静默成功；后者带着 0xCC 继续跑——调用方已从 run
+            // 的 Err 里听到了。
             if error.raw_os_error() != Some(libc::ESRCH) {
                 return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
             }
@@ -249,11 +296,11 @@ impl TraceSession {
         // address is taken as nothing to restore, which is what it means for an
         // exited target. A live target that is running rather than stopped also
         // answers ESRCH - the kernel refuses a peek at a tracee that is not in
-        // ptrace-stop - and the two cannot be told apart here. detach is meant
-        // to run on a stopped target, but run() answers Ok even when its final
-        // hold fails, so this path does see the live case: the bytes stay armed,
-        // PTRACE_DETACH answers ESRCH too and is taken as a quiet exit, and the
-        // error says nothing. Known, and not this function's to fix.
+        // ptrace-stop - and the two cannot be told apart here. run() reports
+        // that case as an error, but the caller may still go on to detach it
+        // (`trace_module` does), so this path does see the live case: the bytes
+        // stay armed, PTRACE_DETACH answers ESRCH too and is taken as a quiet
+        // exit. The caller was told by run(); nothing more can be done here.
         let mut failure: Option<HostError> = None;
         for address in addresses {
             let Some(breakpoint) = self.breakpoints.get(&address).copied() else {
@@ -488,6 +535,48 @@ mod tests {
             "a dead target is not a restore failure: {detached:?}"
         );
     }
+    /// 非子进程目标（CLI `live trace` / MCP 的常态）在 trace 期间退出：`run`
+    /// 报 `Ok(hits)`，不是「停不下来」的错。目标没了的一侧是 `HoldFailure::Gone`
+    /// （kill 的 ESRCH / waitpid 的 ECHILD / WIFEXITED），不是 `kill(pid, 0)`
+    /// 的 alive 判断——僵尸对 kill 答 0。
+    ///
+    /// mutate: gone-is-stuck (ECHILD → Stuck).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_non_child_target_that_exits_mid_trace_answers_ok() {
+        use std::io::BufRead as _;
+        // `sleep 1` is a grandchild of this test: not ours to wait for, so
+        // when it exits nothing here reaps it and /proc still lists it.
+        let mut shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("sleep 1 & echo $!; sleep 3")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sh");
+        let mut line = String::new();
+        std::io::BufReader::new(shell.stdout.take().expect("stdout"))
+            .read_line(&mut line)
+            .expect("read the grandchild pid");
+        let pid: i32 = line.trim().parse().expect("pid");
+        let mut trace = TraceSession::attach(pid).expect("attach the grandchild");
+        // It exits after ~1 s; run watches for 2.5 s.
+        let hits = trace
+            .run(std::time::Duration::from_millis(2500))
+            .expect("an exited target is not a hold failure");
+        assert!(hits.is_empty(), "nothing runs the breakpoint: {hits:?}");
+        let _ = trace.detach();
+        let _ = shell.kill();
+        let _ = shell.wait();
+    }
+
+    /// 数不出线程时是错误，不是「当作一个线程」。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn thread_count_of_a_missing_pid_is_an_error() {
+        assert!(thread_count(i32::MAX).is_err());
+    }
+
     /// 活体 trace e2e（宿主机 + `KOTAMA_LIVE_E2E=1`）：ELF spin(-O0) 的 `tick`
     /// 每秒执行 10 次——断点 3 秒应命中 ≥ 15 次，且分离后目标继续活到自然退出。
     #[test]
