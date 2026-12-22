@@ -72,8 +72,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
     let (bytes, bias) = image.file_image(process)?;
     let info = kotama_image::dynamic_info(&bytes, bias)
         .map_err(|error| HostError::Inject(format!("{} does not parse: {error}", image.path)))?;
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-        .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
+    let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
     let vdso = entries
         .iter()

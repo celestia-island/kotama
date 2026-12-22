@@ -225,8 +225,7 @@ fn live_elf_preferring(
     module: &str,
     prefer: Option<&str>,
 ) -> Result<LiveElf, HostError> {
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-        .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
+    let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
     // Group the matching mappings by their path **as maps writes it** — which ends
     // in ` (deleted)` when the file is gone — and keep each group's lowest start.

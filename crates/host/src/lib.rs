@@ -239,29 +239,30 @@ impl TargetProcess {
         Ok(buffer)
     }
 
+    /// 这**同一进程**的 maps 文本，从 handle 持有的描述符位置读。
+    ///
+    /// 仓库里五处各自按 pid 重读 `/proc/<pid>/maps`——exports / live_elf / pointer /
+    /// scanner / time_probe——目标退出、pid 复用后描述的就是新进程。它们现在都走这里。
+    ///
+    /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
+    /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
+    /// 游标），表稳是因为解析侧按基址去重。目标 reap 后位置读每次都报 `ESRCH`，
+    /// 顺序读会在 seq_file 耗尽后答空。
+    ///
+    /// # Errors
+    /// 描述符读不出（目标已 reap 时是 `ESRCH`）。
+    #[cfg(target_os = "linux")]
+    pub fn maps_text(&self) -> Result<String, HostError> {
+        read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
+    }
+
     /// 枚举目标进程里的模块（ELF 映像 + wine 宿主 PE 映像）。
     ///
     /// # Errors
     /// maps 读取或解析失败。
     #[cfg(target_os = "linux")]
     pub fn modules(&self) -> Result<Vec<ModuleInfo>, HostError> {
-        // From the descriptor this handle opened, never from the pid: see its
-        // field comment. Reading the path here would answer about whichever
-        // process holds the pid now.
-        // `read_at` rather than seek-then-read. The handle is shared - the
-        // registry hands one session to every caller of the face - and a shared
-        // file offset is a race: two readers seeking and reading one descriptor
-        // tear each other into empty and short tables. A positional read does not
-        // touch the offset, so the tearing that produced nothing is gone. What it
-        // does not do is make the bytes identical across readers: procfs keeps its
-        // own seq_file cursor, and concurrent reads of one descriptor can still
-        // interleave. The table is stable because parse_modules de-duplicates by
-        // base, not because the text is. Six threads x 400 reads agree with a
-        // reference row for row; that is the property the caller needs.
-        // The distinction outlives the target too: a positional read on a dead
-        // task reports ESRCH every time, where a sequential one would hit end of
-        // file once the seq_file had been consumed and answer with nothing.
-        let maps = read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = self.maps_text()?;
         let modules = parse_modules(&maps, |address, length| self.read_absolute(address, length));
         // No modules from a target is not an empty table. After an exec the old
         // address space is gone while the descriptor still opens; every header

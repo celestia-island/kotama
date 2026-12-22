@@ -52,8 +52,7 @@ pub fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
 
     #[cfg(target_os = "linux")]
     {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = process.maps_text()?;
         let mut out: Vec<Region> = crate::parse_maps(&maps)
             .iter()
             .filter(|entry: &&MapEntry| entry.readable && entry.writable)
@@ -88,8 +87,7 @@ pub fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
 
     #[cfg(target_os = "linux")]
     {
-        let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-            .map_err(|e| HostError::Proc(format!("maps: {e}")))?;
+        let maps = process.maps_text()?;
         // No size filter here: the pointer scan reads in chunks, so a large heap
         // must stay in the list (the scanner's snapshot fuse is the caller's call).
         let mut out: Vec<Region> = crate::parse_maps(&maps)

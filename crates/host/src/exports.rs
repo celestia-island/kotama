@@ -247,8 +247,7 @@ fn elf_symbols(
     // is not where the ELF header lives and not the load bias either. The image
     // table from the pointer scan settles it the same way for every ELF: by the
     // file's own PT_LOAD layout (`base` = load bias + first segment's vaddr).
-    let maps = std::fs::read_to_string(format!("/proc/{}/maps", process.pid()))
-        .map_err(|error| HostError::Proc(format!("maps: {error}")))?;
+    let maps = process.maps_text()?;
     let images: Vec<crate::pointer::ModuleMapping> =
         crate::pointer::module_mappings_from_maps(&maps)
             .into_iter()

@@ -274,7 +274,7 @@ pub fn find_chains(
 /// anon_inode / socket / 设备这类没有稳定身份或不是普通文件的映射也不算模块。
 #[cfg(target_os = "linux")]
 fn module_ranges(process: &TargetProcess) -> Vec<(u64, u64, u64, String)> {
-    let Ok(maps) = std::fs::read_to_string(format!("/proc/{}/maps", process.pid())) else {
+    let Ok(maps) = process.maps_text() else {
         return Vec::new();
     };
     module_mappings_from_maps(&maps)
