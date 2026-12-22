@@ -533,6 +533,7 @@ fn a_table_for_an_unknown_session_is_unknown_not_refused() {
 /// The fingerprint door is ReadMemory and it opens for a read-only session:
 /// the ids name every image the process maps, in the same 64-hex shape a
 /// kotama:// URI carries.
+#[cfg(target_os = "linux")]
 #[test]
 fn fingerprints_name_the_images_a_session_maps() {
     let registry = Registry::new();

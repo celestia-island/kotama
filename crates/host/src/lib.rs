@@ -1005,6 +1005,37 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
 
+    /// 指纹是**内容**的指纹，不是形状：某个模块的 id 必须等于对同一 path
+    /// 现算的 `live_elf(...).module_id().to_hex()`，且两个不同的镜像 id 不同。
+    ///
+    /// mutate: constant-fingerprint (pushing a constant 64-char id passes shape
+    /// checks only).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_fingerprints_are_the_images_own_ids() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let rows = process
+            .module_fingerprints()
+            .expect("a live target has fingerprints");
+        assert!(rows.len() > 1, "several images carry ids: {rows:?}");
+        let (path, id) = rows
+            .iter()
+            .find(|(path, _)| path.contains("sleep"))
+            .expect("the main image is there");
+        let expected = crate::live_elf::live_elf(&process, path)
+            .expect("the image reads")
+            .module_id()
+            .to_hex();
+        assert_eq!(*id, expected, "the id is that image's own fingerprint");
+        let mut ids: Vec<&str> = rows.iter().map(|(_, id)| id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), rows.len(), "distinct images have distinct ids");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     /// 主映像也绑在 handle 上：目标 reap 之后，两条读者仍指向**打开时**那个
     /// image。按 pid 读会 ENOENT（或描述新进程）。
     ///
