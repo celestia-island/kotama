@@ -996,7 +996,7 @@ fn a_uri_is_given_only_inside_the_span() {
 fn ptr_scan_forwards_the_depth_it_was_given() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
-    // One sparse region; only three words are ever touched.
+    // One sparse region; two words are written, the rest stays zero.
     const REGION: usize = 1024 * 1024;
     const TARGET_AT: usize = 0x20_000;
     const MIDDLE_AT: usize = TARGET_AT + 0x2000;
