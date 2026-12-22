@@ -115,6 +115,15 @@ pub struct TargetProcess {
     /// 报错（`ESRCH`），而不是替别人回答。
     #[cfg(target_os = "linux")]
     maps: File,
+    /// 主映像的句柄，在 `open` 时一并抓。
+    ///
+    /// 两处按 pid 读 `/proc/<pid>/exe` 的地方改走它：目标退出、pid 被复用后，
+    /// 路径读描述的是新进程的可执行文件。描述符绑的是文件本身，所以它连目标死掉
+    /// 之后都还指着**原来那个 image**（探针：`/proc/self/fd/N` 的 link 与头字节死后不变）。
+    ///
+    /// 可选：内核线程没有 image（读它是 ENOENT/EACCES），读者本来就对「读不到」有降级路径。
+    #[cfg(target_os = "linux")]
+    exe: Option<File>,
     #[cfg(target_os = "windows")]
     handle: std::os::windows::io::OwnedHandle,
 }
@@ -191,6 +200,9 @@ impl TargetProcess {
             .map_err(|e| HostError::Process(format!("pid {pid}: {e}")))?;
         let maps = File::open(format!("/proc/{pid}/maps"))
             .map_err(|e| HostError::Process(format!("pid {pid} maps: {e}")))?;
+        // Optional on purpose: a kernel thread has no image to name, and both
+        // readers already degrade when there is none.
+        let exe = File::open(format!("/proc/{pid}/exe")).ok();
         let boot_token = linux_start_time(pid)?;
         if before != boot_token {
             return Err(HostError::Process(format!(
@@ -202,6 +214,7 @@ impl TargetProcess {
             boot_token,
             mem,
             maps,
+            exe,
         })
     }
 
@@ -243,13 +256,7 @@ impl TargetProcess {
     /// 这**同一进程**的 maps 文本，从 handle 持有的描述符位置读。
     ///
     /// 仓库里六处各自按 pid 重读 `/proc/<pid>/maps`（exports、live_elf、pointer、
-    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们现在
-    /// 都走这里。
-    ///
-    /// 还有两处按 pid 读 `/proc/<pid>/exe`，未改：`live_elf.rs` 的 `live_main_elf`
-    /// 只取一个路径名，之后的读都在同一个 handle 上；`pointer.rs` 的
-    /// `detect_slot_width` 读前 5 字节判 ELF class、读不到静默按 8 处理——两者都
-    /// 只影响一个标量或一条路径，且目标死后下一次内存访问就失败，不是数据通道。
+    /// scanner 两处、time_probe），目标退出、pid 复用后描述的就是新进程。它们都走这里。
     ///
     /// `read_at` 而不是 seek-then-read：handle 是共享的，共享偏移是竞态；位置读不碰
     /// 偏移，产生空/短表的撕裂消失。它**不**让字节跨读者一致（procfs 自带 seq_file
@@ -261,6 +268,42 @@ impl TargetProcess {
     #[cfg(target_os = "linux")]
     pub(crate) fn maps_text(&self) -> Result<String, HostError> {
         read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
+    }
+
+    /// 主映像的路径，**目标打开时的**那一个。
+    ///
+    /// 经 `read_link("/proc/self/fd/N")` 取：它解析的是打开的文件本身，不是 pid。
+    /// 目标死去或 exec 之后，按 pid 读会描述新进程；这个不会。
+    ///
+    /// # Errors
+    /// 没有主映像，或链接不可读。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exe_path(&self) -> Result<std::path::PathBuf, HostError> {
+        use std::os::unix::io::AsRawFd as _;
+        let file = self
+            .exe
+            .as_ref()
+            .ok_or_else(|| HostError::Proc("exe: the target has no main image".to_string()))?;
+        std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .map_err(|e| HostError::Proc(format!("exe link: {e}")))
+    }
+
+    /// 主映像开头 `len` 字节。
+    ///
+    /// 同 [`exe_path`]：读的是打开的文件，不是 pid。
+    ///
+    /// # Errors
+    /// 没有主映像，或读不满 `len` 字节。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn exe_header(&self, len: usize) -> Result<Vec<u8>, HostError> {
+        let file = self
+            .exe
+            .as_ref()
+            .ok_or_else(|| HostError::Proc("exe: the target has no main image".to_string()))?;
+        let mut header = vec![0u8; len];
+        file.read_exact_at(&mut header, 0)
+            .map_err(|e| HostError::Proc(format!("exe header: {e}")))?;
+        Ok(header)
     }
 
     /// 枚举目标进程里的模块（ELF 映像 + wine 宿主 PE 映像）。
@@ -936,6 +979,36 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+
+    /// 主映像也绑在 handle 上：目标 reap 之后，两条读者仍指向**打开时**那个
+    /// image。按 pid 读会 ENOENT（或描述新进程）。
+    ///
+    /// mutate: exe-by-path (reopening /proc/<pid>/exe reports ENOENT here).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_exe_image_is_bound_to_the_handle_not_to_the_pid() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let target = TargetProcess::open(pid).expect("open the child");
+        let live = target.exe_path().expect("a live target has an image");
+        assert!(live.to_string_lossy().contains("sleep"), "{live:?}");
+        let header = target
+            .exe_header(5)
+            .expect("a live target has an ELF header");
+        assert_eq!(header, b"\x7fELF\x02");
+        let _ = child.kill();
+        let _ = child.wait();
+        // The file outlives the task: both reads still answer for the image that
+        // was opened, not for the pid.
+        assert_eq!(
+            target.exe_path().expect("the image outlives the task"),
+            live,
+            "the same image, not whatever the pid names now"
+        );
+        assert_eq!(
+            target.exe_header(5).expect("the header outlives the task"),
+            b"\x7fELF\x02"
+        );
+    }
 
     /// 非 UTF-8 的 maps 是错误，不是被修好的字符串：旧 read_to_string 报错，
     /// 本片换实现后仍然是错误。直接喂 read_whole_at 一个临时文件。
