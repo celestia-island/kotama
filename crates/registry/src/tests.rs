@@ -978,39 +978,87 @@ fn a_uri_is_given_only_inside_the_span() {
     assert_eq!(chain_uri(Some(&id), None, 0), None);
 }
 
-/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的中间槽 → 目标），
+/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的槽 → 目标），
 /// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
 ///
-/// 中间槽在堆上（`Box<Box<u64>>` 的外层），因为 host 把模块内的槽当锚、
-/// 不放进 frontier——两个静态量串不成两跳。
+/// 目标与中间槽放在一块私有的 1 MiB `Vec` 里，只写两字、其余保持零：`address`
+/// 取区域偏下处（1/8），`middle` 在它上方 8 KiB。这样几何上构造保证两件事：
+/// `middle` 不在 host `max_offset`（目标之前 4 KiB）的单侧窗口里，所以 SLOT
+/// 的值不是一条合法一跳链；窗口内只有夹具自己的槽（其余全零不进索引），整个
+/// 进程也只有一个静态槽指向这块区域，所以窗口里没有竞争者、夹具链是唯一成链的，
+/// 不会在链表撞 `max_chains` 或访问预算时被挤掉。
+///
+/// 中间槽在堆上而不是另一个静态量，因为 host 把模块内的槽当锚、不放进
+/// frontier——两个静态量串不成两跳。夹具链按「模块是测试二进制 + 锚槽读出
+/// 来是 middle_addr」认，不按 rva 猜（rva 从 ELF 头算，模块表的 base 不是它）。
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
-    let target = Box::new(0x1111_2222_3333_4444_u64);
-    let address = std::ptr::from_ref(&*target) as u64;
-    let middle: Box<Box<u64>> = Box::new(Box::new(address));
-    let middle_addr = std::ptr::from_ref(&*middle) as u64;
-    // SLOT -> middle (heap) -> target: two hops from a static anchor.
+    // One sparse region; two words are written, the rest stays zero.
+    const REGION: usize = 1024 * 1024;
+    const TARGET_AT: usize = 0x20_000;
+    const MIDDLE_AT: usize = TARGET_AT + 0x2000;
+    let mut region: Vec<u64> = vec![0; REGION / 8];
+    let base = std::ptr::from_ref(&region[0]) as u64;
+    let address = base + TARGET_AT as u64;
+    let middle_addr = base + MIDDLE_AT as u64;
+    region[TARGET_AT / 8] = 0x1111_2222_3333_4444;
+    region[MIDDLE_AT / 8] = address;
+    // SLOT -> middle -> target: two hops from a static anchor.
     SLOT.store(middle_addr, Ordering::SeqCst);
     let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
+    let (exe_path, exe) = registry
+        .module_fingerprints("s1")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .expect("the test binary is mapped");
+    let mine = |chains: &[PtrChain]| -> Vec<Vec<u64>> {
+        chains
+            .iter()
+            .filter(|chain| chain.uri.is_some())
+            .filter(|chain| chain.module == exe_path)
+            .filter(|chain| {
+                registry
+                    .read_memory("s1", &exe, chain.rva, 8)
+                    .map(|bytes| {
+                        bytes.len() == 8
+                            && u64::from_le_bytes(bytes.try_into().unwrap()) == middle_addr
+                    })
+                    .unwrap_or(false)
+            })
+            .map(|chain| chain.offsets.clone())
+            .collect()
+    };
     let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
     assert!(
         shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
         "at depth 1 every chain is the slot plus the field offset only: {:?}",
         shallow.chains
     );
-    let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
     assert!(
-        deep.chains.iter().any(|chain| chain.offsets.len() == 2),
-        "depth 2 reaches the target through the heap slot: {:?}",
-        deep.chains
+        mine(&shallow.chains).is_empty(),
+        "one hop cannot reach the target through the heap slot: {:?}",
+        shallow.chains
     );
+    let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    let mine_deep = mine(&deep.chains);
+    // A cut list can only make a positive assertion red, never green, so the
+    // cap is read only when the positive fails - to say why.
+    if !mine_deep.iter().any(|offsets| offsets.len() == 2) {
+        let cap = kotama_host::pointer::PointerScanOptions::default().max_chains;
+        panic!(
+            "depth 2 does not reach the target from SLOT through the heap slot \
+             ({} chains of a cap of {cap}): {:?}",
+            deep.chains.len(),
+            deep.chains
+        );
+    }
     SLOT.store(0, Ordering::SeqCst);
-    drop(middle);
-    drop(target);
+    drop(region);
 }
