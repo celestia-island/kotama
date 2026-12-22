@@ -10,6 +10,7 @@ use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
+use crate::{FunctionRowJson, FunctionsJson};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -98,11 +99,12 @@ fn export_bindings_is_deterministic() {
     assert_eq!(left, right);
 }
 
-/// The twelve DTOs are imported from the crate root here, so dropping a `pub use`
-/// fails the build; no mutant is needed for that. They are the closure of `CfgJson`;
+/// Every DTO is imported from the crate root here, so dropping a `pub use`
+/// fails the build; no mutant is needed for that. They are the closures of `CfgJson`
+/// and `FunctionsJson`;
 /// `every_field_has_the_documented_type` is what pins their field types.
 #[test]
-fn the_crate_root_names_all_twelve_types() {
+fn the_crate_root_names_every_type() {
     let names = [
         std::any::type_name::<CfgJson>(),
         std::any::type_name::<ModuleJson>(),
@@ -116,10 +118,13 @@ fn the_crate_root_names_all_twelve_types() {
         std::any::type_name::<SymbolJson>(),
         std::any::type_name::<LayoutJson>(),
         std::any::type_name::<HoleJson>(),
+        std::any::type_name::<FunctionsJson>(),
+        std::any::type_name::<FunctionRowJson>(),
     ];
     for name in names {
         assert!(
-            name.starts_with("kotama_contract::cfg::"),
+            name.starts_with("kotama_contract::cfg::")
+                || name.starts_with("kotama_contract::functions::"),
             "{name}: the DTOs live in this crate's cfg module"
         );
     }
@@ -306,7 +311,7 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
 fn every_field_has_the_documented_type() {
-    let expected: [(&str, &[&str]); 12] = [
+    let expected: [(&str, &[&str]); 14] = [
         (
             "CfgJson.ts",
             &[
@@ -412,6 +417,25 @@ fn every_field_has_the_documented_type() {
         (
             "HoleJson.ts",
             &["at: string,", "reason: string,", "insn?: string,"],
+        ),
+        (
+            "FunctionsJson.ts",
+            &[
+                "schema: string,",
+                "module: ModuleJson,",
+                "count: number,",
+                "functions: Array<FunctionRowJson>,",
+            ],
+        ),
+        (
+            "FunctionRowJson.ts",
+            &[
+                "rva: string,",
+                "name: string | null,",
+                "size: number,",
+                "size_inferred: boolean,",
+                "evidence: Array<string>,",
+            ],
         ),
     ];
     // A live export, for the same reason as the address test: this must see

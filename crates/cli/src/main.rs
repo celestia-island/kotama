@@ -80,6 +80,7 @@ Commands:
                            Refuses an input with an alias group; a quoted keyword export name is
                            written quoted so lld reads it as a name.
   cfg <path>               CFG as kotama.cfg/1 JSON; see `--help` or docs/kotama.cfg.md
+  functions <path>         Function table as kotama.functions/1 JSON
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
@@ -107,6 +108,7 @@ fn main() -> ExitCode {
         Some("analyze") => analyze(&args.collect::<Vec<_>>()),
         Some("oracle") => oracle(&args.collect::<Vec<_>>()),
         Some("cfg") => cfg::run(&args.collect::<Vec<_>>()),
+        Some("functions") => cfg::run_functions(&args.collect::<Vec<_>>()),
         Some("export") => export(&args.collect::<Vec<_>>()),
         Some("live") => live(&args.collect::<Vec<_>>()),
         Some("pack") => pack(&args.collect::<Vec<_>>()),

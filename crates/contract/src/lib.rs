@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cfg;
+pub mod functions;
 
 // A dropped re-export here fails the build: the tests import these names from
 // the crate root. That is the check, and it needs no mutant.
@@ -26,6 +27,7 @@ pub use cfg::{
     BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson, LayoutJson, ModuleJson, NodeJson,
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
+pub use functions::{FunctionRowJson, FunctionsJson};
 
 use std::path::Path;
 use ts_rs::TS;
@@ -46,7 +48,8 @@ pub fn default_out_dir() -> std::path::PathBuf {
 pub fn export_bindings(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
     std::fs::create_dir_all(out_dir)?;
     let config = ts_rs::Config::default().with_out_dir(out_dir);
-    CfgJson::export_all(&config)
+    CfgJson::export_all(&config)?;
+    FunctionsJson::export_all(&config)
 }
 
 #[cfg(test)]
