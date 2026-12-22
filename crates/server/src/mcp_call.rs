@@ -968,4 +968,35 @@ mod tests {
         assert!(format!("{plus:?}").contains("u64 string"), "{plus:?}");
         drop(hundred);
     }
+
+    /// A common value hits the fuse: two hundred thousand hits and `truncated` says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_start_marks_a_fused_scan_as_truncated() {
+        let registry = Registry::new();
+        let opened = tool_json(
+        &tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+        )
+        .expect("opens"),
+    );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        // Zero is everywhere: every zeroed 4-byte slot in a writable region is a hit.
+        let result = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id, "kind": "u32", "value": 0,
+            } }),
+            )
+            .expect("scans"),
+        );
+        assert_eq!(
+            result["truncated"], true,
+            "a scan over zero hits the cap: {}",
+            result["count"]
+        );
+        assert_eq!(result["hits"].as_array().expect("hits").len(), 200000);
+    }
 }
