@@ -81,6 +81,7 @@ use kotama_contract::cfg::{
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
 use kotama_contract::functions::{FunctionRowJson, FunctionsJson};
+use kotama_contract::pseudo::PseudoJson;
 use kotama_decomp::build_cfg;
 use kotama_decomp::Block;
 use kotama_decomp::Edge;
@@ -204,20 +205,7 @@ pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, 
         });
     };
     // 函数体上界 = 下一个函数起点；没有后继时退到所在节尾（与 analyze --decompile 同源）。
-    let body_limit = functions
-        .iter()
-        .find(|entry| entry.rva == function.rva)
-        .and_then(|entry| {
-            functions
-                .iter()
-                .find(|next| next.rva > entry.rva)
-                .map(|next| next.rva)
-                .or_else(|| {
-                    module
-                        .section_at(entry.rva)
-                        .map(|section| section.rva + section.size)
-                })
-        });
+    let body_limit = body_limit(&functions, module, function);
     let exceptions = kotama_scan::exception_functions(module);
     let space = module.address_space();
     let cfg = build_cfg(
@@ -232,6 +220,28 @@ pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, 
         arch: module.arch.short().to_string(),
     })?;
     Ok(self::project_json(module, &cfg, function, request))
+}
+
+/// 函数体上界 = 下一个函数起点；没有后继时退到所在节尾。
+fn body_limit(
+    functions: &[kotama::FunctionEntry],
+    module: &LoadedModule,
+    function: &kotama::FunctionEntry,
+) -> Option<u64> {
+    functions
+        .iter()
+        .find(|entry| entry.rva == function.rva)
+        .and_then(|entry| {
+            functions
+                .iter()
+                .find(|next| next.rva > entry.rva)
+                .map(|next| next.rva)
+                .or_else(|| {
+                    module
+                        .section_at(entry.rva)
+                        .map(|section| section.rva + section.size)
+                })
+        })
 }
 
 /// 模块身份与容器信息（`kotama.cfg/1` 与 `kotama.functions/1` 共用这份形状）。
@@ -291,6 +301,20 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
+/// 一行函数身份（`kotama.functions/1` 与 `kotama.pseudo/1` 共享的行形状）。
+fn function_row(entry: kotama::FunctionEntry) -> FunctionRowJson {
+    FunctionRowJson {
+        rva: hex(entry.rva),
+        name: entry.name,
+        size: entry.size,
+        size_inferred: entry.size_inferred,
+        evidence: entry
+            .evidence
+            .iter()
+            .map(|evidence| evidence.short().to_string())
+            .collect(),
+    }
+}
 /// 一个模块的函数表：`discover` 的条目按入口 RVA 升序（`discover` 本身已升序）。
 ///
 /// 不建 CFG——只列 `FunctionEntry` 的证据（入口 / 名字 / 长度 / 证据短名），
@@ -299,17 +323,7 @@ pub fn run(args: &[String]) -> ExitCode {
 pub fn functions(module: &LoadedModule) -> FunctionsJson {
     let rows: Vec<FunctionRowJson> = kotama_scan::discover(module)
         .into_iter()
-        .map(|entry| FunctionRowJson {
-            rva: hex(entry.rva),
-            name: entry.name,
-            size: entry.size,
-            size_inferred: entry.size_inferred,
-            evidence: entry
-                .evidence
-                .iter()
-                .map(|evidence| evidence.short().to_string())
-                .collect(),
-        })
+        .map(function_row)
         .collect();
     FunctionsJson {
         schema: FUNCTIONS_SCHEMA,
@@ -356,6 +370,111 @@ pub fn run_functions(args: &[String]) -> ExitCode {
         }
     }
 }
+
+/// 函数伪 C 的契约版本串（`kotama.pseudo/1`）。结构不兼容才加一。
+const PSEUDO_SCHEMA: &str = "kotama.pseudo/1";
+
+/// 一个函数的伪 C 文档（`kotama.pseudo/1`）：身份行 + 原文。
+///
+/// `function` 是函数入口 RVA（`None` = 入口点）；`discover` → 选函数 → 上界，
+/// 再交给 `kotama_decomp` 的伪 C 发射器。
+///
+/// # Errors
+/// [`CfgError::NoFunction`]：找不到请求的函数（与 [`project`] 同一句）。
+pub fn pseudo(module: &LoadedModule, function: Option<u64>) -> Result<PseudoJson, CfgError> {
+    let functions = kotama_scan::discover(module);
+    let Some(entry) = pick_function(&functions, function) else {
+        return Err(CfgError::NoFunction {
+            requested: function,
+            discovered: functions.len(),
+        });
+    };
+    let body_limit = body_limit(&functions, module, entry);
+    let exceptions = kotama_scan::exception_functions(module);
+    let space = module.address_space();
+    let text = kotama_decomp::decompile_function_bounded_with_exceptions(
+        &space,
+        module.module_id(),
+        module.arch,
+        entry,
+        body_limit,
+        &exceptions,
+    );
+    Ok(PseudoJson {
+        schema: PSEUDO_SCHEMA,
+        module: module_json(module),
+        function: function_row(entry.clone()),
+        uri: text.uri,
+        text: text.text,
+    })
+}
+
+/// `kotama pseudo <path> [--function <rva>]`：一个函数的伪 C，按 `kotama.pseudo/1` 打出。
+pub fn run_pseudo(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("Usage: kotama pseudo <path> [--function <rva>]");
+        println!("Emit one function's pseudo-C as kotama.pseudo/1 JSON.");
+        println!("  --function <rva>   which function (default: the first discovered)");
+        return ExitCode::SUCCESS;
+    }
+    let mut path: Option<String> = None;
+    let mut function: Option<u64> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--function" => match iter.next().and_then(|value| parse_address(value)) {
+                Some(value) => function = Some(value),
+                None => {
+                    eprintln!("kotama: --function wants an address (0x1040)");
+                    return ExitCode::from(2);
+                }
+            },
+            other if other.starts_with("--") => {
+                eprintln!("kotama: unknown option `{other}`");
+                return ExitCode::from(2);
+            }
+            other => {
+                if path.is_some() {
+                    eprintln!("kotama: pseudo takes one path (got `{other}`)");
+                    return ExitCode::from(2);
+                }
+                path = Some(other.to_string());
+            }
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("kotama: pseudo needs a path; try `kotama pseudo -h`");
+        return ExitCode::from(2);
+    };
+    let (module, diagnostics) = match load_module(&path) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    let document = match pseudo(&module, function) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match serde_json::to_string_pretty(&document) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("kotama: pseudo serialization failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn parse(args: &[String]) -> Option<Options> {
     let mut path: Option<String> = None;
     let mut function: Option<u64> = None;

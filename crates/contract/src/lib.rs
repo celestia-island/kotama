@@ -21,6 +21,7 @@
 
 pub mod cfg;
 pub mod functions;
+pub mod pseudo;
 
 // A dropped re-export here fails the build: the tests import these names from
 // the crate root. That is the check, and it needs no mutant.
@@ -29,6 +30,7 @@ pub use cfg::{
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
 pub use functions::{FunctionRowJson, FunctionsJson};
+pub use pseudo::PseudoJson;
 
 use std::path::Path;
 use ts_rs::TS;
@@ -39,7 +41,8 @@ pub fn default_out_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings")
 }
 
-/// Export the `kotama.cfg/1` and `kotama.functions/1` closures to `out_dir`.
+/// Export the `kotama.cfg/1`, `kotama.functions/1` and `kotama.pseudo/1` closures
+/// to `out_dir`.
 ///
 /// The one function both the generator (`examples/regen.rs`) and the drift
 /// test call, so they cannot disagree about the config.
@@ -50,7 +53,8 @@ pub fn export_bindings(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
     std::fs::create_dir_all(out_dir)?;
     let config = ts_rs::Config::default().with_out_dir(out_dir);
     CfgJson::export_all(&config)?;
-    FunctionsJson::export_all(&config)
+    FunctionsJson::export_all(&config)?;
+    PseudoJson::export_all(&config)
 }
 
 #[cfg(test)]
