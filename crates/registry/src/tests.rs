@@ -910,3 +910,107 @@ fn many_concurrent_scan_next_calls_all_answer() {
     }
     drop(sentinel);
 }
+
+/// 指针扫描：一个 static 槽持有目标地址 → 链的锚在模块里、uri 是稳定身份。
+#[cfg(target_os = "linux")]
+#[test]
+fn ptr_scan_finds_a_chain_to_a_static_slot() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLOT: AtomicU64 = AtomicU64::new(0);
+    let target = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*target) as u64;
+    SLOT.store(address, Ordering::SeqCst);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let out = registry.ptr_scan("s1", address, 2).expect("pointer scan");
+    assert!(
+        !out.chains.is_empty(),
+        "the static slot holds the address, so a chain must reach it"
+    );
+    let with_uri = out.chains.iter().find(|c| c.uri.is_some());
+    assert!(
+        with_uri.is_some(),
+        "the anchor is in the test binary, which has a fingerprint: {:?}",
+        out.chains
+    );
+    let uri = with_uri.unwrap().uri.as_ref().unwrap();
+    assert!(uri.starts_with("kotama://"), "{uri}");
+    // Every uri in the answer must resolve: same live module id, rva inside
+    // the image - exactly what live_read will accept.
+    for chain in out.chains.iter().filter(|chain| chain.uri.is_some()) {
+        let uri = chain.uri.as_ref().unwrap();
+        let rest = uri.strip_prefix("kotama://").expect("prefix");
+        let (id, rva) = rest.split_once('/').expect("id/rva");
+        let rva = u64::from_str_radix(rva, 16).expect("hex rva");
+        let byte = registry
+            .read_memory("s1", id, rva, 1)
+            .unwrap_or_else(|error| panic!("{uri} does not resolve: {error:?}"));
+        assert_eq!(byte.len(), 1);
+    }
+    // A ghost session is refused by the door.
+    assert!(matches!(
+        registry.ptr_scan("ghost", address, 2),
+        Err(ScanError::Denied(Verdict::Unknown))
+    ));
+    drop(target);
+    SLOT.store(0, Ordering::SeqCst);
+}
+
+/// page-tail 门：rva 落在跨度内才有 uri，越过就没有；边界在 `span - 1` / `span`。
+#[test]
+fn a_uri_is_given_only_inside_the_span() {
+    let id = "ab".repeat(32);
+    assert_eq!(
+        chain_uri(Some(&id), Some(0x1000), 0x0),
+        Some(format!("kotama://{id}/0"))
+    );
+    assert_eq!(
+        chain_uri(Some(&id), Some(0x1000), 0xfff),
+        Some(format!("kotama://{id}/fff"))
+    );
+    // The page tail: rva == span is past the last byte, so no uri.
+    assert_eq!(chain_uri(Some(&id), Some(0x1000), 0x1000), None);
+    assert_eq!(chain_uri(Some(&id), Some(0x1000), 0x3470), None);
+    // No fingerprint or no span: no uri either way.
+    assert_eq!(chain_uri(None, Some(0x1000), 0), None);
+    assert_eq!(chain_uri(Some(&id), None, 0), None);
+}
+
+/// depth 原样转发：造一条真实两跳的链（模块静态槽 → 堆上的中间槽 → 目标），
+/// depth=1 看不到它、depth=2 才看到。depth 被改小或改 0 都会露馅。
+///
+/// 中间槽在堆上（`Box<Box<u64>>` 的外层），因为 host 把模块内的槽当锚、
+/// 不放进 frontier——两个静态量串不成两跳。
+#[cfg(target_os = "linux")]
+#[test]
+fn ptr_scan_forwards_the_depth_it_was_given() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SLOT: AtomicU64 = AtomicU64::new(0);
+    let target = Box::new(0x1111_2222_3333_4444_u64);
+    let address = std::ptr::from_ref(&*target) as u64;
+    let middle: Box<Box<u64>> = Box::new(Box::new(address));
+    let middle_addr = std::ptr::from_ref(&*middle) as u64;
+    // SLOT -> middle (heap) -> target: two hops from a static anchor.
+    SLOT.store(middle_addr, Ordering::SeqCst);
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
+    assert!(
+        shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
+        "at depth 1 every chain is the slot plus the field offset only: {:?}",
+        shallow.chains
+    );
+    let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    assert!(
+        deep.chains.iter().any(|chain| chain.offsets.len() == 2),
+        "depth 2 reaches the target through the heap slot: {:?}",
+        deep.chains
+    );
+    SLOT.store(0, Ordering::SeqCst);
+    drop(middle);
+    drop(target);
+}

@@ -224,6 +224,37 @@ pub struct ScanOutcome {
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
 
+/// 一条链的 uri：模块指纹 + 落在映像跨度内的 rva。缺任一则没有 uri。
+///
+/// `rva < span` 与 `read_module` 的 `end > span` 是同一把尺的两端。
+fn chain_uri(id: Option<&String>, span: Option<u64>, rva: u64) -> Option<String> {
+    match (id, span) {
+        (Some(id), Some(span)) if rva < span => Some(format!("kotama://{id}/{rva:x}")),
+        _ => None,
+    }
+}
+
+/// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
+#[derive(Clone, Debug)]
+pub struct PtrChain {
+    /// `kotama://<module_id>/<rva hex>`；锚模块没有指纹时为 `None`。
+    pub uri: Option<String>,
+    /// 锚所在模块的路径。
+    pub module: String,
+    /// 锚在模块内的 RVA。
+    pub rva: u64,
+    /// 偏移序列（相对），语义同 host 的 PointerChain。
+    pub offsets: Vec<u64>,
+}
+
+/// 一次指针扫描的结果。
+#[derive(Clone, Debug)]
+pub struct PtrScanOutcome {
+    /// 找到的链（已排序）。
+    pub chains: Vec<PtrChain>,
+    /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进区间）。**`max_chains` 截断不在其中**——host 只回前 256 条链，不标记。
+    pub truncated: bool,
+}
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
 pub type ScanValue = kotama_host::scanner::Value;
 
@@ -579,6 +610,71 @@ impl Registry {
             }
         }
         Err(ScanError::UnknownScan)
+    }
+    /// 指针扫描：从 `target` 反推稳定身份链（`kotama://<module_id>/<rva>` + 偏移）。
+    ///
+    /// 门是 `ReadMemory`。`depth` 是链的最大层数（面限 1..=7）。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the regions cannot be enumerated.
+    pub fn ptr_scan(
+        &self,
+        id: &str,
+        target: u64,
+        depth: usize,
+    ) -> Result<PtrScanOutcome, ScanError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let scan = handle
+            .pointer_scan(target, depth)
+            .map_err(ScanError::Host)?;
+        // The anchor gets the module's fingerprint so the chain is an identity
+        // a restart survives. A module without one (a special mapping) keeps its
+        // path and just has no uri; a platform without a fingerprint reader
+        // (Windows) is the same: the scan runs, the uris are null.
+        //
+        // A plain failure to read is an error, not a table of null uris.
+        let fingerprints: HashMap<String, String> = match handle.module_fingerprints() {
+            Ok(rows) => rows.into_iter().collect(),
+            Err(kotama_host::HostError::Unsupported(_)) => HashMap::new(),
+            Err(error) => return Err(ScanError::Host(error)),
+        };
+        // A uri is only worth giving when live_read can resolve it: the rva
+        // must fall inside the image's PT_LOAD span. module_mappings_with
+        // rounds a module's end to the page tail, so an anchor in that tail
+        // has an rva past the span - that chain keeps its path, no uri.
+        let spans: HashMap<String, u64> = scan
+            .chains
+            .iter()
+            .map(|chain| chain.anchor.module_path.clone())
+            .filter(|path| !path.is_empty())
+            .collect::<std::collections::HashSet<_>>()
+            .into_iter()
+            .filter_map(|path| handle.image_span(&path).ok().map(|span| (path, span)))
+            .collect();
+        let chains = scan
+            .chains
+            .iter()
+            .map(|chain| {
+                let rva = chain.anchor.module_offset;
+                let uri = chain_uri(
+                    fingerprints.get(&chain.anchor.module_path),
+                    spans.get(&chain.anchor.module_path).copied(),
+                    rva,
+                );
+                PtrChain {
+                    uri,
+                    module: chain.anchor.module_path.clone(),
+                    rva,
+                    offsets: chain.offsets.clone(),
+                }
+            })
+            .collect();
+        Ok(PtrScanOutcome {
+            chains,
+            truncated: scan.truncated,
+        })
     }
     /// The reference for a session, if it is registered.
     #[must_use]

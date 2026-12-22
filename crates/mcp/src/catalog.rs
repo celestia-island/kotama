@@ -173,7 +173,7 @@ pub fn tools() -> Vec<Tool> {
             "ptr_scan",
             Group::Scan,
             Some(ReadMemory),
-            "From a hit, find what points at it, as stable identity chains (uri + offset), not raw pointers, so the result survives a restart.",
+            "From a hit, find what points at it, as stable identity chains (uri + offset), not raw pointers. The uri's module part is the live fingerprint that live_modules hands out, not the static one; a module without a fingerprint has a null uri. offset is its chain, not identity.",
             json!({
                 "session_id": {"type": "string"},
                 "address_ref": {"type": "string", "description": "a prior hit's reference"},
