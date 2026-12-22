@@ -1,10 +1,11 @@
-//! The `kotama.cfg/1` wire contract: one Rust definition, and the TypeScript
-//! generated from it.
+//! The `kotama.cfg/1` and `kotama.functions/1` wire contracts: one Rust definition
+//! each, and the TypeScript generated from them.
 //!
 //! These DTOs were moved here from `crates/cli/src/cfg.rs` so that the CLI's
-//! emitter and the frontend's `.ts` come from the same structs. `docs/kotama.cfg.md`
-//! remains the semantic home (fields, enum meanings, ordering); [`cfg`] carries
-//! the shape and this crate writes the TypeScript.
+//! emitter and the frontend's `.ts` come from the same structs. The semantic
+//! homes are `docs/kotama.cfg.md` and `docs/kotama.functions.md` (fields, enum
+//! meanings, ordering); [`cfg`] and [`functions`] carry the shape and this crate
+//! writes the TypeScript.
 //!
 //! Why the addresses are `String` and not `bigint`: on the wire they are JSON
 //! strings in lower-case `0x%x` (`docs/kotama.cfg.md`), because a 64-bit
@@ -38,7 +39,7 @@ pub fn default_out_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings")
 }
 
-/// Export the whole `kotama.cfg/1` closure to `out_dir`.
+/// Export the `kotama.cfg/1` and `kotama.functions/1` closures to `out_dir`.
 ///
 /// The one function both the generator (`examples/regen.rs`) and the drift
 /// test call, so they cannot disagree about the config.

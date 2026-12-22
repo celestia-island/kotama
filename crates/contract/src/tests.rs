@@ -562,3 +562,53 @@ fn the_json_omits_what_serde_omits() {
     assert!(json.contains(r#""cursor":"0x10""#), "cursor: {json}");
     assert!(json.contains("\"next\":null"), "{json}");
 }
+
+/// The JSON the Rust actually writes has the types the bindings promise:
+/// `count` and `size` are numbers, `name` is present (null when unknown), and
+/// `evidence` is an array of strings. The TS table cannot see serde's output,
+/// so this pins the wire side of the same structs.
+///
+/// mutate: M5 (count as a string), M6 (name skipped when null).
+#[test]
+fn functions_json_serialises_with_the_documented_types() {
+    let document = FunctionsJson {
+        schema: "kotama.functions/1",
+        module: ModuleJson {
+            id: "ab".repeat(32),
+            container: "elf64",
+            arch: "x86_64",
+            bitness: 64,
+            base: "0x0".to_string(),
+        },
+        count: 1,
+        functions: vec![FunctionRowJson {
+            rva: "0x1130".to_string(),
+            name: None,
+            size: 16,
+            size_inferred: false,
+            evidence: vec!["sym".to_string(), "eh_frame".to_string()],
+        }],
+    };
+    let json: serde_json::Value = serde_json::to_value(&document).expect("serialises");
+    assert_eq!(json["schema"], "kotama.functions/1");
+    assert!(json["count"].is_number(), "count is a JSON number: {json}");
+    assert_eq!(json["count"], 1);
+    assert!(json["module"]["bitness"].is_number());
+    let row = &json["functions"][0];
+    assert!(
+        row.as_object().expect("a row").contains_key("name"),
+        "name is present even when null: {row}"
+    );
+    assert!(row["name"].is_null());
+    assert_eq!(row["rva"], "0x1130");
+    assert!(row["size"].is_number(), "size is a JSON number: {row}");
+    assert!(row["size_inferred"].is_boolean());
+    assert!(
+        row["evidence"]
+            .as_array()
+            .expect("evidence array")
+            .iter()
+            .all(|name| name.is_string()),
+        "evidence is an array of strings: {row}"
+    );
+}

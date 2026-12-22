@@ -110,6 +110,7 @@ fn functions_emits_the_table_deterministically() {
         .map(|row| {
             let rva = row["rva"].as_str().expect("rva is a string");
             assert!(rva.starts_with("0x"), "rva is 0x hex: {rva}");
+            assert_eq!(rva, rva.to_lowercase(), "rva hex is lowercase: {rva}");
             u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("hex rva")
         })
         .collect();
@@ -117,15 +118,54 @@ fn functions_emits_the_table_deterministically() {
     sorted.sort_unstable();
     assert_eq!(rvas, sorted, "rows are by ascending RVA");
     for row in rows {
+        let object = row.as_object().expect("a row is an object");
+        assert!(
+            object.contains_key("name"),
+            "name is always present (null when unknown): {row}"
+        );
         assert!(row["name"].is_null() || row["name"].is_string());
         assert!(row["size"].is_number(), "size is a JSON number");
-        assert!(row["size_inferred"].is_boolean());
+        let size_inferred = row["size_inferred"]
+            .as_bool()
+            .expect("size_inferred is a bool");
         let evidence = row["evidence"].as_array().expect("evidence array");
-        assert!(evidence.iter().all(|name| name.is_string()));
+        let short_names: Vec<&str> = evidence
+            .iter()
+            .map(|name| name.as_str().expect("evidence is a string"))
+            .collect();
+        assert!(
+            !short_names.is_empty(),
+            "every discovered row has evidence: {row}"
+        );
+        assert!(
+            short_names.iter().all(|name| !name.is_empty()
+                && *name == name.to_lowercase()
+                && !name.contains(' ')),
+            "evidence is lowercase short names: {row}"
+        );
+        // A size that is not inferred has to come from an exact-boundary
+        // source (a sym with size 0 leaves the row inferred).
+        const EXACT: [&str; 6] = ["sym", "dynsym", "dwarf", "pdb", "pdata", "eh_frame"];
+        if !size_inferred {
+            assert!(
+                short_names.iter().any(|name| EXACT.contains(name)),
+                "a non-inferred size comes from an exact-boundary source: {row}"
+            );
+        }
     }
+    let main_row = rows
+        .iter()
+        .find(|row| row["name"] == "main")
+        .unwrap_or_else(|| panic!("main is in the table: {rows:?}"));
+    let main_evidence: Vec<&str> = main_row["evidence"]
+        .as_array()
+        .expect("evidence array")
+        .iter()
+        .map(|name| name.as_str().expect("evidence is a string"))
+        .collect();
     assert!(
-        rows.iter().any(|row| row["name"] == "main"),
-        "main is in the table: {rows:?}"
+        main_evidence.contains(&"sym"),
+        "main carries symtab evidence: {main_row}"
     );
 }
 
@@ -139,6 +179,13 @@ fn functions_refuses_a_missing_path_and_answers_help() {
     assert_eq!(missing.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&missing.stderr).contains("needs a path"));
     assert!(missing.stdout.is_empty());
+    let extra = kotama()
+        .args(["functions", "some-path", "extra"])
+        .output()
+        .expect("kotama functions runs");
+    assert_eq!(extra.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&extra.stderr).contains("takes one path"));
+    assert!(extra.stdout.is_empty());
     let help = kotama()
         .args(["functions", "-h"])
         .output()
