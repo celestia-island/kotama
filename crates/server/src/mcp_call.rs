@@ -1,8 +1,9 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Three tools are wired - `session_open`, `session_status` and `live_modules` - because they are
-//! the door: every other tool needs a session id first. The other twenty are
+//! Three tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules` is the first
+//! thing on the other side of it. The other twenty are
 //! declared in the catalog and listed by `tools/list`; a call to one of them is
 //! answered with an error that names it, not with a result invented to look like
 //! success. A tool that answers without doing the work is a claim with nothing
