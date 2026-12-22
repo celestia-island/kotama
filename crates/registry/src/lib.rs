@@ -242,7 +242,7 @@ pub struct PtrChain {
 pub struct PtrScanOutcome {
     /// 找到的链（已排序）。
     pub chains: Vec<PtrChain>,
-    /// 候选集不完整（撞了上限或读不进区间）。
+    /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进区间）。**`max_chains` 截断不在其中**——host 只回前 256 条链，不标记。
     pub truncated: bool,
 }
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
@@ -622,9 +622,12 @@ impl Registry {
         // The anchor gets the module's fingerprint so the chain is an identity
         // a restart survives. A module without one (Windows today, a special
         // mapping) keeps its path and just has no uri.
+        // A failure to fingerprint is an error, not a table of `null` uris:
+        // "this platform has no fingerprint reader" and "this module has none"
+        // are two different answers and the caller can see only this one.
         let fingerprints: HashMap<String, String> = handle
             .module_fingerprints()
-            .unwrap_or_default()
+            .map_err(ScanError::Host)?
             .into_iter()
             .collect();
         let chains = scan
