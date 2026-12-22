@@ -270,6 +270,31 @@ impl TargetProcess {
         read_whole_at(&self.maps).map_err(|e| HostError::Proc(format!("maps: {e}")))
     }
 
+    /// 每个模块的活体内容指纹：`(path, hex)`。
+    ///
+    /// 指纹来自**活体映像**（`LiveElf::module_id` 读段内容），不是磁盘上的文件：
+    /// 模块被删、被换掉之后仍能算，算的是内存里跑的那个。
+    ///
+    /// 算不出的模块（没有 ELF 头、读不到）**不出现**在这张表里——`live_modules`
+    /// 的表来自另一条门（`ListModules`），两者不必等长。
+    ///
+    /// # Errors
+    /// 模块表读不出。
+    #[cfg(target_os = "linux")]
+    pub fn module_fingerprints(&self) -> Result<Vec<(String, String)>, HostError> {
+        let table = self.modules()?;
+        let mut out = Vec::new();
+        for module in table {
+            if module.path.is_empty() || module.path.starts_with('[') {
+                continue;
+            }
+            let Ok(image) = crate::live_elf::live_elf(self, &module.path) else {
+                continue;
+            };
+            out.push((module.path, image.module_id().to_hex()));
+        }
+        Ok(out)
+    }
     /// 主映像的路径，**目标打开时的**那一个。
     ///
     /// 经 `read_link("/proc/self/fd/N")` 取：它解析的是打开的文件本身，不是 pid。

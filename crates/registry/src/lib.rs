@@ -303,6 +303,19 @@ impl Registry {
         handle.modules().map_err(TableError::Host)
     }
 
+    /// 每个模块的活体内容指纹：`(path, module_id)`。
+    ///
+    /// 门是 `ReadMemory`，不是 `ListModules`：算一个指纹要读模块内存（段的字节），
+    /// 所以它比列模块强。`live_modules` 只在这个门开着的会话上才带 id。
+    ///
+    /// # Errors
+    /// `TableError::Denied` when the session is unknown or its grant does not
+    /// name `ReadMemory`; `TableError::Host` when the module table cannot be read.
+    pub fn module_fingerprints(&self, id: &str) -> Result<Vec<(String, String)>, TableError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(TableError::Denied(verdict))?;
+        handle.module_fingerprints().map_err(TableError::Host)
+    }
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {

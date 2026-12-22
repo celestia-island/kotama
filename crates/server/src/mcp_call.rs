@@ -152,9 +152,16 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
             other => JsonRpcError::invalid_params(&format!("live_modules: {other}")),
         })?;
     // The base stays home: an agent that has not seen one cannot compute an
-    // address the grant model never agreed to. Nothing here reads the file or
-    // the memory behind a module - a content fingerprint is a slice of its own,
-    // and the id it buys is what `live_read` will need, not this one.
+    // address the grant model never agreed to. The content fingerprint is the
+    // address an agent does get: it names the module, and `live_read` takes it
+    // with an RVA. It costs memory reads, so it is gated by ReadMemory and not
+    // by the ListModules that got us the table - a session without that grant
+    // still sees the table, without ids. (The refusal is a decision, and
+    // decisions are audited, so such a call leaves a Refused row behind.)
+    let fingerprints: std::collections::HashMap<String, String> = registry
+        .module_fingerprints(session_id)
+        .map(|rows| rows.into_iter().collect())
+        .unwrap_or_default();
     let modules: Vec<Value> = table
         .into_iter()
         .map(|module| {
@@ -170,6 +177,9 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
                 },
                 "size": module.size,
                 "path": module.path,
+                // Absent when the session has no ReadMemory: the table is a
+                // map of names, and the id is what it costs a read to learn.
+                "module_id": fingerprints.get(&module.path),
             })
         })
         .collect();
@@ -476,6 +486,10 @@ mod tests {
                 .any(|module| module["path"].as_str().is_some_and(|p| !p.is_empty())),
             "at least one module has a path: {table}"
         );
+        assert!(
+            modules.iter().any(|m| m["module_id"].is_string()),
+            "a read-only session gets fingerprints for its real images: {table}"
+        );
         for module in modules {
             // The whole key set, not just the absence of `base`: the fields this
             // tool does not send are as much of the contract as the ones it does.
@@ -488,13 +502,27 @@ mod tests {
             keys.sort_unstable();
             assert_eq!(
                 keys,
-                ["kind", "path", "size"],
+                ["kind", "module_id", "path", "size"],
                 "exactly these fields: {module}"
             );
             assert!(
                 module.get("base").is_none(),
                 "the base must not be on the wire: {module}"
             );
+            // The fingerprint is the identity that replaces the base: 64 hex
+            // characters, the same shape a kotama:// URI carries.
+            match module["module_id"].as_str() {
+                Some(id) => {
+                    assert_eq!(id.len(), 64, "32 bytes in hex: {id}");
+                    assert!(id.chars().all(|c| c.is_ascii_hexdigit()), "hex: {id}");
+                }
+                // The special mappings ([vdso], [stack]) have no image to
+                // fingerprint; the id is absent by name, not by accident.
+                None => assert!(
+                    module["path"].as_str().unwrap_or_default().starts_with('['),
+                    "only a bracketed mapping may go without an id: {module}"
+                ),
+            }
             assert!(module["size"].is_number(), "size travels: {module}");
             // Kebab, like the CLI prints and like Capability reads - not the
             // PascalCase ModuleKind keeps inside proto.
