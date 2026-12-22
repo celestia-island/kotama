@@ -24,8 +24,8 @@ rva, name, size, size_inferred, evidence[]
 - `rva`：入口 RVA，小写 `0x%x` **字符串**（地址）。
 - `name`：符号名；未发现符号时是 `null`（字段始终出现）。
 - `size`：条目声称的长度（字节，JSON number）。`size_inferred` 为真时是推断值（到下一个条目的距离），常偏小。
-- `size_inferred`：长度是否来自推断（而不是符号 / pdata / unwind 的精确边界）。
-- `evidence[]`：证据短名（`sym` / `dynsym` / `dwarf` / `pdb` / `pdata` / `unwind` / `ehframe`），**open enum**，升序。
+- `size_inferred`：长度是否来自推断（到下一个条目的距离）而不是精确边界；精确边界来自 `sym` / `dynsym` / `dwarf` / `pdb` / `pdata` / `eh_frame`。`unwind` 只加证据、不设 `size`。
+- `evidence[]`：证据短名（`Evidence::short()` 的 13 个值：`sym` / `dynsym` / `dwarf` / `pdb` / `pdata` / `unwind` / `eh_frame` / `function_starts` / `entry` / `call` / `pointer` / `immediate` / `prologue`），**open enum**，按枚举序（不是字典序）。
 
 ## 没有的东西
 
