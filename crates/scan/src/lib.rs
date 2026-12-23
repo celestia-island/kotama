@@ -150,6 +150,83 @@ pub struct ScanView<'a> {
     pub eh_frame_functions: &'a [SymbolInfo],
 }
 
+/// Fold the PE TLS callbacks into the discovered entries.
+///
+/// A callback outside every executable section is a corrupted directory value
+/// and is dropped. The list is sorted (its order is the loader's call order,
+/// not address order) and de-duplicated. A callback on an entry, or inside one
+/// whose size is an exact boundary, adds the evidence there; an inferred size
+/// is only the distance to the next entry, so a callback inside it becomes an
+/// entry of its own and the host stops where it starts. A new entry's size is
+/// the distance to the next entry - the rule `size_inferred` names - capped at
+/// the end of its section.
+fn fold_tls_callbacks(found: &mut Vec<FunctionEntry>, callbacks: &[u64], sections: &[SectionInfo]) {
+    let exec_ranges: Vec<(u64, u64)> = sections
+        .iter()
+        .filter(|section| section.executable && section.size > 0)
+        .map(|section| (section.rva, section.size))
+        .collect();
+    let mut callbacks: Vec<u64> = callbacks
+        .iter()
+        .copied()
+        .filter(|rva| in_exec_range(&exec_ranges, *rva))
+        .collect();
+    callbacks.sort_unstable();
+    callbacks.dedup();
+    let mut added = Vec::new();
+    for &rva in &callbacks {
+        // An entry whose size is an exact boundary holds the address: add the
+        // evidence there. An inferred size is only the distance to the next
+        // entry, so an address inside it is a new entry and the host stops
+        // where it starts (otherwise the evidence lands on the wrong one).
+        let holder = found.iter_mut().find(|entry| {
+            rva == entry.rva
+                || (!entry.size_inferred
+                    && rva > entry.rva
+                    && rva < entry.rva.saturating_add(entry.size))
+        });
+        match holder {
+            Some(entry) => {
+                entry.evidence.insert(Evidence::TlsCallback);
+            }
+            None => {
+                if let Some(host) = found.iter_mut().find(|entry| {
+                    entry.size_inferred
+                        && rva > entry.rva
+                        && rva < entry.rva.saturating_add(entry.size)
+                }) {
+                    host.size = rva - host.rva;
+                }
+                added.push(rva);
+            }
+        }
+    }
+    for &rva in &added {
+        found.push(FunctionEntry {
+            rva,
+            size: 0,
+            size_inferred: true,
+            name: None,
+            evidence: std::collections::BTreeSet::from([Evidence::TlsCallback]),
+        });
+    }
+    if !added.is_empty() {
+        found.sort_by_key(|entry| entry.rva);
+        for &rva in &added {
+            let limit = exec_limit(&exec_ranges, rva);
+            let next = found
+                .iter()
+                .filter(|entry| entry.rva > rva)
+                .map(|entry| entry.rva)
+                .min()
+                .map_or(limit, |next| next.min(limit));
+            if let Some(entry) = found.iter_mut().find(|entry| entry.rva == rva) {
+                entry.size = next.saturating_sub(rva);
+            }
+        }
+    }
+}
+
 /// 对一个装载好的模块做函数发现（静态侧便捷入口）。
 ///
 /// 确定性：同一 [`LoadedModule`] 两次调用返回逐字段相同的结果。
@@ -180,63 +257,9 @@ pub fn discover(module: &LoadedModule) -> Vec<FunctionEntry> {
     // PE TLS callbacks: the loader calls these before the entry point. A
     // static-only source - a live `ScanView` carries no data directory yet (see
     // `discover_with`) - folded in here, so every architecture the image
-    // reader gives a list for gets it. Outside every executable section a callback is a
-    // corrupted directory value and is dropped. The list is sorted (its order
-    // is the loader's call order, not address order): a callback on or inside
-    // an entry found already adds the evidence to that entry, like any other
-    // candidate inside a body; one outside every entry becomes an entry whose
-    // size is the distance to the next entry - the rule `size_inferred` names.
+    // reader gives a list for gets it.
     if let Some(tls) = module.tls.as_ref() {
-        let exec_ranges: Vec<(u64, u64)> = module
-            .sections
-            .iter()
-            .filter(|section| section.executable && section.size > 0)
-            .map(|section| (section.rva, section.size))
-            .collect();
-        let mut callbacks: Vec<u64> = tls
-            .callbacks
-            .iter()
-            .copied()
-            .filter(|rva| in_exec_range(&exec_ranges, *rva))
-            .collect();
-        callbacks.sort_unstable();
-        callbacks.dedup();
-        let mut added = Vec::new();
-        for &rva in &callbacks {
-            let holder = found.iter_mut().find(|entry| {
-                rva >= entry.rva && rva < entry.rva.saturating_add(entry.size.max(1))
-            });
-            match holder {
-                Some(entry) => {
-                    entry.evidence.insert(Evidence::TlsCallback);
-                }
-                None => added.push(rva),
-            }
-        }
-        for &rva in &added {
-            found.push(FunctionEntry {
-                rva,
-                size: 0,
-                size_inferred: true,
-                name: None,
-                evidence: std::collections::BTreeSet::from([Evidence::TlsCallback]),
-            });
-        }
-        if !added.is_empty() {
-            found.sort_by_key(|entry| entry.rva);
-            for &rva in &added {
-                let limit = exec_limit(&exec_ranges, rva);
-                let next = found
-                    .iter()
-                    .filter(|entry| entry.rva > rva)
-                    .map(|entry| entry.rva)
-                    .min()
-                    .map_or(limit, |next| next.min(limit));
-                if let Some(entry) = found.iter_mut().find(|entry| entry.rva == rva) {
-                    entry.size = next.saturating_sub(rva);
-                }
-            }
-        }
+        fold_tls_callbacks(&mut found, &tls.callbacks, &module.sections);
     }
     // Mach-O's own list of entry points is a static-only source — a live process
     // has no load commands — so it is folded in here rather than carried through
@@ -2838,9 +2861,9 @@ mod tests {
         assert!(host.evidence.contains(&Evidence::TlsCallback));
     }
 
-    /// The TLS list is sorted and de-duplicated before use: its order is the
-    /// loader's call order, not address order, and a repeated slot names one
-    /// callback.
+    /// The TLS list is sorted and de-duplicated before use - the loader's call
+    /// order is not address order: gap callbacks repeated and given in reverse
+    /// yield one entry each, in address order.
     #[test]
     fn a_tls_callback_list_is_sorted_and_deduplicated() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -2849,29 +2872,51 @@ mod tests {
         };
         let data = std::fs::read(path).unwrap();
         let mut module = LoadedModule::parse(&data).unwrap();
+        let baseline = discover(&module);
+        let text = module
+            .sections
+            .iter()
+            .find(|section| section.executable && section.size > 0x100)
+            .expect("an executable section");
+        let free: Vec<u64> = (text.rva..text.rva + text.size)
+            .step_by(16)
+            .filter(|rva| {
+                baseline.iter().all(|function| {
+                    *rva < function.rva || *rva >= function.rva.saturating_add(function.size.max(1))
+                })
+            })
+            .take(2)
+            .collect();
+        assert_eq!(free.len(), 2, "two free slots between entries in .text");
         let mut tls = module.tls.clone().expect("the fixture has a TLS directory");
-        let real = tls.callbacks.clone();
-        let mut reversed = real.clone();
-        reversed.reverse();
-        reversed.push(real[0]);
-        tls.callbacks = reversed;
+        tls.callbacks = vec![free[1], free[0], free[1]];
         module.tls = Some(tls);
         let functions = discover(&module);
-        for rva in &real {
-            assert!(
-                functions.iter().any(|function| function.rva == *rva
-                    && function.evidence.contains(&Evidence::TlsCallback)),
-                "the callback {rva:#x} is labelled despite the order"
-            );
-        }
         assert_eq!(
             functions
                 .iter()
-                .filter(|function| function.evidence.contains(&Evidence::TlsCallback))
+                .filter(|function| function.rva == free[0])
                 .count(),
-            2,
-            "a repeated callback is labelled once"
+            1,
+            "the gap callback is one entry, not a duplicate"
         );
+        assert_eq!(
+            functions
+                .iter()
+                .filter(|function| function.rva == free[1])
+                .count(),
+            1,
+            "the repeated callback is one entry"
+        );
+        let first = functions
+            .iter()
+            .position(|function| function.rva == free[0])
+            .expect("the first gap callback is an entry");
+        let second = functions
+            .iter()
+            .position(|function| function.rva == free[1])
+            .expect("the second gap callback is an entry");
+        assert!(first < second, "the entries are in address order");
     }
 
     #[test]
@@ -5461,5 +5506,105 @@ mod tests {
         assert!(found
             .iter()
             .all(|e| !e.evidence.contains(&Evidence::FunctionStarts)));
+    }
+
+    /// A callback past the last entry has no next entry: its size stops at
+    /// the section end, the same limit the body decoder uses.
+    ///
+    /// mutate: M6 (no entry after the callback leaves size zero) - the size is
+    /// what catches it.
+    #[test]
+    fn a_tls_callback_past_the_last_entry_sizes_to_the_section_end() {
+        let mut found = vec![FunctionEntry {
+            rva: 0x1000,
+            size: 0x10,
+            size_inferred: false,
+            name: None,
+            evidence: BTreeSet::from([Evidence::Pdata]),
+        }];
+        let sections = vec![SectionInfo {
+            rva: 0x1000,
+            size: 0x40,
+            name: ".text".into(),
+            executable: true,
+        }];
+        fold_tls_callbacks(&mut found, &[0x1020], &sections);
+        let added = found
+            .iter()
+            .find(|entry| entry.rva == 0x1020)
+            .expect("the callback becomes an entry");
+        assert_eq!(added.size, 0x20);
+        assert!(added.size_inferred);
+        assert!(added.evidence.contains(&Evidence::TlsCallback));
+    }
+
+    /// The callbacks are sorted and de-duplicated before use: a gap callback
+    /// repeated and given out of order yields one entry, sized to the next.
+    ///
+    /// mutate: M7 (the callbacks are not sorted and de-duplicated) - the
+    /// duplicate entry is what catches it.
+    #[test]
+    fn fold_tls_callbacks_sorts_and_deduplicates_the_callbacks() {
+        let sections = vec![SectionInfo {
+            rva: 0x1000,
+            size: 0x100,
+            name: ".text".into(),
+            executable: true,
+        }];
+        let mut found = Vec::new();
+        fold_tls_callbacks(&mut found, &[0x1020, 0x1010, 0x1020], &sections);
+        assert_eq!(
+            found.iter().map(|entry| entry.rva).collect::<Vec<_>>(),
+            vec![0x1010, 0x1020]
+        );
+        assert_eq!(found[0].size, 0x10);
+        assert_eq!(found[1].size, 0xe0);
+    }
+
+    /// A callback inside an inferred-size entry is a new entry, not evidence
+    /// for the host: an inferred length is only the distance to the next
+    /// entry, so the host stops where the callback starts - otherwise the
+    /// evidence lands on whichever entry happens to span the address.
+    ///
+    /// mutate: M8 (a callback inside an inferred entry labels the host) - the
+    /// new entry is what catches it.
+    #[test]
+    fn a_tls_callback_inside_an_inferred_entry_becomes_an_entry() {
+        let mut found = vec![
+            FunctionEntry {
+                rva: 0x1000,
+                size: 0x80,
+                size_inferred: true,
+                name: None,
+                evidence: BTreeSet::from([Evidence::Entry]),
+            },
+            FunctionEntry {
+                rva: 0x1080,
+                size: 0x10,
+                size_inferred: true,
+                name: None,
+                evidence: BTreeSet::from([Evidence::Entry]),
+            },
+        ];
+        let sections = vec![SectionInfo {
+            rva: 0x1000,
+            size: 0x200,
+            name: ".text".into(),
+            executable: true,
+        }];
+        fold_tls_callbacks(&mut found, &[0x1020], &sections);
+        let host = found
+            .iter()
+            .find(|entry| entry.rva == 0x1000)
+            .expect("the host stays");
+        assert_eq!(host.size, 0x20, "the inferred host stops at the callback");
+        assert!(!host.evidence.contains(&Evidence::TlsCallback));
+        let added = found
+            .iter()
+            .find(|entry| entry.rva == 0x1020)
+            .expect("the callback becomes its own entry");
+        assert!(added.evidence.contains(&Evidence::TlsCallback));
+        assert!(added.size_inferred);
+        assert_eq!(added.size, 0x60, "it runs to the next entry");
     }
 }

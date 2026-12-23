@@ -3,11 +3,7 @@
     "-p",
     "kotama-scan",
     "--",
-    "pe_tls_callbacks_are_labelled_with_their_own_evidence",
-    "an_out_of_exec_tls_callback_is_not_seeded",
-    "a_tls_callback_no_seed_finds_becomes_an_entry",
-    "a_tls_callback_inside_an_entry_adds_the_evidence_to_it",
-    "a_tls_callback_list_is_sorted_and_deduplicated"
+    "tls_callback"
   ],
   "files": {
     "scan": "crates/scan/src/lib.rs"
@@ -17,20 +13,20 @@
     {
       "name": "M1 the TLS callbacks are not seeded",
       "file": "scan",
-      "find": "        let mut callbacks: Vec<u64> = tls\n            .callbacks\n            .iter()\n            .copied()\n            .filter(|rva| in_exec_range(&exec_ranges, *rva))\n            .collect();",
-      "repl": "        let mut callbacks: Vec<u64> = Vec::new();"
+      "find": "        fold_tls_callbacks(&mut found, &tls.callbacks, &module.sections);",
+      "repl": "        let _ = tls;"
     },
     {
       "name": "M2 an out-of-exec TLS callback is seeded",
       "file": "scan",
-      "find": "            .filter(|rva| in_exec_range(&exec_ranges, *rva))",
-      "repl": "            .filter(|_rva| true)"
+      "find": "        .filter(|rva| in_exec_range(&exec_ranges, *rva))",
+      "repl": "        .filter(|_rva| true)"
     },
     {
       "name": "M3 a callback no seed found is dropped",
       "file": "scan",
-      "find": "                None => added.push(rva),",
-      "repl": "                None => {}"
+      "find": "                    host.size = rva - host.rva;\n                }\n                added.push(rva);",
+      "repl": "                    host.size = rva - host.rva;\n                }"
     },
     {
       "name": "M4 a truncated list seeds nothing",
@@ -39,10 +35,28 @@
       "repl": "    if let Some(tls) = module.tls.as_ref().filter(|tls| !tls.truncated) {"
     },
     {
-      "name": "M5 a callback inside an entry becomes its own entry",
+      "name": "M5 a callback inside an exact entry becomes its own entry",
       "file": "scan",
-      "find": "                rva >= entry.rva && rva < entry.rva.saturating_add(entry.size.max(1))",
-      "repl": "                rva == entry.rva"
+      "find": "                || (!entry.size_inferred",
+      "repl": "                || (false"
+    },
+    {
+      "name": "M6 no entry after the callback leaves size zero",
+      "file": "scan",
+      "find": "                .map_or(limit, |next| next.min(limit));",
+      "repl": "                .map_or(0, |next| next.min(limit));"
+    },
+    {
+      "name": "M7 the callbacks are not sorted and de-duplicated",
+      "file": "scan",
+      "find": "    callbacks.sort_unstable();\n    callbacks.dedup();\n",
+      "repl": ""
+    },
+    {
+      "name": "M8 a callback inside an inferred entry labels the host",
+      "file": "scan",
+      "find": "            rva == entry.rva\n                || (!entry.size_inferred\n                    && rva > entry.rva\n                    && rva < entry.rva.saturating_add(entry.size))",
+      "repl": "            rva == entry.rva\n                || (rva > entry.rva && rva < entry.rva.saturating_add(entry.size))"
     }
   ]
 }
