@@ -208,9 +208,11 @@ fn hex_is_deterministic_and_defaults_to_256() {
         .output()
         .unwrap();
     assert_eq!(explicit.stdout, once.stdout, "no flag means --len 256");
-    // The cut is exactly at the section end: asking for the maximum reads the
-    // same bytes as the default does (both run past the section), so a window
-    // that under-reads by a byte is caught here.
+    // The cut is exactly at the section end, measured against the section's
+    // own bounds rather than against another window: a window that stops a
+    // byte early is one byte short of `segment.rva + segment.size`, and the
+    // byte right after the cut lies in no section (the tiny fixture's .init
+    // ends at 0x1017 and .text starts at 0x1040).
     let max = kotama()
         .args(["hex"])
         .arg(&tiny.binary)
@@ -221,6 +223,25 @@ fn hex_is_deterministic_and_defaults_to_256() {
     assert_eq!(
         max.stdout, once.stdout,
         "the max window is cut at the section end"
+    );
+    let section_end = u64::from_str_radix(
+        doc["segment"]["rva"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x"),
+        16,
+    )
+    .unwrap()
+        + doc["segment"]["size"].as_u64().unwrap();
+    assert_eq!(
+        0x1000 + doc["len"].as_u64().unwrap(),
+        section_end,
+        "the window runs to the section's last byte, not one short"
+    );
+    let after = hex_at(&tiny.binary, &format!("0x{section_end:x}"), Some("1"));
+    assert_eq!(
+        after["len"], 0,
+        "the byte after the cut is in no section: {after}"
     );
 }
 
