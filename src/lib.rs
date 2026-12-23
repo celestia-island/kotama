@@ -188,6 +188,10 @@ pub enum Evidence {
     /// Mach-O `LC_FUNCTION_STARTS` entry: the loader's own list of function
     /// entry points, present even on a fully stripped binary.
     FunctionStarts,
+    /// PE TLS callback: the loader calls these **before the entry point**, so a
+    /// program can initialise - or hide - things there. Read off the TLS
+    /// directory (data directory index 9), present on a stripped image.
+    TlsCallback,
     /// 16 字节对齐、前面有填充的 `sub esp, imm` 序言。
     PrologueTarget,
 }
@@ -205,6 +209,7 @@ impl Evidence {
             Self::UnwindInfo => "unwind",
             Self::EhFrame => "eh_frame",
             Self::FunctionStarts => "function_starts",
+            Self::TlsCallback => "tls_callback",
             Self::Entry => "entry",
             Self::CallTarget => "call",
             Self::PointerTarget => "pointer",
@@ -242,7 +247,7 @@ impl FunctionEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressSpace, FuncKey, ModuleId, Perms, Segment};
+    use super::{AddressSpace, Evidence, FuncKey, ModuleId, Perms, Segment};
 
     fn segment(rva: u64, size: u64) -> Segment {
         Segment {
@@ -322,5 +327,57 @@ mod tests {
         assert!(space.segment_at(0x1000).is_some());
         assert!(space.segment_at(0x100f).is_some());
         assert!(space.segment_at(0x1010).is_none());
+    }
+    /// `Evidence::short()` is the wire word a `kotama.functions/1` row carries:
+    /// the fourteen values in enum order. Pinning the whole list keeps a
+    /// renamed or moved entry from silently changing the document; the
+    /// declaration order is what `Ord` (and so the evidence array) follows.
+    #[test]
+    fn evidence_short_names_are_the_wire_words_in_enum_order() {
+        let declarations: [Evidence; 14] = [
+            Evidence::Symtab,
+            Evidence::Dynsym,
+            Evidence::Dwarf,
+            Evidence::Pdb,
+            Evidence::Pdata,
+            Evidence::UnwindInfo,
+            Evidence::EhFrame,
+            Evidence::Entry,
+            Evidence::CallTarget,
+            Evidence::PointerTarget,
+            Evidence::ImmediateTarget,
+            Evidence::FunctionStarts,
+            Evidence::TlsCallback,
+            Evidence::PrologueTarget,
+        ];
+        let names: Vec<&str> = declarations
+            .iter()
+            .map(|evidence| evidence.short())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "sym",
+                "dynsym",
+                "dwarf",
+                "pdb",
+                "pdata",
+                "unwind",
+                "eh_frame",
+                "entry",
+                "call",
+                "pointer",
+                "immediate",
+                "function_starts",
+                "tls_callback",
+                "prologue",
+            ]
+        );
+        let mut sorted = declarations;
+        sorted.sort();
+        assert_eq!(
+            declarations, sorted,
+            "the array is the enum's declaration order (Ord order)"
+        );
     }
 }

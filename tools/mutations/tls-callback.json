@@ -1,0 +1,68 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--",
+    "tls_callback"
+  ],
+  "files": {
+    "scan": "crates/scan/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the TLS callbacks are not seeded",
+      "file": "scan",
+      "find": "        fold_tls_callbacks(&mut found, &tls.callbacks, &module.sections);",
+      "repl": "        let _ = tls;"
+    },
+    {
+      "name": "M2 an out-of-exec TLS callback is seeded",
+      "file": "scan",
+      "find": "        .filter(|rva| in_exec_range(&exec_ranges, *rva))",
+      "repl": "        .filter(|_rva| true)"
+    },
+    {
+      "name": "M3 a callback no seed found is dropped",
+      "file": "scan",
+      "find": "                    host.size = rva - host.rva;\n                }\n                added.push(rva);",
+      "repl": "                    host.size = rva - host.rva;\n                }"
+    },
+    {
+      "name": "M4 a truncated list seeds nothing",
+      "file": "scan",
+      "find": "    if let Some(tls) = module.tls.as_ref() {",
+      "repl": "    if let Some(tls) = module.tls.as_ref().filter(|tls| !tls.truncated) {"
+    },
+    {
+      "name": "M5 a callback inside an exact entry becomes its own entry",
+      "file": "scan",
+      "find": "                || (!entry.size_inferred",
+      "repl": "                || (false"
+    },
+    {
+      "name": "M6 no entry after the callback leaves size zero",
+      "file": "scan",
+      "find": "                .map_or(limit, |next| next.min(limit));",
+      "repl": "                .map_or(0, |next| next.min(limit));"
+    },
+    {
+      "name": "M7 the callbacks are not sorted and de-duplicated",
+      "file": "scan",
+      "find": "    callbacks.sort_unstable();\n    callbacks.dedup();\n",
+      "repl": ""
+    },
+    {
+      "name": "M8 a callback inside an inferred entry labels the host",
+      "file": "scan",
+      "find": "            rva == entry.rva\n                || (!entry.size_inferred\n                    && rva > entry.rva\n                    && rva < entry.rva.saturating_add(entry.size))",
+      "repl": "            rva == entry.rva\n                || (rva > entry.rva && rva < entry.rva.saturating_add(entry.size))"
+    },
+    {
+      "name": "M9 a callback sizes across the gap to the next section",
+      "file": "scan",
+      "find": "                .map_or(limit, |next| next.min(limit));",
+      "repl": "                .map_or(limit, |next| next);"
+    }
+  ]
+}
