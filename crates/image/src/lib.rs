@@ -525,7 +525,7 @@ impl BackingRange {
         self.rva.saturating_add(self.size)
     }
 
-    pub(crate) fn contains(&self, rva: u64, len: u64) -> bool {
+    fn contains(&self, rva: u64, len: u64) -> bool {
         let Some(last) = rva.checked_add(len) else {
             return false;
         };
