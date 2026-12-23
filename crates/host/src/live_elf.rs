@@ -659,6 +659,10 @@ mod tests {
             !facts.needed.is_empty(),
             "a dynamically linked test binary names its libraries"
         );
+        assert!(
+            !facts.imports.is_empty(),
+            "and the symbols it imports through its GOT"
+        );
         assert!(matches!(
             process.module_facts(&"0".repeat(64)),
             Err(crate::ReadModuleError::UnknownModule)
@@ -666,48 +670,78 @@ mod tests {
     }
 
     /// The same for an image whose executable load sits at the image base
-    /// (RX-first layouts, the X11 helper libraries among them). The library is
-    /// preloaded into a child for the test; a machine without it skips by name.
+    /// (RX-first layouts, the X11 helper libraries among them). Built here with
+    /// `cc -z noseparate-code` rather than picked off the system, so the test
+    /// depends on no machine package set; without `cc` it skips by name. The
+    /// child is waited for like every other spawned target: the loader must have
+    /// mapped the preload before the maps are read (a bare spawn races it).
     #[cfg(target_os = "linux")]
     #[test]
     fn an_exec_first_image_gives_its_facts_too() {
-        if !std::path::Path::new("/usr/lib/x86_64-linux-gnu/libXdmcp.so.6").exists() {
-            eprintln!("skip: libXdmcp.so.6 is not on this machine");
-            return;
-        }
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .env("LD_PRELOAD", "/usr/lib/x86_64-linux-gnu/libXdmcp.so.6")
+        let dir = std::env::temp_dir().join(format!("kotama-rx-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("make the probe directory");
+        let source = dir.join("rx.c");
+        let library = dir.join("libkorx.so");
+        std::fs::write(&source, b"int korx_probe(void){return 7;}\n").expect("write the source");
+        let built = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-Wl,-z,noseparate-code", "-o"])
+            .arg(&library)
+            .arg(&source)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn /bin/sleep with the library preloaded");
-        let process = crate::TargetProcess::open(i32::try_from(child.id()).expect("pid fits"))
-            .expect("open the child");
-        // maps records the symlink's target, so the view is looked up by the real name.
-        let image = live_elf(&process, "libXdmcp.so.6.0.0").expect("the library is mapped");
-        assert!(
-            image
-                .sections()
-                .first()
-                .is_some_and(|s| s.executable && s.rva == 0),
-            "this library's executable load is at the base: {:?}",
-            image.sections()
+            .stderr(std::process::Stdio::piped())
+            .output();
+        let cleanup = |reason: String| {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skip: {reason}");
+        };
+        match built {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                cleanup(format!(
+                    "cc could not build the RX-first probe: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+                return;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                cleanup("no cc to build an RX-first probe".to_string());
+                return;
+            }
+            Err(err) => panic!("cc could not be run: {err}"),
+        }
+        let (mut child, pid) = crate::test_support::spawned_after_exec_with(
+            "/bin/sleep",
+            &[("LD_PRELOAD", library.to_str().expect("a UTF-8 temp path"))],
         );
-        let facts = process
-            .module_facts(&image.module_id().to_hex())
-            .expect("the facts");
-        assert!(
-            facts
-                .sections
-                .first()
-                .is_some_and(|s| s.executable && s.rva == 0),
-            "the executable load at RVA 0 is the first section"
-        );
-        assert!(!facts.needed.is_empty(), "its libraries are named too");
+        let result = std::panic::catch_unwind(|| {
+            let process = crate::TargetProcess::open(pid).expect("open the child");
+            let image = live_elf(&process, "libkorx.so").expect("the preloaded library is mapped");
+            assert!(
+                image
+                    .sections()
+                    .first()
+                    .is_some_and(|s| s.executable && s.rva == 0),
+                "this library executable load is at the base: {:?}",
+                image.sections()
+            );
+            let facts = process
+                .module_facts(&image.module_id().to_hex())
+                .expect("the facts");
+            assert!(
+                facts
+                    .sections
+                    .first()
+                    .is_some_and(|s| s.executable && s.rva == 0),
+                "the executable load at RVA 0 is the first section"
+            );
+        });
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
     }
     /// live_elf 的 maps 也来自 handle 的描述符：reap 之后读得到 ESRCH，按 pid 重读
     /// 会得到 ENOENT。这条钉的是调用点，不只是 maps_text 本身。

@@ -235,9 +235,11 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
             "size": section.size,
             "executable": section.executable,
         })).collect::<Vec<_>>(),
-        // Libraries (DT_NEEDED), not symbol-level imports: the dynamic symbol
-        // table is reached through the section table, which a live image lacks.
         "needed": facts.needed,
+        // The symbol-level imports (the dynsym entries the GOT relocations name),
+        // read through the program headers like the libraries. A symbol does not
+        // carry its library: a GOT slot does not record it.
+        "imports": facts.imports,
     }))
 }
 
@@ -1218,7 +1220,6 @@ mod tests {
             })
             .expect("the test binary is mapped");
         let module_id = row["module_id"].as_str().expect("it has an id").to_string();
-        let path = row["path"].as_str().expect("it has a path").to_string();
         let overview = tool_json(
             &tools_call(
                 &registry,
@@ -1260,17 +1261,20 @@ mod tests {
         assert!(needed
             .iter()
             .all(|n| n.as_str().is_some_and(|l| !l.is_empty())));
+        let imports = overview["imports"].as_array().expect("imports");
         assert!(
-            overview.get("imports").is_none(),
-            "no symbol-level imports on a live image"
+            !imports.is_empty(),
+            "a dynamically linked test binary imports symbols: {imports:?}"
         );
+        assert!(imports
+            .iter()
+            .all(|i| i.as_str().is_some_and(|s| !s.is_empty())));
         assert!(
             overview.get("version").is_none(),
             "no PE version resource on an ELF"
         );
         assert!(overview.get("base").is_none(), "no base on the wire");
         assert!(overview.get("path").is_none(), "no path on the wire");
-        let _ = path;
         // Without a session the tool does not answer; with an unknown one it is refused.
         let error = tools_call(
             &registry,

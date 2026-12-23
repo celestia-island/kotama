@@ -1358,6 +1358,7 @@ fn a_modules_facts_come_through_the_read_memory_door() {
         !facts.needed.is_empty(),
         "a dynamically linked test binary names its libraries"
     );
+    assert!(!facts.imports.is_empty(), "and the symbols it imports");
 }
 
 /// The facts door is the `ReadMemory` door: an unknown session is refused and

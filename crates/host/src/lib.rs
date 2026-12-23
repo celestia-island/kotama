@@ -127,6 +127,9 @@ pub struct ModuleFacts {
     pub sections: Vec<SectionInfo>,
     /// `DT_NEEDED` 列出的库名（`dynamic_info` 按程序头读，不经节表）。
     pub needed: Vec<String>,
+    /// 符号级导入的名字（GOT 形重定位 GLOB_DAT / JUMP_SLOT 所指的 dynsym 条目，
+    /// 同样按程序头读）。不带库名：GOT 槽不记它来自哪个库。
+    pub imports: Vec<String>,
 }
 
 impl std::fmt::Display for ReadModuleError {
@@ -485,15 +488,21 @@ impl TargetProcess {
         }
         let (bytes, bias) = image.file_image(self).map_err(ReadModuleError::Host)?;
         // mutate: M40 (the libraries are not reported)
-        let needed = kotama_image::dynamic_info(&bytes, bias)
-            .map(|info| info.needed)
-            .unwrap_or_default();
+        let info = kotama_image::dynamic_info(&bytes, bias).map_err(|error| {
+            ReadModuleError::Host(HostError::Proc(format!("dynamic section: {error}")))
+        })?;
         Ok(ModuleFacts {
             container: image.container,
             arch: image.arch,
             entry_rva: image.entry_rva,
             sections: image.sections().to_vec(),
-            needed,
+            needed: info.needed,
+            // mutate: M41 (the symbol-level imports are not reported)
+            imports: info
+                .symbol_relocations
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect(),
         })
     }
 
@@ -1107,13 +1116,24 @@ pub(crate) mod test_support {
     /// 自己为准。
     #[cfg(target_os = "linux")]
     pub(crate) fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
-        let child = std::process::Command::new("/bin/sh")
+        spawned_after_exec_with(program, &[])
+    }
+
+    /// 同 [`spawned_after_exec`]，但给子进程环境变量（如 `LD_PRELOAD`）。
+    pub(crate) fn spawned_after_exec_with(
+        program: &str,
+        env: &[(&str, &str)],
+    ) -> (std::process::Child, i32) {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
             .args(["-c", &format!("exec {program} 30")])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
+            .stderr(std::process::Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command.spawn().expect("spawn a target");
         let pid = i32::try_from(child.id()).expect("pid fits");
         let exe = format!("/proc/{pid}/exe");
         let wanted = program.rsplit('/').next().unwrap_or(program);

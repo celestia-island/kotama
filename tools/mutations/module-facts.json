@@ -13,8 +13,14 @@
     {
       "name": "M40 the libraries are not reported",
       "file": "h",
-      "find": "        let needed = kotama_image::dynamic_info(&bytes, bias)\n            .map(|info| info.needed)\n            .unwrap_or_default();",
-      "repl": "        let needed: Vec<String> = Vec::new();"
+      "find": "            needed: info.needed,",
+      "repl": "            needed: Vec::new(),"
+    },
+    {
+      "name": "M41 the symbol-level imports are not reported",
+      "file": "h",
+      "find": "            imports: info\n                .symbol_relocations\n                .into_iter()\n                .map(|(name, _)| name)\n                .collect(),",
+      "repl": "            imports: Vec::new(),"
     }
   ]
 }
