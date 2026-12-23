@@ -1239,8 +1239,8 @@ mod tests {
             sections.iter().any(|s| s["executable"] == true),
             "one section is executable: {sections:?}"
         );
-        // The projected image has no section table: the sections are the
-        // PT_LOADs, named `LOAD`, the same shape the live view builds.
+        // A live image has no section table: the sections are the PT_LOADs,
+        // named `LOAD`, the same shape the live view builds.
         assert!(
             sections.iter().all(|s| s["name"] == "LOAD"),
             "a projection names its sections by segment: {sections:?}"

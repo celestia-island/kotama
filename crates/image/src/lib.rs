@@ -882,7 +882,9 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
                     let shndx = data
                         .get(shndx_at..shndx_at + 2)
                         .and_then(|raw| raw.try_into().ok())
-                        .map_or(0, |raw: [u8; 2]| {
+                        // A record the bytes cannot reach is not an import: the default is
+                        // "defined", so a truncated image reports nothing it cannot read.
+                        .map_or(u16::MAX, |raw: [u8; 2]| {
                             if little {
                                 u16::from_le_bytes(raw)
                             } else {
