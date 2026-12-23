@@ -31,6 +31,9 @@ pub enum ArgError {
     },
     /// `page_size` was `0`.
     ZeroPageSize,
+    /// The `hex` command was sent without `rva`: a window with no start is
+    /// not a request.
+    MissingRva,
 }
 
 impl std::fmt::Display for ArgError {
@@ -44,6 +47,7 @@ impl std::fmt::Display for ArgError {
                 )
             }
             Self::ZeroPageSize => write!(f, "page_size wants a positive number"),
+            Self::MissingRva => write!(f, "hex needs an rva"),
         }
     }
 }
@@ -138,4 +142,45 @@ pub fn pseudo_request(args: &PseudoArgs) -> Result<(&str, Option<u64>), ArgError
             })
     })?;
     Ok((&args.path, function))
+}
+
+/// The `hex` command's arguments as the frontend sends them.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct HexArgs {
+    /// Path of the binary to read.
+    pub path: String,
+    /// Window start: `0x`-prefixed hex or decimal. Required by the command.
+    pub rva: Option<String>,
+    /// Bytes to read. Absent = the CLI's default (256).
+    pub len: Option<usize>,
+}
+
+/// Build the `hex` arguments: a non-empty path, a parsed start and the CLI's
+/// length rule. `len` is left to `kotama_cfg::hex_window` to range-check (the
+/// error text stays in one place); `rva` is required here because a window
+/// with no start is not a request.
+///
+/// # Errors
+/// [`ArgError::EmptyPath`]; [`ArgError::MissingRva`] when `rva` is absent;
+/// [`ArgError::Address`] with `field = "rva"` when it is not an address.
+pub fn hex_request(args: &HexArgs) -> Result<(&str, u64, usize), ArgError> {
+    // mutate: M13 (an empty path is not refused)
+    if args.path.is_empty() {
+        return Err(ArgError::EmptyPath);
+    }
+    // mutate: M16 (a hex request without a start reads from zero)
+    let Some(text) = args.rva.as_deref() else {
+        return Err(ArgError::MissingRva);
+    };
+    // mutate: M14 (the start is passed through unparsed)
+    let rva = parse_address(text).ok_or_else(|| ArgError::Address {
+        field: "rva",
+        value: text.to_string(),
+    })?;
+    // mutate: M15 (the hex default length is not the CLI constant)
+    Ok((
+        &args.path,
+        rva,
+        args.len.unwrap_or(kotama_cfg::HEX_DEFAULT_LEN),
+    ))
 }

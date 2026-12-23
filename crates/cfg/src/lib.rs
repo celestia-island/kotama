@@ -480,6 +480,8 @@ pub fn run_pseudo(args: &[String]) -> ExitCode {
 
 /// hex 窗口的契约版本串（`kotama.hex/1`）。结构不兼容才加一。
 const HEX_SCHEMA: &str = "kotama.hex/1";
+/// hex 窗口缺省读多少字节（CLI `--len` 缺省、桌面壳同用）。
+pub const HEX_DEFAULT_LEN: usize = 256;
 /// hex 窗口一次最多读多少字节（与 `live_read` 的上限同口径）。
 pub const HEX_MAX_LEN: usize = 65536;
 
@@ -599,7 +601,7 @@ pub fn run_hex(args: &[String]) -> ExitCode {
         println!("Usage: kotama hex <path> --rva <rva> [--len N]");
         println!("Emit a hex window of the image as kotama.hex/1 JSON.");
         println!("  --rva <rva>   window start (0x1040 or 4160)");
-        println!("  --len <N>     bytes to read (1..={HEX_MAX_LEN}, default 256)");
+        println!("  --len <N>     bytes to read (1..={HEX_MAX_LEN}, default {HEX_DEFAULT_LEN})");
         return ExitCode::SUCCESS;
     }
     let mut path: Option<String> = None;
@@ -643,7 +645,7 @@ pub fn run_hex(args: &[String]) -> ExitCode {
         eprintln!("kotama: hex needs --rva; try `kotama hex -h`");
         return ExitCode::from(2);
     };
-    let len = len.unwrap_or(256);
+    let len = len.unwrap_or(HEX_DEFAULT_LEN);
     // A bad length is an argument error, not a load error: refuse it before
     // touching the file.
     if let Err(err) = check_hex_len(len) {

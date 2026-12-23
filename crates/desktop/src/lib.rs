@@ -19,7 +19,7 @@ pub mod params;
 mod tests;
 
 use kotama_cfg::{load_module, project, PageRequest};
-use kotama_contract::{CfgJson, FunctionsJson, PseudoJson};
+use kotama_contract::{CfgJson, FunctionsJson, HexJson, PseudoJson};
 use params::request_from;
 
 /// Project one function's control-flow graph as a `kotama.cfg/1` document.
@@ -110,6 +110,28 @@ fn pseudo_command(path: String, function: Option<String>) -> Result<PseudoJson, 
     pseudo_for(&params::PseudoArgs { path, function })
 }
 
+/// Project a window of the image as a `kotama.hex/1` document.
+///
+/// The frontend calls `invoke("hex", { path, rva, len? })` — the same flat
+/// spelling as the other commands. Load diagnostics are dropped.
+///
+/// # Errors
+/// Argument errors, load failures, and the projection's own `HexError`
+/// (`len wants …`), as text.
+pub fn hex_for(args: &params::HexArgs) -> Result<HexJson, String> {
+    let (path, rva, len) = params::hex_request(args).map_err(|err| err.to_string())?;
+    let (module, _diagnostics) = load_module(path).map_err(|err| err.to_string())?;
+    kotama_cfg::hex_window(&module, rva, len).map_err(|err| err.to_string())
+}
+
+/// The Tauri command: [`hex_for`] behind `invoke("hex", …)`.
+///
+/// Private for the same reason as [`cfg_command`]; the wire name is `hex`.
+#[tauri::command(rename_all = "snake_case", rename = "hex")]
+fn hex_command(path: String, rva: Option<String>, len: Option<usize>) -> Result<HexJson, String> {
+    hex_for(&params::HexArgs { path, rva, len })
+}
+
 /// Register the commands on any builder. `run` hands it the real runtime's
 /// default builder; the tests hand it Tauri's `mock_builder` and drive
 /// `invoke` through the same handler — so the registration line itself is
@@ -119,7 +141,8 @@ fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> 
     builder.invoke_handler(tauri::generate_handler![
         cfg_command,
         functions_command,
-        pseudo_command
+        pseudo_command,
+        hex_command
     ])
 }
 
