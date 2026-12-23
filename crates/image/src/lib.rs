@@ -15,7 +15,9 @@ pub mod eh_frame;
 pub mod elf_export;
 pub mod macho_function_starts;
 pub mod macho_unwind;
+pub mod pe_dirs;
 pub mod pe_export;
+pub use pe_dirs::{PeDebugEntry, PeRelocBlock, PeRelocs, PeTls};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -486,6 +488,12 @@ pub struct LoadedModule {
     pub version_info: Option<PeVersionInfo>,
     /// PE CodeView/RSDS 中的伴生 PDB 身份。
     pub pdb_identity: Option<PdbIdentity>,
+    /// PE TLS 目录（DataDirectory 索引 9）：回调在入口点**之前**跑，按加载器调用序的 RVA。
+    pub tls: Option<PeTls>,
+    /// PE 基址重定位表（索引 5）：按页汇总，填充项（type 0）不计。
+    pub relocs: Option<PeRelocs>,
+    /// PE 调试目录（索引 6）的每一条——不只 CodeView；`kind` 是 spec 的开放编号。
+    pub debug_entries: Vec<PeDebugEntry>,
     /// 归一基址（ELF = 最小 LOAD 段 vaddr；PE = ImageBase）。解码文件里的原始指针时
     /// 用它换回 RVA（PE 的 vtable 槽就是原始绝对地址）。
     pub image_base: u64,
@@ -506,7 +514,7 @@ pub struct LoadedModule {
 
 /// 一段有文件字节背书的范围。
 #[derive(Clone, Copy, Debug)]
-struct BackingRange {
+pub(crate) struct BackingRange {
     rva: u64,
     size: u64,
     offset: usize,
@@ -517,7 +525,7 @@ impl BackingRange {
         self.rva.saturating_add(self.size)
     }
 
-    fn contains(&self, rva: u64, len: u64) -> bool {
+    pub(crate) fn contains(&self, rva: u64, len: u64) -> bool {
         let Some(last) = rva.checked_add(len) else {
             return false;
         };
@@ -977,7 +985,7 @@ fn arch_name(arch: object::Architecture) -> &'static str {
 }
 
 /// 直读 PE OptionalHeader 的 ImageBase。
-fn pe_image_base(data: &[u8]) -> u64 {
+pub(crate) fn pe_image_base(data: &[u8]) -> u64 {
     let read_u32 = |offset: usize| -> Option<u32> {
         data.get(offset..offset + 4)
             .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -1007,7 +1015,11 @@ fn pe_image_base(data: &[u8]) -> u64 {
 }
 
 /// 读取 PE 数据目录；索引 3 = exception，6 = debug。
-fn pe_data_directory(data: &[u8], container: Container, index: u32) -> Option<DataDirectory> {
+pub(crate) fn pe_data_directory(
+    data: &[u8],
+    container: Container,
+    index: u32,
+) -> Option<DataDirectory> {
     if !matches!(container, Container::Pe64 | Container::Pe32) {
         return None;
     }
@@ -1972,6 +1984,9 @@ impl LoadedModule {
         let macho_function_starts = macho_function_starts::function_start_symbols(data, base);
         let exception_directory = pe_data_directory(data, container, 3);
         let pdb_identity = pe_pdb_identity(data, &backing, container);
+        let tls = pe_dirs::tls(data, &backing, container);
+        let relocs = pe_dirs::relocs(data, &backing, container);
+        let debug_entries = pe_dirs::debug(data, &backing, container).unwrap_or_default();
         let resources = pe_resources(data, &backing, container);
         let version_info = pe_version_info(data, &backing, &resources);
 
@@ -1992,6 +2007,9 @@ impl LoadedModule {
             resources,
             version_info,
             pdb_identity,
+            tls,
+            relocs,
+            debug_entries,
             image_base: base,
             relative_relocations,
             symbol_relocations,
@@ -3194,5 +3212,70 @@ mod tests {
     fn the_direct_reader_declines_non_pe_input() {
         assert!(pe_export_entries(b"not a binary at all").is_none());
         assert!(pe_export_entries(&[]).is_none());
+    }
+
+    /// The three directories the image reads for facts, pinned against a
+    /// byte-level reading of the same fixture (an independent parse of the
+    /// raw file, so the parser is not checked against itself).
+    ///
+    /// mutate: M1 (a TLS callback slot read one slot off) and
+    /// mutate: M3 (the debug directory keeps only CodeView) - the exact lists
+    /// below catch both. (Counting type-0 padding is not a mutant: `object`'s
+    /// iterator already skips the all-zero slot, so the count cannot differ.)
+    #[test]
+    fn pe_directories_read_tls_relocs_and_debug() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert_eq!(module.container, Container::Pe64);
+        // TLS: the directory, and the two callbacks the loader runs before entry.
+        let tls = module.tls.as_ref().expect("loops.exe has a TLS directory");
+        assert_eq!(tls.directory.rva, 0x290a0);
+        assert_eq!(tls.directory.size, 0x28);
+        assert_eq!(tls.callbacks, vec![0x14b0, 0x1540]);
+        // Relocations: three pages, padding entries not counted.
+        let relocs = module.relocs.as_ref().expect("loops.exe has a .reloc");
+        assert_eq!(relocs.directory.rva, 0x3b000);
+        assert_eq!(relocs.directory.size, 0x60);
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| (block.page_rva, block.entries))
+                .collect::<Vec<_>>(),
+            vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
+        );
+        // Debug: a CodeView record (the PDB identity's source) and an extended-
+        // DLL-characteristics entry; time stamps and sizes as the file has them.
+        assert_eq!(
+            module
+                .debug_entries
+                .iter()
+                .map(|entry| (entry.kind, entry.size, entry.rva))
+                .collect::<Vec<_>>(),
+            vec![(pe_dirs::debug_kind::CODEVIEW, 34, 0x35038), (16, 0, 0)],
+        );
+        assert!(module
+            .debug_entries
+            .iter()
+            .all(|entry| entry.time_date_stamp != 0));
+    }
+
+    /// An ELF has none of the three: every PE-only field is empty, not an error.
+    #[test]
+    fn an_elf_has_no_pe_directories() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
+            eprintln!("skip: no linux-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert!(matches!(module.container, Container::Elf64));
+        assert!(module.tls.is_none());
+        assert!(module.relocs.is_none());
+        assert!(module.debug_entries.is_empty());
     }
 }

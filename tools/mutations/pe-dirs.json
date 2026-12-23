@@ -1,0 +1,25 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--lib"
+  ],
+  "files": {
+    "d": "crates/image/src/pe_dirs.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 a TLS callback slot read one slot off",
+      "file": "d",
+      "find": "        // mutate: M1 (a TLS callback slot read one slot off)\n        let at = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?)?;",
+      "repl": "        // mutate: M1 (a TLS callback slot read one slot off)\n        let at = callbacks_rva.checked_add((index + 1).checked_mul(pointer_len as u64)?)?;"
+    },
+    {
+      "name": "M3 the debug directory keeps only CodeView",
+      "file": "d",
+      "find": "        // mutate: M3 (the debug directory keeps only CodeView)\n        entries.push(PeDebugEntry {",
+      "repl": "        // mutate: M3 (the debug directory keeps only CodeView)\n        if entry.typ.get(le).0 != 2 {\n            continue;\n        }\n        entries.push(PeDebugEntry {"
+    }
+  ]
+}
