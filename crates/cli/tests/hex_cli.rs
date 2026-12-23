@@ -148,6 +148,8 @@ fn hex_inside_a_data_section_still_reports_the_segment() {
     // from the ELF section table via `readelf`-free means: scan for a
     // window whose segment says execute == false.
     let mut found = false;
+    // The probes only have to LAND in a non-executable section, not start
+    // one: under lld the data sections do not begin on page boundaries.
     for rva in [0x2000u64, 0x3000, 0x3e00, 0x4000] {
         let out = kotama()
             .args(["hex"])
@@ -159,14 +161,26 @@ fn hex_inside_a_data_section_still_reports_the_segment() {
             continue;
         }
         let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        if let Some(segment) = doc["segment"].as_object() {
-            if segment["execute"] == false {
-                assert_eq!(segment["rva"], format!("0x{rva:x}").as_str());
-                assert!(segment["read"].as_bool().unwrap());
-                assert!(doc["len"].as_u64().unwrap() > 0);
-                found = true;
-            }
+        let Some(segment) = doc["segment"].as_object() else {
+            continue;
+        };
+        if segment["execute"] != false {
+            continue;
         }
+        let start = u64::from_str_radix(
+            segment["rva"].as_str().unwrap().trim_start_matches("0x"),
+            16,
+        )
+        .unwrap();
+        let size = segment["size"].as_u64().unwrap();
+        assert!(
+            start <= rva && rva < start + size,
+            "the probe {rva:#x} lies in the section {segment:?}"
+        );
+        assert!(segment["read"].as_bool().unwrap());
+        assert!(doc["len"].as_u64().unwrap() > 0);
+        found = true;
+        break;
     }
     assert!(found, "the tiny fixture has a non-executable section");
 }
@@ -200,41 +214,14 @@ fn hex_is_deterministic_and_defaults_to_256() {
     let len = doc["len"].as_u64().unwrap();
     assert!(len > 0 && len < 256, "{}", doc["len"]);
     assert_eq!(doc["bytes"].as_str().unwrap().len(), len as usize * 2);
-    // The default is 256 by name. The tiny section is shorter than that, so
-    // the default cannot be read off this window; a host binary with a long
-    // text section can. Skip when none is at hand.
-    let host = ["/usr/bin/gzip", "/bin/gzip", "/bin/cat"]
-        .into_iter()
-        .find(|path| std::path::Path::new(path).is_file());
-    if let Some(host) = host {
-        let functions = kotama().args(["functions"]).arg(host).output().unwrap();
-        let table: serde_json::Value = serde_json::from_slice(&functions.stdout).unwrap();
-        // The first function's section is far longer than 256 bytes on any of
-        // these; find a function whose rva sits in a section of > 256 bytes.
-        let Some(rva) = table["functions"].as_array().and_then(|rows| {
-            rows.iter().find_map(|row| {
-                let size = row["size"].as_u64().unwrap_or(0);
-                (size > 256).then(|| row["rva"].as_str().unwrap().to_string())
-            })
-        }) else {
-            eprintln!("skip: no long function in the host sample");
-            return;
-        };
-        let out = kotama()
-            .args(["hex"])
-            .arg(host)
-            .args(["--rva", &rva])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(doc["len"], 256, "no flag means --len 256");
-    }
-    // The cut is exactly at the section end, measured against the section's
+    // The cut is exactly at the section end, taken against the section's
+    //
+    // mutate: cut-one-byte-short (readable_prefix returns low - 1) - the
+    // section-end assertion catches it.
     // own bounds rather than against another window: a window that stops a
     // byte early is one byte short of `segment.rva + segment.size`, and the
     // byte right after the cut lies in no section (the tiny fixture's .init
-    // ends at 0x1017 and .text starts at 0x1040).
+    // ends at 0x1017 and the next backed section, .plt, starts at 0x1020).
     let max = kotama()
         .args(["hex"])
         .arg(&tiny.binary)
@@ -265,6 +252,40 @@ fn hex_is_deterministic_and_defaults_to_256() {
         after["len"], 0,
         "the byte after the cut is in no section: {after}"
     );
+    // The default is 256 by name. The tiny section is shorter than that, so
+    // the default cannot be read off this window; a host binary with a long
+    // text section can. Skip when none is at hand.
+    let host = ["/usr/bin/gzip", "/bin/gzip", "/bin/cat"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file());
+    let Some(host) = host else {
+        eprintln!("skip: no host sample to read the default off");
+        return;
+    };
+    {
+        let functions = kotama().args(["functions"]).arg(host).output().unwrap();
+        let table: serde_json::Value = serde_json::from_slice(&functions.stdout).unwrap();
+        // The first function's section is far longer than 256 bytes on any of
+        // these; find a function whose rva sits in a section of > 256 bytes.
+        let Some(rva) = table["functions"].as_array().and_then(|rows| {
+            rows.iter().find_map(|row| {
+                let size = row["size"].as_u64().unwrap_or(0);
+                (size > 256).then(|| row["rva"].as_str().unwrap().to_string())
+            })
+        }) else {
+            eprintln!("skip: no long function in the host sample");
+            return;
+        };
+        let out = kotama()
+            .args(["hex"])
+            .arg(host)
+            .args(["--rva", &rva])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["len"], 256, "no flag means --len 256");
+    }
 }
 
 /// 起点落在映像之外：`len` 为 0、`bytes` 为空、`segment` 为 null——不是错误、不补零。
