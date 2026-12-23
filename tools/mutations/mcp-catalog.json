@@ -6,7 +6,8 @@
   ],
   "files": {
     "b": "crates/mcp/src/budget.rs",
-    "l": "crates/mcp/src/lib.rs"
+    "l": "crates/mcp/src/lib.rs",
+    "c": "crates/mcp/src/catalog.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -43,8 +44,8 @@
     {
       "name": "M6 every tool registered by default",
       "file": "l",
-      "find": "        self.capability\n            .is_none_or(|capability| kotama_proto::READ_ONLY_CAPABILITIES.contains(&capability))",
-      "repl": "        true"
+      "find": "        // mutate: M6 (every tool registered by default)\n        !self.changes_target",
+      "repl": "        // mutate: M6 (every tool registered by default)\n        true"
     },
     {
       "name": "M7 record on the wire: the schema field is named `schema`, not `inputSchema`",
@@ -129,6 +130,12 @@
       "file": "b",
       "find": "    if matches!(\n        key,\n        \"enum\" | \"const\" | \"default\" | \"examples\" | \"dependentRequired\"\n    ) {",
       "repl": "    if matches!(\n        key,\n        \"enum\" | \"const\" | \"default\" | \"examples\" | \"dependentRequired\" | \"additionalProperties\"\n    ) {"
+    },
+    {
+      "name": "M21 live_stacks declared as a read-memory tool",
+      "file": "c",
+      "find": "            Some(Trace),\n            \"Thread stacks;",
+      "repl": "            Some(ReadMemory),\n            \"Thread stacks;"
     }
   ]
 }

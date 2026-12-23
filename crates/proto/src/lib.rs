@@ -72,6 +72,12 @@ pub enum Capability {
     /// 的 rel32 范围内，而载荷 `.so` 自己的段不可写。
     #[serde(alias = "AllocExec")]
     AllocExec,
+    /// 停住目标线程来观察它（PTRACE_ATTACH / Windows 的挂起线程）：栈帧抓取只读，
+    /// INT3 计数还要把一个字节换成 `0xCC` 再换回——净效果是只读，但目标的线程会停。所以它**不在**
+    /// [`READ_ONLY_CAPABILITIES`] 里：只读会话能读目标，但不能让它停下（2026-12-23
+    /// 裁决 A）。要 `live_stacks` / `live_trace` 就显式授予这一项。
+    #[serde(alias = "Trace")]
+    Trace,
 }
 
 impl Capability {
@@ -88,6 +94,7 @@ impl Capability {
         Self::InstallHook,
         Self::Inject,
         Self::AllocExec,
+        Self::Trace,
     ];
 }
 
@@ -105,6 +112,7 @@ impl Capability {
             Self::AllocExec => "alloc-exec",
             // mutate: M2 (inject named as install-hook)
             Self::Inject => "inject",
+            Self::Trace => "trace",
         }
     }
 }
@@ -430,6 +438,8 @@ mod tests {
         // read-only set, but it is on the wire and must not drift.
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
         assert_eq!(Capability::AllocExec.as_str(), "alloc-exec");
+        // Not read-only: stopping the target's threads is its own grant (2026-12-23).
+        assert_eq!(Capability::Trace.as_str(), "trace");
     }
 
     /// 写内存 / 冻结 / 注入三项是红线要求「默认关闭」的能力，一个都不能在只读集里。
@@ -445,6 +455,7 @@ mod tests {
             Capability::WriteMemory,
             Capability::Freeze,
             Capability::Inject,
+            Capability::Trace,
         ] {
             assert!(
                 !READ_ONLY_CAPABILITIES.contains(&capability),
@@ -549,6 +560,7 @@ mod tests {
             Capability::InstallHook,
             Capability::Inject,
             Capability::AllocExec,
+            Capability::Trace,
         ];
         for capability in every {
             assert!(
@@ -582,6 +594,12 @@ mod tests {
             assert_eq!(back, *capability);
         }
         let grant = Grant::read_only().with(Capability::Freeze);
+        // Each variant also keeps its PascalCase alias on the wire (older peers name
+        // it so); dropping `alias = "Trace"` makes this decode fail.
+        let alias = rmp_serde::to_vec("Trace").expect("encodes a str");
+        let from_alias: Capability =
+            rmp_serde::from_slice(&alias).expect("the PascalCase alias decodes");
+        assert_eq!(from_alias, Capability::Trace);
         let back: Grant = rmp_serde::from_slice(&rmp_serde::to_vec(&grant).unwrap()).unwrap();
         assert_eq!(back, grant);
     }

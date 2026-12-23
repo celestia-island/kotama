@@ -78,10 +78,10 @@ mod tests {
         registry
     }
 
-    /// A read-only session sees only the tools that need no capability: the
-    /// list is the grant's, not the catalog's.
+    /// A read-only session sees only the tools whose capability its grant names:
+    /// the list is the grant's, not the catalog's.
     #[test]
-    fn a_read_only_grant_sees_only_the_default_tools() {
+    fn a_read_only_grant_sees_only_what_its_grant_calls() {
         let registry = registry_with(&[("ro", Grant::read_only())]);
         let listed = tools_list(&registry, &json!({ "session": "ro" })).expect("lists");
         let names: Vec<&str> = listed["tools"]
@@ -90,14 +90,43 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().expect("name"))
             .collect();
-        let default: Vec<&str> = kotama_mcp::tools()
+        // What a read-only session sees: the tools its grant names. live_stacks /
+        // live_trace need Trace, which a read-only grant does not hold - absent.
+        let read_only = Grant::read_only();
+        let callable: Vec<&str> = kotama_mcp::tools()
             .iter()
-            .filter(|tool| tool.registered_by_default())
+            .filter(|tool| tool.registered_for(&read_only))
             .map(|tool| tool.to_wire().name)
             .collect();
-        assert_eq!(names, default);
+        assert_eq!(names, callable);
+        assert!(names
+            .iter()
+            .all(|name| !matches!(*name, "live_stacks" | "live_trace")));
         // And it is a strict subset of the catalog: the gate did something.
         assert!(names.len() < kotama_mcp::tools().len());
+    }
+
+    /// A grant that names Trace sees live_stacks, which was absent from the
+    /// read-only list above: stopping threads is granted, not assumed.
+    #[test]
+    fn a_tracing_grant_sees_live_stacks() {
+        let registry = registry_with(&[(
+            "tr",
+            Grant::read_only().with(kotama_proto::Capability::Trace),
+        )]);
+        let listed = tools_list(&registry, &json!({ "session": "tr" })).expect("lists");
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name"))
+            .collect();
+        assert!(names.contains(&"live_stacks"), "{names:?}");
+        assert!(names.contains(&"live_trace"), "{names:?}");
+        assert!(
+            !names.contains(&"write_apply"),
+            "Trace is not write: {names:?}"
+        );
     }
 
     /// A grant that names a write capability sees that tool; it was absent from

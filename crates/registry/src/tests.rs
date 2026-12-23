@@ -11,6 +11,14 @@ fn live_session() -> Session {
     Session::read_only(process)
 }
 
+#[cfg(target_os = "linux")]
+/// A read-only session on some other process, opened by pid - the shape
+/// `open_read_only` builds, for tests that need a chosen target.
+fn live_session_of(pid: i32) -> Session {
+    let process = kotama_host::TargetProcess::open(pid).expect("open the target");
+    Session::read_only(process)
+}
+
 /// A registered session is allowed exactly what it was granted, and a fresh
 /// one is read-only: writing, freezing and injecting are all refused.
 ///
@@ -1084,6 +1092,15 @@ fn stack_hands_uris_that_read_back() {
     registry
         .open_read_only("s1", pid)
         .expect("open the sleeper read-only");
+    // Stacking needs `Trace`: a read-only session may not stop the target.
+    registry.close("s1");
+    registry
+        .register(
+            "s1",
+            live_session_of(pid),
+            Grant::read_only().with(Capability::Trace),
+        )
+        .expect("register the traced session");
     let fingerprints: HashMap<String, String> = registry
         .module_fingerprints("s1")
         .expect("fingerprints")
@@ -1143,15 +1160,77 @@ fn stack_hands_uris_that_read_back() {
 }
 
 /// 本进程不能 attach 自己的线程组：`stack` 报 host 错，不是空报告。
+/// 会话持有 `Trace`，才能穿过门、到达被测的 host 错。
 #[cfg(target_os = "linux")]
 #[test]
 fn stack_on_self_is_a_host_error_not_an_empty_report() {
     let registry = Registry::new();
+    // Holding Trace, so the gate lets it through to the host error under test.
     registry
-        .register("self", live_session(), Grant::read_only())
+        .register(
+            "self",
+            live_session(),
+            Grant::read_only().with(Capability::Trace),
+        )
         .unwrap();
     match registry.stack("self") {
         Err(ScanError::Host(kotama_host::HostError::Stack(_))) => {}
         other => panic!("attaching self is a stack error: {other:?}"),
     }
+}
+/// 停目标线程是自己的能力：只读会话调 `stack` 被拒（按名、留审计行），显式授予
+/// `Trace` 后放行。门改回 `ReadMemory` 时第一条断言会红。
+///
+/// mutate: trace-gate-dropped (stack gated on ReadMemory again).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_only_session_may_not_stop_the_target() {
+    let mut child = std::process::Command::new("sleep")
+        .arg("10")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let pid = i32::try_from(child.id()).expect("pid fits");
+    let registry = Registry::new();
+    registry
+        .open_read_only("s1", pid)
+        .expect("open the sleeper read-only");
+    // Reading is what a read-only session holds: one byte comes back.
+    assert!(registry.module_table("s1").is_ok());
+    // Stopping is not: refused, and the refusal names Trace.
+    match registry.stack("s1") {
+        Err(ScanError::Denied(Verdict::Refused)) => {}
+        other => panic!("a read-only session cannot stack: {other:?}"),
+    }
+    assert!(
+        registry.audit().iter().any(|d| d.session == "s1"
+            && d.capability == Capability::Trace
+            && d.verdict == Verdict::Refused),
+        "the refusal is on the audit, naming Trace: {:?}",
+        registry.audit()
+    );
+    // Granted by name, the same session may stack.
+    registry
+        .register(
+            "s2",
+            live_session_of(pid),
+            Grant::read_only().with(Capability::Trace),
+        )
+        .expect("register the traced session");
+    registry
+        .stack("s2")
+        .expect("a session holding Trace may stack");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `Trace` 与写类能力一样，不在只读集里——两条断言各自成立，不靠对方。
+#[test]
+fn trace_is_not_a_read_only_capability() {
+    assert!(!kotama_proto::READ_ONLY_CAPABILITIES.contains(&Capability::Trace));
+    assert!(Grant::read_only().has(Capability::ReadMemory));
+    assert!(!Grant::read_only().has(Capability::Trace));
 }

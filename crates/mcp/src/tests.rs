@@ -26,8 +26,8 @@ fn the_catalog_is_within_budget() {
     );
 }
 
-/// Write-class tools are declared but not in the default list: only the
-/// read-only set is registered without a grant.
+/// Write-class tools are declared but carry the change label; what a session sees
+/// is `registered_for` on its grant.
 ///
 /// mutate: writes-registered-by-default (every tool in `tools/list` hands an
 /// agent the means to write before any capability was granted).
@@ -49,7 +49,7 @@ fn write_tools_are_not_registered_by_default() {
     let report = check().unwrap();
     assert_eq!(
         report.registered_by_default, 20,
-        "20 in the default list: every read-only tool plus the two plan precursors (they only compute); the three that execute a change are not"
+        "20 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 18 of them"
     );
 }
 
@@ -103,6 +103,7 @@ fn each_limit_bites() {
             "A filler tool to exceed the ceiling.",
             serde_json::json!({}),
             &[],
+            false,
         ));
     }
     assert!(matches!(
@@ -121,6 +122,7 @@ fn each_limit_bites() {
         long_text,
         serde_json::json!({}),
         &[],
+        false,
     ));
     assert!(matches!(
         check_catalog(long),
@@ -137,6 +139,7 @@ fn each_limit_bites() {
         "A tool with a regex.",
         serde_json::json!({"x": {"type": "string", "pattern": "^a+$"}}),
         &[],
+        false,
     ));
     assert!(matches!(
         check_catalog(with_pattern),
@@ -153,6 +156,7 @@ fn each_limit_bites() {
         "A second tool with a taken name.",
         serde_json::json!({}),
         &[],
+        false,
     ));
     assert!(matches!(
         check_catalog(duplicate),
@@ -169,6 +173,7 @@ fn each_limit_bites() {
         "",
         serde_json::json!({}),
         &[],
+        false,
     ));
     assert!(matches!(
         check_catalog(empty),
@@ -333,6 +338,7 @@ fn a_buried_pattern_is_still_found() {
             group: Group::Contract,
             capability: None,
             description: "A tool whose regex is buried in a combinator.",
+            changes_target: false,
             schema,
         });
         assert!(
@@ -353,7 +359,11 @@ fn the_wire_weighs_what_it_says() {
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
     assert_eq!(report.total_bytes, 9186, "all 23 tools on the wire");
-    assert_eq!(report.default_bytes, 8069, "the 20 a fresh session sees");
+    // 18: the fresh session cannot call live_stacks / live_trace (they need Trace).
+    assert_eq!(
+        report.default_bytes, 7273,
+        "the 18 a fresh session can call"
+    );
 }
 
 /// A golden snapshot of the whole wire list. One file pins every schema: a
@@ -382,7 +392,8 @@ fn the_wire_list_matches_its_snapshot() {
 
 /// The gate a transport actually consults takes the session's grant. A write
 /// tool reaches the list only when the grant names its capability; with the
-/// read-only grant, it does not.
+/// read-only grant, it does not. So does a tool that stops threads:
+/// `registered_for` follows the grant, and a fresh session does not hold `Trace`.
 ///
 /// mutate: grant-ignored (a `registered_for` that answers like the default
 /// hands every session the means to write before any capability was granted).
@@ -390,9 +401,24 @@ fn the_wire_list_matches_its_snapshot() {
 fn the_grant_decides_which_tools_a_session_sees() {
     let read_only = Grant::read_only();
     let writer = Grant::read_only().with(Capability::WriteMemory);
+    let tracer = Grant::read_only().with(Capability::Trace);
     for tool in tools() {
         let executes = matches!(tool.name, "write_apply" | "freeze_ctl" | "hook_ctl");
-        assert_eq!(tool.registered_for(&read_only), !executes, "{}", tool.name);
+        let stops = matches!(tool.name, "live_stacks" | "live_trace");
+        assert_eq!(
+            tool.registered_for(&read_only),
+            !(executes || stops),
+            "{}",
+            tool.name
+        );
+        if stops {
+            assert!(
+                tool.registered_by_default(),
+                "{} executes no change: the static label holds",
+                tool.name
+            );
+            assert!(tool.registered_for(&tracer), "{} with Trace", tool.name);
+        }
     }
     let write_apply = tools()
         .into_iter()
@@ -474,6 +500,7 @@ fn the_gate_knows_schema_from_data() {
             group: Group::Contract,
             capability: None,
             description: "A probe.",
+            changes_target: false,
             schema,
         });
         check_catalog(catalog).is_ok()
@@ -522,6 +549,7 @@ fn the_byte_ceilings_bite_on_their_own() {
         group: Group::Contract,
         capability: None,
         description: "A schema over the per-tool ceiling.",
+        changes_target: false,
         schema: serde_json::json!({ "blob": "x".repeat(MAX_SCHEMA_BYTES) }),
     };
     let mut catalog = tools();
@@ -555,6 +583,7 @@ fn the_byte_ceilings_bite_on_their_own() {
             group: Group::Contract,
             capability: None,
             description: heavy_description,
+            changes_target: false,
             schema: serde_json::json!({ "blob": "y".repeat(blob_len) }),
         };
         assert_eq!(
@@ -607,6 +636,7 @@ fn a_name_that_spells_a_keyword_is_still_a_name() {
             group: Group::Contract,
             capability: None,
             description: "A tool whose argument is named like a keyword.",
+            changes_target: false,
             schema,
         });
         assert!(
@@ -632,6 +662,7 @@ fn additional_properties_is_not_a_refusal() {
             group: Group::Contract,
             capability: None,
             description: "A probe.",
+            changes_target: false,
             schema,
         });
         check_catalog(catalog).is_ok()
@@ -672,6 +703,7 @@ fn a_refusal_among_siblings_is_still_a_refusal() {
         group: Group::Contract,
         capability: None,
         description: "A tool with one guilty argument among clean siblings.",
+        changes_target: false,
         schema,
     });
     assert!(matches!(
@@ -706,6 +738,7 @@ fn every_map_keyword_is_a_map_in_both_directions() {
             group: Group::Contract,
             capability: None,
             description: "A probe.",
+            changes_target: false,
             schema,
         });
         check_catalog(catalog).is_ok()
@@ -764,6 +797,7 @@ fn additional_properties_is_walked_not_refused() {
             group: Group::Contract,
             capability: None,
             description: "A probe.",
+            changes_target: false,
             schema,
         });
         check_catalog(catalog).is_ok()

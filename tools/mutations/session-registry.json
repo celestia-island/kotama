@@ -42,14 +42,20 @@
     {
       "name": "M6 close keeps the handle",
       "file": "r",
-      "find": "        self.lock().sessions.remove(id).is_some()",
-      "repl": "        self.lock().sessions.contains_key(id)"
+      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.sessions.remove(id).is_some()",
+      "repl": "        // mutate: M6 (close keeps the handle)\n        let _ = id;\n        false"
     },
     {
       "name": "M7 handle handed out without an allowed decision",
       "file": "r",
       "find": "            // mutate: M7 (handle handed out without an allowed decision)\n            None",
       "repl": "            state.sessions.get(id).map(|registered| Arc::clone(&registered.session))"
+    },
+    {
+      "name": "M8 stack gated on ReadMemory: a read-only session may stop the target",
+      "file": "r",
+      "find": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);",
+      "repl": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);"
     }
   ]
 }
