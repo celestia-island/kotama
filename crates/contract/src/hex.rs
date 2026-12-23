@@ -21,7 +21,8 @@ pub struct HexJson {
     pub len: usize,
     /// 小写 hex（每字节两个字符，长度 = `2 * len`）。
     pub bytes: String,
-    /// 覆盖窗口起点的**可执行段**（起止与读写执行权限）；`None` = 起点不在可执行段里（ELF 头、数据段）——字节照读，`len` 不因此为 0。
+    /// 覆盖窗口起点的那个节（起止与真实的读写执行权限；任何有字节背书的节，含非可执行节）；
+    /// `None` = 起点不在任何有字节背书的节里（ELF 头、NOBITS 节、映像外），此时 `len` 为 0。
     pub segment: Option<SegmentJson>,
 }
 

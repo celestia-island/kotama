@@ -132,6 +132,44 @@ fn hex_inside_the_text_segment_reports_the_segment() {
     assert_eq!(doc["len"], 8);
 }
 
+/// 起点在非可执行节（`.rodata`）：`segment` **非 null**、权限位真实（execute 为 false）——
+/// 契约说的是「任何有字节背书的节」，不是「只有可执行段」。
+///
+/// mutate: segment-executable-only (a non-executable section reports null) -
+/// mutate: this test catches it.
+#[test]
+fn hex_inside_a_data_section_still_reports_the_segment() {
+    let Some(tiny) = build_tiny() else {
+        eprintln!("skip: no cc to build a tiny fixture");
+        return;
+    };
+    // Find a non-executable section from kotama functions evidence: the
+    // tiny binary has .rodata right after .text; probe a few section starts
+    // from the ELF section table via `readelf`-free means: scan for a
+    // window whose segment says execute == false.
+    let mut found = false;
+    for rva in [0x2000u64, 0x3000, 0x3e00, 0x4000] {
+        let out = kotama()
+            .args(["hex"])
+            .arg(&tiny.binary)
+            .args(["--rva", &format!("0x{rva:x}"), "--len", "8"])
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            continue;
+        }
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if let Some(segment) = doc["segment"].as_object() {
+            if segment["execute"] == false {
+                assert_eq!(segment["rva"], format!("0x{rva:x}").as_str());
+                assert!(segment["read"].as_bool().unwrap());
+                assert!(doc["len"].as_u64().unwrap() > 0);
+                found = true;
+            }
+        }
+    }
+    assert!(found, "the tiny fixture has a non-executable section");
+}
 /// 两跑逐字节相同；默认 `--len` 是 256。
 #[test]
 fn hex_is_deterministic_and_defaults_to_256() {
@@ -162,6 +200,14 @@ fn hex_is_deterministic_and_defaults_to_256() {
     let len = doc["len"].as_u64().unwrap();
     assert!(len > 0 && len < 256, "{}", doc["len"]);
     assert_eq!(doc["bytes"].as_str().unwrap().len(), len as usize * 2);
+    // The default is 256 by name: no flag answers exactly what --len 256 does.
+    let explicit = kotama()
+        .args(["hex"])
+        .arg(&tiny.binary)
+        .args(["--rva", "0x1000", "--len", "256"])
+        .output()
+        .unwrap();
+    assert_eq!(explicit.stdout, once.stdout, "no flag means --len 256");
 }
 
 /// 起点落在映像之外：`len` 为 0、`bytes` 为空、`segment` 为 null——不是错误、不补零。

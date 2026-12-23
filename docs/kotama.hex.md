@@ -14,12 +14,12 @@ schema, module, rva, len, bytes, segment
 - `rva`：窗口起点，小写 `0x%x` **字符串**。
 - `len`：**实际读到**的字节数（JSON number）——不是请求值。少于请求的 `len` 表示窗口越过了已映射段的尾部，被诚实截掉，不补零。
 - `bytes`：小写 hex 字符串，每字节两个字符，长度恒等于 `2 * len`。
-- `segment`：覆盖 `rva` 的**可执行段** `{rva, size, read, write, execute}`（地址空间的段表只列可执行段）；`null` = 起点不在可执行段里（ELF 头、只读数据段）——字节照读，`len` 不因此为 0。
+- `segment`：覆盖 `rva` 的那个节 `{rva, size, read, write, execute}`——**任何有字节背书的节**（含 `.rodata` / `.data` 等非可执行节），权限位是真实的；`null` = 起点不在任何有字节背书的节里（ELF 头、`.bss` 这类无背书的节、映像外），此时 `len` 为 0。
 
 ## 读窗口的规则
 
 - 请求的 `len` 在 `1..=65536`（与 `live_read` 同上限）；0 或超限是参数错误，不是空窗口。
-- 从 `rva` 起读到请求的 `len` 或**当前节/段的尾部**（取小）。文件地址空间按节（PE 段 / ELF 节）背书，一次读必须完整落在一个背书范围内；所以：起点不在任何节里（ELF 头、节间空隙）→ 读 0 字节；窗口越过节尾 → 诚实截到节尾，**不跨节续读**（跨节会假装连续）。读 0 字节不是错误，`len` 为 0、`bytes` 为空。
+- 从 `rva` 起读到请求的 `len` 或**当前节的尾部**（取小）。文件地址空间按节（PE 段 / ELF 节）背书，一次读必须完整落在一个背书范围内；所以：起点不在任何**有字节背书**的节里（ELF 头、`.bss` 这类 NOBITS 节、节间空隙）→ 读 0 字节；窗口越过节尾 → 诚实截到节尾，**不跨节续读**（跨节会假装连续）。读 0 字节不是错误，`len` 为 0、`bytes` 为空。想看 ELF 头这类不在节里的字节，本工具读不到（地址空间按节背书是既有设计）。
 - 同一输入两次输出**逐字节相同**。
 
 ## 没有的东西
@@ -36,6 +36,6 @@ schema, module, rva, len, bytes, segment
 ## 谁产生它
 
 - `kotama hex <path> --rva <rva> [--len N]`（CLI；`--len` 缺省 256）。
-- `kotama-cfg::hex(&LoadedModule, rva, len)`（库投影）。
+- `kotama_cfg::hex_window(&LoadedModule, rva, len)`（库投影）。
 
 JSON 形状由 `kotama-contract` 承载（`crates/contract/src/hex.rs`；TS 绑定自动生成，禁手写）。
