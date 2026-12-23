@@ -178,42 +178,65 @@ pub fn discover(module: &LoadedModule) -> Vec<FunctionEntry> {
         _ => discover_with(view, &space),
     };
     // PE TLS callbacks: the loader calls these before the entry point. A
-    // static-only source - a live process has no data directory to read the
-    // list from - folded in here, like the Mach-O start list below, so every
-    // architecture the image reader gives a list for gets it. A callback the
-    // lifter already found gains the evidence; one it missed becomes an entry
-    // whose size is the distance to the next callback. A callback outside
-    // every executable section is a corrupted directory value and is dropped.
+    // static-only source - a live `ScanView` carries no data directory yet (see
+    // `discover_with`) - folded in here, so every architecture the image
+    // reader gives a list for gets it. Outside every executable section a callback is a
+    // corrupted directory value and is dropped. The list is sorted (its order
+    // is the loader's call order, not address order): a callback on or inside
+    // an entry found already adds the evidence to that entry, like any other
+    // candidate inside a body; one outside every entry becomes an entry whose
+    // size is the distance to the next entry - the rule `size_inferred` names.
     if let Some(tls) = module.tls.as_ref() {
-        for (index, &rva) in tls.callbacks.iter().enumerate() {
-            let in_exec = module.sections.iter().any(|section| {
-                section.executable
-                    && rva >= section.rva
-                    && rva < section.rva.saturating_add(section.size)
+        let exec_ranges: Vec<(u64, u64)> = module
+            .sections
+            .iter()
+            .filter(|section| section.executable && section.size > 0)
+            .map(|section| (section.rva, section.size))
+            .collect();
+        let mut callbacks: Vec<u64> = tls
+            .callbacks
+            .iter()
+            .copied()
+            .filter(|rva| in_exec_range(&exec_ranges, *rva))
+            .collect();
+        callbacks.sort_unstable();
+        callbacks.dedup();
+        let mut added = Vec::new();
+        for &rva in &callbacks {
+            let holder = found.iter_mut().find(|entry| {
+                rva >= entry.rva && rva < entry.rva.saturating_add(entry.size.max(1))
             });
-            if !in_exec {
-                continue;
-            }
-            match found.iter_mut().find(|entry| entry.rva == rva) {
+            match holder {
                 Some(entry) => {
                     entry.evidence.insert(Evidence::TlsCallback);
                 }
-                None => {
-                    let size = tls
-                        .callbacks
-                        .get(index + 1)
-                        .map_or(0, |next| next.saturating_sub(rva));
-                    found.push(FunctionEntry {
-                        rva,
-                        size,
-                        size_inferred: true,
-                        name: None,
-                        evidence: std::collections::BTreeSet::from([Evidence::TlsCallback]),
-                    });
+                None => added.push(rva),
+            }
+        }
+        for &rva in &added {
+            found.push(FunctionEntry {
+                rva,
+                size: 0,
+                size_inferred: true,
+                name: None,
+                evidence: std::collections::BTreeSet::from([Evidence::TlsCallback]),
+            });
+        }
+        if !added.is_empty() {
+            found.sort_by_key(|entry| entry.rva);
+            for &rva in &added {
+                let limit = exec_limit(&exec_ranges, rva);
+                let next = found
+                    .iter()
+                    .filter(|entry| entry.rva > rva)
+                    .map(|entry| entry.rva)
+                    .min()
+                    .map_or(limit, |next| next.min(limit));
+                if let Some(entry) = found.iter_mut().find(|entry| entry.rva == rva) {
+                    entry.size = next.saturating_sub(rva);
                 }
             }
         }
-        found.sort_by_key(|entry| entry.rva);
     }
     // Mach-O's own list of entry points is a static-only source — a live process
     // has no load commands — so it is folded in here rather than carried through
@@ -2718,6 +2741,136 @@ mod tests {
                 .count(),
             2,
             "only the two real callbacks are labelled"
+        );
+    }
+
+    /// A TLS callback no seed finds becomes an entry: its size is the distance
+    /// to the next entry (the rule `size_inferred` names), never crossing it.
+    /// A truncated TLS list still seeds what it lists.
+    ///
+    /// mutate: M3 (a callback no seed found is dropped) and M4 (a truncated
+    /// list seeds nothing) - both are caught here.
+    #[test]
+    fn a_tls_callback_no_seed_finds_becomes_an_entry() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut module = LoadedModule::parse(&data).unwrap();
+        let baseline = discover(&module);
+        let text = module
+            .sections
+            .iter()
+            .find(|section| section.executable && section.size > 0x100)
+            .expect("an executable section");
+        let candidate = (text.rva..text.rva + text.size)
+            .step_by(16)
+            .find(|rva| {
+                baseline.iter().all(|function| {
+                    *rva < function.rva || *rva >= function.rva.saturating_add(function.size.max(1))
+                })
+            })
+            .expect("a free slot between entries in .text");
+        let mut tls = module.tls.clone().expect("the fixture has a TLS directory");
+        tls.callbacks = vec![candidate];
+        tls.truncated = true;
+        module.tls = Some(tls);
+        let functions = discover(&module);
+        let index = functions
+            .iter()
+            .position(|function| function.rva == candidate)
+            .expect("a callback no other seed found becomes an entry");
+        let entry = &functions[index];
+        assert!(entry.evidence.contains(&Evidence::TlsCallback));
+        assert!(entry.size_inferred);
+        assert!(entry.name.is_none());
+        assert_eq!(
+            entry.size,
+            functions
+                .get(index + 1)
+                .map_or_else(|| text.rva + text.size, |next| next.rva)
+                .min(text.rva + text.size)
+                - candidate,
+            "the size is the distance to the next entry, never crossing it"
+        );
+    }
+
+    /// A TLS callback inside a function another seed already found adds the
+    /// evidence to that function instead of becoming an overlapping entry of
+    /// its own - the rule any candidate inside a body follows.
+    ///
+    /// mutate: M5 (a callback inside an entry becomes its own entry) - the
+    /// absent entry is what catches it.
+    #[test]
+    fn a_tls_callback_inside_an_entry_adds_the_evidence_to_it() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut module = LoadedModule::parse(&data).unwrap();
+        let baseline = discover(&module);
+        let host = baseline
+            .iter()
+            .find(|function| function.size >= 8)
+            .expect("an entry with a body");
+        let interior = host.rva + 1;
+        let host_rva = host.rva;
+        let count = baseline.len();
+        let mut tls = module.tls.clone().expect("the fixture has a TLS directory");
+        tls.callbacks = vec![interior];
+        module.tls = Some(tls);
+        let functions = discover(&module);
+        assert_eq!(
+            functions.len(),
+            count,
+            "no entry is added for a body address"
+        );
+        assert!(
+            functions.iter().all(|function| function.rva != interior),
+            "the interior address is not an entry of its own"
+        );
+        let host = functions
+            .iter()
+            .find(|function| function.rva == host_rva)
+            .expect("the containing entry is still there");
+        assert!(host.evidence.contains(&Evidence::TlsCallback));
+    }
+
+    /// The TLS list is sorted and de-duplicated before use: its order is the
+    /// loader's call order, not address order, and a repeated slot names one
+    /// callback.
+    #[test]
+    fn a_tls_callback_list_is_sorted_and_deduplicated() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut module = LoadedModule::parse(&data).unwrap();
+        let mut tls = module.tls.clone().expect("the fixture has a TLS directory");
+        let real = tls.callbacks.clone();
+        let mut reversed = real.clone();
+        reversed.reverse();
+        reversed.push(real[0]);
+        tls.callbacks = reversed;
+        module.tls = Some(tls);
+        let functions = discover(&module);
+        for rva in &real {
+            assert!(
+                functions.iter().any(|function| function.rva == *rva
+                    && function.evidence.contains(&Evidence::TlsCallback)),
+                "the callback {rva:#x} is labelled despite the order"
+            );
+        }
+        assert_eq!(
+            functions
+                .iter()
+                .filter(|function| function.evidence.contains(&Evidence::TlsCallback))
+                .count(),
+            2,
+            "a repeated callback is labelled once"
         );
     }
 
