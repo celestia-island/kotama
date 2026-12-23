@@ -15,7 +15,9 @@ pub mod eh_frame;
 pub mod elf_export;
 pub mod macho_function_starts;
 pub mod macho_unwind;
+pub mod pe_dirs;
 pub mod pe_export;
+pub use pe_dirs::{PeDebug, PeDebugEntry, PeRelocBlock, PeRelocs, PeTls};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -486,6 +488,12 @@ pub struct LoadedModule {
     pub version_info: Option<PeVersionInfo>,
     /// PE CodeView/RSDS 中的伴生 PDB 身份。
     pub pdb_identity: Option<PdbIdentity>,
+    /// PE TLS 目录（DataDirectory 索引 9）：回调在入口点**之前**跑，按加载器调用序的 RVA。
+    pub tls: Option<PeTls>,
+    /// PE 基址重定位表（索引 5）：按页汇总，填充项（type 0）不计。
+    pub relocs: Option<PeRelocs>,
+    /// PE 调试目录（索引 6）：每一条（不只 CodeView）+ 是否被节尾截断；`kind` 是 spec 的开放编号。
+    pub debug: Option<PeDebug>,
     /// 归一基址（ELF = 最小 LOAD 段 vaddr；PE = ImageBase）。解码文件里的原始指针时
     /// 用它换回 RVA（PE 的 vtable 槽就是原始绝对地址）。
     pub image_base: u64,
@@ -1006,7 +1014,7 @@ fn pe_image_base(data: &[u8]) -> u64 {
     parse().unwrap_or(0)
 }
 
-/// 读取 PE 数据目录；索引 3 = exception，6 = debug。
+/// 读取 PE 数据目录；索引 2 = resource，3 = exception，5 = reloc，6 = debug，9 = TLS。
 fn pe_data_directory(data: &[u8], container: Container, index: u32) -> Option<DataDirectory> {
     if !matches!(container, Container::Pe64 | Container::Pe32) {
         return None;
@@ -1398,7 +1406,15 @@ fn pe_pdb_identity(
             .get(offset..offset.checked_add(4)?)
             .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     };
-    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE) {
+    // The same bound `pe_dirs::debug` applies: the size is a header field
+    // and can say anything, the backing range that holds the directory cannot.
+    // Unbounded, a corrupted size turned this into a twenty-second walk.
+    let backed = backing
+        .iter()
+        .find(|range| range.contains(directory.rva, 1))
+        .map_or(0, |range| range.end().saturating_sub(directory.rva));
+    // mutate: M10 (the PDB identity walk is unbounded)
+    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE).min(backed / DEBUG_DIRECTORY_SIZE) {
         let rva = directory
             .rva
             .checked_add(index.checked_mul(DEBUG_DIRECTORY_SIZE)?)?;
@@ -1972,6 +1988,9 @@ impl LoadedModule {
         let macho_function_starts = macho_function_starts::function_start_symbols(data, base);
         let exception_directory = pe_data_directory(data, container, 3);
         let pdb_identity = pe_pdb_identity(data, &backing, container);
+        let tls = pe_dirs::tls(data, &backing, container);
+        let relocs = pe_dirs::relocs(data, &backing, container);
+        let debug = pe_dirs::debug(data, &backing, container);
         let resources = pe_resources(data, &backing, container);
         let version_info = pe_version_info(data, &backing, &resources);
 
@@ -1992,6 +2011,9 @@ impl LoadedModule {
             resources,
             version_info,
             pdb_identity,
+            tls,
+            relocs,
+            debug,
             image_base: base,
             relative_relocations,
             symbol_relocations,
@@ -3194,5 +3216,398 @@ mod tests {
     fn the_direct_reader_declines_non_pe_input() {
         assert!(pe_export_entries(b"not a binary at all").is_none());
         assert!(pe_export_entries(&[]).is_none());
+    }
+
+    /// The three directories the image reads for facts, pinned against a
+    /// byte-level reading of the same fixture (an independent parse of the
+    /// raw file, so the parser is not checked against itself).
+    ///
+    /// mutate: M1 (a TLS callback slot read one slot off) and
+    /// mutate: M3 (the debug directory keeps only CodeView) - the exact lists
+    /// below catch both. (Counting type-0 padding is no mutant on today's fixtures:
+    /// `object`'s iterator skips the all-zero slot and every linker pads with a
+    /// whole zero word - a type-0 entry with a non-zero offset would still show.)
+    #[test]
+    fn pe_directories_read_tls_relocs_and_debug() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert_eq!(module.container, Container::Pe64);
+        // TLS: the directory, and the two callbacks the loader runs before entry.
+        let tls = module.tls.as_ref().expect("loops.exe has a TLS directory");
+        assert_eq!(tls.directory.rva, 0x290a0);
+        assert_eq!(tls.directory.size, 0x28);
+        assert_eq!(tls.callbacks, vec![0x14b0, 0x1540]);
+        assert!(!tls.truncated, "a healthy list is not cut: {tls:?}");
+        // Relocations: three pages, padding entries not counted.
+        let relocs = module.relocs.as_ref().expect("loops.exe has a .reloc");
+        assert_eq!(relocs.directory.rva, 0x3b000);
+        assert_eq!(relocs.directory.size, 0x60);
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| (block.page_rva, block.entries))
+                .collect::<Vec<_>>(),
+            vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
+        );
+        assert!(!relocs.truncated, "a healthy table is not cut: {relocs:?}");
+        // Debug: a CodeView record (the PDB identity's source) and lld's zero-size
+        // reproducible-build record; sizes and RVAs as the file has them.
+        assert_eq!(
+            module
+                .debug
+                .as_ref()
+                .expect("has debug")
+                .entries
+                .iter()
+                .map(|entry| (entry.kind, entry.size, entry.rva))
+                .collect::<Vec<_>>(),
+            vec![
+                (pe_dirs::debug_kind::CODEVIEW, 34, 0x35038),
+                (pe_dirs::debug_kind::REPRO, 0, 0),
+            ],
+        );
+        let debug = module.debug.as_ref().expect("has debug");
+        assert!(!debug.truncated);
+        // The linker writes one build time into each entry: non-zero and shared.
+        // The value follows the fixture build, so the shape is what is pinned.
+        let stamps: Vec<u32> = debug
+            .entries
+            .iter()
+            .map(|entry| entry.time_date_stamp)
+            .collect();
+        assert_eq!(stamps.len(), 2, "two entries: {stamps:?}");
+        assert!(
+            stamps.iter().all(|&stamp| stamp != 0 && stamp == stamps[0]),
+            "both entries carry the same non-zero build time: {stamps:?}"
+        );
+    }
+
+    /// An ELF has none of the three: every PE-only field is empty, not an error.
+    #[test]
+    fn an_elf_has_no_pe_directories() {
+        let Some(path) = fixture("x86_64-linux-gnu/-O2/loops") else {
+            eprintln!("skip: no linux-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert!(matches!(module.container, Container::Elf64));
+        assert!(module.tls.is_none());
+        assert!(module.relocs.is_none());
+        assert!(module.debug.is_none());
+    }
+
+    /// The same three directories on a PE32 image: the TLS header is 24 bytes
+    /// (not 40), `address_of_call_backs` sits at +12 (not +24), and the callback
+    /// list is 4-byte slots (not 8). A parser written against PE32+ alone gets
+    /// every one of those wrong, so this is the second architecture pinned by
+    /// an independent byte-level read. Every relocation block in this image
+    /// Of the 47 relocation blocks, 20 carry one padding slot and 27 none, so a
+    /// count that included padding would be wrong on 20 of them.
+    ///
+    /// mutate: M4 (the PE32 TLS header read with PE32+ offsets) - the callback
+    /// list below is what catches it.
+    #[test]
+    fn pe32_directories_read_with_the_32_bit_layout() {
+        let Some(path) = fixture("x86-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no x86 windows-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert_eq!(module.container, Container::Pe32);
+        let tls = module
+            .tls
+            .as_ref()
+            .expect("the x86 loops.exe has a TLS directory");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x36058, 0x18));
+        assert_eq!(tls.callbacks, vec![0x1490, 0x1510]);
+        assert!(!tls.truncated, "a healthy list is not cut: {tls:?}");
+        let relocs = module
+            .relocs
+            .as_ref()
+            .expect("the x86 loops.exe has a .reloc");
+        assert_eq!(
+            (relocs.directory.rva, relocs.directory.size),
+            (0x43000, 0xd94)
+        );
+        assert_eq!(relocs.blocks.len(), 47);
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| block.entries)
+                .sum::<usize>(),
+            1530,
+            "the non-padding entries across the 47 blocks"
+        );
+        assert!(!relocs.truncated, "a healthy table is not cut: {relocs:?}");
+        assert_eq!(
+            module
+                .debug
+                .as_ref()
+                .expect("has debug")
+                .entries
+                .iter()
+                .map(|entry| (entry.kind, entry.size, entry.rva))
+                .collect::<Vec<_>>(),
+            vec![
+                (pe_dirs::debug_kind::CODEVIEW, 34, 0x3f038),
+                (pe_dirs::debug_kind::REPRO, 0, 0),
+            ],
+        );
+        assert!(!module.debug.as_ref().expect("has debug").truncated);
+    }
+
+    /// A TLS directory whose callback pointer is null: the directory is there,
+    /// the callback list is empty - not an error, and not a read at a bogus
+    /// address. Built by zeroing that one field of a real fixture in memory,
+    /// with the file offset derived from the section table (the PE format's
+    /// own arithmetic, independent of the parser under test).
+    ///
+    /// mutate: M5 (a null callback pointer is reported as a cut) - this test
+    /// is what tells the honest empty list from the cut one.
+    #[test]
+    fn a_null_callback_pointer_yields_no_callbacks() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let mut data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("has TLS");
+        assert_eq!(tls.callbacks.len(), 2);
+        // PE arithmetic: e_lfanew -> COFF (20) -> optional header -> sections;
+        // each section row is 40 bytes, virtual address at +12, raw pointer at +20.
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let pe = u32_at(0x3c) as usize;
+        let sections =
+            pe + 4 + 20 + u16::from_le_bytes(data[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(data[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let file_offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (u32_at(row + 12), u32_at(row + 20), u32_at(row + 16));
+                (tls.directory.rva >= u64::from(va)
+                    && tls.directory.rva < u64::from(va) + u64::from(size))
+                .then(|| raw as usize + (tls.directory.rva - u64::from(va)) as usize)
+            })
+            .expect("the TLS directory lies in a section");
+        // `address_of_call_backs` is at +24 on PE32+.
+        data[file_offset + 24..file_offset + 32].fill(0);
+        let module = LoadedModule::parse(&data).expect("still loads");
+        let tls = module.tls.as_ref().expect("still has the directory");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
+        assert!(tls.callbacks.is_empty(), "a null pointer is an empty list");
+        assert!(
+            !tls.truncated,
+            "an honest empty list is not a cut one: {tls:?}"
+        );
+    }
+
+    /// A TLS directory whose callback pointer is below the image base keeps the
+    /// directory with an empty list; a list with a slot that names nothing ends
+    /// there, keeps what it read, and says it was cut. One bad field must not
+    /// erase the directory - the first review's S1.
+    ///
+    /// mutate: M6 (a bad callback pointer erases the whole directory) and
+    /// mutate: M7 (a bad slot erases the callbacks read before it) - both caught.
+    #[test]
+    fn a_bad_callback_field_keeps_what_can_be_read() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        // The TLS directory's file offset, from the section table.
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let sections = pe
+            + 4
+            + 20
+            + u16::from_le_bytes(original[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(original[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let tls_rva = 0x290a0_u64;
+        let offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&original, row + 12),
+                    u32_at(&original, row + 20),
+                    u32_at(&original, row + 16),
+                );
+                (tls_rva >= u64::from(va) && tls_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (tls_rva - u64::from(va)) as usize)
+            })
+            .expect("the TLS directory lies in a section");
+        // Pointer below the base: directory kept, list empty - and the cut said
+        let mut data = original.clone();
+        data[offset + 24..offset + 32].copy_from_slice(&1_u64.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("the directory is kept");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
+        assert!(tls.callbacks.is_empty());
+        assert!(
+            tls.truncated,
+            "a pointer below the base is a cut, not an honest empty: {tls:?}"
+        );
+        // Second slot names nothing: the first callback stands, and it says so.
+        let mut data = original.clone();
+        // The callback list's RVA, as the independent byte-level read has it.
+        let callbacks_rva = 0x324b0_u64;
+        let callbacks_off = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&data, row + 12),
+                    u32_at(&data, row + 20),
+                    u32_at(&data, row + 16),
+                );
+                (callbacks_rva >= u64::from(va) && callbacks_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (callbacks_rva - u64::from(va)) as usize)
+            })
+            .expect("the callback list lies in a section");
+        data[callbacks_off + 8..callbacks_off + 16].copy_from_slice(&1_u64.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("has TLS");
+        assert_eq!(tls.callbacks, vec![0x14b0], "the first callback stands");
+        assert!(tls.truncated, "and the cut is said: {tls:?}");
+    }
+
+    /// A debug directory whose size claims more than the section holds is reported
+    /// with no entries and the cut said - not walked, and not read on into the
+    /// next section's bytes. The first review's S2: a single u32 could make
+    /// the parse take twenty seconds.
+    ///
+    /// mutate: M9 (the debug size is trusted beyond its section).
+    #[test]
+    fn a_debug_directory_size_beyond_its_section_is_cut_quickly() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        // Debug directory is entry 6: its size is the second u32 of the entry.
+        let mut data = original.clone();
+        data[directories + 6 * 8 + 4..directories + 6 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let started = std::time::Instant::now();
+        let module = LoadedModule::parse(&data).expect("loads");
+        let elapsed = started.elapsed();
+        // The size reached past the section: the cut is said, and no entry is
+        // read from a count the section cannot hold - reading on would take the
+        // next section's bytes for entries.
+        let debug = module.debug.as_ref().expect("has debug");
+        assert!(
+            debug.truncated,
+            "the size reached past the section: {debug:?}"
+        );
+        assert!(
+            debug.entries.is_empty(),
+            "a count the section cannot hold yields no entries, not the next section's bytes"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a corrupted size must not be walked: {elapsed:?}"
+        );
+    }
+
+    /// A relocation directory whose size claims more than the section holds keeps
+    /// the blocks the section can name and says the table was cut; the size is a
+    /// header field, not a fact. The first review's S2: the TLS reader's rule - one
+    /// bad field must not erase the directory - applies here too.
+    ///
+    /// mutate: M8 (the relocation size is trusted beyond its section) - the
+    /// directory being kept is what catches it.
+    #[test]
+    fn a_relocation_size_beyond_its_section_is_cut_not_erased() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        let mut data = original.clone();
+        data[directories + 5 * 8 + 4..directories + 5 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let relocs = module
+            .relocs
+            .as_ref()
+            .expect("the directory is kept, not erased");
+        assert!(relocs.truncated, "the cut is said: {relocs:?}");
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| (block.page_rva, block.entries))
+                .collect::<Vec<_>>(),
+            vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
+            "the blocks the section holds are read whole"
+        );
+    }
+
+    /// The PDB identity is read off the debug directory too, and its walk is
+    /// bounded by the same rule: a size the section cannot hold is not walked.
+    /// Built by turning the fixture's CodeView entry into another kind, so the
+    /// identity search has to walk past it, and then inflating the size.
+    ///
+    /// mutate: M10 (the PDB identity walk is unbounded) - the time bound is what
+    /// catches it.
+    #[test]
+    fn the_pdb_identity_walk_is_bounded_by_the_section() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        let debug_rva = u64::from(u32_at(&original, directories + 6 * 8));
+        // The debug directory's file offset, from the section table.
+        let sections = pe
+            + 4
+            + 20
+            + u16::from_le_bytes(original[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(original[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&original, row + 12),
+                    u32_at(&original, row + 20),
+                    u32_at(&original, row + 16),
+                );
+                (debug_rva >= u64::from(va) && debug_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (debug_rva - u64::from(va)) as usize)
+            })
+            .expect("the debug directory lies in a section");
+        let mut data = original.clone();
+        // Entry 0's type is at +12 of its 28-byte row: CodeView (2) -> COFF (1).
+        data[offset + 12..offset + 16].copy_from_slice(&1_u32.to_le_bytes());
+        data[directories + 6 * 8 + 4..directories + 6 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let started = std::time::Instant::now();
+        let module = LoadedModule::parse(&data).expect("loads");
+        let elapsed = started.elapsed();
+        assert!(module.pdb_identity.is_none(), "no CodeView record is left");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a corrupted size must not be walked: {elapsed:?}"
+        );
     }
 }

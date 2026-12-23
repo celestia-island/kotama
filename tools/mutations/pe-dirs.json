@@ -1,0 +1,68 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--lib"
+  ],
+  "files": {
+    "d": "crates/image/src/pe_dirs.rs",
+    "l": "crates/image/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 a TLS callback slot read one slot off",
+      "file": "d",
+      "find": "            // mutate: M1 (a TLS callback slot read one slot off)\n            let Some(at) = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?) else {\n",
+      "repl": "            // mutate: M1 (a TLS callback slot read one slot off)\n            let Some(at) = callbacks_rva.checked_add((index + 1).checked_mul(pointer_len as u64)?) else {\n"
+    },
+    {
+      "name": "M3 the debug directory keeps only CodeView",
+      "file": "d",
+      "find": "            // mutate: M3 (the debug directory keeps only CodeView)\n            entries.push(PeDebugEntry {",
+      "repl": "            // mutate: M3 (the debug directory keeps only CodeView)\n            if entry.typ.get(le).0 != 2 {\n                continue;\n            }\n            entries.push(PeDebugEntry {"
+    },
+    {
+      "name": "M4 the PE32 TLS header read as the 64-bit one",
+      "file": "d",
+      "find": "        // mutate: M4 (the PE32 TLS header read as the 64-bit one)\n        let header = read_backed(data, backing, directory.rva, 24)?;\n        let (header, _): (&object::pe::ImageTlsDirectory32, &[u8]) =",
+      "repl": "        // mutate: M4 (the PE32 TLS header read as the 64-bit one)\n        let header = read_backed(data, backing, directory.rva, 40)?;\n        let (header, _): (&object::pe::ImageTlsDirectory64, &[u8]) ="
+    },
+    {
+      "name": "M5 a null callback pointer is reported as a cut",
+      "file": "d",
+      "find": "    // A null pointer is the one bad value that names an empty list outright:\n    // kept as its own arm so the answer is whole, not cut, without a read.\n    if callbacks_va == 0 {\n        return Some(PeTls {\n            directory,\n            callbacks: Vec::new(),\n            truncated: false,\n        });\n    }\n",
+      "repl": "    let _ = callbacks_va;\n"
+    },
+    {
+      "name": "M6 a bad callback pointer erases the whole directory",
+      "file": "d",
+      "find": "    // mutate: M6 (a bad callback pointer erases the whole directory)\n    let callbacks_rva = match callbacks_va.checked_sub(image_base) {\n",
+      "repl": "    // mutate: M6 (a bad callback pointer erases the whole directory)\n    let callbacks_rva = match callbacks_va.checked_sub(image_base) {\n\n        _ if callbacks_va < image_base => return None,"
+    },
+    {
+      "name": "M7 a bad slot erases what came before",
+      "file": "d",
+      "find": "            let Some(rva) = va.checked_sub(image_base) else {\n                truncated = true;\n                break;\n            };",
+      "repl": "            let rva = va.checked_sub(image_base)?;"
+    },
+    {
+      "name": "M8 the relocation size is trusted beyond its section",
+      "file": "d",
+      "find": "    let size = usize::try_from(directory.size.min(backed)).ok()?;",
+      "repl": "    let size = usize::try_from(directory.size).ok()?;"
+    },
+    {
+      "name": "M9 the debug size is trusted beyond its section",
+      "file": "d",
+      "find": "    // mutate: M9 (the debug size is trusted beyond its section)\n    let truncated = directory.size > backed;\n    let mut entries = Vec::new();\n    // A size the section cannot hold makes the whole count untrusted: the\n    // directory is reported, with no entries read from it, and the cut is\n    // said. Reading on past the directory would take the next section's\n    // bytes for entries.\n    if !truncated {\n",
+      "repl": "    // mutate: M9 (the debug size is trusted beyond its section)\n    let truncated = directory.size > backed;\n    let mut entries = Vec::new();\n    // A size the section cannot hold makes the whole count untrusted: the\n    // directory is reported, with no entries read from it, and the cut is\n    // said. Reading on past the directory would take the next section's\n    // bytes for entries.\n    if true {\n"
+    },
+    {
+      "name": "M10 the PDB identity walk is unbounded",
+      "file": "l",
+      "find": "    // mutate: M10 (the PDB identity walk is unbounded)\n    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE).min(backed / DEBUG_DIRECTORY_SIZE) {",
+      "repl": "    // mutate: M10 (the PDB identity walk is unbounded)\n    let _ = backed;\n    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE) {"
+    }
+  ]
+}
