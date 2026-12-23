@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Eight tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `ptr_scan` and `live_stacks`
-//! are the first things on the other side of it. The other fifteen are declared in the catalog,
+//! Nine tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
+//! are the first things on the other side of it. The other fourteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! fifteen is answered with an error that names it, not with a result invented to
+//! fourteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the fifteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the fourteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -71,6 +71,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
+        "snapshot_diff" => snapshot_diff(registry, &arguments),
         "live_stacks" => live_stacks(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
@@ -419,6 +420,38 @@ fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "truncated": outcome.truncated,
     }))
 }
+fn snapshot_diff(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("snapshot_diff needs a session_id"))?;
+    let outcome = registry
+        .snapshot_diff(session_id)
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("snapshot_diff: the snapshot failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("snapshot_diff: {other}")),
+        })?;
+    // Address and words are hex strings: a JSON number drops the top bits of
+    // an address, and old/new are full 64-bit words.
+    let changes: Vec<Value> = outcome
+        .changes
+        .iter()
+        .map(|change| {
+            json!({
+                "address": format!("0x{:x}", change.address),
+                "old": format!("0x{:x}", change.old),
+                "new": format!("0x{:x}", change.new),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "changes": changes,
+        "count": outcome.changes.len(),
+        "capped": outcome.capped,
+    }))
+}
 fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -557,6 +590,19 @@ mod tests {
     use super::*;
     use kotama_proto::Grant;
 
+    /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
+    /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
+    /// 两者并行时 pointer scan 会看见重复指针而漏链——串行跑。
+    #[cfg(target_os = "linux")]
+    static SELF_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    fn self_memory() -> std::sync::MutexGuard<'static, ()> {
+        SELF_MEMORY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Unwrap the protocol shape: the tool JSON is one text block.
     fn tool_json(result: &Value) -> Value {
         assert_eq!(result["isError"], json!(false), "{result}");
@@ -595,6 +641,7 @@ mod tests {
             "live_read",
             "scan_start",
             "scan_next",
+            "snapshot_diff",
             "ptr_scan",
             "live_stacks",
         ];
@@ -604,7 +651,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 15,
+            refused.len() >= 14,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1157,6 +1204,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_start_returns_hits_as_hex_strings() {
+        let _serial = self_memory();
         let sentinel = Box::new(0x0123_4567_89ab_cdef_u64);
         let address = std::ptr::from_ref(&*sentinel) as u64;
         let registry = Registry::new();
@@ -1252,6 +1300,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_u64_string_is_decimal_or_0x_hex() {
+        let _serial = self_memory();
         let hundred = Box::new(100_u64);
         let address = std::ptr::from_ref(&*hundred) as u64;
         let registry = Registry::new();
@@ -1297,6 +1346,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_start_marks_a_fused_scan_as_truncated() {
+        let _serial = self_memory();
         let registry = Registry::new();
         let opened = tool_json(
         &tools_call(
@@ -1328,6 +1378,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_next_narrows_through_tools_call() {
+        let _serial = self_memory();
         let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
         let address = std::ptr::from_ref(&*sentinel) as u64;
         let registry = Registry::new();
@@ -1385,6 +1436,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_next_rejects_a_bad_times() {
+        let _serial = self_memory();
         let sentinel = Box::new(0x1111_2222_3333_4444_u64);
         let registry = Registry::new();
         let opened = tool_json(
@@ -1422,6 +1474,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_other_predicates_and_times_limits_hold() {
+        let _serial = self_memory();
         let mut sentinel = Box::new(100_u64);
         let address = std::ptr::from_ref(&*sentinel) as u64;
         let registry = Registry::new();
@@ -1506,6 +1559,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn times_runs_the_rounds_it_says() {
+        let _serial = self_memory();
         let mut sentinel = Box::new(100_u64);
         let address = std::ptr::from_ref(&*sentinel) as u64;
         let registry = Registry::new();
@@ -1549,10 +1603,88 @@ mod tests {
         drop(sentinel);
     }
 
+    /// `snapshot_diff` 经 tools/call：没有 `scan_start` 就没有基线（按名拒）；有基线
+    /// 后改一个 8 字节字，diff 里报出这个地址的 old/new 与 count/capped 形状；
+    /// ghost 会话按名拒。
+    ///
+    /// mutate: M9 (the diff compares the baseline with itself) - the changed word is
+    /// missing; this test catches it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn snapshot_diff_answers_changes_against_the_scan_baseline() {
+        let _serial = self_memory();
+        let mut sentinel = Box::new(0x1122_3344_5566_7788_u64);
+        let address = std::ptr::from_ref(&*sentinel) as u64;
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        // Before any scan: no baseline, and the refusal names it.
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "snapshot_diff", "arguments": { "session_id": id } }),
+        )
+        .expect_err("no baseline yet");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(
+            error
+                .message
+                .contains("snapshot_diff: no snapshot baseline"),
+            "{error:?}"
+        );
+        // scan_start leaves the baseline; a word changed after it shows up.
+        let _ = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                    "session_id": id, "kind": "u64", "value": 0x1122_3344_5566_7788_u64 } }),
+            )
+            .expect("scans"),
+        );
+        *sentinel = 0x8899_aabb_ccdd_eeff;
+        let diff = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "snapshot_diff", "arguments": { "session_id": id } }),
+            )
+            .expect("diff"),
+        );
+        let changes = diff["changes"].as_array().expect("changes");
+        assert_eq!(diff["count"].as_u64(), Some(changes.len() as u64));
+        assert!(diff["capped"].is_boolean(), "capped is a fact: {diff}");
+        let found = changes.iter().any(|change| {
+            change["address"].as_str() == Some(&format!("0x{address:x}"))
+                && change["old"].as_str() == Some("0x1122334455667788")
+                && change["new"].as_str() == Some("0x8899aabbccddeeff")
+        });
+        // A cut list can drop our word; under the mutation capped is false and
+        // the diff empty, so this still bites.
+        assert!(
+            found || diff["capped"] == true,
+            "the word at {address:#x} changed and is reported: {diff}"
+        );
+        // A ghost session is refused by the door, not answered.
+        let ghost = tools_call(
+            &registry,
+            &json!({ "name": "snapshot_diff", "arguments": { "session_id": "ghost" } }),
+        )
+        .expect_err("ghost");
+        assert!(
+            format!("{ghost:?}").contains("snapshot_diff: denied (Unknown)"),
+            "{ghost:?}"
+        );
+        drop(sentinel);
+    }
     /// ptr_scan 经 tools/call：链的锚是 kotama:// uri，count 一致；坏地址/深度被拒。
     #[cfg(target_os = "linux")]
     #[test]
     fn ptr_scan_answers_a_stable_chain_through_tools_call() {
+        let _serial = self_memory();
         use std::sync::atomic::{AtomicU64, Ordering};
         static SLOT: AtomicU64 = AtomicU64::new(0);
         let target = Box::new(0x1111_2222_3333_4444_u64);

@@ -19,6 +19,19 @@ fn live_session_of(pid: i32) -> Session {
     Session::read_only(process)
 }
 
+/// 这些测试读写**本进程**的内存（`scan_start` 的基线是全进程快照；pointer scan 的
+/// 夹具靠「窗口里没有别的槽」）。快照会把夹具里的字复制进堆，若两者并行，
+/// pointer scan 会看见重复指针、耗尽访问预算而漏掉夹具链——所以它们互相串行。
+#[cfg(target_os = "linux")]
+static SELF_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(target_os = "linux")]
+fn self_memory() -> std::sync::MutexGuard<'static, ()> {
+    SELF_MEMORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A registered session is allowed exactly what it was granted, and a fresh
 /// one is read-only: writing, freezing and injecting are all refused.
 ///
@@ -694,6 +707,7 @@ fn an_allowed_read_leaves_its_row() {
 #[cfg(target_os = "linux")]
 #[test]
 fn scan_start_finds_a_value_we_put_in_memory() {
+    let _serial = self_memory();
     let sentinel = Box::new(0x0123_4567_89ab_cdef_u64);
     let address = std::ptr::from_ref(&*sentinel) as u64;
     let registry = Registry::new();
@@ -723,6 +737,7 @@ fn scan_start_finds_a_value_we_put_in_memory() {
 #[cfg(target_os = "linux")]
 #[test]
 fn scan_next_narrows_by_predicate() {
+    let _serial = self_memory();
     let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*sentinel) as u64;
     let registry = Registry::new();
@@ -766,6 +781,7 @@ fn scan_next_narrows_by_predicate() {
 #[cfg(target_os = "linux")]
 #[test]
 fn close_drops_the_scans_of_a_session() {
+    let _serial = self_memory();
     let sentinel = Box::new(0x0bad_cafe_dead_beef_u64);
     let registry = Registry::new();
     registry
@@ -792,6 +808,7 @@ fn close_drops_the_scans_of_a_session() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_reregistered_session_does_not_revive_an_old_scan() {
+    let _serial = self_memory();
     let sentinel = Box::new(0x0bad_cafe_dead_beef_u64);
     let registry = Registry::new();
     registry
@@ -818,6 +835,7 @@ fn a_reregistered_session_does_not_revive_an_old_scan() {
 #[cfg(target_os = "linux")]
 #[test]
 fn the_oldest_scan_is_evicted_at_the_cap() {
+    let _serial = self_memory();
     let sentinel = Box::new(0x1111_2222_3333_4444_u64);
     let registry = Registry::new();
     registry
@@ -855,6 +873,7 @@ fn the_oldest_scan_is_evicted_at_the_cap() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_changed_scan_writes_its_history_back() {
+    let _serial = self_memory();
     let mut sentinel = Box::new(0x1111_2222_3333_4444_u64);
     let address = std::ptr::from_ref(&*sentinel) as u64;
     let registry = Registry::new();
@@ -889,6 +908,7 @@ fn a_changed_scan_writes_its_history_back() {
 #[cfg(target_os = "linux")]
 #[test]
 fn many_concurrent_scan_next_calls_all_answer() {
+    let _serial = self_memory();
     let sentinel = Box::new(0x1111_2222_3333_4444_u64);
     let registry = std::sync::Arc::new(Registry::new());
     registry
@@ -923,6 +943,7 @@ fn many_concurrent_scan_next_calls_all_answer() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_finds_a_chain_to_a_static_slot() {
+    let _serial = self_memory();
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
     let target = Box::new(0x1111_2222_3333_4444_u64);
@@ -1002,6 +1023,7 @@ fn a_uri_is_given_only_inside_the_span() {
 #[cfg(target_os = "linux")]
 #[test]
 fn ptr_scan_forwards_the_depth_it_was_given() {
+    let _serial = self_memory();
     use std::sync::atomic::{AtomicU64, Ordering};
     static SLOT: AtomicU64 = AtomicU64::new(0);
     // One sparse region; two words are written, the rest stays zero.
@@ -1233,4 +1255,82 @@ fn trace_is_not_a_read_only_capability() {
     assert!(!kotama_proto::READ_ONLY_CAPABILITIES.contains(&Capability::Trace));
     assert!(Grant::read_only().has(Capability::ReadMemory));
     assert!(!Grant::read_only().has(Capability::Trace));
+}
+
+/// `snapshot_diff`：没有 `scan_start` 就没有基线（按名拒）；跑了之后对现在比，
+/// 改过的 8 字节字被报出来、`capped` 是事实；关闭会话连同基线一起消失。
+///
+/// mutate: M9 (the diff compares the baseline with itself) - the changed word is
+/// not reported; this test catches it.
+#[cfg(target_os = "linux")]
+#[test]
+fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
+    let _serial = self_memory();
+    let mut sentinel = Box::new(0x1122_3344_5566_7788_u64);
+    let address = std::ptr::from_ref(&*sentinel) as u64;
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    // No scan yet: there is no baseline to diff against, and that is its own
+    // answer, not an empty change list.
+    assert!(matches!(
+        registry.snapshot_diff("s1"),
+        Err(ScanError::NoBaseline)
+    ));
+    let _ = registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x1122_3344_5566_7788),
+        )
+        .expect("the scan runs and leaves its baseline");
+    *sentinel = 0x8899_aabb_ccdd_eeff;
+    let out = registry.snapshot_diff("s1").expect("diff");
+    let found = out.changes.iter().any(|change| {
+        change.address == address
+            && change.old == 0x1122_3344_5566_7788
+            && change.new == 0x8899_aabb_ccdd_eeff
+    });
+    // A running process can change more words than the report holds, and a
+    // cut list can only drop our word. Under the mutation the diff is empty
+    // and capped is false - so this still bites.
+    assert!(
+        found || out.capped,
+        "the word at {address:#x} changed and is reported ({} changes, capped {})",
+        out.changes.len(),
+        out.capped
+    );
+    // A second `scan_start` re-takes the baseline at that moment: a word
+    // changed before it is no longer a change against the baseline.
+    registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x8899_aabb_ccdd_eeff),
+        )
+        .expect("the rescan re-takes the baseline");
+    let again = registry.snapshot_diff("s1").expect("diff after rescan");
+    assert!(
+        again.changes.iter().all(|change| change.address != address),
+        "the rescan re-took the baseline: our changed word is not a change any more"
+    );
+    // The gate is the registry's: a ghost session is refused, not answered.
+    assert!(matches!(
+        registry.snapshot_diff("ghost"),
+        Err(ScanError::Denied(Verdict::Unknown))
+    ));
+    // Closing the session drops its baseline too: a fresh session under the
+    // same id starts with none.
+    assert!(registry.close("s1"));
+    assert!(
+        registry.lock().baselines.is_empty(),
+        "close drops the baseline too: a kept one leaks a whole snapshot"
+    );
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    assert!(matches!(
+        registry.snapshot_diff("s1"),
+        Err(ScanError::NoBaseline)
+    ));
+    drop(sentinel);
 }

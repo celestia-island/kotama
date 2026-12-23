@@ -42,7 +42,7 @@
     {
       "name": "M6 close keeps the handle",
       "file": "r",
-      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.sessions.remove(id).is_some()",
+      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        state.sessions.remove(id).is_some()",
       "repl": "        // mutate: M6 (close keeps the handle)\n        let _ = id;\n        false"
     },
     {
@@ -56,6 +56,24 @@
       "file": "r",
       "find": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);",
       "repl": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);"
+    },
+    {
+      "name": "M9 the snapshot diff compares the baseline with itself",
+      "file": "r",
+      "find": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &now);",
+      "repl": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &baseline);"
+    },
+    {
+      "name": "M10 a later scan_start keeps the old baseline",
+      "file": "r",
+      "find": "        // mutate: M10 (a later scan_start keeps the old baseline)\n        state.baselines.insert(\n            id.to_string(),\n            StoredBaseline {\n                session: Arc::clone(&handle),\n                snapshot: Arc::new(baseline),\n            },\n        );",
+      "repl": "        if !state.baselines.contains_key(id) {\n            state.baselines.insert(\n                id.to_string(),\n                StoredBaseline {\n                    session: Arc::clone(&handle),\n                    snapshot: Arc::new(baseline),\n                },\n            );\n        }"
+    },
+    {
+      "name": "M11 close keeps the baseline snapshot",
+      "file": "r",
+      "find": "        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);",
+      "repl": "        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)"
     }
   ]
 }
