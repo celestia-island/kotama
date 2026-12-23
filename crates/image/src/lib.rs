@@ -3502,9 +3502,9 @@ mod tests {
         let started = std::time::Instant::now();
         let module = LoadedModule::parse(&data).expect("loads");
         let elapsed = started.elapsed();
-        // The size reached past the section: the cut is said, and only the
-        // entries the directory really names are facts - the bytes past them
-        // are the next section's, not entries.
+        // The size reached past the section: the cut is said, and no entry is
+        // read from a count the section cannot hold - reading on would take the
+        // next section's bytes for entries.
         let debug = module.debug.as_ref().expect("has debug");
         assert!(
             debug.truncated,
