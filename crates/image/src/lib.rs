@@ -17,7 +17,7 @@ pub mod macho_function_starts;
 pub mod macho_unwind;
 pub mod pe_dirs;
 pub mod pe_export;
-pub use pe_dirs::{PeDebugEntry, PeRelocBlock, PeRelocs, PeTls};
+pub use pe_dirs::{PeDebug, PeDebugEntry, PeRelocBlock, PeRelocs, PeTls};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -492,8 +492,8 @@ pub struct LoadedModule {
     pub tls: Option<PeTls>,
     /// PE 基址重定位表（索引 5）：按页汇总，填充项（type 0）不计。
     pub relocs: Option<PeRelocs>,
-    /// PE 调试目录（索引 6）的每一条——不只 CodeView；`kind` 是 spec 的开放编号。
-    pub debug_entries: Vec<PeDebugEntry>,
+    /// PE 调试目录（索引 6）：每一条（不只 CodeView）+ 是否被节尾截断；`kind` 是 spec 的开放编号。
+    pub debug: Option<PeDebug>,
     /// 归一基址（ELF = 最小 LOAD 段 vaddr；PE = ImageBase）。解码文件里的原始指针时
     /// 用它换回 RVA（PE 的 vtable 槽就是原始绝对地址）。
     pub image_base: u64,
@@ -1406,7 +1406,15 @@ fn pe_pdb_identity(
             .get(offset..offset.checked_add(4)?)
             .map(|raw| u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     };
-    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE) {
+    // The same bound `pe_dirs::debug` applies: the size is a header field
+    // and can say anything, the backing range that holds the directory cannot.
+    // Unbounded, a corrupted size turned this into a twenty-second walk.
+    let backed = backing
+        .iter()
+        .find(|range| range.contains(directory.rva, 1))
+        .map_or(0, |range| range.end().saturating_sub(directory.rva));
+    // mutate: M10 (the PDB identity walk is unbounded)
+    for index in 0..(directory.size / DEBUG_DIRECTORY_SIZE).min(backed / DEBUG_DIRECTORY_SIZE) {
         let rva = directory
             .rva
             .checked_add(index.checked_mul(DEBUG_DIRECTORY_SIZE)?)?;
@@ -1982,7 +1990,7 @@ impl LoadedModule {
         let pdb_identity = pe_pdb_identity(data, &backing, container);
         let tls = pe_dirs::tls(data, &backing, container);
         let relocs = pe_dirs::relocs(data, &backing, container);
-        let debug_entries = pe_dirs::debug(data, &backing, container).unwrap_or_default();
+        let debug = pe_dirs::debug(data, &backing, container);
         let resources = pe_resources(data, &backing, container);
         let version_info = pe_version_info(data, &backing, &resources);
 
@@ -2005,7 +2013,7 @@ impl LoadedModule {
             pdb_identity,
             tls,
             relocs,
-            debug_entries,
+            debug,
             image_base: base,
             relative_relocations,
             symbol_relocations,
@@ -3249,7 +3257,10 @@ mod tests {
         // reproducible-build record; sizes and RVAs as the file has them.
         assert_eq!(
             module
-                .debug_entries
+                .debug
+                .as_ref()
+                .expect("has debug")
+                .entries
                 .iter()
                 .map(|entry| (entry.kind, entry.size, entry.rva))
                 .collect::<Vec<_>>(),
@@ -3258,10 +3269,7 @@ mod tests {
                 (pe_dirs::debug_kind::REPRO, 0, 0),
             ],
         );
-        assert!(module
-            .debug_entries
-            .iter()
-            .all(|entry| entry.time_date_stamp != 0));
+        assert!(!module.debug.as_ref().expect("has debug").truncated);
     }
 
     /// An ELF has none of the three: every PE-only field is empty, not an error.
@@ -3276,7 +3284,7 @@ mod tests {
         assert!(matches!(module.container, Container::Elf64));
         assert!(module.tls.is_none());
         assert!(module.relocs.is_none());
-        assert!(module.debug_entries.is_empty());
+        assert!(module.debug.is_none());
     }
 
     /// The same three directories on a PE32 image: the TLS header is 24 bytes
@@ -3324,7 +3332,10 @@ mod tests {
         );
         assert_eq!(
             module
-                .debug_entries
+                .debug
+                .as_ref()
+                .expect("has debug")
+                .entries
                 .iter()
                 .map(|entry| (entry.kind, entry.size, entry.rva))
                 .collect::<Vec<_>>(),
@@ -3376,6 +3387,10 @@ mod tests {
         let tls = module.tls.as_ref().expect("still has the directory");
         assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
         assert!(tls.callbacks.is_empty(), "a null pointer is an empty list");
+        assert!(
+            !tls.truncated,
+            "an honest empty list is not a cut one: {tls:?}"
+        );
     }
 
     /// A TLS directory whose callback pointer is below the image base keeps the
@@ -3420,12 +3435,14 @@ mod tests {
         let tls = module.tls.as_ref().expect("the directory is kept");
         assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
         assert!(tls.callbacks.is_empty());
-        assert!(!tls.truncated, "an empty list is whole: {tls:?}");
+        assert!(
+            tls.truncated,
+            "a pointer below the base is a cut, not an honest empty: {tls:?}"
+        );
         // Second slot names nothing: the first callback stands, and it says so.
         let mut data = original.clone();
-        let module = LoadedModule::parse(&data).expect("loads");
-        let first = module.tls.as_ref().expect("has TLS").callbacks[1];
-        let callbacks_rva = module.tls.as_ref().expect("has TLS").callbacks[0] - 0x14b0 + 0x324b0;
+        // The callback list's RVA, as the independent byte-level read has it.
+        let callbacks_rva = 0x324b0_u64;
         let callbacks_off = (0..count)
             .find_map(|index| {
                 let row = sections + index * 40;
@@ -3443,12 +3460,12 @@ mod tests {
         let tls = module.tls.as_ref().expect("has TLS");
         assert_eq!(tls.callbacks, vec![0x14b0], "the first callback stands");
         assert!(tls.truncated, "and the cut is said: {tls:?}");
-        let _ = first;
     }
 
-    /// A debug directory whose size claims more entries than the section holds is
-    /// cut at the section, and the parse does not walk a corrupted count. The
-    /// first review's S2: a single u32 could make the parse take 20 seconds.
+    /// A debug directory whose size claims more than the section holds is reported
+    /// with no entries and the cut said - not walked, and not read on into the
+    /// next section's bytes. The first review's S2: a single u32 could make
+    /// the parse take twenty seconds.
     #[test]
     fn a_debug_directory_size_beyond_its_section_is_cut_quickly() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -3467,14 +3484,108 @@ mod tests {
         let started = std::time::Instant::now();
         let module = LoadedModule::parse(&data).expect("loads");
         let elapsed = started.elapsed();
-        // Cut at the section, not walked to u32::MAX: the section holds room
-        // for a few more entries than the directory names, and those are read -
-        // the point is that the count never leaves the backing.
-        let read = module.debug_entries.len();
+        // The size reached past the section: the cut is said, and only the
+        // entries the directory really names are facts - the bytes past them
+        // are the next section's, not entries.
+        let debug = module.debug.as_ref().expect("has debug");
         assert!(
-            (2..64).contains(&read),
-            "read to the section's end and no further: {read} entries in {elapsed:?}"
+            debug.truncated,
+            "the size reached past the section: {debug:?}"
         );
+        assert!(
+            debug.entries.is_empty(),
+            "a count the section cannot hold yields no entries, not the next section's bytes"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a corrupted size must not be walked: {elapsed:?}"
+        );
+    }
+
+    /// A relocation directory whose size claims more than the section holds keeps
+    /// the blocks the section can name and says the table was cut; the size is a
+    /// header field, not a fact. The first review's S2: the TLS reader's rule - one
+    /// bad field must not erase the directory - applies here too.
+    ///
+    /// mutate: M8 (the relocation size is trusted beyond its section) - the
+    /// directory being kept is what catches it.
+    #[test]
+    fn a_relocation_size_beyond_its_section_is_cut_not_erased() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        let mut data = original.clone();
+        data[directories + 5 * 8 + 4..directories + 5 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let relocs = module
+            .relocs
+            .as_ref()
+            .expect("the directory is kept, not erased");
+        assert!(relocs.truncated, "the cut is said: {relocs:?}");
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| (block.page_rva, block.entries))
+                .collect::<Vec<_>>(),
+            vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
+            "the blocks the section holds are read whole"
+        );
+    }
+
+    /// The PDB identity is read off the debug directory too, and its walk is
+    /// bounded by the same rule: a size the section cannot hold is not walked.
+    /// Built by turning the fixture's CodeView entry into another kind, so the
+    /// identity search has to walk past it, and then inflating the size.
+    ///
+    /// mutate: M10 (the PDB identity walk is unbounded) - the time bound is what
+    /// catches it.
+    #[test]
+    fn the_pdb_identity_walk_is_bounded_by_the_section() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        let debug_rva = u64::from(u32_at(&original, directories + 6 * 8));
+        // The debug directory's file offset, from the section table.
+        let sections = pe
+            + 4
+            + 20
+            + u16::from_le_bytes(original[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(original[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&original, row + 12),
+                    u32_at(&original, row + 20),
+                    u32_at(&original, row + 16),
+                );
+                (debug_rva >= u64::from(va) && debug_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (debug_rva - u64::from(va)) as usize)
+            })
+            .expect("the debug directory lies in a section");
+        let mut data = original.clone();
+        // Entry 0's type is at +12 of its 28-byte row: CodeView (2) -> COFF (1).
+        data[offset + 12..offset + 16].copy_from_slice(&1_u32.to_le_bytes());
+        data[directories + 6 * 8 + 4..directories + 6 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let started = std::time::Instant::now();
+        let module = LoadedModule::parse(&data).expect("loads");
+        let elapsed = started.elapsed();
+        assert!(module.pdb_identity.is_none(), "no CodeView record is left");
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "a corrupted size must not be walked: {elapsed:?}"

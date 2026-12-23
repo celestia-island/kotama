@@ -145,13 +145,24 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
     };
     let mut callbacks = Vec::new();
     let mut truncated = false;
-    // A pointer below the image base names no list. The directory is kept and
-    // the list is empty: one bad field must not erase the directory.
+    // A pointer below the image base names no list: the directory is kept with
+    // an empty list, and the answer says the list is not whole. One bad field
+    // must not erase the directory - nor pass as an honest empty one.
     // mutate: M6 (a bad callback pointer erases the whole directory)
-    if let Some(callbacks_rva) = callbacks_va.checked_sub(image_base) {
-        // A null-terminated list; stop at the null, or where the bytes stop -
-        // a list that runs past its section is not walked further, and the
-        // answer says so.
+    let callbacks_rva = match callbacks_va.checked_sub(image_base) {
+        Some(rva) => rva,
+        None => {
+            return Some(PeTls {
+                directory,
+                callbacks,
+                truncated: true,
+            });
+        }
+    };
+    // A null-terminated list; stop at the null, or where the bytes stop -
+    // a list that runs past its section is not walked further, and the
+    // answer says so.
+    {
         for index in 0..MAX_CALLBACKS {
             // mutate: M1 (a TLS callback slot read one slot off)
             let Some(at) = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?) else {
@@ -191,22 +202,26 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
     })
 }
 
-/// The base-relocation table (index 5), one block per page.
 pub(crate) fn relocs(
     data: &[u8],
     backing: &[BackingRange],
     container: Container,
 ) -> Option<PeRelocs> {
     let directory = crate::pe_data_directory(data, container, 5)?;
-    let table = read_backed(
-        data,
-        backing,
-        directory.rva,
-        usize::try_from(directory.size).ok()?,
-    )?;
+    // The size is a header field and can say anything: the table is read as
+    // far as the backing range that holds it goes, never as far as the size
+    // claims, and a cut is said.
+    let backed = backing
+        .iter()
+        .find(|range| range.contains(directory.rva, 1))
+        .map_or(0, |range| range.end().saturating_sub(directory.rva));
+    let truncated = directory.size > backed;
+    // mutate: M8 (the relocation size is trusted beyond its section)
+    let size = usize::try_from(directory.size.min(backed)).ok()?;
+    let table = read_backed(data, backing, directory.rva, size)?;
     let mut blocks = Vec::new();
-    let mut truncated = false;
     let mut walk = object::read::pe::RelocationBlockIterator::new(table);
+    let mut truncated = truncated;
     loop {
         let block = match walk.next() {
             Ok(Some(block)) => block,
@@ -233,39 +248,60 @@ pub(crate) fn relocs(
     })
 }
 
+/// The debug directory (index 6): every entry - not only the CodeView one -
+/// and whether the size claimed more than the section holds.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PeDebug {
+    /// Where the directory itself starts.
+    pub directory: DataDirectory,
+    /// The entries, in directory order.
+    pub entries: Vec<PeDebugEntry>,
+    /// The size reached past the section: entries were cut, not read.
+    pub truncated: bool,
+}
+
 /// The debug directory (index 6), every entry - not only the CodeView one.
 pub(crate) fn debug(
     data: &[u8],
     backing: &[BackingRange],
     container: Container,
-) -> Option<Vec<PeDebugEntry>> {
+) -> Option<PeDebug> {
     const ENTRY: u64 = 28;
     let directory = crate::pe_data_directory(data, container, 6)?;
-    // The directory's size is a header field and can say anything. The
-    // entries are read as far as the backing range that holds the directory
-    // goes, so a corrupted size cannot turn this into a long walk over
-    // nothing: a size that reaches past the section is cut, not trusted.
+    // The size is a header field and can say anything. It is checked against the
+    // backing range that holds the directory before a single entry is read.
     let backed = backing
         .iter()
         .find(|range| range.contains(directory.rva, 1))
         .map_or(0, |range| range.end().saturating_sub(directory.rva));
-    let count = (directory.size / ENTRY).min(backed / ENTRY);
+    // mutate: M9 (the debug size is trusted beyond its section)
+    let truncated = directory.size > backed;
     let mut entries = Vec::new();
-    for index in 0..count {
-        let rva = directory.rva.checked_add(index.checked_mul(ENTRY)?)?;
-        let Some(raw) = read_backed(data, backing, rva, ENTRY as usize) else {
-            continue;
-        };
-        let (entry, _rest): (&object::pe::ImageDebugDirectory, &[u8]) =
-            object::from_bytes(raw).ok()?;
-        let le = object::LittleEndian;
-        // mutate: M3 (the debug directory keeps only CodeView)
-        entries.push(PeDebugEntry {
-            kind: entry.typ.get(le).0,
-            size: entry.size_of_data.get(le),
-            time_date_stamp: entry.time_date_stamp.get(le),
-            rva: entry.address_of_raw_data.get(le),
-        });
+    // A size the section cannot hold makes the whole count untrusted: the
+    // directory is reported, with no entries read from it, and the cut is
+    // said. Reading on past the directory would take the next section's
+    // bytes for entries.
+    if !truncated {
+        for index in 0..(directory.size / ENTRY) {
+            let rva = directory.rva.checked_add(index.checked_mul(ENTRY)?)?;
+            let Some(raw) = read_backed(data, backing, rva, ENTRY as usize) else {
+                continue;
+            };
+            let (entry, _rest): (&object::pe::ImageDebugDirectory, &[u8]) =
+                object::from_bytes(raw).ok()?;
+            let le = object::LittleEndian;
+            // mutate: M3 (the debug directory keeps only CodeView)
+            entries.push(PeDebugEntry {
+                kind: entry.typ.get(le).0,
+                size: entry.size_of_data.get(le),
+                time_date_stamp: entry.time_date_stamp.get(le),
+                rva: entry.address_of_raw_data.get(le),
+            });
+        }
     }
-    Some(entries)
+    Some(PeDebug {
+        directory,
+        entries,
+        truncated,
+    })
 }
