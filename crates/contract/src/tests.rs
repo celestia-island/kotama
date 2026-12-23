@@ -720,6 +720,9 @@ fn the_four_schemas_are_distinct() {
 /// The schema is where the wire says so: the address is a string (never a
 /// number), and `segment` is any-of object-or-null - read off the derived
 /// schema, not the rustdoc.
+///
+/// mutate: M13 (an address declared as a number: JSON.parse has no bigint) -
+/// the first assertion is what catches it.
 #[test]
 fn the_schema_says_what_the_wire_says() {
     let hex = schema_of("kotama.hex/1").expect("derives").expect("hex");
@@ -809,7 +812,7 @@ fn the_schema_optional_set_matches_the_typescript_one() {
             let (_, decl) = decls
                 .iter()
                 .find(|(k, _)| k == key)
-                .unwrap_or_else(|| panic!("{name}: `{key}` is in the parity table"));
+                .unwrap_or_else(|| panic!("{name}: `{key}` has no entry in the parity table"));
             assert_optional_sets_agree(&format!("{name} ${key}"), def, decl);
         }
     }
