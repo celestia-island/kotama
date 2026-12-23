@@ -179,13 +179,9 @@ pub fn tools() -> Vec<Tool> {
             "snapshot_diff",
             Group::Scan,
             Some(ReadMemory),
-            "Diff two writable-region snapshots as 8-byte words. capped says whether the change list was cut at the limit.",
-            json!({
-                "session_id": {"type": "string"},
-                "before": {"type": "string"},
-                "after": {"type": "string"}
-            }),
-            &["session_id", "before", "after"],
+            "Diff the session's writable-region baseline against now, as 8-byte words. The baseline is taken when scan_start runs; capped says whether the change list was cut at the limit.",
+            json!({"session_id": {"type": "string"}}),
+            &["session_id"],
             false,
         ),
         Tool::new(

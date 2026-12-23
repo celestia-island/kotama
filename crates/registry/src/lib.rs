@@ -187,6 +187,8 @@ pub enum ScanError {
     Denied(Verdict),
     /// 没有这个 `scan_id`（或它属于的会话已经关闭）。
     UnknownScan,
+    /// 这个会话里没有基线：`scan_start` 还没跑过（或它跑在已关闭的会话里）。
+    NoBaseline,
     /// 区域枚举失败。
     Host(kotama_host::HostError),
 }
@@ -196,6 +198,7 @@ impl std::fmt::Display for ScanError {
         match self {
             Self::Denied(verdict) => write!(f, "denied ({verdict:?})"),
             Self::UnknownScan => f.write_str("no scan has that id"),
+            Self::NoBaseline => f.write_str("no snapshot baseline in this session"),
             Self::Host(error) => write!(f, "scan failed: {error}"),
         }
     }
@@ -205,7 +208,7 @@ impl std::error::Error for ScanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Host(error) => Some(error),
-            Self::Denied(_) | Self::UnknownScan => None,
+            Self::Denied(_) | Self::UnknownScan | Self::NoBaseline => None,
         }
     }
 }
@@ -337,6 +340,14 @@ pub struct PtrScanOutcome {
     /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进区间）。**`max_chains` 截断不在其中**——host 只回前 256 条链，不标记。
     pub truncated: bool,
 }
+/// `snapshot_diff` 的结果：对基线发生变化的 8 字节字，与表是否被截断。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SnapshotDiffOutcome {
+    /// 基线与现在之间值变化了的 8 字节字（按地址升序）。
+    pub changes: Vec<kotama_host::scanner::Change>,
+    /// 变化表是否撞了 host 的报告上限而被截断。
+    pub capped: bool,
+}
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
 pub type ScanValue = kotama_host::scanner::Value;
 
@@ -359,6 +370,8 @@ struct State {
     scans: HashMap<String, StoredScan>,
     /// 下一个 `scan_id` 的号。
     next_scan_id: u64,
+    /// 每个会话一份隐式基线：`scan_start` 那一刻的可写区快照；`snapshot_diff` 拿它对现在。
+    baselines: HashMap<String, kotama_host::scanner::Snapshot>,
 }
 
 /// 存在注册表里的一个扫描会话，连同它属于哪个 session。
@@ -388,6 +401,7 @@ impl Registry {
                 audit: Vec::new(),
                 scans: HashMap::new(),
                 next_scan_id: 0,
+                baselines: HashMap::new(),
             }),
         }
     }
@@ -587,6 +601,10 @@ impl Registry {
         // The scan lives in the registry, keyed by a scan id: scan_next takes
         // no session id, so the id has to carry its own lookup. The session id
         // rides along for the grant check.
+        // 隐式基线：`scan_start` 这一刻的可写区快照，`snapshot_diff` 对现在比。
+        // 一个会话一份：再跑一次 `scan_start` 就换成那一刻。
+        let baseline =
+            kotama_host::scanner::Snapshot::capture(handle.process()).map_err(ScanError::Host)?;
         let arc_id = std::sync::Arc::as_ptr(&handle) as usize;
         let mut state = self.lock();
         // The scan ran outside the lock: the session must still be the one
@@ -595,6 +613,7 @@ impl Registry {
             Some(registered) if std::sync::Arc::ptr_eq(&registered.session, &handle) => {}
             _ => return Err(ScanError::Denied(Verdict::Unknown)),
         }
+        state.baselines.insert(id.to_string(), baseline);
         // Bounded: an unbounded map of scans is a slow leak with no release
         // channel on the wire. The oldest is dropped to make room.
         const MAX_SCANS: usize = 8;
@@ -786,6 +805,28 @@ impl Registry {
             truncated: scan.truncated,
         })
     }
+    /// 两次可写区快照的 8 字节字差异：会话的隐式基线（`scan_start` 时抓的）对现在。
+    ///
+    /// 门是 `ReadMemory`。一个会话只有一份基线：每次 `scan_start` 把它换成那一刻。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::NoBaseline` when no scan has run in this session yet;
+    /// `ScanError::Host` when the regions cannot be enumerated.
+    pub fn snapshot_diff(&self, id: &str) -> Result<SnapshotDiffOutcome, ScanError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        // Capture outside the lock: enumerating the regions reads the target.
+        let now =
+            kotama_host::scanner::Snapshot::capture(handle.process()).map_err(ScanError::Host)?;
+        let state = self.lock();
+        let Some(baseline) = state.baselines.get(id) else {
+            return Err(ScanError::NoBaseline);
+        };
+        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)
+        let (changes, capped) = kotama_host::scanner::diff_capped(baseline, &now);
+        Ok(SnapshotDiffOutcome { changes, capped })
+    }
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {
@@ -816,6 +857,7 @@ impl Registry {
         // mutate: M6 (close keeps the handle)
         let mut state = self.lock();
         state.scans.retain(|_, scan| scan.session_id != id);
+        state.baselines.remove(id);
         state.sessions.remove(id).is_some()
     }
 
