@@ -5,8 +5,9 @@
     "--lib"
   ],
   "files": {
+    "lib": "crates/contract/src/lib.rs",
     "cfg": "crates/contract/src/cfg.rs",
-    "lib": "crates/contract/src/lib.rs"
+    "hex": "crates/contract/src/hex.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -45,6 +46,42 @@
       "file": "cfg",
       "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
       "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[serde(serialize_with = \"start_as_number\")]\n    pub start: String,"
+    },
+    {
+      "name": "M8 two contracts answer with each other schema",
+      "file": "lib",
+      "find": "        \"kotama.cfg/1\" => (\n            \"kotama.cfg/1\",\n            serde_json::to_value(generator.into_root_schema_for::<CfgJson>())?,\n        ),\n        \"kotama.functions/1\" => (\n            \"kotama.functions/1\",\n            serde_json::to_value(generator.into_root_schema_for::<FunctionsJson>())?,\n        ),",
+      "repl": "        \"kotama.cfg/1\" => (\n            \"kotama.cfg/1\",\n            serde_json::to_value(generator.into_root_schema_for::<FunctionsJson>())?,\n        ),\n        \"kotama.functions/1\" => (\n            \"kotama.functions/1\",\n            serde_json::to_value(generator.into_root_schema_for::<CfgJson>())?,\n        ),"
+    },
+    {
+      "name": "M9 the field list stops following the schema",
+      "file": "lib",
+      "find": "        .filter_map(|(key, _)| CONTRACT_FIELD_NAMES.iter().copied().find(|f| f == key))",
+      "repl": "        .filter_map(|(key, _)| (key == \"schema\").then_some(\"schema\"))"
+    },
+    {
+      "name": "M10 the schema generated under the deserializer contract",
+      "file": "lib",
+      "find": "    // mutate: M10 (the schema generated under the deserializer contract: required flips)\n    let settings = schemars::generate::SchemaSettings::draft2020_12()\n        .with(|s| s.contract = schemars::generate::Contract::Serialize);",
+      "repl": "    // mutate: M10 (the schema generated under the deserializer contract: required flips)\n    let settings = schemars::generate::SchemaSettings::draft2020_12();"
+    },
+    {
+      "name": "M11 the schema closes the object",
+      "file": "lib",
+      "find": "    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)\n    Ok(Some(ContractSchema {\n        name: version,\n        version,\n        fields,\n        schema,",
+      "repl": "    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)\n    let mut schema = schema;\n    schema[\"additionalProperties\"] = serde_json::Value::Bool(false);\n    Ok(Some(ContractSchema {\n        name: version,\n        version,\n        fields,\n        schema,"
+    },
+    {
+      "name": "M12 the schema drops a field the wire still sends",
+      "file": "cfg",
+      "find": "    // mutate: M12 (the schema drops a field the wire still sends)\n    #[serde(skip_serializing_if = \"std::ops::Not::not\")]\n    #[ts(optional = nullable)]\n    pub external: bool,",
+      "repl": "    // mutate: M12 (the schema drops a field the wire still sends)\n    #[serde(skip_serializing_if = \"std::ops::Not::not\")]\n    #[ts(optional = nullable)]\n    #[schemars(skip)]\n    pub external: bool,"
+    },
+    {
+      "name": "M13 an address declared as a number",
+      "file": "hex",
+      "find": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    pub rva: String,",
+      "repl": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    #[schemars(with = \"u64\")]\n    pub rva: String,"
     }
   ],
   "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."

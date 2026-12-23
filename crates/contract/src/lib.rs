@@ -38,6 +38,112 @@ pub use pseudo::PseudoJson;
 use std::path::Path;
 use ts_rs::TS;
 
+/// Every top-level field name across the wire contracts - the pool `fields` names
+/// from. A name missing here shows up as a missing field in the tests, so the
+/// pool cannot silently fall behind the DTOs.
+pub const CONTRACT_FIELD_NAMES: &[&str] = &[
+    "schema",
+    "module",
+    "function",
+    "page",
+    "nodes",
+    "edges",
+    "symbols",
+    "layout",
+    "incomplete",
+    "count",
+    "functions",
+    "uri",
+    "text",
+    "rva",
+    "len",
+    "bytes",
+    "segment",
+];
+/// The contracts `schema_get` can answer for, by wire name.
+pub const CONTRACT_NAMES: &[&str] = &[
+    "kotama.cfg/1",
+    "kotama.functions/1",
+    "kotama.pseudo/1",
+    "kotama.hex/1",
+];
+
+/// What `schema_get` answers for one contract: its JSON Schema, the version
+/// string the documents carry, and the top-level field names - so an agent can
+/// see the shape without the schema being inlined into every tool.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ContractSchema {
+    /// The wire name, `kotama.<kind>/<version>`.
+    pub name: &'static str,
+    /// The `schema` string the documents of this contract carry.
+    pub version: &'static str,
+    /// Top-level field names, in the schema map's key order (sorted).
+    pub fields: Vec<&'static str>,
+    /// The JSON Schema (draft 2020-12) of the top-level document.
+    pub schema: serde_json::Value,
+}
+
+/// The JSON Schema of one wire contract, derived from the same DTO that emits
+/// the documents and the TypeScript - one source, nothing written by hand.
+///
+/// `name` is the wire name (`kotama.cfg/1`); an unknown one is `None`, and the
+/// caller says so by name rather than answering with an empty schema.
+///
+/// The generator describes what the **serializer writes** (`Contract::Serialize`):
+/// these DTOs only derive `Serialize`, and schemars' default contract is the
+/// deserializer's - under it `required` comes out the wrong way round (a field
+/// the wire omits when false is called required; one that is always present is
+/// called optional).
+///
+/// # Errors
+/// Never today: the schema is derived at compile time. The `Result` is here so
+/// a contract that needs a generator later does not change this signature.
+pub fn schema_of(name: &str) -> Result<Option<ContractSchema>, serde_json::Error> {
+    // mutate: M8 (two contracts answer with each other's schema)
+    // The wire name and the version string are one static literal each, so the
+    // answer does not borrow the caller's `name`.
+    // mutate: M10 (the schema generated under the deserializer contract: required flips)
+    let settings = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.contract = schemars::generate::Contract::Serialize);
+    let generator = settings.into_generator();
+    let (version, schema): (&'static str, serde_json::Value) = match name {
+        "kotama.cfg/1" => (
+            "kotama.cfg/1",
+            serde_json::to_value(generator.into_root_schema_for::<CfgJson>())?,
+        ),
+        "kotama.functions/1" => (
+            "kotama.functions/1",
+            serde_json::to_value(generator.into_root_schema_for::<FunctionsJson>())?,
+        ),
+        "kotama.pseudo/1" => (
+            "kotama.pseudo/1",
+            serde_json::to_value(generator.into_root_schema_for::<PseudoJson>())?,
+        ),
+        "kotama.hex/1" => (
+            "kotama.hex/1",
+            serde_json::to_value(generator.into_root_schema_for::<HexJson>())?,
+        ),
+        _ => return Ok(None),
+    };
+    // The field list is read off the derived schema, never written beside it:
+    // a second list is a second place to drift. Its order is the map's key
+    // order (sorted), not the declaration order.
+    // mutate: M9 (the list stops following the schema)
+    let fields: Vec<&'static str> = schema["properties"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, _)| CONTRACT_FIELD_NAMES.iter().copied().find(|f| f == key))
+        .collect();
+    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)
+    Ok(Some(ContractSchema {
+        name: version,
+        version,
+        fields,
+        schema,
+    }))
+}
+
 /// Where the committed bindings live.
 #[must_use]
 pub fn default_out_dir() -> std::path::PathBuf {
