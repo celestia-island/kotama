@@ -1725,34 +1725,6 @@ impl LoadedModule {
         Ok(self.debug_functions.len() - before)
     }
 
-    /// 从**内存投影**装载：目标进程映射的 ELF 字节（RVA 0 起、PT_LOAD 跨度），
-    /// 不是磁盘文件。
-    ///
-    /// 两者的差别只有一处：节头表在文件末尾的 non-LOAD 区，内存里不存在，
-    /// `e_shoff` 指向的是洞。把它如实置零（「无节头表」是合法形态）后走同一条
-    /// [`parse`](Self::parse)：程序头、动态段、dynsym 都在 file-backed 的 LOAD 段里，
-    /// 内存里都有——所以导入 / 导出 / 重定位与磁盘一致；节表（`.text` 等名字）换成
-    /// PT_LOAD 合成的段。PE 映像的节头在头里、随映像映射，不受影响。
-    ///
-    /// # Errors
-    /// 同 [`parse`](Self::parse)；投影连 ELF/PE 头都不足时 [`ImageError::Parse`]。
-    pub fn from_memory_image(mut data: Vec<u8>) -> Result<Self, ImageError> {
-        // mutate: M-shoff (the section header pointer is left pointing into the hole)
-        if data.len() >= 0x40 && data.get(..4) == Some(b"\x7fELF") {
-            // e_shoff is u64 at 0x28 (ELF64) or u32 at 0x20 (ELF32); e_shentsize,
-            // e_shnum, e_shstrndx are u16 at 0x3a/0x3c/0x3e (64) or 0x2e/0x30/0x32 (32).
-            let is64 = data[4] == 2;
-            let (shoff, rest) = if is64 {
-                (0x28..0x30, 0x3a..0x40)
-            } else {
-                (0x20..0x24, 0x2e..0x34)
-            };
-            data[shoff].fill(0);
-            data[rest].fill(0);
-        }
-        Self::parse(&data)
-    }
-
     /// 解析一个 ELF / PE 可执行文件。
     ///
     /// # Errors
@@ -1909,61 +1881,6 @@ impl LoadedModule {
                 },
             });
         }
-        // An ELF with no section table (a memory projection of a loaded image:
-        // the table sits past the LOADs and is not mapped) still has its program
-        // headers. Synthesize one section per loadable segment - the same shape
-        // the live view (`LiveElf`) builds, so a module's id is the same from
-        // either side: name `LOAD`, the segment's size, its file-backed span the
-        // backing, and the segment's own permissions.
-        // mutate: M-no-sections (a projected image yields no sections)
-        if sections.is_empty() {
-            for segment in file.segments() {
-                let size = segment.size();
-                let (offset, file_size) = segment.file_range();
-                if size == 0 || file_size == 0 {
-                    continue;
-                }
-                let rva = to_rva(segment.address());
-                let perms = segment.permissions();
-                let executable = perms.executable();
-                // In a projection the bytes are laid out by RVA, not by file
-                // offset: a segment's `p_offset` can sit megabytes from its
-                // `p_vaddr` (max-page-size builds), so the backing reads at the RVA.
-                let _ = offset;
-                let Ok(offset) = usize::try_from(rva) else {
-                    continue;
-                };
-                if offset >= data.len() {
-                    continue;
-                }
-                let cap =
-                    (data.len() - offset).min(usize::try_from(file_size).unwrap_or(usize::MAX));
-                if cap == 0 {
-                    continue;
-                }
-                sections.push(SectionInfo {
-                    rva,
-                    size,
-                    name: "LOAD".to_string(),
-                    executable,
-                });
-                backing.push(BackingRange {
-                    rva,
-                    size: cap as u64,
-                    offset,
-                });
-                segments.push(Segment {
-                    rva,
-                    size: cap as u64,
-                    perms: Perms {
-                        read: perms.readable(),
-                        write: perms.writable(),
-                        execute: executable,
-                    },
-                });
-            }
-        }
-
         sections.sort_by_key(|s| (s.rva, s.name.clone()));
         backing.sort_by_key(|r| (r.rva, r.size));
         segments.sort_by_key(|s| (s.rva, s.size));

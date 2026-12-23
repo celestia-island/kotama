@@ -113,6 +113,22 @@ pub enum ReadModuleError {
     Host(HostError),
 }
 
+/// 一个活体模块的 ELF 事实：从程序头与 PT_DYNAMIC 读出的那部分——节头表在文件
+/// 末尾的 non-LOAD 区、内存里不存在，所以这里**没有**节级名字；段是 PT_LOAD。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleFacts {
+    /// 容器（ELF32 / ELF64）。
+    pub container: Container,
+    /// 指令集架构。
+    pub arch: Arch,
+    /// 入口 RVA（无入口为 `None`）。
+    pub entry_rva: Option<u64>,
+    /// PT_LOAD 合成的节视图（名 `LOAD`，与 [`LiveElf::sections`] 同一份）。
+    pub sections: Vec<SectionInfo>,
+    /// `DT_NEEDED` 列出的库名（`dynamic_info` 按程序头读，不经节表）。
+    pub needed: Vec<String>,
+}
+
 impl std::fmt::Display for ReadModuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -446,17 +462,14 @@ impl TargetProcess {
         Ok(image.base + rva)
     }
 
-    /// 一个模块**此刻**的整个映像：RVA 0 起到 PT_LOAD 跨度末尾（含 `.bss`
-    /// 零尾），从目标现在的内存读，按 `module_id` 反查。
-    ///
-    /// 这是静态管线（`LoadedModule::parse` → 发现 / CFG）在活体上的输入：与
-    /// [`read_module`](Self::read_module) 同一道门、同一口径的边界，只是范围
-    /// 是整个映像而不是一段。大映像一次读几 MiB——调用方按需缓存。
+    /// 一个活体模块的 ELF 事实（见 [`ModuleFacts`]）：容器 / 架构 / 入口 / 段 /
+    /// `DT_NEEDED`。节级名字不可得（节头表不映射）；导入是库名级——符号级要
+    /// dynsym 经节表，活体没有。
     ///
     /// # Errors
     /// 没有 `module_id` 对应的映像；读失败。
     #[cfg(target_os = "linux")]
-    pub fn image_bytes(&self, module_id: &str) -> Result<Vec<u8>, ReadModuleError> {
+    pub fn module_facts(&self, module_id: &str) -> Result<ModuleFacts, ReadModuleError> {
         let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
         let Some(path) = fingerprints
             .iter()
@@ -470,11 +483,18 @@ impl TargetProcess {
         if image.path != path || image.module_id().to_hex() != module_id {
             return Err(ReadModuleError::UnknownModule);
         }
-        use kotama::AddressSpace as _;
-        let span = image.segments().last().map_or(0, |s| s.rva + s.size);
-        let len = usize::try_from(span).map_err(|_| ReadModuleError::OutOfRange)?;
-        self.read_absolute(image.base, len)
-            .map_err(ReadModuleError::Host)
+        let (bytes, bias) = image.file_image(self).map_err(ReadModuleError::Host)?;
+        // mutate: M40 (the libraries are not reported)
+        let needed = kotama_image::dynamic_info(&bytes, bias)
+            .map(|info| info.needed)
+            .unwrap_or_default();
+        Ok(ModuleFacts {
+            container: image.container,
+            arch: image.arch,
+            entry_rva: image.entry_rva,
+            sections: image.sections().to_vec(),
+            needed,
+        })
     }
 
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑

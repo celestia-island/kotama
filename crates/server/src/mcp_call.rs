@@ -197,14 +197,14 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     Ok(json!({ "modules": modules }))
 }
 
-/// `module_overview`: one module's container, architecture, entry, sections,
-/// imports and version, read off the image **as the target maps it now**.
+/// `module_overview`: one module's container, architecture, entry, loads and
+/// libraries, read off the image **as the target maps it now** - through the
+/// program headers and the dynamic section, since the process never maps the
+/// section table the file has. The facts are the live view's own.
 ///
-/// The image comes through the registry's whole-image door (the `ReadMemory`
-/// door, same as `live_read`), and the facts are the static pipeline's own -
-/// `LoadedModule` parses the bytes the same way it parses a file. The content
-/// fingerprint the caller names is checked against the parse: the id is the
-/// image's own, so a stale id means the module was replaced under the session.
+/// The host checks the id when it locates the image (the fingerprint is the
+/// image's), so a module replaced under the session is refused there, by name,
+/// before any fact is read.
 fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -214,58 +214,30 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
         .get("module_id")
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("module_overview needs a module_id"))?;
-    let image = registry
-        .module_image(session_id, module_id)
+    let facts = registry
+        .module_facts(session_id, module_id)
         .map_err(|error| match error {
             kotama_registry::ReadError::Host(_) => {
                 JsonRpcError::invalid_params("module_overview: the read failed")
             }
             other => JsonRpcError::invalid_params(&format!("module_overview: {other}")),
         })?;
-    // The bytes are the target's memory projection of the module, not the file:
-    // the section table lives past the LOADs and is not mapped.
-    let module = kotama_image::LoadedModule::from_memory_image(image).map_err(|error| {
-        JsonRpcError::invalid_params(&format!(
-            "module_overview: the image does not parse: {error}"
-        ))
-    })?;
-    // A stale id means the module was replaced under the session (a dlopen swap,
-    // an exec): the answer would describe a different module than the one named.
-    // No fixture reaches this today - a swap in a live target is not something the
-    // test binary can do to itself - so it is a guard, not a mutation row.
-    if module.module_id().to_hex() != module_id {
-        return Err(JsonRpcError::invalid_params(
-            "module_overview: the module no longer has this id (it was replaced)",
-        ));
-    }
     let hex = |value: u64| format!("0x{value:x}");
-    let version = module.version_info.as_ref().map(|info| {
-        let parts = |(ms, ls): (u32, u32)| {
-            format!("{}.{}.{}.{}", ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
-        };
-        json!({
-            "file_version": info.file_version.map(parts),
-            "product_version": info.product_version.map(parts),
-            "strings": info.strings,
-        })
-    });
     Ok(json!({
         "module_id": module_id,
-        "container": module.container.short(),
-        "arch": module.arch.short(),
-        "bitness": module.arch.bitness(),
-        "entry_rva": module.entry_rva.map(hex),
-        "sections": module.sections.iter().map(|section| json!({
+        "container": facts.container.short(),
+        "arch": facts.arch.short(),
+        "bitness": facts.arch.bitness(),
+        "entry_rva": facts.entry_rva.map(hex),
+        "sections": facts.sections.iter().map(|section| json!({
             "name": section.name,
             "rva": hex(section.rva),
             "size": section.size,
             "executable": section.executable,
         })).collect::<Vec<_>>(),
-        "imports": module.imports.iter().map(|import| json!({
-            "library": import.library,
-            "name": import.name,
-        })).collect::<Vec<_>>(),
-        "version": version,
+        // Libraries (DT_NEEDED), not symbol-level imports: the dynamic symbol
+        // table is reached through the section table, which a live image lacks.
+        "needed": facts.needed,
     }))
 }
 
@@ -1277,6 +1249,24 @@ mod tests {
                 .iter()
                 .all(|s| s["rva"].as_str().is_some_and(|r| r.starts_with("0x"))),
             "an address is a 0x string"
+        );
+        // Libraries (DT_NEEDED), not symbol-level imports: the dynamic symbol
+        // table is reached through the section table, which a live image lacks.
+        let needed = overview["needed"].as_array().expect("needed");
+        assert!(
+            !needed.is_empty(),
+            "a dynamically linked test binary names its libraries: {needed:?}"
+        );
+        assert!(needed
+            .iter()
+            .all(|n| n.as_str().is_some_and(|l| !l.is_empty())));
+        assert!(
+            overview.get("imports").is_none(),
+            "no symbol-level imports on a live image"
+        );
+        assert!(
+            overview.get("version").is_none(),
+            "no PE version resource on an ELF"
         );
         assert!(overview.get("base").is_none(), "no base on the wire");
         assert!(overview.get("path").is_none(), "no path on the wire");

@@ -1334,43 +1334,39 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     ));
     drop(sentinel);
 }
-
-/// 整映像读：字节数等于 `image_span` 的口径（从 ELF 头起、含 `.bss` 零尾），
-/// 头四个字节是 ELF 魔数，与窗口读（`read_memory`）从 RVA 0 读到的逐字节一致。
-/// （能不能被静态管线解析、解出的 `module_id` 是否就是这个——那是面的事，
-/// `kotama-server` 的测试钉。）
+/// 一个模块的事实经 registry 的门读出：容器 / 架构 / 入口 / 段来自活体映像，
+/// 库名来自动态段——不经节头表。门是 `ReadMemory`。
+///
+/// mutate: M-facts-door (the facts door answers on ListModules) - the ghost
+/// test's audit row is what catches it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_modules_whole_image_is_the_span_from_the_header() {
+fn a_modules_facts_come_through_the_read_memory_door() {
     let registry = Registry::new();
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
     let rows = registry.module_fingerprints("s1").expect("fingerprints");
-    let (path, id) = rows
+    let (_path, id) = rows
         .iter()
         .find(|(p, _)| p.contains("kotama_registry"))
         .expect("self");
-    let span = registry.image_span("s1", path).expect("the image spans");
-    let image = registry.module_image("s1", id).expect("the whole image");
-    assert_eq!(
-        image.len() as u64,
-        span,
-        "the image is exactly the PT_LOAD span"
+    let facts = registry.module_facts("s1", id).expect("the facts");
+    assert_eq!(facts.container.short(), "elf64");
+    assert!(facts.sections.iter().any(|section| section.executable));
+    assert!(
+        !facts.needed.is_empty(),
+        "a dynamically linked test binary names its libraries"
     );
-    assert_eq!(&image[..4], b"\x7fELF", "RVA 0 is the ELF header");
-    // The same bytes the windowed reader hands out, read through the other door.
-    let head = registry.read_memory("s1", id, 0, 64).expect("a window");
-    assert_eq!(head.as_slice(), &image[..64]);
 }
 
-/// The whole-image door is the `ReadMemory` door: an unknown session is
-/// refused and the refusal is audited, like every other decision.
+/// The facts door is the `ReadMemory` door: an unknown session is refused and
+/// the refusal is audited, like every other decision.
 #[test]
-fn the_image_door_refuses_a_ghost_and_leaves_a_trace() {
+fn the_facts_door_refuses_a_ghost_and_leaves_a_trace() {
     let registry = Registry::new();
     assert!(matches!(
-        registry.module_image("ghost", &"0".repeat(64)),
+        registry.module_facts("ghost", &"0".repeat(64)),
         Err(ReadError::Denied(Verdict::Unknown))
     ));
     assert!(registry

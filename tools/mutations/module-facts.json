@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--",
+    "facts"
+  ],
+  "files": {
+    "h": "crates/host/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M40 the libraries are not reported",
+      "file": "h",
+      "find": "        let needed = kotama_image::dynamic_info(&bytes, bias)\n            .map(|info| info.needed)\n            .unwrap_or_default();",
+      "repl": "        let needed: Vec<String> = Vec::new();"
+    }
+  ]
+}
