@@ -156,8 +156,8 @@ pub struct ScanView<'a> {
 /// and is dropped. The list is sorted (its order is the loader's call order,
 /// not address order) and de-duplicated. A callback on an entry, or inside one
 /// whose size is an exact boundary, adds the evidence there; an inferred size
-/// is only the distance to the next entry, so a callback inside it becomes an
-/// entry of its own and the host stops where it starts. A new entry's size is
+/// is not a boundary, so a callback inside it becomes an entry of its own and
+/// the host stops where it starts. A new entry's size is
 /// the distance to the next entry - the rule `size_inferred` names - capped at
 /// the end of its section.
 fn fold_tls_callbacks(found: &mut Vec<FunctionEntry>, callbacks: &[u64], sections: &[SectionInfo]) {
@@ -176,9 +176,9 @@ fn fold_tls_callbacks(found: &mut Vec<FunctionEntry>, callbacks: &[u64], section
     let mut added = Vec::new();
     for &rva in &callbacks {
         // An entry whose size is an exact boundary holds the address: add the
-        // evidence there. An inferred size is only the distance to the next
-        // entry, so an address inside it is a new entry and the host stops
-        // where it starts (otherwise the evidence lands on the wrong one).
+        // evidence there. An inferred size is not a boundary, so an address
+        // inside it is a new entry and the host stops where it starts -
+        // otherwise the evidence lands on the wrong entry.
         let holder = found.iter_mut().find(|entry| {
             rva == entry.rva
                 || (!entry.size_inferred
@@ -5562,9 +5562,9 @@ mod tests {
     }
 
     /// A callback inside an inferred-size entry is a new entry, not evidence
-    /// for the host: an inferred length is only the distance to the next
-    /// entry, so the host stops where the callback starts - otherwise the
-    /// evidence lands on whichever entry happens to span the address.
+    /// for the host: an inferred length is not a boundary, so the host stops
+    /// where the callback starts - otherwise the evidence lands on whichever
+    /// entry happens to span the address.
     ///
     /// mutate: M8 (a callback inside an inferred entry labels the host) - the
     /// new entry is what catches it.
