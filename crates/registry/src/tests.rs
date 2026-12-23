@@ -1321,6 +1321,10 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     // Closing the session drops its baseline too: a fresh session under the
     // same id starts with none.
     assert!(registry.close("s1"));
+    assert!(
+        registry.lock().baselines.is_empty(),
+        "close drops the baseline too: a kept one leaks a whole snapshot"
+    );
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();

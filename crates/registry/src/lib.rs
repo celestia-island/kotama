@@ -187,7 +187,7 @@ pub enum ScanError {
     Denied(Verdict),
     /// 没有这个 `scan_id`（或它属于的会话已经关闭）。
     UnknownScan,
-    /// 这个会话里没有基线：`scan_start` 还没跑过（或基线属于已关闭的同 id 旧会话）。
+    /// 这个会话里没有基线：`scan_start` 还没跑过，或同 id 的会话已重注册（基线属于新会话，旧 handle 取不到）。
     NoBaseline,
     /// 区域枚举失败。
     Host(kotama_host::HostError),
@@ -883,6 +883,7 @@ impl Registry {
         // mutate: M6 (close keeps the handle)
         let mut state = self.lock();
         state.scans.retain(|_, scan| scan.session_id != id);
+        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)
         state.baselines.remove(id);
         state.sessions.remove(id).is_some()
     }
