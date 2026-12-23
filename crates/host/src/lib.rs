@@ -449,9 +449,11 @@ impl TargetProcess {
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
     /// `duration`，返回命中数；到时卸下断点、分离。
     ///
-    /// 这是本 crate 的第一个侵入式读：目标被 `PTRACE_ATTACH` 停住、一个字节被
-    /// 换成 `0xCC`、跑、再换回来。该由哪个 capability 把门还没裁（今天 catalog
-    /// 把 `live_trace` 标成 `ReadMemory`；见 PLAN）。registry 在接面时定。
+    /// 这是侵入式观察：目标被 `PTRACE_ATTACH` 停住、一个字节被
+    /// 换成 `0xCC`、跑、再换回来——目标内存改了一瞬，线程也停了。
+    /// 门是 `Capability::Trace`（2026-12-23 裁决；catalog 已这样声明），不在只读集里。
+    /// registry 侧的门随面上接线一起落：接 `Registry::trace` 时以 `Trace` 判，
+    /// 并镜像 `a_read_only_session_may_not_stop_the_target`。
     ///
     /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
     /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，

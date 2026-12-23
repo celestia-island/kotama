@@ -42,8 +42,8 @@
     {
       "name": "M6 close keeps the handle",
       "file": "r",
-      "find": "        self.lock().sessions.remove(id).is_some()",
-      "repl": "        self.lock().sessions.contains_key(id)"
+      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.sessions.remove(id).is_some()",
+      "repl": "        // mutate: M6 (close keeps the handle)\n        let _ = id;\n        false"
     },
     {
       "name": "M7 handle handed out without an allowed decision",

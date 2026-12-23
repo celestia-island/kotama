@@ -26,8 +26,8 @@ fn the_catalog_is_within_budget() {
     );
 }
 
-/// Write-class tools are declared but not in the default list: only the
-/// read-only set is registered without a grant.
+/// Write-class tools are declared but carry the change label; what a session sees
+/// is `registered_for` on its grant.
 ///
 /// mutate: writes-registered-by-default (every tool in `tools/list` hands an
 /// agent the means to write before any capability was granted).
@@ -49,7 +49,7 @@ fn write_tools_are_not_registered_by_default() {
     let report = check().unwrap();
     assert_eq!(
         report.registered_by_default, 20,
-        "20 in the default list: every read-only tool plus the two plan precursors (they only compute); the three that execute a change are not"
+        "20 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 18 of them"
     );
 }
 
@@ -392,8 +392,8 @@ fn the_wire_list_matches_its_snapshot() {
 
 /// The gate a transport actually consults takes the session's grant. A write
 /// tool reaches the list only when the grant names its capability; with the
-/// read-only grant, it does not. So does a tool that stops threads: it is
-/// listed by default but needs `Trace`, which a fresh session does not hold.
+/// read-only grant, it does not. So does a tool that stops threads:
+/// `registered_for` follows the grant, and a fresh session does not hold `Trace`.
 ///
 /// mutate: grant-ignored (a `registered_for` that answers like the default
 /// hands every session the means to write before any capability was granted).
@@ -414,7 +414,7 @@ fn the_grant_decides_which_tools_a_session_sees() {
         if stops {
             assert!(
                 tool.registered_by_default(),
-                "{} is still listed",
+                "{} executes no change: the static label holds",
                 tool.name
             );
             assert!(tool.registered_for(&tracer), "{} with Trace", tool.name);

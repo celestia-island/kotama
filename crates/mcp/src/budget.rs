@@ -96,9 +96,11 @@ impl std::error::Error for BudgetError {}
 pub struct BudgetReport {
     /// How many tools are declared.
     pub tools: usize,
-    /// How many are in the default `tools/list` (read-only).
+    /// How many tools execute no change on the target (the static label;
+    /// not what any transport lists - see `default_bytes`).
     pub registered_by_default: usize,
-    /// How many bytes the default list takes, serialised.
+    /// How many bytes the list a fresh read-only session is shown takes,
+    /// serialised - what `tools/list` answers with `Grant::read_only()`.
     pub default_bytes: usize,
     /// How many bytes the whole catalog takes.
     pub total_bytes: usize,

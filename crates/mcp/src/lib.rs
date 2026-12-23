@@ -82,10 +82,10 @@ pub struct Tool {
     /// values are listed — enumerations belong in prose, never in a `pattern`.
     pub description: &'static str,
     /// Does this tool execute a change on the target (a write, a freeze, a
-    /// hook)? Such a tool is withheld from the default `tools/list` whatever
-    /// its capability. Stopping threads to observe them (`live_stacks`,
-    /// `live_trace`) changes nothing, so they stay listed - only their `Trace`
-    /// grant decides whether a call goes through.
+    /// hook)? A label for the catalogue's accounting; no transport reads it
+    /// (what a session sees is `registered_for`). Stopping threads to observe
+    /// them (`live_stacks`, `live_trace`) changes nothing, so they are `false`
+    /// - and a session is shown them only when its grant names `Trace`.
     pub changes_target: bool,
     /// The JSON Schema of the arguments, as the JSON an MCP client expects.
     /// Assembled by [`Tool::new`] from the properties so the shape stays one
@@ -137,10 +137,11 @@ impl Tool {
 
     /// Is this tool in the `tools/list` a session with this grant sees?
     ///
-    /// This is the gate the transport consults. `registered_by_default` is the
-    /// same question with no grant; a write tool reaches a list only when the
-    /// grant names its capability — and the grant is the registry's record,
-    /// never a reference the caller handed back.
+    /// This is the gate the transport consults, and the only one it does: a
+    /// tool reaches a list only when the grant names its capability - and the
+    /// grant is the registry's record, never a reference the caller handed
+    /// back. So a read-only session does not see `live_stacks` either: listed
+    /// or not is decided by the grant, not by [`Self::registered_by_default`].
     #[must_use]
     pub fn registered_for(&self, grant: &kotama_proto::Grant) -> bool {
         // mutate: M13 (registered_for ignores the grant)
@@ -148,12 +149,12 @@ impl Tool {
             .is_none_or(|capability| grant.has(capability))
     }
 
-    /// Is this tool in the default `tools/list`? Every tool that does not
-    /// execute a change on the target is, whatever capability its call
-    /// needs - a session that lacks the capability still sees the tool and
-    /// is refused by name when it calls. (`Trace` is not in the read-only
-    /// set, and `live_stacks` is still listed: stopping a thread to look at
-    /// it changes nothing.)
+    /// Does this tool execute no change on the target? A static label, used
+    /// for the catalogue's own accounting - NOT by any transport: what a
+    /// session sees is [`Self::registered_for`]. The three that execute a
+    /// change are `false`; `live_stacks` / `live_trace` are `true` (stopping
+    /// a thread to look at it changes nothing) even though a session needs
+    /// `Trace` to be shown them.
     #[must_use]
     pub fn registered_by_default(&self) -> bool {
         // mutate: M6 (every tool registered by default)

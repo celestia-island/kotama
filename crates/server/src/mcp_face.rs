@@ -78,10 +78,10 @@ mod tests {
         registry
     }
 
-    /// A read-only session sees only the tools that need no capability: the
-    /// list is the grant's, not the catalog's.
+    /// A read-only session sees only the tools whose capability its grant names:
+    /// the list is the grant's, not the catalog's.
     #[test]
-    fn a_read_only_grant_sees_only_the_default_tools() {
+    fn a_read_only_grant_sees_only_what_its_grant_calls() {
         let registry = registry_with(&[("ro", Grant::read_only())]);
         let listed = tools_list(&registry, &json!({ "session": "ro" })).expect("lists");
         let names: Vec<&str> = listed["tools"]
@@ -90,9 +90,8 @@ mod tests {
             .iter()
             .map(|tool| tool["name"].as_str().expect("name"))
             .collect();
-        // What a read-only session sees: listed by default AND callable with
-        // its grant. live_stacks / live_trace are listed but need Trace, so a
-        // read-only session does not see them here.
+        // What a read-only session sees: the tools its grant names. live_stacks /
+        // live_trace need Trace, which a read-only grant does not hold - absent.
         let read_only = Grant::read_only();
         let callable: Vec<&str> = kotama_mcp::tools()
             .iter()
