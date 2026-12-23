@@ -119,7 +119,8 @@ fn functions_emits_the_table_deterministically() {
     let mut sorted = rvas.clone();
     sorted.sort_unstable();
     assert_eq!(rvas, sorted, "rows are by ascending RVA");
-    // The fourteen short names of Evidence::short(), in enum order.
+    // The fourteen short names of Evidence::short(), in enum order. The lookup
+    // below catches a row whose short name is not in the list. comment-gate-ok: the tiny ELF fixture has no PE TLS callback, so no mutation in this crate can red the new entry.
     const SHORT_NAMES: [&str; 14] = [
         "sym",
         "dynsym",
