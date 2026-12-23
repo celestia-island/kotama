@@ -3370,9 +3370,8 @@ mod tests {
     /// with the file offset derived from the section table (the PE format's
     /// own arithmetic, independent of the parser under test).
     ///
-    /// mutate: M5 (a null callback pointer is reported as a cut) and
-    /// mutate: M6 (a bad callback pointer erases the whole directory) - this
-    /// test is what tells the honest empty list from the cut one.
+    /// mutate: M5 (a null callback pointer is reported as a cut) - this test
+    /// is what tells the honest empty list from the cut one.
     #[test]
     fn a_null_callback_pointer_yields_no_callbacks() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -3484,6 +3483,8 @@ mod tests {
     /// with no entries and the cut said - not walked, and not read on into the
     /// next section's bytes. The first review's S2: a single u32 could make
     /// the parse take twenty seconds.
+    ///
+    /// mutate: M9 (the debug size is trusted beyond its section).
     #[test]
     fn a_debug_directory_size_beyond_its_section_is_cut_quickly() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {

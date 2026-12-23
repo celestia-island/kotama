@@ -106,11 +106,11 @@ pub mod debug_kind {
     pub const MPX: u32 = 15;
     /// The reproducible-build record (lld writes a zero-size one).
     pub const REPRO: u32 = 16;
-    /// 17 (`EMBEDDED_PORTABLE_PDB`) is not named by `object` 0.41; left out so
-    /// the table stays what the dependency can verify.
+    // 17 (`EMBEDDED_PORTABLE_PDB`) is not named by `object` 0.41; left out so
+    // the table stays what the dependency can verify.
     /// Spectre mitigations (SPGO).
     pub const SPGO: u32 = 18;
-    /// 19 is unnamed by the spec.
+    // 19 is unnamed by the spec.
     /// Extended DLL characteristics (a `u16` of flags).
     pub const EX_DLLCHARACTERISTICS: u32 = 20;
 }
