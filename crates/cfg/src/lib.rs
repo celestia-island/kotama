@@ -487,24 +487,21 @@ pub const HEX_MAX_LEN: usize = 65536;
 ///
 /// 名字带 `_window`：`hex` 在这个模块里已经是地址格式化函数。
 ///
-/// `rva` 是窗口起点，`len` 是请求的字节数（1..=[`HEX_MAX_LEN`]）。落在已映射段外
-/// 或不可读的尾部被**诚实截掉**：`bytes` 的长度就是实际读到的数，不补零；
-/// `segment` 是覆盖起点的**可执行段**（地址空间的段表只列可执行段）；起点不在可执行段里（ELF 头、数据段）时为 `None`，字节照读。
+/// `rva` 是窗口起点，`len` 是请求的字节数（1..=[`HEX_MAX_LEN`]）。文件地址空间
+/// 按节背书、一次读必须落在一个节内，所以窗口越过节尾被**诚实截掉**（不跨节续读）：
+/// `bytes` 的长度就是实际读到的数，不补零。`segment` 是覆盖起点、有字节背书的那个节
+/// （含非可执行节，权限位真实）；起点不在任何这类节里（ELF 头、NOBITS 节）时为 `None`、`len` 为 0。
 ///
 /// # Errors
 /// [`HexError::ZeroLen`] / [`HexError::TooLong`]：`len` 不在 `1..=65536`。
 pub fn hex_window(module: &LoadedModule, rva: u64, len: usize) -> Result<HexJson, HexError> {
     check_hex_len(len)?;
     let space = module.address_space();
-    // Read in pages straight from the address space: its backing ranges
-    // cover every mapped byte of the image (the ELF header included), while
-    // `segments()` lists only the executable ones. A window that runs past
-    // the backing, or into an unreadable hole, is shortened - not padded.
     // The file address space answers a read only when the whole span sits
-    // inside ONE backing range (a section / segment): a window that straddles
-    // two sections, or asks for more than the section holds, is `None`.
-    // So find the longest readable prefix by doubling then bisecting, and
-    // read it in one go. A start that is not readable at all yields none.
+    // inside ONE backed section (a section with file bytes behind it: the
+    // ELF header and NOBITS sections such as .bss have none). A window that
+    // runs past that section, or starts outside any, is cut - not padded:
+    // find the longest readable prefix, then read it in one go.
     let readable = readable_prefix(&space, rva, len);
     let mut bytes = String::with_capacity(readable * 2);
     if readable > 0 {
@@ -517,8 +514,8 @@ pub fn hex_window(module: &LoadedModule, rva: u64, len: usize) -> Result<HexJson
         }
     }
     let read = readable;
-    // The executable segment covering the start, when there is one: the
-    // address space's segment list is the executable ones only.
+    // The section covering the start, with its real permission bits - any
+    // section backed by file bytes, executable or not.
     let segment = space.segment_at(rva).map(|segment| SegmentJson {
         rva: hex(segment.rva),
         size: segment.size,
@@ -538,7 +535,8 @@ pub fn hex_window(module: &LoadedModule, rva: u64, len: usize) -> Result<HexJson
 
 /// 从 `rva` 起最多 `len` 字节里，地址空间一次能读出的最长前缀。
 ///
-/// 翻倍探到第一个读不出的长度，再二分收敛；`len` 本身可读时直接就是 `len`。
+/// `len` 本身可读时直接就是 `len`；否则在 `[1, len]` 上二分收敛（先探 1 字节，
+/// 起点不可读就是 0）——没有翻倍阶段。
 fn readable_prefix(space: &dyn kotama::AddressSpace, rva: u64, len: usize) -> usize {
     if space.read(rva, 1).is_none() {
         return 0;
