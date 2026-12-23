@@ -6,7 +6,8 @@
   ],
   "files": {
     "lib": "crates/contract/src/lib.rs",
-    "cfg": "crates/contract/src/cfg.rs"
+    "cfg": "crates/contract/src/cfg.rs",
+    "hex": "crates/contract/src/hex.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -69,6 +70,18 @@
       "file": "lib",
       "find": "    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)\n    Ok(Some(ContractSchema {\n        name: version,\n        version,\n        fields,\n        schema,",
       "repl": "    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)\n    let mut schema = schema;\n    schema[\"additionalProperties\"] = serde_json::Value::Bool(false);\n    Ok(Some(ContractSchema {\n        name: version,\n        version,\n        fields,\n        schema,"
+    },
+    {
+      "name": "M12 the schema drops a field the wire still sends",
+      "file": "cfg",
+      "find": "    // mutate: M12 (the schema drops a field the wire still sends)\n    #[serde(skip_serializing_if = \"std::ops::Not::not\")]\n    #[ts(optional = nullable)]\n    pub external: bool,",
+      "repl": "    // mutate: M12 (the schema drops a field the wire still sends)\n    #[serde(skip_serializing_if = \"std::ops::Not::not\")]\n    #[ts(optional = nullable)]\n    #[schemars(skip)]\n    pub external: bool,"
+    },
+    {
+      "name": "M13 an address declared as a number",
+      "file": "hex",
+      "find": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    pub rva: String,",
+      "repl": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    #[schemars(with = \"u64\")]\n    pub rva: String,"
     }
   ],
   "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."

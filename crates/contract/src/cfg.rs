@@ -174,6 +174,7 @@ pub struct EdgeJson {
     /// 目标是否落在本函数任何块之外（缺省 = `false`）。
     // `nullable` 只借它拿到 `?:`（`#[ts(optional)]` 要求 `Option`，这里是 `bool`）；
     // 类型保持原样，所以线上只会缺省或 `true`，永不为 `null`。这行不进 .ts。
+    // mutate: M12 (the schema drops a field the wire still sends)
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional = nullable)]
     pub external: bool,

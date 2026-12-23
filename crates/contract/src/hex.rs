@@ -16,6 +16,7 @@ pub struct HexJson {
     /// 模块身份与容器信息。
     pub module: ModuleJson,
     /// 窗口起点 RVA（小写 `0x%x` 字符串）。
+    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)
     pub rva: String,
     /// 实际读到的字节数（JSON number）；少于请求的 `len` = 窗口越过了可读范围的尾部。
     pub len: usize,
