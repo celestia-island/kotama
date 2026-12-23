@@ -220,4 +220,41 @@ describe("the shell", () => {
     await nextTick();
     expect(wrapper.find(".kotama-hex-empty").text()).toContain("no section");
   });
+  it("shows the section's bounds and permission letters in the header and the subject", async () => {
+    // mutate: segment-letters-dropped (the header stops naming the section or
+    // its permissions) and mutate: subject-cleared (the bar centre goes empty) -
+    // both are caught here, once with an executable section and once with a
+    // writable one.
+    for (const [segment, letters] of [
+      [{ rva: "0x2000", size: 24, read: true, write: false, execute: true }, "xr"],
+      [{ rva: "0x2000", size: 24, read: true, write: true, execute: false }, "wr"],
+    ] as const) {
+      invoke.mockResolvedValue({
+        schema: "kotama.hex/1",
+        module: { id: "0".repeat(64), container: "elf64", arch: "x86_64", bitness: 64, base: "0x0" },
+        rva: "0x2000",
+        len: 2,
+        bytes: "4142",
+        segment,
+      });
+      const wrapper = mountShell();
+      await nextTick();
+      const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text() === "Hex");
+      await tab!.trigger("click");
+      await nextTick();
+      await wrapper.find("input[placeholder=\"/bin/ls\"]").setValue("/bin/ls");
+      await wrapper.find("input[placeholder=\"0x1040\"]").setValue("0x2000");
+      await wrapper.find(".kotama-bar-actions [aria-label=Open]").trigger("click");
+      await new Promise((r) => setTimeout(r, 0));
+      await nextTick();
+      const header = wrapper.find(".kotama-hex header").text();
+      expect(header).toContain("0x2000+24");
+      const shown = header
+        .slice(header.indexOf("0x2000+24") + "0x2000+24".length)
+        .trim();
+      expect(shown, "permission letters").toBe(letters);
+      expect(wrapper.find(".kotama-bar-center").text()).toContain("0x2000 · 2 bytes");
+      wrapper.unmount();
+    }
+  });
 });

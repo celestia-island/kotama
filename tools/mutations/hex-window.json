@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-cfg",
+    "--test",
+    "hex_len"
+  ],
+  "files": {
+    "c": "crates/cfg/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M12 the hex length guard is dropped",
+      "file": "c",
+      "find": "    if len == 0 {\n        return Err(HexError::ZeroLen);\n    }\n    if len > HEX_MAX_LEN {\n        return Err(HexError::TooLong(len));\n    }",
+      "repl": "    let _ = len;"
+    }
+  ]
+}
