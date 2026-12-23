@@ -764,48 +764,82 @@ fn each_schema_carries_a_field_only_it_has() {
     }
 }
 
-/// The schema's optional set equals the TypeScript's: a field the TS binding
-/// marks `?:` is exactly a field the schema leaves out of `required`. Both are
-/// derived from the same DTO, and this pins that the schema generator describes
-/// the serializer (the wire) - under schemars' default deserializer contract the
-/// two come out the wrong way round (a field omitted when false is called
-/// required; one always present is called optional).
+/// The schema's optional set equals the TypeScript's - at the top level and
+/// in every nested definition: a field the TS binding marks `?:` is exactly a
+/// field the schema leaves out of `required`. Both are derived from the same
+/// DTO, and this pins that the generator describes the serializer (the wire) -
+/// under schemars' default deserializer contract the two come out the wrong
+/// way round (a field omitted when false is called required; one always
+/// present is called optional). The first review's wrong `required`s sat
+/// four to one in the nested definitions, so a top-level-only check would
+/// have missed most of them.
 ///
 /// mutate: M10 (the schema generated under the deserializer contract) - the
 /// required set flips and this is the first to say so.
 #[test]
 fn the_schema_optional_set_matches_the_typescript_one() {
     let config = ts_rs::Config::default();
-    for (name, decl) in [
+    // Every definition a schema may name in `$defs`, by its key (the Rust type
+    // name) -> the TypeScript declaration of the same type.
+    let decls: &[(&str, String)] = &[
+        ("ModuleJson", ModuleJson::decl(&config)),
+        ("FunctionMetaJson", FunctionMetaJson::decl(&config)),
+        ("PageJson", PageJson::decl(&config)),
+        ("NodeJson", NodeJson::decl(&config)),
+        ("EdgeJson", EdgeJson::decl(&config)),
+        ("HoleJson", HoleJson::decl(&config)),
+        ("SymbolJson", SymbolJson::decl(&config)),
+        ("BoundsJson", BoundsJson::decl(&config)),
+        ("LayoutJson", LayoutJson::decl(&config)),
+        ("TerminatorJson", TerminatorJson::decl(&config)),
+        ("TableSlotJson", TableSlotJson::decl(&config)),
+        ("FunctionRowJson", FunctionRowJson::decl(&config)),
+        ("SegmentJson", SegmentJson::decl(&config)),
+    ];
+    for (name, top) in [
         ("kotama.cfg/1", CfgJson::decl(&config)),
         ("kotama.functions/1", FunctionsJson::decl(&config)),
         ("kotama.pseudo/1", PseudoJson::decl(&config)),
         ("kotama.hex/1", HexJson::decl(&config)),
     ] {
-        // `field?: type,` at the top level of the declaration only: the
-        // binding nests the other types' fields in the same file.
-        let ts_optional: std::collections::BTreeSet<String> = decl
-            .lines()
-            .filter_map(|line| line.trim().strip_suffix(','))
-            .filter_map(|line| line.split_once("?:"))
-            .map(|(field, _)| field.trim().to_string())
-            .collect();
         let got = schema_of(name).expect("derives").expect("a contract");
-        let props: std::collections::BTreeSet<&str> = got.schema["properties"]
-            .as_object()
-            .expect("an object schema")
-            .keys()
-            .map(String::as_str)
-            .collect();
-        let required: std::collections::BTreeSet<&str> = got.schema["required"]
-            .as_array()
-            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
-            .unwrap_or_default();
-        let schema_optional: std::collections::BTreeSet<String> =
-            props.difference(&required).map(|f| f.to_string()).collect();
-        assert_eq!(
-            schema_optional, ts_optional,
-            "{name}: the schema's optional fields are the TypeScript's `?:` fields"
-        );
+        assert_optional_sets_agree(name, &got.schema, &top);
+        let defs = got.schema["$defs"].as_object().cloned().unwrap_or_default();
+        for (key, def) in &defs {
+            let (_, decl) = decls
+                .iter()
+                .find(|(k, _)| k == key)
+                .unwrap_or_else(|| panic!("{name}: `{key}` is in the parity table"));
+            assert_optional_sets_agree(&format!("{name} ${key}"), def, decl);
+        }
     }
+}
+
+/// One schema node against one TypeScript declaration: `properties - required`
+/// is exactly the set of `field?:` lines. The declaration's last field shares
+/// its line with the closing `};`, so the line is trimmed of that too.
+fn assert_optional_sets_agree(where_: &str, schema: &serde_json::Value, decl: &str) {
+    let ts_optional: std::collections::BTreeSet<String> = decl
+        .lines()
+        .map(|line| line.trim().trim_end_matches("};").trim())
+        .filter_map(|line| line.strip_suffix(','))
+        .filter_map(|line| line.split_once("?:"))
+        .map(|(field, _)| field.trim().to_string())
+        .collect();
+    let props: std::collections::BTreeSet<&str> = schema["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{where_}: an object schema: {schema}"))
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let required: std::collections::BTreeSet<&str> = schema["required"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let schema_optional: std::collections::BTreeSet<String> =
+        props.difference(&required).map(|f| f.to_string()).collect();
+    assert_eq!(
+        schema_optional, ts_optional,
+        "{where_}: the schema's optional fields are the TypeScript's `?:` fields"
+    );
 }
