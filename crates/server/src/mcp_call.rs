@@ -1,14 +1,14 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Nine tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
-//! are the first things on the other side of it. The other fourteen are declared in the catalog,
+//! Ten tools are wired. `session_open` and `session_status` are the door -
+//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks` and `schema_get`
+//! are the first things on the other side of it. The other thirteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
 //! fourteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the fourteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the thirteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -72,6 +72,8 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
         "snapshot_diff" => snapshot_diff(registry, &arguments),
+        // mutate: M15 (schema_get dropped from the dispatch: the tool answers nothing)
+        "schema_get" => schema_get(&arguments),
         "live_stacks" => live_stacks(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
@@ -452,6 +454,33 @@ fn snapshot_diff(registry: &Registry, arguments: &Value) -> Result<Value, JsonRp
         "capped": outcome.capped,
     }))
 }
+fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
+    let name = arguments
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("schema_get needs a name"))?;
+    // No session and no registry: a contract is public data, and the answer
+    // comes from the crate that defines the DTOs - the one source.
+    let Some(contract) = kotama_contract::schema_of(name)
+        .map_err(|error| JsonRpcError::internal_error(&format!("schema_get: {error}")))?
+    else {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "schema_get: {name:?} is not a contract ({})",
+            kotama_contract::CONTRACT_NAMES
+                .iter()
+                .map(|n| format!("\"{n}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    };
+    Ok(json!({
+        "schema": contract.version,
+        "version": contract.version,
+        "fields": contract.fields,
+        "json_schema": contract.schema,
+    }))
+}
+
 fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -644,6 +673,7 @@ mod tests {
             "snapshot_diff",
             "ptr_scan",
             "live_stacks",
+            "schema_get",
         ];
         let refused = kotama_mcp::tools()
             .iter()
@@ -651,7 +681,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 14,
+            refused.len() >= 13,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1679,6 +1709,82 @@ mod tests {
             "{ghost:?}"
         );
         drop(sentinel);
+    }
+    /// `schema_get` answers from the contract crate: the four wire contracts
+    /// each come back with their schema, the field list and the version; an
+    /// unknown name is refused by name with the known ones listed; a call
+    /// with no name is refused. No session is involved - a contract is public.
+    ///
+    /// mutate: M8 (two contracts answer with each other's schema) -
+    /// the field lists differ, so the per-name check below catches it.
+    #[test]
+    fn schema_get_answers_each_contract_from_the_dto() {
+        let registry = Registry::new();
+        let mut seen = Vec::new();
+        for name in kotama_contract::CONTRACT_NAMES {
+            let result = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "schema_get", "arguments": { "name": name } }),
+                )
+                .expect("a contract"),
+            );
+            assert_eq!(result["schema"], *name);
+            assert_eq!(result["version"], *name);
+            let fields = result["fields"].as_array().expect("fields");
+            assert!(
+                fields.iter().any(|f| f.as_str() == Some("schema")),
+                "{name}: every document names its schema: {result}"
+            );
+            assert_eq!(
+                result["json_schema"]["type"], "object",
+                "{name}: a JSON Schema object: {}",
+                result["json_schema"]
+            );
+            seen.push(fields.clone());
+        }
+        for (i, a) in seen.iter().enumerate() {
+            for b in &seen[i + 1..] {
+                assert_ne!(a, b, "two contracts with the same field list");
+            }
+        }
+        // And a swap is visible on the wire too: each contract's schema carries
+        // a field only it has.
+        for (name, field) in [
+            ("kotama.cfg/1", "nodes"),
+            ("kotama.functions/1", "functions"),
+            ("kotama.pseudo/1", "text"),
+            ("kotama.hex/1", "bytes"),
+        ] {
+            let result = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "schema_get", "arguments": { "name": name } }),
+                )
+                .expect("a contract"),
+            );
+            assert!(
+                result["json_schema"]["properties"].get(field).is_some(),
+                "{name} carries {field}: {result}"
+            );
+        }
+        // Unknown: refused by name, and the known contracts are listed.
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "schema_get", "arguments": { "name": "kotama.cfg/2" } }),
+        )
+        .expect_err("not a contract");
+        assert_eq!(error.code, -32602, "{error:?}");
+        let message = format!("{error:?}");
+        assert!(message.contains("kotama.cfg/2"), "{message}");
+        assert!(
+            message.contains("kotama.hex/1"),
+            "the known ones are named: {message}"
+        );
+        // No name: refused before anything is answered.
+        let error = tools_call(&registry, &json!({ "name": "schema_get", "arguments": {} }))
+            .expect_err("no name");
+        assert_eq!(error.code, -32602, "{error:?}");
     }
     /// ptr_scan 经 tools/call：链的锚是 kotama:// uri，count 一致；坏地址/深度被拒。
     #[cfg(target_os = "linux")]

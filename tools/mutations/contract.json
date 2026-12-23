@@ -45,6 +45,18 @@
       "file": "cfg",
       "find": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    pub start: String,",
       "repl": "    // mutate: M1 (an address typed as a number) / M7 (an address written to the wire as a number)\n    #[serde(serialize_with = \"start_as_number\")]\n    pub start: String,"
+    },
+    {
+      "name": "M8 two contracts answer with each other schema",
+      "file": "lib",
+      "find": "        \"kotama.cfg/1\" => (\n            \"kotama.cfg/1\",\n            serde_json::to_value(schemars::schema_for!(CfgJson))?,\n        ),\n        \"kotama.functions/1\" => (\n            \"kotama.functions/1\",\n            serde_json::to_value(schemars::schema_for!(FunctionsJson))?,\n        ),",
+      "repl": "        \"kotama.cfg/1\" => (\n            \"kotama.cfg/1\",\n            serde_json::to_value(schemars::schema_for!(FunctionsJson))?,\n        ),\n        \"kotama.functions/1\" => (\n            \"kotama.functions/1\",\n            serde_json::to_value(schemars::schema_for!(CfgJson))?,\n        ),"
+    },
+    {
+      "name": "M9 the field list stops following the schema",
+      "file": "lib",
+      "find": "        .filter_map(|(key, _)| CONTRACT_FIELD_NAMES.iter().copied().find(|f| f == key))",
+      "repl": "        .filter_map(|(key, _)| (key == \"schema\").then_some(\"schema\"))"
     }
   ],
   "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."

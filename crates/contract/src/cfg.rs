@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 /// `kotama.cfg/1` 顶层文档。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct CfgJson {
     /// 契约版本串（`kotama.cfg/1`）。结构不兼容才加一。
     pub schema: &'static str,
@@ -37,7 +37,7 @@ pub struct CfgJson {
 }
 
 /// 模块身份与容器信息。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct ModuleJson {
     /// 模块内容指纹（64 个 hex 字符，不是地址）。
     pub id: String,
@@ -52,7 +52,7 @@ pub struct ModuleJson {
 }
 
 /// 函数元信息：身份、符号、长度与边界可信度。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct FunctionMetaJson {
     /// 函数身份的 URI（`kotama://<模块 id>/<rva hex>`）。
     pub uri: String,
@@ -83,7 +83,7 @@ pub struct FunctionMetaJson {
 }
 
 /// 函数体边界与它的可信度（`inferred` 时 CFG 完整性随之打折）。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct BoundsJson {
     /// 边界可信度：`exact` / `inferred`。
     pub trust: &'static str,
@@ -93,7 +93,7 @@ pub struct BoundsJson {
 }
 
 /// 本页的分页信息。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct PageJson {
     /// 游标（小写 `0x%x` 字符串）：非空页 = 本页首块地址；空页 = 回显调用方的 `--cursor`；两者都没有时 = 函数入口。
     pub cursor: String,
@@ -120,7 +120,7 @@ fn start_as_number<S: serde::Serializer>(value: &str, serializer: S) -> Result<S
 }
 
 /// 一个基本块节点。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct NodeJson {
     /// 块首地址（全文档唯一、跨页稳定；非 `external` 时 `edge.to` 只引用它）。
     pub id: String,
@@ -142,7 +142,7 @@ pub struct NodeJson {
 }
 
 /// 块的终结符：类别、锚点、助记符与静态目标。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct TerminatorJson {
     /// 终结符类别短名（open enum：`fallthrough` / `cond-branch` / `jump` / `indirect-jump` / `call` / `indirect-call` / `return` / `trap` / `invalid`）。
     pub kind: &'static str,
@@ -159,7 +159,7 @@ pub struct TerminatorJson {
 }
 
 /// 一条后继边。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct EdgeJson {
     /// 源块首地址（小写 `0x%x` 字符串，引用某个 `node.id`）。
     pub from: String,
@@ -188,7 +188,7 @@ pub struct EdgeJson {
 }
 
 /// 跳转表手臂的槽位来源。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct TableSlotJson {
     /// 表在映像里的基址（小写 `0x%x` 字符串）。
     pub base: String,
@@ -206,7 +206,7 @@ pub struct TableSlotJson {
 }
 
 /// 一个符号条目（函数入口与符号表里的直接调用目标）。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct SymbolJson {
     /// 符号地址（小写 `0x%x` 字符串）。
     pub addr: String,
@@ -219,7 +219,7 @@ pub struct SymbolJson {
 }
 
 /// 布局**建议**：消费方可整段丢弃。只有层号与次序，没有任何坐标。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct LayoutJson {
     /// 最长路径分层的层号；键是十六进制块首地址字符串，**键序无语义**。
     pub rank: BTreeMap<String, u32>,
@@ -228,7 +228,7 @@ pub struct LayoutJson {
 }
 
 /// 一个洞：控制流中断的位置与原因。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct HoleJson {
     /// 洞所在地址（小写 `0x%x` 字符串）；函数首条指令就非法时退化为 `bounds.limit`。
     pub at: String,

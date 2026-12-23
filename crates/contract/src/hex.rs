@@ -9,7 +9,7 @@ use crate::cfg::ModuleJson;
 use serde::Serialize;
 
 /// `kotama.hex/1` 顶层文档。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct HexJson {
     /// 契约版本串（`kotama.hex/1`）。结构不兼容才加一。
     pub schema: &'static str,
@@ -27,7 +27,7 @@ pub struct HexJson {
 }
 
 /// 窗口起点所在的段。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct SegmentJson {
     /// 段起始 RVA（小写 `0x%x` 字符串）。
     pub rva: String,

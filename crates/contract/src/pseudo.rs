@@ -10,7 +10,7 @@ use crate::functions::FunctionRowJson;
 use serde::Serialize;
 
 /// `kotama.pseudo/1` 顶层文档。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct PseudoJson {
     /// 契约版本串（`kotama.pseudo/1`）。结构不兼容才加一。
     pub schema: &'static str,

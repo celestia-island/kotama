@@ -2131,6 +2131,7 @@ dependencies = [
 name = "kotama-contract"
 version = "0.1.0"
 dependencies = [
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "ts-rs",
@@ -2352,6 +2353,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "kirino-config 0.10.0",
+ "kotama-contract",
  "kotama-host",
  "kotama-mcp",
  "kotama-proto",

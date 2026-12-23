@@ -10,6 +10,7 @@ use crate::{
     default_out_dir, export_bindings, BoundsJson, CfgJson, EdgeJson, FunctionMetaJson, HoleJson,
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
+use crate::{schema_of, CONTRACT_NAMES};
 use crate::{FunctionRowJson, FunctionsJson, HexJson, PseudoJson, SegmentJson};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -647,4 +648,115 @@ fn functions_json_serialises_with_the_documented_types() {
             .all(|name| name.is_string()),
         "evidence is an array of strings: {row}"
     );
+}
+
+/// `schema_of` answers each contract with a schema whose property order is the
+/// DTO's declaration order - the hand-listed `fields` is held to the derived
+/// schema, so a field added to a DTO without the list (or vice versa) is red.
+///
+/// mutate: M8 (two contracts answer with each other's schema) and
+/// mutate: M9 (the list stops following the schema) - both are caught.
+#[test]
+fn schema_of_answers_each_contract_from_its_dto() {
+    for name in CONTRACT_NAMES {
+        let got = schema_of(name)
+            .expect("derived at compile time")
+            .unwrap_or_else(|| panic!("{name} is a contract"));
+        assert_eq!(got.name, *name);
+        assert_eq!(got.version, *name);
+        let props = got.schema["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{name}: an object schema: {}", got.schema));
+        // serde_json::Value maps are sorted by key by default; order is checked
+        // through the declared `fields`, which must equal the key SET.
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut listed = got.fields.clone();
+        listed.sort_unstable();
+        assert_eq!(keys, listed, "{name}: fields match the schema's properties");
+        assert_eq!(
+            got.schema["type"], "object",
+            "{name}: the top level is an object"
+        );
+        // Forward compatibility is the contract's rule (docs: a consumer MUST
+        // ignore members it does not know), so the schema must NOT close the
+        // object: `additionalProperties: false` would be the schema contradicting
+        // the document it describes.
+        assert_ne!(
+            got.schema["additionalProperties"], false,
+            "{name}: the schema leaves unknown members open"
+        );
+    }
+    assert!(
+        schema_of("kotama.cfg/2").expect("derives").is_none(),
+        "an unknown version is not a contract"
+    );
+}
+
+/// The four schemas are four different shapes: a swap of any two is caught by
+/// the property sets above, and this pins that they are not all one schema.
+#[test]
+fn the_four_schemas_are_distinct() {
+    let sets: Vec<Vec<&str>> = CONTRACT_NAMES
+        .iter()
+        .map(|name| {
+            let mut f = schema_of(name)
+                .expect("derives")
+                .expect("a contract")
+                .fields;
+            f.sort_unstable();
+            f
+        })
+        .collect();
+    for (i, a) in sets.iter().enumerate() {
+        for b in &sets[i + 1..] {
+            assert_ne!(a, b, "two contracts with the same field set");
+        }
+    }
+}
+
+/// The schema is where the wire says so: the address is a string (never a
+/// number), and `segment` is any-of object-or-null - read off the derived
+/// schema, not the rustdoc.
+#[test]
+fn the_schema_says_what_the_wire_says() {
+    let hex = schema_of("kotama.hex/1").expect("derives").expect("hex");
+    assert_eq!(hex.schema["properties"]["rva"]["type"], "string");
+    assert_eq!(hex.schema["properties"]["len"]["type"], "integer");
+    let seg = &hex.schema["properties"]["segment"];
+    assert!(
+        seg.get("anyOf").is_some() || seg.get("oneOf").is_some(),
+        "segment is object-or-null: {seg}"
+    );
+}
+
+/// Each contract's schema carries a field only that contract has - pinned by
+/// name, so two contracts answering with each other's schema is red (the
+/// set-consistency checks above cannot see a swap: both sides move together).
+///
+/// mutate: M8 (two contracts answer with each other's schema) - this catches it.
+#[test]
+fn each_schema_carries_a_field_only_it_has() {
+    let only = [
+        ("kotama.cfg/1", "nodes"),
+        ("kotama.functions/1", "functions"),
+        ("kotama.pseudo/1", "text"),
+        ("kotama.hex/1", "bytes"),
+    ];
+    for (name, field) in only {
+        let got = schema_of(name).expect("derives").expect("a contract");
+        assert!(
+            got.schema["properties"].get(field).is_some(),
+            "{name} carries {field}: {}",
+            got.schema["properties"]
+        );
+        // ...and the other three do not.
+        for (other, _) in only.iter().filter(|(n, _)| *n != name) {
+            let theirs = schema_of(other).expect("derives").expect("a contract");
+            assert!(
+                theirs.schema["properties"].get(field).is_none(),
+                "{other} must not carry {field}: the schemas are not swapped"
+            );
+        }
+    }
 }

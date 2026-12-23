@@ -8,7 +8,7 @@ use crate::cfg::ModuleJson;
 use serde::Serialize;
 
 /// `kotama.functions/1` 顶层文档。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct FunctionsJson {
     /// 契约版本串（`kotama.functions/1`）。结构不兼容才加一。
     pub schema: &'static str,
@@ -21,7 +21,7 @@ pub struct FunctionsJson {
 }
 
 /// 函数表的一行：入口、名字、长度与证据。
-#[derive(Serialize, ts_rs::TS)]
+#[derive(Serialize, ts_rs::TS, schemars::JsonSchema)]
 pub struct FunctionRowJson {
     /// 入口 RVA（小写 `0x%x` 字符串）。
     pub rva: String,
