@@ -6,6 +6,7 @@
 //! - `dynsym`：ELF dynsym 导出的函数
 //! - `pdata`：PE64 `.pdata` 的 `RUNTIME_FUNCTION`（编译器自记的精确边界）
 //! - `entry`：映像入口点
+//! - `tls_callback`：PE TLS 回调（数据目录索引 9）——加载器在入口点**之前**调用
 //! - `call`：可执行节的直接 `call` 目标（线性反汇编收集；strip 二进制的主要信号）
 //! - `pointer`：非执行节里的函数指针（回调表 / vtable / 手工分派表）
 //! - `immediate`：代码里的绝对地址立即数（`push offset` / `mov reg, offset`）
@@ -170,9 +171,15 @@ pub fn discover(module: &LoadedModule) -> Vec<FunctionEntry> {
     // The PE exception directory is a static-only extra that `discover_impl` adds
     // for the x86 path, which `discover_with` reaches on its own.
     let space = module.address_space();
+    // The TLS callback list is another static-only seed: a live process has no
+    // data directories to read it from.
+    let tls_callbacks: Vec<u64> = module
+        .tls
+        .as_ref()
+        .map_or_else(Vec::new, |tls| tls.callbacks.clone());
     let mut found = match module.arch {
         kotama_image::Arch::X86_64 | kotama_image::Arch::X86 => {
-            discover_impl(view, &space, module.exception_directory)
+            discover_impl(view, &space, module.exception_directory, &tls_callbacks)
         }
         _ => discover_with(view, &space),
     };
@@ -266,13 +273,14 @@ pub fn discover_with(view: ScanView<'_>, space: &dyn AddressSpace) -> Vec<Functi
     if !view.arch.is_disassemblable() {
         return Vec::new();
     }
-    discover_impl(view, space, None)
+    discover_impl(view, space, None, &[])
 }
 
 fn discover_impl(
     view: ScanView<'_>,
     space: &dyn AddressSpace,
     exception_directory: Option<DataDirectory>,
+    tls_callbacks: &[u64],
 ) -> Vec<FunctionEntry> {
     let module = ViewAdapter {
         container: view.container,
@@ -413,6 +421,21 @@ fn discover_impl(
         .filter(|s| s.executable && s.size > 0)
         .map(|s| (s.rva, s.size))
         .collect();
+    // 4b) PE TLS 回调：加载器在入口点**之前**调用的函数入口（TLS 目录索引 9）。
+    //     它们本来也经 `.pdata` / 指针表被找到；这里补的是「加载器自己点名」的证据，
+    //     以及两表被壳剥掉时的覆盖。落在可执行段外的是坏目录值，不种。
+    for &callback_rva in tls_callbacks {
+        let in_exec = exec_ranges
+            .iter()
+            .any(|(start, size)| callback_rva >= *start && callback_rva < start + size);
+        if in_exec {
+            table
+                .entry(callback_rva)
+                .or_default()
+                .evidence
+                .insert(Evidence::TlsCallback);
+        }
+    }
     for target in direct_call_targets(&module, &exec_ranges) {
         table
             .entry(target)
@@ -2595,6 +2618,46 @@ mod tests {
             .any(|f| f.evidence.contains(&Evidence::Pdata) && f.rva >= 0x1000));
     }
 
+    /// A PE TLS callback is seeded under its own evidence: the loader calls it
+    /// before the entry point, on both bitnesses. The entry was already reached
+    /// through the pointer table - this is the label the loader's own list adds.
+    ///
+    /// mutate: M1 (the TLS callbacks are not seeded) - the evidence is what catches it.
+    #[test]
+    fn pe_tls_callbacks_are_labelled_with_their_own_evidence() {
+        for (rel, expected) in [
+            ("x86_64-windows-gnu/-O2/loops.exe", [0x14b0_u64, 0x1540]),
+            ("x86-windows-gnu/-O2/loops.exe", [0x1490_u64, 0x1510]),
+        ] {
+            let Some(path) = fixture(rel) else {
+                eprintln!("skip: fixtures not built");
+                return;
+            };
+            let module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
+            let tls = module
+                .tls
+                .as_ref()
+                .expect("the fixture has a TLS directory");
+            assert_eq!(tls.callbacks, expected, "{rel}");
+            let functions = discover(&module);
+            for &rva in &tls.callbacks {
+                let entry = functions
+                    .iter()
+                    .find(|function| function.rva == rva)
+                    .unwrap_or_else(|| panic!("{rel}: callback {rva:#x} is an entry"));
+                assert!(
+                    entry.evidence.contains(&Evidence::TlsCallback),
+                    "{rel}: callback {rva:#x} carries the TLS evidence: {entry:?}"
+                );
+            }
+            let labelled = functions
+                .iter()
+                .filter(|function| function.evidence.contains(&Evidence::TlsCallback))
+                .count();
+            assert_eq!(labelled, 2, "{rel}: exactly the two callbacks are labelled");
+        }
+    }
+
     #[test]
     fn elf_rvas_are_base_normalized() {
         // 归一回归：zig PIE 的 ELF 曾带 0x100000 链接基址（oracle 差分全 0 抓出来的）。
@@ -2994,7 +3057,7 @@ mod tests {
             debug_functions: &[],
             eh_frame_functions: &[],
         };
-        let functions = discover_impl(view, &space, Some(directory));
+        let functions = discover_impl(view, &space, Some(directory), &[]);
         let function = functions
             .iter()
             .find(|function| function.rva == 0x1000)
@@ -3095,7 +3158,7 @@ mod tests {
         };
         let facts = exception_functions_impl(&adapter, Some(directory));
         assert_eq!(facts.len(), 3, "exception facts keep every chunk");
-        let functions = discover_impl(view, &space, Some(directory));
+        let functions = discover_impl(view, &space, Some(directory), &[]);
         let parent = functions
             .iter()
             .find(|function| function.rva == 0x1000)

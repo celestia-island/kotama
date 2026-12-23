@@ -119,8 +119,8 @@ fn functions_emits_the_table_deterministically() {
     let mut sorted = rvas.clone();
     sorted.sort_unstable();
     assert_eq!(rvas, sorted, "rows are by ascending RVA");
-    // The thirteen short names of Evidence::short(), in enum order.
-    const SHORT_NAMES: [&str; 13] = [
+    // The fourteen short names of Evidence::short(), in enum order.
+    const SHORT_NAMES: [&str; 14] = [
         "sym",
         "dynsym",
         "dwarf",
@@ -133,6 +133,7 @@ fn functions_emits_the_table_deterministically() {
         "pointer",
         "immediate",
         "function_starts",
+        "tls_callback",
         "prologue",
     ];
     let mut inferred_rows = 0usize;
@@ -163,7 +164,7 @@ fn functions_emits_the_table_deterministically() {
                 && !name.contains(' ')),
             "evidence is lowercase short names: {row}"
         );
-        // Every short name is one of the thirteen, and the list is in enum
+        // Every short name is one of the fourteen, and the list is in enum
         // order (the set is a BTreeSet over Evidence's declaration order).
         let indices: Vec<usize> = short_names
             .iter()

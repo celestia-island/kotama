@@ -188,6 +188,10 @@ pub enum Evidence {
     /// Mach-O `LC_FUNCTION_STARTS` entry: the loader's own list of function
     /// entry points, present even on a fully stripped binary.
     FunctionStarts,
+    /// PE TLS callback: the loader calls these **before the entry point**, so a
+    /// program can initialise - or hide - things there. Read off the TLS
+    /// directory (data directory index 9), present on a stripped image.
+    TlsCallback,
     /// 16 字节对齐、前面有填充的 `sub esp, imm` 序言。
     PrologueTarget,
 }
@@ -205,6 +209,7 @@ impl Evidence {
             Self::UnwindInfo => "unwind",
             Self::EhFrame => "eh_frame",
             Self::FunctionStarts => "function_starts",
+            Self::TlsCallback => "tls_callback",
             Self::Entry => "entry",
             Self::CallTarget => "call",
             Self::PointerTarget => "pointer",

@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-scan",
+    "--",
+    "pe_tls_callbacks_are_labelled_with_their_own_evidence"
+  ],
+  "files": {
+    "scan": "crates/scan/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the TLS callbacks are not seeded",
+      "file": "scan",
+      "find": "    for &callback_rva in tls_callbacks {\n        let in_exec = exec_ranges\n            .iter()\n            .any(|(start, size)| callback_rva >= *start && callback_rva < start + size);\n        if in_exec {\n            table\n                .entry(callback_rva)\n                .or_default()\n                .evidence\n                .insert(Evidence::TlsCallback);\n        }\n    }",
+      "repl": "    let _ = tls_callbacks;"
+    }
+  ]
+}
