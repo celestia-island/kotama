@@ -187,7 +187,7 @@ pub enum ScanError {
     Denied(Verdict),
     /// 没有这个 `scan_id`（或它属于的会话已经关闭）。
     UnknownScan,
-    /// 这个会话里没有基线：`scan_start` 还没跑过（或它跑在已关闭的会话里）。
+    /// 这个会话里没有基线：`scan_start` 还没跑过（或基线属于已关闭的同 id 旧会话）。
     NoBaseline,
     /// 区域枚举失败。
     Host(kotama_host::HostError),
@@ -371,7 +371,7 @@ struct State {
     /// 下一个 `scan_id` 的号。
     next_scan_id: u64,
     /// 每个会话一份隐式基线：`scan_start` 那一刻的可写区快照；`snapshot_diff` 拿它对现在。
-    baselines: HashMap<String, kotama_host::scanner::Snapshot>,
+    baselines: HashMap<String, StoredBaseline>,
 }
 
 /// 存在注册表里的一个扫描会话，连同它属于哪个 session。
@@ -382,6 +382,14 @@ struct StoredScan {
     /// 版本：并发写回时谁先谁后靠它，读-改-写不会丢更新。
     version: u64,
     session: kotama_host::scanner::ScanSession,
+}
+
+/// 一个会话的隐式基线：`scan_start` 那一刻抓的可写区快照。
+struct StoredBaseline {
+    /// 基线属于哪个会话——强引用，所以同 id 的后来会话不会借到它（地址也不会复用）。
+    session: Arc<Session>,
+    /// 整份可写区快照；`snapshot_diff` 在锁外拿它和新抓的比。
+    snapshot: Arc<kotama_host::scanner::Snapshot>,
 }
 
 impl Default for Registry {
@@ -613,7 +621,13 @@ impl Registry {
             Some(registered) if std::sync::Arc::ptr_eq(&registered.session, &handle) => {}
             _ => return Err(ScanError::Denied(Verdict::Unknown)),
         }
-        state.baselines.insert(id.to_string(), baseline);
+        state.baselines.insert(
+            id.to_string(),
+            StoredBaseline {
+                session: Arc::clone(&handle),
+                snapshot: Arc::new(baseline),
+            },
+        );
         // Bounded: an unbounded map of scans is a slow leak with no release
         // channel on the wire. The oldest is dropped to make room.
         const MAX_SCANS: usize = 8;
@@ -808,6 +822,8 @@ impl Registry {
     /// 两次可写区快照的 8 字节字差异：会话的隐式基线（`scan_start` 时抓的）对现在。
     ///
     /// 门是 `ReadMemory`。一个会话只有一份基线：每次 `scan_start` 把它换成那一刻。
+    /// 基线绑定会话身份——同 id 重注册的会话拿不到旧的；且先于 `now` 取出，
+    /// 所以 `old` 不会比 `new` 更新。
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
@@ -816,15 +832,24 @@ impl Registry {
     pub fn snapshot_diff(&self, id: &str) -> Result<SnapshotDiffOutcome, ScanError> {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
-        // Capture outside the lock: enumerating the regions reads the target.
+        // The baseline belongs to this very session — held strongly, so an id
+        // reused by a later session cannot lend it; and looked up before the
+        // capture, so the baseline is never newer than the `now` it is diffed
+        // against.
+        let baseline = {
+            let state = self.lock();
+            match state.baselines.get(id) {
+                Some(stored) if Arc::ptr_eq(&stored.session, &handle) => {
+                    Arc::clone(&stored.snapshot)
+                }
+                _ => return Err(ScanError::NoBaseline),
+            }
+        };
+        // Capture and diff off the lock: both read the target's regions.
         let now =
             kotama_host::scanner::Snapshot::capture(handle.process()).map_err(ScanError::Host)?;
-        let state = self.lock();
-        let Some(baseline) = state.baselines.get(id) else {
-            return Err(ScanError::NoBaseline);
-        };
         // mutate: M9 (the diff compares the baseline with itself: no change ever shows)
-        let (changes, capped) = kotama_host::scanner::diff_capped(baseline, &now);
+        let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &now);
         Ok(SnapshotDiffOutcome { changes, capped })
     }
     /// The reference for a session, if it is registered.

@@ -60,8 +60,14 @@
     {
       "name": "M9 the snapshot diff compares the baseline with itself",
       "file": "r",
-      "find": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(baseline, &now);",
-      "repl": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(baseline, baseline);"
+      "find": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &now);",
+      "repl": "        // mutate: M9 (the diff compares the baseline with itself: no change ever shows)\n        let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &baseline);"
+    },
+    {
+      "name": "M10 a later scan_start keeps the old baseline",
+      "file": "r",
+      "find": "        state.baselines.insert(\n            id.to_string(),\n            StoredBaseline {\n                session: Arc::clone(&handle),\n                snapshot: Arc::new(baseline),\n            },\n        );",
+      "repl": "        if !state.baselines.contains_key(id) {\n            state.baselines.insert(\n                id.to_string(),\n                StoredBaseline {\n                    session: Arc::clone(&handle),\n                    snapshot: Arc::new(baseline),\n                },\n            );\n        }"
     }
   ]
 }

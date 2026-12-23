@@ -6,7 +6,7 @@
 //! are the first things on the other side of it. The other fourteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! fifteen is answered with an error that names it, not with a result invented to
+//! fourteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
 //! nothing behind it. `session_close` is among the fourteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not

@@ -1300,6 +1300,19 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
         out.changes.len(),
         out.capped
     );
+    // A second `scan_start` re-takes the baseline at that moment: a word
+    // changed before it is no longer a change against the baseline.
+    registry
+        .scan_start(
+            "s1",
+            &kotama_host::scanner::Value::U64(0x8899_aabb_ccdd_eeff),
+        )
+        .expect("the rescan re-takes the baseline");
+    let again = registry.snapshot_diff("s1").expect("diff after rescan");
+    assert!(
+        again.changes.iter().all(|change| change.address != address),
+        "the rescan re-took the baseline: our changed word is not a change any more"
+    );
     // The gate is the registry's: a ghost session is refused, not answered.
     assert!(matches!(
         registry.snapshot_diff("ghost"),
