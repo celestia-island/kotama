@@ -120,7 +120,11 @@ fn functions_emits_the_table_deterministically() {
     sorted.sort_unstable();
     assert_eq!(rvas, sorted, "rows are by ascending RVA");
     // The fourteen short names of Evidence::short(), in enum order. The lookup
-    // below catches a row whose short name is not in the list. comment-gate-ok: the tiny ELF fixture has no PE TLS callback, so no mutation in this crate can red the new entry.
+    // below catches a row whose short name is not in the list, and the
+    // ascending check catches a list that is out of enum order.
+    // mutate: short-names-stale (drop eh_frame from the list) - the lookup
+    // catches the rows that carry it; short-names-order (swap eh_frame and
+    // entry) - the ascending check catches it.
     const SHORT_NAMES: [&str; 14] = [
         "sym",
         "dynsym",

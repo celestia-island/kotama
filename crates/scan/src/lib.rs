@@ -171,18 +171,50 @@ pub fn discover(module: &LoadedModule) -> Vec<FunctionEntry> {
     // The PE exception directory is a static-only extra that `discover_impl` adds
     // for the x86 path, which `discover_with` reaches on its own.
     let space = module.address_space();
-    // The TLS callback list is another static-only seed: a live process has no
-    // data directories to read it from.
-    let tls_callbacks: Vec<u64> = module
-        .tls
-        .as_ref()
-        .map_or_else(Vec::new, |tls| tls.callbacks.clone());
     let mut found = match module.arch {
         kotama_image::Arch::X86_64 | kotama_image::Arch::X86 => {
-            discover_impl(view, &space, module.exception_directory, &tls_callbacks)
+            discover_impl(view, &space, module.exception_directory)
         }
         _ => discover_with(view, &space),
     };
+    // PE TLS callbacks: the loader calls these before the entry point. A
+    // static-only source - a live process has no data directory to read the
+    // list from - folded in here, like the Mach-O start list below, so every
+    // architecture the image reader gives a list for gets it. A callback the
+    // lifter already found gains the evidence; one it missed becomes an entry
+    // whose size is the distance to the next callback. A callback outside
+    // every executable section is a corrupted directory value and is dropped.
+    if let Some(tls) = module.tls.as_ref() {
+        for (index, &rva) in tls.callbacks.iter().enumerate() {
+            let in_exec = module.sections.iter().any(|section| {
+                section.executable
+                    && rva >= section.rva
+                    && rva < section.rva.saturating_add(section.size)
+            });
+            if !in_exec {
+                continue;
+            }
+            match found.iter_mut().find(|entry| entry.rva == rva) {
+                Some(entry) => {
+                    entry.evidence.insert(Evidence::TlsCallback);
+                }
+                None => {
+                    let size = tls
+                        .callbacks
+                        .get(index + 1)
+                        .map_or(0, |next| next.saturating_sub(rva));
+                    found.push(FunctionEntry {
+                        rva,
+                        size,
+                        size_inferred: true,
+                        name: None,
+                        evidence: std::collections::BTreeSet::from([Evidence::TlsCallback]),
+                    });
+                }
+            }
+        }
+        found.sort_by_key(|entry| entry.rva);
+    }
     // Mach-O's own list of entry points is a static-only source — a live process
     // has no load commands — so it is folded in here rather than carried through
     // `ScanView`. A start the lifter already found gains the evidence; one it
@@ -273,14 +305,13 @@ pub fn discover_with(view: ScanView<'_>, space: &dyn AddressSpace) -> Vec<Functi
     if !view.arch.is_disassemblable() {
         return Vec::new();
     }
-    discover_impl(view, space, None, &[])
+    discover_impl(view, space, None)
 }
 
 fn discover_impl(
     view: ScanView<'_>,
     space: &dyn AddressSpace,
     exception_directory: Option<DataDirectory>,
-    tls_callbacks: &[u64],
 ) -> Vec<FunctionEntry> {
     let module = ViewAdapter {
         container: view.container,
@@ -421,21 +452,6 @@ fn discover_impl(
         .filter(|s| s.executable && s.size > 0)
         .map(|s| (s.rva, s.size))
         .collect();
-    // 4b) PE TLS 回调：加载器在入口点**之前**调用的函数入口（TLS 目录索引 9）。
-    //     它们本来也经 `.pdata` / 指针表被找到；这里补的是「加载器自己点名」的证据，
-    //     以及两表被壳剥掉时的覆盖。落在可执行段外的是坏目录值，不种。
-    for &callback_rva in tls_callbacks {
-        let in_exec = exec_ranges
-            .iter()
-            .any(|(start, size)| callback_rva >= *start && callback_rva < start + size);
-        if in_exec {
-            table
-                .entry(callback_rva)
-                .or_default()
-                .evidence
-                .insert(Evidence::TlsCallback);
-        }
-    }
     for target in direct_call_targets(&module, &exec_ranges) {
         table
             .entry(target)
@@ -2658,6 +2674,53 @@ mod tests {
         }
     }
 
+    /// A TLS callback outside every executable section is a corrupted
+    /// directory value, not a function: the fold drops it, while the real
+    /// callbacks still carry the evidence.
+    ///
+    /// mutate: M2 (an out-of-exec TLS callback is seeded) - the entry is what
+    /// catches it.
+    #[test]
+    fn an_out_of_exec_tls_callback_is_not_seeded() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let data = std::fs::read(path).unwrap();
+        let mut module = LoadedModule::parse(&data).unwrap();
+        let mut tls = module.tls.clone().expect("the fixture has a TLS directory");
+        let real = tls.callbacks.clone();
+        let non_exec = module
+            .sections
+            .iter()
+            .find(|section| !section.executable && section.size > 8)
+            .expect("a non-executable section")
+            .rva
+            + 8;
+        tls.callbacks.push(non_exec);
+        module.tls = Some(tls);
+        let functions = discover(&module);
+        assert!(
+            functions.iter().all(|function| function.rva != non_exec),
+            "an out-of-exec callback is not an entry: {non_exec:#x}"
+        );
+        for rva in &real {
+            assert!(
+                functions.iter().any(|function| function.rva == *rva
+                    && function.evidence.contains(&Evidence::TlsCallback)),
+                "the real callback {rva:#x} still carries the evidence"
+            );
+        }
+        assert_eq!(
+            functions
+                .iter()
+                .filter(|function| function.evidence.contains(&Evidence::TlsCallback))
+                .count(),
+            2,
+            "only the two real callbacks are labelled"
+        );
+    }
+
     #[test]
     fn elf_rvas_are_base_normalized() {
         // 归一回归：zig PIE 的 ELF 曾带 0x100000 链接基址（oracle 差分全 0 抓出来的）。
@@ -3057,7 +3120,7 @@ mod tests {
             debug_functions: &[],
             eh_frame_functions: &[],
         };
-        let functions = discover_impl(view, &space, Some(directory), &[]);
+        let functions = discover_impl(view, &space, Some(directory));
         let function = functions
             .iter()
             .find(|function| function.rva == 0x1000)
@@ -3158,7 +3221,7 @@ mod tests {
         };
         let facts = exception_functions_impl(&adapter, Some(directory));
         assert_eq!(facts.len(), 3, "exception facts keep every chunk");
-        let functions = discover_impl(view, &space, Some(directory), &[]);
+        let functions = discover_impl(view, &space, Some(directory));
         let parent = functions
             .iter()
             .find(|function| function.rva == 0x1000)
