@@ -1184,9 +1184,10 @@ mod tests {
             "the host's words do not reach the caller"
         );
     }
-    /// `module_overview` answers the static pipeline's own facts about one
-    /// module of the session's target: container, architecture, entry and
-    /// sections, parsed off the image the target maps now. The session is the
+    /// `module_overview` answers one module of the session's target as it is
+    /// mapped now: container, architecture, entry, its loads, the libraries
+    /// it needs and the symbols it imports - read off the program headers,
+    /// since the process never maps the section table. The session is the
     /// door, as for `live_read`.
     ///
     /// mutate: M2 (the tool answers without a session) - the refusal is what
@@ -1243,7 +1244,7 @@ mod tests {
         // named `LOAD`, the same shape the live view builds.
         assert!(
             sections.iter().all(|s| s["name"] == "LOAD"),
-            "a projection names its sections by segment: {sections:?}"
+            "a live image names its sections by segment: {sections:?}"
         );
         assert!(
             sections
