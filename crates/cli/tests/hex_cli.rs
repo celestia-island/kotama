@@ -208,6 +208,20 @@ fn hex_is_deterministic_and_defaults_to_256() {
         .output()
         .unwrap();
     assert_eq!(explicit.stdout, once.stdout, "no flag means --len 256");
+    // The cut is exactly at the section end: asking for the maximum reads the
+    // same bytes as the default does (both run past the section), so a window
+    // that under-reads by a byte is caught here.
+    let max = kotama()
+        .args(["hex"])
+        .arg(&tiny.binary)
+        .args(["--rva", "0x1000", "--len", "65536"])
+        .output()
+        .unwrap();
+    assert!(max.status.success());
+    assert_eq!(
+        max.stdout, once.stdout,
+        "the max window is cut at the section end"
+    );
 }
 
 /// 起点落在映像之外：`len` 为 0、`bytes` 为空、`segment` 为 null——不是错误、不补零。
