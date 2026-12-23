@@ -168,6 +168,7 @@ pub fn hex_request(args: &HexArgs) -> Result<(&str, u64, usize), ArgError> {
     if args.path.is_empty() {
         return Err(ArgError::EmptyPath);
     }
+    // mutate: M16 (a hex request without a start reads from zero)
     let Some(text) = args.rva.as_deref() else {
         return Err(ArgError::MissingRva);
     };
@@ -176,6 +177,7 @@ pub fn hex_request(args: &HexArgs) -> Result<(&str, u64, usize), ArgError> {
         field: "rva",
         value: text.to_string(),
     })?;
+    // mutate: M15 (the hex default length is not the CLI constant)
     Ok((
         &args.path,
         rva,

@@ -601,7 +601,7 @@ pub fn run_hex(args: &[String]) -> ExitCode {
         println!("Usage: kotama hex <path> --rva <rva> [--len N]");
         println!("Emit a hex window of the image as kotama.hex/1 JSON.");
         println!("  --rva <rva>   window start (0x1040 or 4160)");
-        println!("  --len <N>     bytes to read (1..={HEX_MAX_LEN}, default 256)");
+        println!("  --len <N>     bytes to read (1..={HEX_MAX_LEN}, default {HEX_DEFAULT_LEN})");
         return ExitCode::SUCCESS;
     }
     let mut path: Option<String> = None;

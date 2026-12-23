@@ -87,6 +87,18 @@
       "file": "p",
       "find": "    let rva = parse_address(text).ok_or_else(|| ArgError::Address {\n        field: \"rva\",",
       "repl": "    let rva = Some(text.len() as u64).ok_or_else(|| ArgError::Address {\n        field: \"rva\","
+    },
+    {
+      "name": "M15 the hex default length is not the CLI constant",
+      "file": "p",
+      "find": "    Ok((\n        &args.path,\n        rva,\n        args.len.unwrap_or(kotama_cfg::HEX_DEFAULT_LEN),\n    ))",
+      "repl": "    Ok((\n        &args.path,\n        rva,\n        args.len.unwrap_or(1),\n    ))"
+    },
+    {
+      "name": "M16 a hex request without a start reads from zero",
+      "file": "p",
+      "find": "    let Some(text) = args.rva.as_deref() else {\n        return Err(ArgError::MissingRva);\n    };",
+      "repl": "    let text = args.rva.as_deref().unwrap_or(\"0\");"
     }
   ]
 }
