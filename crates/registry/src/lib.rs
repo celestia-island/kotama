@@ -621,6 +621,7 @@ impl Registry {
             Some(registered) if std::sync::Arc::ptr_eq(&registered.session, &handle) => {}
             _ => return Err(ScanError::Denied(Verdict::Unknown)),
         }
+        // mutate: M10 (a later scan_start keeps the old baseline)
         state.baselines.insert(
             id.to_string(),
             StoredBaseline {

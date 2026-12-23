@@ -66,7 +66,7 @@
     {
       "name": "M10 a later scan_start keeps the old baseline",
       "file": "r",
-      "find": "        state.baselines.insert(\n            id.to_string(),\n            StoredBaseline {\n                session: Arc::clone(&handle),\n                snapshot: Arc::new(baseline),\n            },\n        );",
+      "find": "        // mutate: M10 (a later scan_start keeps the old baseline)\n        state.baselines.insert(\n            id.to_string(),\n            StoredBaseline {\n                session: Arc::clone(&handle),\n                snapshot: Arc::new(baseline),\n            },\n        );",
       "repl": "        if !state.baselines.contains_key(id) {\n            state.baselines.insert(\n                id.to_string(),\n                StoredBaseline {\n                    session: Arc::clone(&handle),\n                    snapshot: Arc::new(baseline),\n                },\n            );\n        }"
     }
   ]
