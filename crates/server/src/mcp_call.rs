@@ -908,7 +908,7 @@ mod tests {
     }
 
     /// `live_stacks` 回线程栈：一条线程一个条目、帧带 module + rva；
-    /// 未知会话按名拒。
+    /// 只读会话按名拒（要 `Trace`），未知会话按名拒。
     #[cfg(target_os = "linux")]
     #[test]
     fn live_stacks_answers_thread_stacks_with_module_and_rva() {
@@ -929,10 +929,31 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
+        // A session opened on this face is read-only: it may read the target
+        // but not stop it. live_stacks is refused by name, saying Trace.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+        )
+        .expect_err("a read-only session cannot stack");
+        assert_eq!(refused.code, -32602, "{refused:?}");
+        assert!(refused.message.contains("denied (Refused)"), "{refused:?}");
+        // Granted Trace through the registry (the face does not hand it out),
+        // the same target stacks.
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        registry
+            .register(
+                "traced",
+                kotama_host::control::Session::read_only(
+                    kotama_host::TargetProcess::open(pid).expect("open"),
+                ),
+                kotama_proto::Grant::read_only().with(kotama_proto::Capability::Trace),
+            )
+            .expect("register the traced session");
         let report = tool_json(
             &tools_call(
                 &registry,
-                &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+                &json!({ "name": "live_stacks", "arguments": { "session_id": "traced" } }),
             )
             .expect("stacks"),
         );
@@ -1006,11 +1027,28 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
+        // The face opens sessions read-only and live_stacks needs Trace: widen
+        // the registered grant here (the face itself does not hand it out) so
+        // the call reaches the host, whose words are what this test folds.
+        let reference = registry.reference(&id).expect("the session is registered");
+        registry
+            .register(
+                "traced",
+                kotama_host::control::Session::read_only(
+                    kotama_host::TargetProcess::open(reference.target.pid())
+                        .expect("open the sleeper"),
+                ),
+                reference
+                    .grant
+                    .clone()
+                    .with(kotama_proto::Capability::Trace),
+            )
+            .expect("register the traced session");
         let _ = child.kill();
         let _ = child.wait();
         let error = tools_call(
             &registry,
-            &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
+            &json!({ "name": "live_stacks", "arguments": { "session_id": "traced" } }),
         )
         .expect_err("the target is gone");
         assert_eq!(error.code, -32602, "{error:?}");

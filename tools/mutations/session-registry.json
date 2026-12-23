@@ -50,6 +50,12 @@
       "file": "r",
       "find": "            // mutate: M7 (handle handed out without an allowed decision)\n            None",
       "repl": "            state.sessions.get(id).map(|registered| Arc::clone(&registered.session))"
+    },
+    {
+      "name": "M8 stack gated on ReadMemory: a read-only session may stop the target",
+      "file": "r",
+      "find": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);",
+      "repl": "        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);"
     }
   ]
 }

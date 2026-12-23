@@ -693,14 +693,18 @@ impl Registry {
         }
         Err(ScanError::UnknownScan)
     }
-    /// 线程栈回溯：门是 `ReadMemory`。每帧是稳定身份（`uri` + `module` + `rva`），
+    /// 线程栈回溯：门是 `Trace`（要停住目标线程，不是读它——只读会话不持有）。
+    /// 每帧是稳定身份（`uri` + `module` + `rva`），
     /// 与 `ptr_scan` 的锚同一规则；**不回绝对地址**。
     ///
     /// # Errors
-    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Denied` when the session is unknown or lacks `Trace`;
     /// `ScanError::Host` when the capture or the fingerprint read fails.
     pub fn stack(&self, id: &str) -> Result<StackOutcome, ScanError> {
-        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        // Stopping the target's threads is not reading it: the gate is
+        // `Trace`, which no read-only session holds (2026-12-23).
+        // mutate: M8 (stack gated on ReadMemory: a read-only session may stop the target)
+        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let report = handle.stack().map_err(ScanError::Host)?;
         let tables = UriTables::build(

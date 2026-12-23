@@ -188,6 +188,7 @@ impl CapabilityIndex {
             // mutate: M9 (inject ranked with install-hook)
             Capability::Inject => 6,
             Capability::AllocExec => 7,
+            Capability::Trace => 8,
         }
     }
 }

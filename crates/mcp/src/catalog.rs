@@ -1,5 +1,5 @@
 use super::{Group, Tool};
-use kotama_proto::Capability::{Freeze, ListModules, ReadMemory, WriteMemory};
+use kotama_proto::Capability::{Freeze, ListModules, ReadMemory, Trace, WriteMemory};
 use serde_json::json;
 
 /// Every tool the face declares, read-only first within each group.
@@ -17,6 +17,7 @@ pub fn tools() -> Vec<Tool> {
                 "target": {"type": "string"}
             }),
             &["kind", "target"],
+            false,
         ),
         Tool::new(
             "session_status",
@@ -25,6 +26,7 @@ pub fn tools() -> Vec<Tool> {
             "Read a session's state and capability account: what it was granted, what was refused, which handles exist, how many freezes and hooks are live.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
+            false,
         ),
         Tool::new(
             "session_close",
@@ -33,6 +35,7 @@ pub fn tools() -> Vec<Tool> {
             "Close a session: detach, release handles. History stays in the audit. Not served by the face today - refused by name until there is an authentication model.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
+            false,
         ),
         // 3.2 static facts
         Tool::new(
@@ -42,6 +45,7 @@ pub fn tools() -> Vec<Tool> {
             "Container, architecture, entry, sections, imports and version of one module.",
             json!({"module_id": {"type": "string", "description": "64 lowercase hex characters"}}),
             &["module_id"],
+            false,
         ),
         Tool::new(
             "func_list",
@@ -56,6 +60,7 @@ pub fn tools() -> Vec<Tool> {
                 "next": {"type": "string"}
             }),
             &["module_id"],
+            false,
         ),
         Tool::new(
             "func_detail",
@@ -64,6 +69,7 @@ pub fn tools() -> Vec<Tool> {
             "One function: the first page of its CFG, pseudo-C, evidence, and how far the boundaries are trusted. Takes a kotama:// uri, never an address.",
             json!({"uri": {"type": "string", "description": "kotama://<module>/<rva>"}}),
             &["uri"],
+            false,
         ),
         Tool::new(
             "xref_query",
@@ -76,6 +82,7 @@ pub fn tools() -> Vec<Tool> {
                 "module_id": {"type": "string"}
             }),
             &["kind"],
+            false,
         ),
         Tool::new(
             "data_query",
@@ -89,6 +96,7 @@ pub fn tools() -> Vec<Tool> {
                 "len": {"type": "integer", "minimum": 1}
             }),
             &["kind", "module_id", "rva", "len"],
+            false,
         ),
         // 3.3 live read-only
         Tool::new(
@@ -98,6 +106,7 @@ pub fn tools() -> Vec<Tool> {
             "Live module table: path and kind, with size being the span of the module's executable mappings on ELF and the image size on PE - never the file's length. Carries no base address, and takes none. Each image also carries module_id, the live content fingerprint (64 hex) of the mapped image, not of the file; it costs a memory read, so it is absent without ReadMemory, and bracketed mappings have none.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
+            false,
         ),
         Tool::new(
             "live_read",
@@ -111,19 +120,25 @@ pub fn tools() -> Vec<Tool> {
                 "len": {"type": "integer", "minimum": 1, "maximum": 65536}
             }),
             &["session_id", "module_id", "rva", "len"],
+            false,
         ),
         Tool::new(
             "live_stacks",
             Group::LiveReadOnly,
-            Some(ReadMemory),
+            // Stopping threads is its own grant, not reading (2026-12-23).
+            // mutate: M21 stacks-declared-read-memory (the catalogue says ReadMemory while
+            // the registry gates on Trace: a session granted only read is promised
+            // a tool that refuses it).
+            Some(Trace),
             "Thread stacks; frames carry a kotama:// uri, module and RVA, so a frame can be followed up without an address. Invasive but read-only: each thread is stopped briefly. No symbols on Linux; an -O2 image may yield few or spurious frames.",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
+            false,
         ),
         Tool::new(
             "live_trace",
             Group::LiveReadOnly,
-            Some(ReadMemory),
+            Some(Trace),
             "Count INT3 breakpoint hits for a bounded time, then detach. Invasive but read-only. Addresses are given as uris.",
             json!({
                 "session_id": {"type": "string"},
@@ -131,6 +146,7 @@ pub fn tools() -> Vec<Tool> {
                 "duration_ms": {"type": "integer", "minimum": 1, "maximum": 60000}
             }),
             &["session_id", "uri", "duration_ms"],
+            false,
         ),
         // 3.4 scan
         Tool::new(
@@ -144,6 +160,7 @@ pub fn tools() -> Vec<Tool> {
                 "value": {}
             }),
             &["session_id", "kind", "value"],
+            false,
         ),
         Tool::new(
             "scan_next",
@@ -156,6 +173,7 @@ pub fn tools() -> Vec<Tool> {
                 "times": {"type": "integer", "minimum": 1, "maximum": 16}
             }),
             &["scan_id", "kind"],
+            false,
         ),
         Tool::new(
             "snapshot_diff",
@@ -168,6 +186,7 @@ pub fn tools() -> Vec<Tool> {
                 "after": {"type": "string"}
             }),
             &["session_id", "before", "after"],
+            false,
         ),
         Tool::new(
             "ptr_scan",
@@ -180,6 +199,7 @@ pub fn tools() -> Vec<Tool> {
                 "depth": {"type": "integer", "minimum": 1, "maximum": 7}
             }),
             &["session_id", "address_ref"],
+            false,
         ),
         // 3.5 mutation: declared, not registered by default
         Tool::new(
@@ -193,6 +213,7 @@ pub fn tools() -> Vec<Tool> {
                 "bytes_hex": {"type": "string"}
             }),
             &["session_id", "uri", "bytes_hex"],
+            false,
         ),
         Tool::new(
             "write_apply",
@@ -201,6 +222,7 @@ pub fn tools() -> Vec<Tool> {
             "Apply a plan: requires write-memory, the plan to be unexpired, and the old bytes still to match. Reads back and verifies.",
             json!({"plan_id": {"type": "string"}}),
             &["plan_id"],
+            true,
         ),
         Tool::new(
             "freeze_ctl",
@@ -213,6 +235,7 @@ pub fn tools() -> Vec<Tool> {
                 "freeze_id": {"type": "string"}
             }),
             &["session_id", "kind"],
+            true,
         ),
         Tool::new(
             "hook_plan",
@@ -225,6 +248,7 @@ pub fn tools() -> Vec<Tool> {
                 "hook_uri": {"type": "string"}
             }),
             &["session_id", "entry_uri", "hook_uri"],
+            false,
         ),
         Tool::new(
             "hook_ctl",
@@ -237,6 +261,7 @@ pub fn tools() -> Vec<Tool> {
                 "hook_id": {"type": "string"}
             }),
             &["session_id", "kind"],
+            true,
         ),
         // 3.6 contract
         Tool::new(
@@ -246,6 +271,7 @@ pub fn tools() -> Vec<Tool> {
             "Fetch one data contract by name (kotama.cfg/1, analyze/1, ...) so schemas need not be inlined into every tool.",
             json!({"name": {"type": "string", "description": "contract name, e.g. kotama.cfg/1"}}),
             &["name"],
+            false,
         ),
         Tool::new(
             "evidence_get",
@@ -254,6 +280,7 @@ pub fn tools() -> Vec<Tool> {
             "Where one piece of evidence came from: the rule, the byte range, the table entry, so a conclusion can be checked rather than trusted.",
             json!({"evidence_id": {"type": "string"}}),
             &["evidence_id"],
+            false,
         ),
     ]
 }

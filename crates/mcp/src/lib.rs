@@ -81,6 +81,12 @@ pub struct Tool {
     /// What it does, short. For parameterised tools this is where the `kind`
     /// values are listed — enumerations belong in prose, never in a `pattern`.
     pub description: &'static str,
+    /// Does this tool execute a change on the target (a write, a freeze, a
+    /// hook)? Such a tool is withheld from the default `tools/list` whatever
+    /// its capability. Stopping threads to observe them (`live_stacks`,
+    /// `live_trace`) changes nothing, so they stay listed - only their `Trace`
+    /// grant decides whether a call goes through.
+    pub changes_target: bool,
     /// The JSON Schema of the arguments, as the JSON an MCP client expects.
     /// Assembled by [`Tool::new`] from the properties so the shape stays one
     /// source.
@@ -97,6 +103,7 @@ impl Tool {
         description: &'static str,
         properties: serde_json::Value,
         required: &[&str],
+        changes_target: bool,
     ) -> Self {
         let schema = serde_json::json!({
             "type": "object",
@@ -109,6 +116,7 @@ impl Tool {
             group,
             capability,
             description,
+            changes_target,
             schema,
         }
     }
@@ -140,12 +148,16 @@ impl Tool {
             .is_none_or(|capability| grant.has(capability))
     }
 
-    /// Is this tool in the default `tools/list`? Only read-only tools are.
+    /// Is this tool in the default `tools/list`? Every tool that does not
+    /// execute a change on the target is, whatever capability its call
+    /// needs - a session that lacks the capability still sees the tool and
+    /// is refused by name when it calls. (`Trace` is not in the read-only
+    /// set, and `live_stacks` is still listed: stopping a thread to look at
+    /// it changes nothing.)
     #[must_use]
     pub fn registered_by_default(&self) -> bool {
         // mutate: M6 (every tool registered by default)
-        self.capability
-            .is_none_or(|capability| kotama_proto::READ_ONLY_CAPABILITIES.contains(&capability))
+        !self.changes_target
     }
 }
 
