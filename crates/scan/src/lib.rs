@@ -5607,4 +5607,41 @@ mod tests {
         assert!(added.size_inferred);
         assert_eq!(added.size, 0x60, "it runs to the next entry");
     }
+
+    /// A callback at the end of one executable section sizes to that
+    /// section's end, not across the gap to an entry in the next section: a
+    /// function body does not straddle sections.
+    ///
+    /// mutate: M9 (a callback sizes across the gap to the next section) - the
+    /// size is what catches it.
+    #[test]
+    fn a_tls_callback_at_a_section_end_does_not_size_across_the_gap() {
+        let mut found = vec![FunctionEntry {
+            rva: 0x3000,
+            size: 0x10,
+            size_inferred: false,
+            name: None,
+            evidence: BTreeSet::from([Evidence::Pdata]),
+        }];
+        let sections = vec![
+            SectionInfo {
+                rva: 0x1000,
+                size: 0x40,
+                name: ".text".into(),
+                executable: true,
+            },
+            SectionInfo {
+                rva: 0x3000,
+                size: 0x40,
+                name: ".text$zz".into(),
+                executable: true,
+            },
+        ];
+        fold_tls_callbacks(&mut found, &[0x1030], &sections);
+        let added = found
+            .iter()
+            .find(|entry| entry.rva == 0x1030)
+            .expect("the callback becomes an entry");
+        assert_eq!(added.size, 0x10, "it stops at the end of its own section");
+    }
 }

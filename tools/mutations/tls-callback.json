@@ -57,6 +57,12 @@
       "file": "scan",
       "find": "            rva == entry.rva\n                || (!entry.size_inferred\n                    && rva > entry.rva\n                    && rva < entry.rva.saturating_add(entry.size))",
       "repl": "            rva == entry.rva\n                || (rva > entry.rva && rva < entry.rva.saturating_add(entry.size))"
+    },
+    {
+      "name": "M9 a callback sizes across the gap to the next section",
+      "file": "scan",
+      "find": "                .map_or(limit, |next| next.min(limit));",
+      "repl": "                .map_or(limit, |next| next);"
     }
   ]
 }
