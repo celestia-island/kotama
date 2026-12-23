@@ -1014,7 +1014,7 @@ pub(crate) fn pe_image_base(data: &[u8]) -> u64 {
     parse().unwrap_or(0)
 }
 
-/// 读取 PE 数据目录；索引 3 = exception，6 = debug。
+/// 读取 PE 数据目录；索引 2 = resource，3 = exception，5 = reloc，6 = debug，9 = TLS。
 pub(crate) fn pe_data_directory(
     data: &[u8],
     container: Container,
@@ -3277,5 +3277,100 @@ mod tests {
         assert!(module.tls.is_none());
         assert!(module.relocs.is_none());
         assert!(module.debug_entries.is_empty());
+    }
+
+    /// The same three directories on a PE32 image: the TLS header is 24 bytes
+    /// (not 40), `address_of_call_backs` sits at +12 (not +24), and the callback
+    /// list is 4-byte slots (not 8). A parser written against PE32+ alone gets
+    /// every one of those wrong, so this is the second architecture pinned by
+    /// an independent byte-level read. Every relocation block in this image
+    /// ends in exactly one padding slot, so a count that included padding would
+    /// be wrong on most of the 47 blocks.
+    ///
+    /// mutate: M4 (the PE32 TLS header read with PE32+ offsets) - the callback
+    /// list below is what catches it.
+    #[test]
+    fn pe32_directories_read_with_the_32_bit_layout() {
+        let Some(path) = fixture("x86-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no x86 windows-gnu fixture");
+            return;
+        };
+        let data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        assert_eq!(module.container, Container::Pe32);
+        let tls = module
+            .tls
+            .as_ref()
+            .expect("the x86 loops.exe has a TLS directory");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x36058, 0x18));
+        assert_eq!(tls.callbacks, vec![0x1490, 0x1510]);
+        let relocs = module
+            .relocs
+            .as_ref()
+            .expect("the x86 loops.exe has a .reloc");
+        assert_eq!(
+            (relocs.directory.rva, relocs.directory.size),
+            (0x43000, 0xd94)
+        );
+        assert_eq!(relocs.blocks.len(), 47);
+        assert_eq!(
+            relocs
+                .blocks
+                .iter()
+                .map(|block| block.entries)
+                .sum::<usize>(),
+            1530,
+            "the non-padding entries across the 47 blocks"
+        );
+        assert_eq!(
+            module
+                .debug_entries
+                .iter()
+                .map(|entry| (entry.kind, entry.size, entry.rva))
+                .collect::<Vec<_>>(),
+            vec![(pe_dirs::debug_kind::CODEVIEW, 34, 0x3f038), (16, 0, 0)],
+        );
+    }
+
+    /// A TLS directory whose callback pointer is null: the directory is there,
+    /// the callback list is empty - not an error, and not a read at a bogus
+    /// address. Built by zeroing that one field of a real fixture in memory,
+    /// with the file offset derived from the section table (the PE format's
+    /// own arithmetic, independent of the parser under test).
+    ///
+    /// mutate: M5 (a null callback pointer is followed instead of respected) -
+    /// the empty list is what catches it.
+    #[test]
+    fn a_null_callback_pointer_yields_no_callbacks() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let mut data = std::fs::read(&path).expect("reads");
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("has TLS");
+        assert_eq!(tls.callbacks.len(), 2);
+        // PE arithmetic: e_lfanew -> COFF (20) -> optional header -> sections;
+        // each section row is 40 bytes, virtual address at +12, raw pointer at +20.
+        let u32_at = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap());
+        let pe = u32_at(0x3c) as usize;
+        let sections =
+            pe + 4 + 20 + u16::from_le_bytes(data[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(data[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let file_offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (u32_at(row + 12), u32_at(row + 20), u32_at(row + 16));
+                (tls.directory.rva >= u64::from(va)
+                    && tls.directory.rva < u64::from(va) + u64::from(size))
+                .then(|| raw as usize + (tls.directory.rva - u64::from(va)) as usize)
+            })
+            .expect("the TLS directory lies in a section");
+        // `address_of_call_backs` is at +24 on PE32+.
+        data[file_offset + 24..file_offset + 32].fill(0);
+        let module = LoadedModule::parse(&data).expect("still loads");
+        let tls = module.tls.as_ref().expect("still has the directory");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
+        assert!(tls.callbacks.is_empty(), "a null pointer is an empty list");
     }
 }

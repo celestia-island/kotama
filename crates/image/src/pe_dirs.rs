@@ -95,8 +95,10 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
         raw.copy_from_slice(header.get(24..32)?);
         u64::from_le_bytes(raw)
     } else {
+        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)
         u64::from(u32::from_le_bytes(header.get(12..16)?.try_into().ok()?))
     };
+    // mutate: M5 (a null callback pointer is followed instead of respected)
     if callbacks_va == 0 {
         return Some(PeTls {
             directory,
@@ -150,8 +152,10 @@ pub(crate) fn relocs(
     while let Ok(Some(block)) = walk.next() {
         let page_rva = u64::from(block.virtual_address());
         // Type 0 is padding: it occupies a slot and fixes nothing. `object`
-        // already skips the all-zero slot; a type-0 entry with a non-zero
-        // offset still comes through the iterator, so the filter stays.
+        // already skips the all-zero slot, so on every fixture today this
+        // filter changes nothing (a mutant that drops it is equivalent on
+        // them); a type-0 entry with a non-zero offset - which the PE spec
+        // does not forbid - would come through the iterator, so it stays.
         let entries = block.filter(|reloc| reloc.typ.0 != 0).count();
         blocks.push(PeRelocBlock { page_rva, entries });
     }

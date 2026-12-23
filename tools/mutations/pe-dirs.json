@@ -20,6 +20,18 @@
       "file": "d",
       "find": "        // mutate: M3 (the debug directory keeps only CodeView)\n        entries.push(PeDebugEntry {",
       "repl": "        // mutate: M3 (the debug directory keeps only CodeView)\n        if entry.typ.get(le).0 != 2 {\n            continue;\n        }\n        entries.push(PeDebugEntry {"
+    },
+    {
+      "name": "M4 the PE32 TLS header read with PE32+ offsets",
+      "file": "d",
+      "find": "        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)\n        u64::from(u32::from_le_bytes(header.get(12..16)?.try_into().ok()?))",
+      "repl": "        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)\n        u64::from(u32::from_le_bytes(header.get(24..28)?.try_into().ok()?))"
+    },
+    {
+      "name": "M5 a null callback pointer is followed instead of respected",
+      "file": "d",
+      "find": "    // mutate: M5 (a null callback pointer is followed instead of respected)\n    if callbacks_va == 0 {",
+      "repl": "    // mutate: M5 (a null callback pointer is followed instead of respected)\n    if false {"
     }
   ]
 }
