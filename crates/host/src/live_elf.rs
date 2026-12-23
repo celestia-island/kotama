@@ -631,6 +631,48 @@ fn arch_from_machine(machine: u16) -> Arch {
 #[cfg(test)]
 mod tests {
 
+    /// A memory projection of a loaded image, loaded through
+    /// `LoadedModule::from_memory_image`, has the **same** `module_id` as the
+    /// live view of that image. This is what lets a `module_id` from
+    /// `live_modules` name the module on the static side too: the live view and
+    /// the projected parse must agree on which executable bytes the id hashes.
+    ///
+    /// mutate: M-shoff (the section table pointer is left pointing into the
+    /// hole: the parse fails) and M-offset (the backing is read by file offset,
+    /// not by RVA: the id diverges) - the equality is what catches both.
+    #[test]
+    fn a_projection_parses_to_the_live_views_id() {
+        use kotama::AddressSpace as _;
+        let process =
+            crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        let image = live_main_elf(&process).expect("self main image");
+        let span = image.segments().last().map_or(0, |s| s.rva + s.size);
+        let mut bytes = vec![0u8; span as usize];
+        for segment in image.segments_table() {
+            if let Some(part) = image.read(segment.rva, segment.size as usize) {
+                bytes[segment.rva as usize..segment.rva as usize + part.len()]
+                    .copy_from_slice(part);
+            }
+        }
+        let module = kotama_image::LoadedModule::from_memory_image(bytes).expect("parses");
+        assert_eq!(
+            module.module_id().to_hex(),
+            image.module_id().to_hex(),
+            "the projected image and the live view name the module the same"
+        );
+        // The executable bytes the id hashes read the same through both doors.
+        let space = module.address_space();
+        for section in image.sections().iter().filter(|section| section.executable) {
+            let live = image
+                .read(section.rva, section.size as usize)
+                .unwrap_or(&[]);
+            let projected = space
+                .read(section.rva, section.size as usize)
+                .unwrap_or(&[]);
+            assert_eq!(live, projected, "executable section {:#x}", section.rva);
+        }
+    }
     /// live_elf 的 maps 也来自 handle 的描述符：reap 之后读得到 ESRCH，按 pid 重读
     /// 会得到 ENOENT。这条钉的是调用点，不只是 maps_text 本身。
     ///

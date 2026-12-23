@@ -446,6 +446,37 @@ impl TargetProcess {
         Ok(image.base + rva)
     }
 
+    /// 一个模块**此刻**的整个映像：RVA 0 起到 PT_LOAD 跨度末尾（含 `.bss`
+    /// 零尾），从目标现在的内存读，按 `module_id` 反查。
+    ///
+    /// 这是静态管线（`LoadedModule::parse` → 发现 / CFG）在活体上的输入：与
+    /// [`read_module`](Self::read_module) 同一道门、同一口径的边界，只是范围
+    /// 是整个映像而不是一段。大映像一次读几 MiB——调用方按需缓存。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn image_bytes(&self, module_id: &str) -> Result<Vec<u8>, ReadModuleError> {
+        let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
+        let Some(path) = fingerprints
+            .iter()
+            .find(|(_, id)| id == module_id)
+            .map(|(path, _)| path.as_str())
+        else {
+            return Err(ReadModuleError::UnknownModule);
+        };
+        let image = crate::live_elf::live_elf_preferring(self, path, Some(path))
+            .map_err(|_| ReadModuleError::UnknownModule)?;
+        if image.path != path || image.module_id().to_hex() != module_id {
+            return Err(ReadModuleError::UnknownModule);
+        }
+        use kotama::AddressSpace as _;
+        let span = image.segments().last().map_or(0, |s| s.rva + s.size);
+        let len = usize::try_from(span).map_err(|_| ReadModuleError::OutOfRange)?;
+        self.read_absolute(image.base, len)
+            .map_err(ReadModuleError::Host)
+    }
+
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
     /// `duration`，返回命中数；到时卸下断点、分离。
     ///

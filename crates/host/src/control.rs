@@ -255,6 +255,26 @@ impl Session {
         ))
     }
 
+    /// 一个模块此刻的整个映像，经这个 handle（同 [`read_module`](Self::read_module) 的门）。
+    ///
+    /// # Errors
+    /// 见 [`ReadModuleError`](crate::ReadModuleError)。
+    #[cfg(target_os = "linux")]
+    pub fn module_image(&self, module_id: &str) -> Result<Vec<u8>, crate::ReadModuleError> {
+        self.process.image_bytes(module_id)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 [`HostError::Unsupported`]。
+    #[cfg(not(target_os = "linux"))]
+    pub fn module_image(&self, _module_id: &str) -> Result<Vec<u8>, crate::ReadModuleError> {
+        Err(crate::ReadModuleError::Host(HostError::Unsupported(
+            "module images come from the Linux maps view",
+        )))
+    }
+
     /// 非 Linux 平台没有这条读取路径。
     ///
     /// # Errors

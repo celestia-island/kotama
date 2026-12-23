@@ -1334,3 +1334,47 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     ));
     drop(sentinel);
 }
+
+/// 整映像读：字节数等于 `image_span` 的口径（从 ELF 头起、含 `.bss` 零尾），
+/// 头四个字节是 ELF 魔数，与窗口读（`read_memory`）从 RVA 0 读到的逐字节一致。
+/// （能不能被静态管线解析、解出的 `module_id` 是否就是这个——那是面的事，
+/// `kotama-server` 的测试钉。）
+#[cfg(target_os = "linux")]
+#[test]
+fn a_modules_whole_image_is_the_span_from_the_header() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let span = registry.image_span("s1", path).expect("the image spans");
+    let image = registry.module_image("s1", id).expect("the whole image");
+    assert_eq!(
+        image.len() as u64,
+        span,
+        "the image is exactly the PT_LOAD span"
+    );
+    assert_eq!(&image[..4], b"\x7fELF", "RVA 0 is the ELF header");
+    // The same bytes the windowed reader hands out, read through the other door.
+    let head = registry.read_memory("s1", id, 0, 64).expect("a window");
+    assert_eq!(head.as_slice(), &image[..64]);
+}
+
+/// The whole-image door is the `ReadMemory` door: an unknown session is
+/// refused and the refusal is audited, like every other decision.
+#[test]
+fn the_image_door_refuses_a_ghost_and_leaves_a_trace() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.module_image("ghost", &"0".repeat(64)),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(registry
+        .audit()
+        .iter()
+        .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
+}

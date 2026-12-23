@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "module_overview_answers_one_module_of_the_session"
+  ],
+  "files": {
+    "s": "crates/server/src/mcp_call.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M2 the tool answers without a session",
+      "file": "s",
+      "find": "    let session_id = arguments\n        .get(\"session_id\")\n        .and_then(Value::as_str)\n        .ok_or_else(|| JsonRpcError::invalid_params(\"module_overview needs a session_id\"))?;",
+      "repl": "    let session_id = arguments.get(\"session_id\").and_then(Value::as_str).unwrap_or(\"s1\");"
+    }
+  ]
+}

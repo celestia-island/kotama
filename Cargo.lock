@@ -2355,6 +2355,7 @@ dependencies = [
  "kirino-config 0.10.0",
  "kotama-contract",
  "kotama-host",
+ "kotama-image",
  "kotama-mcp",
  "kotama-proto",
  "kotama-registry",
