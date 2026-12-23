@@ -77,7 +77,7 @@ pub struct ContractSchema {
     pub name: &'static str,
     /// The `schema` string the documents of this contract carry.
     pub version: &'static str,
-    /// Top-level field names, in declaration order.
+    /// Top-level field names, in the schema map's key order (sorted).
     pub fields: Vec<&'static str>,
     /// The JSON Schema (draft 2020-12) of the top-level document.
     pub schema: serde_json::Value,
@@ -89,6 +89,12 @@ pub struct ContractSchema {
 /// `name` is the wire name (`kotama.cfg/1`); an unknown one is `None`, and the
 /// caller says so by name rather than answering with an empty schema.
 ///
+/// The generator describes what the **serializer writes** (`Contract::Serialize`):
+/// these DTOs only derive `Serialize`, and schemars' default contract is the
+/// deserializer's - under it `required` comes out the wrong way round (a field
+/// the wire omits when false is called required; one that is always present is
+/// called optional).
+///
 /// # Errors
 /// Never today: the schema is derived at compile time. The `Result` is here so
 /// a contract that needs a generator later does not change this signature.
@@ -96,27 +102,32 @@ pub fn schema_of(name: &str) -> Result<Option<ContractSchema>, serde_json::Error
     // mutate: M8 (two contracts answer with each other's schema)
     // The wire name and the version string are one static literal each, so the
     // answer does not borrow the caller's `name`.
+    // mutate: M10 (the schema generated under the deserializer contract: required flips)
+    let settings = schemars::generate::SchemaSettings::draft2020_12()
+        .with(|s| s.contract = schemars::generate::Contract::Serialize);
+    let generator = settings.into_generator();
     let (version, schema): (&'static str, serde_json::Value) = match name {
         "kotama.cfg/1" => (
             "kotama.cfg/1",
-            serde_json::to_value(schemars::schema_for!(CfgJson))?,
+            serde_json::to_value(generator.into_root_schema_for::<CfgJson>())?,
         ),
         "kotama.functions/1" => (
             "kotama.functions/1",
-            serde_json::to_value(schemars::schema_for!(FunctionsJson))?,
+            serde_json::to_value(generator.into_root_schema_for::<FunctionsJson>())?,
         ),
         "kotama.pseudo/1" => (
             "kotama.pseudo/1",
-            serde_json::to_value(schemars::schema_for!(PseudoJson))?,
+            serde_json::to_value(generator.into_root_schema_for::<PseudoJson>())?,
         ),
         "kotama.hex/1" => (
             "kotama.hex/1",
-            serde_json::to_value(schemars::schema_for!(HexJson))?,
+            serde_json::to_value(generator.into_root_schema_for::<HexJson>())?,
         ),
         _ => return Ok(None),
     };
     // The field list is read off the derived schema, never written beside it:
-    // a second list is a second place to drift.
+    // a second list is a second place to drift. Its order is the map's key
+    // order (sorted), not the declaration order.
     // mutate: M9 (the list stops following the schema)
     let fields: Vec<&'static str> = schema["properties"]
         .as_object()
@@ -124,6 +135,7 @@ pub fn schema_of(name: &str) -> Result<Option<ContractSchema>, serde_json::Error
         .flatten()
         .filter_map(|(key, _)| CONTRACT_FIELD_NAMES.iter().copied().find(|f| f == key))
         .collect();
+    // mutate: M11 (the schema closes the object: forward compatibility is the documents' rule)
     Ok(Some(ContractSchema {
         name: version,
         version,

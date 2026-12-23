@@ -14,6 +14,7 @@ use crate::{schema_of, CONTRACT_NAMES};
 use crate::{FunctionRowJson, FunctionsJson, HexJson, PseudoJson, SegmentJson};
 use std::collections::BTreeMap;
 use std::path::Path;
+use ts_rs::TS;
 
 fn fresh_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -678,6 +679,7 @@ fn schema_of_answers_each_contract_from_its_dto() {
             got.schema["type"], "object",
             "{name}: the top level is an object"
         );
+        // mutate: M11 (the schema closes the object: additionalProperties false)
         // Forward compatibility is the contract's rule (docs: a consumer MUST
         // ignore members it does not know), so the schema must NOT close the
         // object: `additionalProperties: false` would be the schema contradicting
@@ -721,6 +723,7 @@ fn the_four_schemas_are_distinct() {
 #[test]
 fn the_schema_says_what_the_wire_says() {
     let hex = schema_of("kotama.hex/1").expect("derives").expect("hex");
+    // An address is a string on the wire: JSON.parse has no bigint.
     assert_eq!(hex.schema["properties"]["rva"]["type"], "string");
     assert_eq!(hex.schema["properties"]["len"]["type"], "integer");
     let seg = &hex.schema["properties"]["segment"];
@@ -758,5 +761,51 @@ fn each_schema_carries_a_field_only_it_has() {
                 "{other} must not carry {field}: the schemas are not swapped"
             );
         }
+    }
+}
+
+/// The schema's optional set equals the TypeScript's: a field the TS binding
+/// marks `?:` is exactly a field the schema leaves out of `required`. Both are
+/// derived from the same DTO, and this pins that the schema generator describes
+/// the serializer (the wire) - under schemars' default deserializer contract the
+/// two come out the wrong way round (a field omitted when false is called
+/// required; one always present is called optional).
+///
+/// mutate: M10 (the schema generated under the deserializer contract) - the
+/// required set flips and this is the first to say so.
+#[test]
+fn the_schema_optional_set_matches_the_typescript_one() {
+    let config = ts_rs::Config::default();
+    for (name, decl) in [
+        ("kotama.cfg/1", CfgJson::decl(&config)),
+        ("kotama.functions/1", FunctionsJson::decl(&config)),
+        ("kotama.pseudo/1", PseudoJson::decl(&config)),
+        ("kotama.hex/1", HexJson::decl(&config)),
+    ] {
+        // `field?: type,` at the top level of the declaration only: the
+        // binding nests the other types' fields in the same file.
+        let ts_optional: std::collections::BTreeSet<String> = decl
+            .lines()
+            .filter_map(|line| line.trim().strip_suffix(','))
+            .filter_map(|line| line.split_once("?:"))
+            .map(|(field, _)| field.trim().to_string())
+            .collect();
+        let got = schema_of(name).expect("derives").expect("a contract");
+        let props: std::collections::BTreeSet<&str> = got.schema["properties"]
+            .as_object()
+            .expect("an object schema")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let required: std::collections::BTreeSet<&str> = got.schema["required"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        let schema_optional: std::collections::BTreeSet<String> =
+            props.difference(&required).map(|f| f.to_string()).collect();
+        assert_eq!(
+            schema_optional, ts_optional,
+            "{name}: the schema's optional fields are the TypeScript's `?:` fields"
+        );
     }
 }

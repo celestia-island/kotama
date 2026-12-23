@@ -2,11 +2,13 @@
 //! everything else.
 //!
 //! Ten tools are wired. `session_open` and `session_status` are the door -
-//! every other tool needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks` and `schema_get`
-//! are the first things on the other side of it. The other thirteen are declared in the catalog,
+//! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
+//! are the first things on the other side of it. `schema_get` is the one exception:
+//! a contract is public data, so it takes no session and touches no registry.
+//! The other thirteen are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! fourteen is answered with an error that names it, not with a result invented to
+//! thirteen is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
 //! nothing behind it. `session_close` is among the thirteen on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
