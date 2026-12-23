@@ -22,10 +22,10 @@
       "repl": "        // mutate: M3 (the debug directory keeps only CodeView)\n        if entry.typ.get(le).0 != 2 {\n            continue;\n        }\n        entries.push(PeDebugEntry {"
     },
     {
-      "name": "M4 the PE32 TLS header read with PE32+ offsets",
+      "name": "M4 the PE32 TLS header read as the 64-bit one",
       "file": "d",
-      "find": "        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)\n        u64::from(u32::from_le_bytes(header.get(12..16)?.try_into().ok()?))",
-      "repl": "        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)\n        u64::from(u32::from_le_bytes(header.get(24..28)?.try_into().ok()?))"
+      "find": "        // mutate: M4 (the PE32 TLS header read as the 64-bit one)\n        let header = read_backed(data, backing, directory.rva, 24)?;\n        let (header, _): (&object::pe::ImageTlsDirectory32, &[u8]) =",
+      "repl": "        // mutate: M4 (the PE32 TLS header read as the 64-bit one)\n        let header = read_backed(data, backing, directory.rva, 40)?;\n        let (header, _): (&object::pe::ImageTlsDirectory64, &[u8]) ="
     },
     {
       "name": "M5 a null callback pointer is followed instead of respected",

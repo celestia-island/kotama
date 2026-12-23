@@ -2,15 +2,18 @@
 //! the TLS callbacks (index 9), the base-relocation blocks (index 5) and
 //! the debug directory entries (index 6).
 //!
-//! Why these three: a TLS callback runs **before the entry point**, so a
-//! program can initialise - or hide - things there that a scan starting at
-//! `entry_rva` never sees; the relocation blocks say which absolute pointers
+//! Why these three: a TLS callback runs **before the entry point**, so it is
+//! an entry the loader - not the program's own call graph - reaches; kotama's
+//! discovery already finds these through `.pdata` and the pointer tables, so the
+//! directory's value is the label ("runs before entry") and the coverage
+//! when a packer strips both. The relocation blocks say which absolute pointers
 //! the loader will fix up, which is where a file's zeros stand for real
 //! pointers; and the debug directory is more than the CodeView record the
 //! PDB identity is read from - its other entries say what else the linker
-//! left behind. The header structs and the relocation-block walk are the
+//! left behind. Every header struct and the relocation-block walk are the
 //! `object` crate's; nothing here reads a field offset by hand.
 
+use crate::read_backed;
 use crate::{BackingRange, Container, DataDirectory};
 
 /// The TLS directory of a PE image, when it has one.
@@ -54,9 +57,11 @@ pub struct PeDebugEntry {
     pub rva: u32,
 }
 
-/// The kinds the debug directory can name, as the PE spec numbers them.
+/// The kinds the debug directory can name, as the PE spec numbers them -
+/// every one `object` knows, so a new kind is a missing constant here, not a
+/// silent gap in an answer.
 pub mod debug_kind {
-    /// Unknown, ignored by every consumer.
+    /// Unknown; ignored by every consumer.
     pub const UNKNOWN: u32 = 0;
     /// COFF debug information (symbol table line numbers).
     pub const COFF: u32 = 1;
@@ -76,27 +81,43 @@ pub mod debug_kind {
     pub const OMAP_FROM_SRC: u32 = 8;
     /// Borland-specific data.
     pub const BORLAND: u32 = 9;
-    /// Reserved; a tenth kind a later spec may name.
+    /// Reserved (also named BBT).
     pub const RESERVED_10: u32 = 10;
+    /// CLSID (the manifest / isolated-storage record).
+    pub const CLSID: u32 = 11;
+    /// Visual C++ feature record (`/GH` guards, `/GL` state).
+    pub const VC_FEATURE: u32 = 12;
+    /// Profile-guided optimisation layout.
+    pub const POGO: u32 = 13;
+    /// Incremental link-time code generation.
+    pub const ILTCG: u32 = 14;
+    /// Intel MPX bounds metadata.
+    pub const MPX: u32 = 15;
+    /// The reproducible-build record (lld writes a zero-size one).
+    pub const REPRO: u32 = 16;
+    /// 17 is unnamed by the spec.
+    /// Spectre mitigations (SPGO).
+    pub const SPGO: u32 = 18;
+    /// 19 is unnamed by the spec.
     /// Extended DLL characteristics (a `u16` of flags).
-    pub const DLLCHARACTERISTICS: u32 = 20;
+    pub const EX_DLLCHARACTERISTICS: u32 = 20;
 }
 
 /// The TLS directory (index 9) and its callbacks.
 pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -> Option<PeTls> {
     let directory = crate::pe_data_directory(data, container, 9)?;
-    let is64 = matches!(container, Container::Pe64);
-    let header_len = if is64 { 40 } else { 24 };
-    let header = read_backed(data, backing, directory.rva, header_len)?;
     let image_base = crate::pe_image_base(data);
-    // `address_of_call_backs` is a VA: at +24 (PE32+) or +12 (PE32).
-    let callbacks_va = if is64 {
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(header.get(24..32)?);
-        u64::from_le_bytes(raw)
+    let callbacks_va = if matches!(container, Container::Pe64) {
+        let header = read_backed(data, backing, directory.rva, 40)?;
+        let (header, _): (&object::pe::ImageTlsDirectory64, &[u8]) =
+            object::from_bytes(header).ok()?;
+        header.address_of_call_backs.get(object::LittleEndian)
     } else {
-        // mutate: M4 (the PE32 TLS header read with PE32+ offsets)
-        u64::from(u32::from_le_bytes(header.get(12..16)?.try_into().ok()?))
+        // mutate: M4 (the PE32 TLS header read as the 64-bit one)
+        let header = read_backed(data, backing, directory.rva, 24)?;
+        let (header, _): (&object::pe::ImageTlsDirectory32, &[u8]) =
+            object::from_bytes(header).ok()?;
+        u64::from(header.address_of_call_backs.get(object::LittleEndian))
     };
     // mutate: M5 (a null callback pointer is followed instead of respected)
     if callbacks_va == 0 {
@@ -106,7 +127,11 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
         });
     }
     let callbacks_rva = callbacks_va.checked_sub(image_base)?;
-    let pointer_len = if is64 { 8 } else { 4 };
+    let pointer_len = if matches!(container, Container::Pe64) {
+        8
+    } else {
+        4
+    };
     let mut callbacks = Vec::new();
     // A null-terminated list; stop at the null, or at a page that is not
     // backed - a list that runs past its section is not walked further.
@@ -116,7 +141,7 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
         let Some(slot) = read_backed(data, backing, at, pointer_len) else {
             break;
         };
-        let va = if is64 {
+        let va = if pointer_len == 8 {
             let mut raw = [0u8; 8];
             raw.copy_from_slice(slot);
             u64::from_le_bytes(raw)
@@ -188,18 +213,4 @@ pub(crate) fn debug(
         });
     }
     Some(entries)
-}
-
-/// Read `[rva, rva + len)` out of the file bytes through a backing range.
-fn read_backed<'a>(
-    data: &'a [u8],
-    backing: &[BackingRange],
-    rva: u64,
-    len: usize,
-) -> Option<&'a [u8]> {
-    let range = backing
-        .iter()
-        .find(|range| range.contains(rva, len as u64))?;
-    let start = range.offset + usize::try_from(rva - range.rva).ok()?;
-    data.get(start..start + len)
 }

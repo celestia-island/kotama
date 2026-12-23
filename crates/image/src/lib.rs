@@ -514,7 +514,7 @@ pub struct LoadedModule {
 
 /// 一段有文件字节背书的范围。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct BackingRange {
+struct BackingRange {
     rva: u64,
     size: u64,
     offset: usize,
@@ -985,7 +985,7 @@ fn arch_name(arch: object::Architecture) -> &'static str {
 }
 
 /// 直读 PE OptionalHeader 的 ImageBase。
-pub(crate) fn pe_image_base(data: &[u8]) -> u64 {
+fn pe_image_base(data: &[u8]) -> u64 {
     let read_u32 = |offset: usize| -> Option<u32> {
         data.get(offset..offset + 4)
             .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -1015,11 +1015,7 @@ pub(crate) fn pe_image_base(data: &[u8]) -> u64 {
 }
 
 /// 读取 PE 数据目录；索引 2 = resource，3 = exception，5 = reloc，6 = debug，9 = TLS。
-pub(crate) fn pe_data_directory(
-    data: &[u8],
-    container: Container,
-    index: u32,
-) -> Option<DataDirectory> {
+fn pe_data_directory(data: &[u8], container: Container, index: u32) -> Option<DataDirectory> {
     if !matches!(container, Container::Pe64 | Container::Pe32) {
         return None;
     }
@@ -3220,8 +3216,9 @@ mod tests {
     ///
     /// mutate: M1 (a TLS callback slot read one slot off) and
     /// mutate: M3 (the debug directory keeps only CodeView) - the exact lists
-    /// below catch both. (Counting type-0 padding is not a mutant: `object`'s
-    /// iterator already skips the all-zero slot, so the count cannot differ.)
+    /// below catch both. (Counting type-0 padding is no mutant on today's fixtures:
+    /// `object`'s iterator skips the all-zero slot and every linker pads with a
+    /// whole zero word - a type-0 entry with a non-zero offset would still show.)
     #[test]
     fn pe_directories_read_tls_relocs_and_debug() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -3248,15 +3245,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
         );
-        // Debug: a CodeView record (the PDB identity's source) and an extended-
-        // DLL-characteristics entry; time stamps and sizes as the file has them.
+        // Debug: a CodeView record (the PDB identity's source) and lld's zero-size
+        // reproducible-build record; sizes and RVAs as the file has them.
         assert_eq!(
             module
                 .debug_entries
                 .iter()
                 .map(|entry| (entry.kind, entry.size, entry.rva))
                 .collect::<Vec<_>>(),
-            vec![(pe_dirs::debug_kind::CODEVIEW, 34, 0x35038), (16, 0, 0)],
+            vec![
+                (pe_dirs::debug_kind::CODEVIEW, 34, 0x35038),
+                (pe_dirs::debug_kind::REPRO, 0, 0),
+            ],
         );
         assert!(module
             .debug_entries
@@ -3284,8 +3284,8 @@ mod tests {
     /// list is 4-byte slots (not 8). A parser written against PE32+ alone gets
     /// every one of those wrong, so this is the second architecture pinned by
     /// an independent byte-level read. Every relocation block in this image
-    /// ends in exactly one padding slot, so a count that included padding would
-    /// be wrong on most of the 47 blocks.
+    /// Of the 47 relocation blocks, 20 carry one padding slot and 27 none, so a
+    /// count that included padding would be wrong on 20 of them.
     ///
     /// mutate: M4 (the PE32 TLS header read with PE32+ offsets) - the callback
     /// list below is what catches it.
@@ -3328,7 +3328,10 @@ mod tests {
                 .iter()
                 .map(|entry| (entry.kind, entry.size, entry.rva))
                 .collect::<Vec<_>>(),
-            vec![(pe_dirs::debug_kind::CODEVIEW, 34, 0x3f038), (16, 0, 0)],
+            vec![
+                (pe_dirs::debug_kind::CODEVIEW, 34, 0x3f038),
+                (pe_dirs::debug_kind::REPRO, 0, 0),
+            ],
         );
     }
 
