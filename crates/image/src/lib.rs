@@ -3241,6 +3241,7 @@ mod tests {
         assert_eq!(tls.directory.rva, 0x290a0);
         assert_eq!(tls.directory.size, 0x28);
         assert_eq!(tls.callbacks, vec![0x14b0, 0x1540]);
+        assert!(!tls.truncated, "a healthy list is not cut: {tls:?}");
         // Relocations: three pages, padding entries not counted.
         let relocs = module.relocs.as_ref().expect("loops.exe has a .reloc");
         assert_eq!(relocs.directory.rva, 0x3b000);
@@ -3253,6 +3254,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(0x29000, 28), (0x32000, 2), (0x36000, 5)],
         );
+        assert!(!relocs.truncated, "a healthy table is not cut: {relocs:?}");
         // Debug: a CodeView record (the PDB identity's source) and lld's zero-size
         // reproducible-build record; sizes and RVAs as the file has them.
         assert_eq!(
@@ -3312,6 +3314,7 @@ mod tests {
             .expect("the x86 loops.exe has a TLS directory");
         assert_eq!((tls.directory.rva, tls.directory.size), (0x36058, 0x18));
         assert_eq!(tls.callbacks, vec![0x1490, 0x1510]);
+        assert!(!tls.truncated, "a healthy list is not cut: {tls:?}");
         let relocs = module
             .relocs
             .as_ref()
@@ -3330,6 +3333,7 @@ mod tests {
             1530,
             "the non-padding entries across the 47 blocks"
         );
+        assert!(!relocs.truncated, "a healthy table is not cut: {relocs:?}");
         assert_eq!(
             module
                 .debug
@@ -3352,9 +3356,9 @@ mod tests {
     /// with the file offset derived from the section table (the PE format's
     /// own arithmetic, independent of the parser under test).
     ///
-    /// mutate: M6 (a bad callback pointer erases the whole directory) - the
-    /// null-pointer half of this test is the same arm; a follow-instead mutant
-    /// is equivalent under that arm and is not a spec row.
+    /// mutate: M5 (a null callback pointer is reported as a cut) and
+    /// mutate: M6 (a bad callback pointer erases the whole directory) - this
+    /// test is what tells the honest empty list from the cut one.
     #[test]
     fn a_null_callback_pointer_yields_no_callbacks() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -3428,7 +3432,7 @@ mod tests {
                     .then(|| raw as usize + (tls_rva - u64::from(va)) as usize)
             })
             .expect("the TLS directory lies in a section");
-        // Pointer below the base: directory kept, list empty, not cut.
+        // Pointer below the base: directory kept, list empty - and the cut said
         let mut data = original.clone();
         data[offset + 24..offset + 32].copy_from_slice(&1_u64.to_le_bytes());
         let module = LoadedModule::parse(&data).expect("loads");
@@ -3491,6 +3495,13 @@ mod tests {
         assert!(
             debug.truncated,
             "the size reached past the section: {debug:?}"
+        );
+        assert!(
+            debug
+                .entries
+                .iter()
+                .all(|entry| entry.time_date_stamp == 0xe7d7fc98),
+            "both entries carry the linker st's time stamp: {debug:?}"
         );
         assert!(
             debug.entries.is_empty(),

@@ -27,9 +27,10 @@ pub struct PeTls {
     /// The callbacks, as RVAs, in the order the loader calls them.
     /// A null-terminated VA list minus the image base.
     pub callbacks: Vec<u64>,
-    /// The list was cut before its null: a slot ran past the backing or named an
-    /// address outside the image, or the slot cap was hit. The callbacks read
-    /// stand; this says the list is not the whole one.
+    /// The list was cut before its null: the pointer itself names no address in
+    /// the image, a slot ran past the backing or named an address outside the
+    /// image, or the slot cap was hit. The callbacks read stand; this says the
+    /// list is not the whole one.
     pub truncated: bool,
 }
 
@@ -49,7 +50,8 @@ pub struct PeRelocs {
     pub directory: DataDirectory,
     /// The blocks, in file order.
     pub blocks: Vec<PeRelocBlock>,
-    /// A block was malformed and ended the walk early; the blocks read stand.
+    /// The size reached past the section (only that much was read), or a block
+    /// was malformed and ended the walk early; the blocks read stand.
     pub truncated: bool,
 }
 
@@ -202,14 +204,15 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
     })
 }
 
+/// The base-relocation table (index 5), one block per page.
 pub(crate) fn relocs(
     data: &[u8],
     backing: &[BackingRange],
     container: Container,
 ) -> Option<PeRelocs> {
     let directory = crate::pe_data_directory(data, container, 5)?;
-    // The size is a header field and can say anything: the table is read as
-    // far as the backing range that holds it goes, never as far as the size
+    // The size is a header field and can say anything: the table is read only
+    // as far as the backing range that holds it goes, not as far as the size
     // claims, and a cut is said.
     let backed = backing
         .iter()
