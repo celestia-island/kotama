@@ -3271,7 +3271,20 @@ mod tests {
                 (pe_dirs::debug_kind::REPRO, 0, 0),
             ],
         );
-        assert!(!module.debug.as_ref().expect("has debug").truncated);
+        let debug = module.debug.as_ref().expect("has debug");
+        assert!(!debug.truncated);
+        // The linker writes one build time into each entry: non-zero and shared.
+        // The value follows the fixture build, so the shape is what is pinned.
+        let stamps: Vec<u32> = debug
+            .entries
+            .iter()
+            .map(|entry| entry.time_date_stamp)
+            .collect();
+        assert_eq!(stamps.len(), 2, "two entries: {stamps:?}");
+        assert!(
+            stamps.iter().all(|&stamp| stamp != 0 && stamp == stamps[0]),
+            "both entries carry the same non-zero build time: {stamps:?}"
+        );
     }
 
     /// An ELF has none of the three: every PE-only field is empty, not an error.
@@ -3348,6 +3361,7 @@ mod tests {
                 (pe_dirs::debug_kind::REPRO, 0, 0),
             ],
         );
+        assert!(!module.debug.as_ref().expect("has debug").truncated);
     }
 
     /// A TLS directory whose callback pointer is null: the directory is there,
@@ -3495,13 +3509,6 @@ mod tests {
         assert!(
             debug.truncated,
             "the size reached past the section: {debug:?}"
-        );
-        assert!(
-            debug
-                .entries
-                .iter()
-                .all(|entry| entry.time_date_stamp == 0xe7d7fc98),
-            "both entries carry the linker st's time stamp: {debug:?}"
         );
         assert!(
             debug.entries.is_empty(),
