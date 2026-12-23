@@ -34,12 +34,25 @@ fn hex_window_refuses_a_length_outside_the_range() {
         .arg("-o")
         .arg(&binary)
         .arg(&source)
-        .output()
-        .expect("cc runs");
-    if !built.status.success() {
-        eprintln!("skip: no cc to build a tiny fixture");
-        return;
-    }
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output();
+    // Only a missing cc is a skip. A cc that fails to build the fixture is a
+    // broken fixture, and a skip would hide it behind a green.
+    let built = match built {
+        Ok(built) => built,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skip: no cc to build a tiny fixture");
+            return;
+        }
+        Err(err) => panic!("cc could not be run: {err}"),
+    };
+    assert!(
+        built.status.success(),
+        "cc failed to build the tiny fixture: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
     let (module, _diagnostics) = kotama_cfg::load_module(binary.to_str().unwrap()).unwrap();
     match hex_window(&module, 0x1000, 0) {
         Err(HexError::ZeroLen) => {}

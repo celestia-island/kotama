@@ -200,14 +200,36 @@ fn hex_is_deterministic_and_defaults_to_256() {
     let len = doc["len"].as_u64().unwrap();
     assert!(len > 0 && len < 256, "{}", doc["len"]);
     assert_eq!(doc["bytes"].as_str().unwrap().len(), len as usize * 2);
-    // The default is 256 by name: no flag answers exactly what --len 256 does.
-    let explicit = kotama()
-        .args(["hex"])
-        .arg(&tiny.binary)
-        .args(["--rva", "0x1000", "--len", "256"])
-        .output()
-        .unwrap();
-    assert_eq!(explicit.stdout, once.stdout, "no flag means --len 256");
+    // The default is 256 by name. The tiny section is shorter than that, so
+    // the default cannot be read off this window; a host binary with a long
+    // text section can. Skip when none is at hand.
+    let host = ["/usr/bin/gzip", "/bin/gzip", "/bin/cat"]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file());
+    if let Some(host) = host {
+        let functions = kotama().args(["functions"]).arg(host).output().unwrap();
+        let table: serde_json::Value = serde_json::from_slice(&functions.stdout).unwrap();
+        // The first function's section is far longer than 256 bytes on any of
+        // these; find a function whose rva sits in a section of > 256 bytes.
+        let Some(rva) = table["functions"].as_array().and_then(|rows| {
+            rows.iter().find_map(|row| {
+                let size = row["size"].as_u64().unwrap_or(0);
+                (size > 256).then(|| row["rva"].as_str().unwrap().to_string())
+            })
+        }) else {
+            eprintln!("skip: no long function in the host sample");
+            return;
+        };
+        let out = kotama()
+            .args(["hex"])
+            .arg(host)
+            .args(["--rva", &rva])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(doc["len"], 256, "no flag means --len 256");
+    }
     // The cut is exactly at the section end, measured against the section's
     // own bounds rather than against another window: a window that stops a
     // byte early is one byte short of `segment.rva + segment.size`, and the
