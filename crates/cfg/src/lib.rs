@@ -40,6 +40,7 @@
 
 #![forbid(unsafe_code)]
 
+use kotama::AddressSpace as _;
 use kotama_image::LoadedModule;
 use std::path::Path;
 
@@ -81,6 +82,7 @@ use kotama_contract::cfg::{
     PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
 use kotama_contract::functions::{FunctionRowJson, FunctionsJson};
+use kotama_contract::hex::{HexJson, SegmentJson};
 use kotama_contract::pseudo::PseudoJson;
 use kotama_decomp::build_cfg;
 use kotama_decomp::Block;
@@ -471,6 +473,207 @@ pub fn run_pseudo(args: &[String]) -> ExitCode {
         }
         Err(err) => {
             eprintln!("kotama: pseudo serialization failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// hex 窗口的契约版本串（`kotama.hex/1`）。结构不兼容才加一。
+const HEX_SCHEMA: &str = "kotama.hex/1";
+/// hex 窗口一次最多读多少字节（与 `live_read` 的上限同口径）。
+pub const HEX_MAX_LEN: usize = 65536;
+
+/// 映像上一段字节的十六进制窗口（`kotama.hex/1`）。
+///
+/// 名字带 `_window`：`hex` 在这个模块里已经是地址格式化函数。
+///
+/// `rva` 是窗口起点，`len` 是请求的字节数（1..=[`HEX_MAX_LEN`]）。文件地址空间
+/// 按节背书、一次读必须落在一个节内，所以窗口越过节尾被**诚实截掉**（不跨节续读）：
+/// `bytes` 的长度就是实际读到的数，不补零。`segment` 是覆盖起点、有字节背书的那个节
+/// （含非可执行节，权限位真实）；起点不在任何这类节里（ELF 头、NOBITS 节）时为 `None`、`len` 为 0。
+///
+/// # Errors
+/// [`HexError::ZeroLen`] / [`HexError::TooLong`]：`len` 不在 `1..=65536`。
+pub fn hex_window(module: &LoadedModule, rva: u64, len: usize) -> Result<HexJson, HexError> {
+    check_hex_len(len)?;
+    let space = module.address_space();
+    // The file address space answers a read only when the whole span sits
+    // inside ONE backed section (a section with file bytes behind it: the
+    // ELF header and NOBITS sections such as .bss have none). A window that
+    // runs past that section, or starts outside any, is cut - not padded:
+    // find the longest readable prefix, then read it in one go.
+    let readable = readable_prefix(&space, rva, len);
+    let mut bytes = String::with_capacity(readable * 2);
+    if readable > 0 {
+        let chunk = space
+            .read(rva, readable)
+            .expect("the prefix was just probed readable");
+        for byte in chunk {
+            use std::fmt::Write as _;
+            let _ = write!(bytes, "{byte:02x}");
+        }
+    }
+    let read = readable;
+    // The section covering the start, with its real permission bits - any
+    // section backed by file bytes, executable or not.
+    let segment = space.segment_at(rva).map(|segment| SegmentJson {
+        rva: hex(segment.rva),
+        size: segment.size,
+        read: segment.perms.read,
+        write: segment.perms.write,
+        execute: segment.perms.execute,
+    });
+    Ok(HexJson {
+        schema: HEX_SCHEMA,
+        module: module_json(module),
+        rva: hex(rva),
+        len: read,
+        bytes,
+        segment,
+    })
+}
+
+/// 从 `rva` 起最多 `len` 字节里，地址空间一次能读出的最长前缀。
+///
+/// `len` 本身可读时直接就是 `len`；否则在 `[1, len]` 上二分收敛（先探 1 字节，
+/// 起点不可读就是 0）——没有翻倍阶段。
+fn readable_prefix(space: &dyn kotama::AddressSpace, rva: u64, len: usize) -> usize {
+    if space.read(rva, 1).is_none() {
+        return 0;
+    }
+    if space.read(rva, len).is_some() {
+        return len;
+    }
+    let (mut low, mut high) = (1usize, len);
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if space.read(rva, mid).is_some() {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// `len` 的合法范围：`1..=[`HEX_MAX_LEN`]`。
+///
+/// # Errors
+/// [`HexError::ZeroLen`] / [`HexError::TooLong`]。
+fn check_hex_len(len: usize) -> Result<(), HexError> {
+    // mutate: M12 (a zero or oversized len is not refused)
+    if len == 0 {
+        return Err(HexError::ZeroLen);
+    }
+    if len > HEX_MAX_LEN {
+        return Err(HexError::TooLong(len));
+    }
+    Ok(())
+}
+
+/// hex 窗口的参数错误。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum HexError {
+    /// `len` 为 0。
+    ZeroLen,
+    /// `len` 超过 [`HEX_MAX_LEN`]。
+    TooLong(usize),
+}
+
+impl std::fmt::Display for HexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ZeroLen => write!(f, "len wants a positive number of bytes"),
+            Self::TooLong(len) => {
+                write!(f, "len wants at most {HEX_MAX_LEN} bytes, got {len}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HexError {}
+
+/// `kotama hex <path> --rva <rva> [--len N]`：映像上一段字节的 hex 窗口。
+pub fn run_hex(args: &[String]) -> ExitCode {
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("Usage: kotama hex <path> --rva <rva> [--len N]");
+        println!("Emit a hex window of the image as kotama.hex/1 JSON.");
+        println!("  --rva <rva>   window start (0x1040 or 4160)");
+        println!("  --len <N>     bytes to read (1..={HEX_MAX_LEN}, default 256)");
+        return ExitCode::SUCCESS;
+    }
+    let mut path: Option<String> = None;
+    let mut rva: Option<u64> = None;
+    let mut len: Option<usize> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--rva" => match iter.next().and_then(|value| parse_address(value)) {
+                Some(value) => rva = Some(value),
+                None => {
+                    eprintln!("kotama: --rva wants an address (0x1040)");
+                    return ExitCode::from(2);
+                }
+            },
+            "--len" => match iter.next().and_then(|value| value.parse::<usize>().ok()) {
+                Some(value) => len = Some(value),
+                None => {
+                    eprintln!("kotama: --len wants a number of bytes");
+                    return ExitCode::from(2);
+                }
+            },
+            other if other.starts_with("--") => {
+                eprintln!("kotama: unknown option `{other}`");
+                return ExitCode::from(2);
+            }
+            other => {
+                if path.is_some() {
+                    eprintln!("kotama: hex takes one path (got `{other}`)");
+                    return ExitCode::from(2);
+                }
+                path = Some(other.to_string());
+            }
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("kotama: hex needs a path; try `kotama hex -h`");
+        return ExitCode::from(2);
+    };
+    let Some(rva) = rva else {
+        eprintln!("kotama: hex needs --rva; try `kotama hex -h`");
+        return ExitCode::from(2);
+    };
+    let len = len.unwrap_or(256);
+    // A bad length is an argument error, not a load error: refuse it before
+    // touching the file.
+    if let Err(err) = check_hex_len(len) {
+        eprintln!("kotama: {err}");
+        return ExitCode::from(2);
+    }
+    let (module, diagnostics) = match load_module(&path) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    for line in &diagnostics {
+        eprintln!("{line}");
+    }
+    let document = match hex_window(&module, rva, len) {
+        Ok(document) => document,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    match serde_json::to_string_pretty(&document) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("kotama: hex serialization failed: {err}");
             ExitCode::FAILURE
         }
     }

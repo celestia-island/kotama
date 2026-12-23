@@ -82,6 +82,7 @@ Commands:
   cfg <path>               CFG as kotama.cfg/1 JSON; see `--help` or docs/kotama.cfg.md
   functions <path>         Function table as kotama.functions/1 JSON
   pseudo <path> [--function <rva>]  One function's pseudo-C as kotama.pseudo/1 JSON
+  hex <path> --rva <rva> [--len N]  A hex window of the image as kotama.hex/1 JSON
   resource identify <path> Identify SWF / VBS / DOS COM
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
@@ -111,6 +112,7 @@ fn main() -> ExitCode {
         Some("cfg") => cfg::run(&args.collect::<Vec<_>>()),
         Some("functions") => cfg::run_functions(&args.collect::<Vec<_>>()),
         Some("pseudo") => cfg::run_pseudo(&args.collect::<Vec<_>>()),
+        Some("hex") => cfg::run_hex(&args.collect::<Vec<_>>()),
         Some("export") => export(&args.collect::<Vec<_>>()),
         Some("live") => live(&args.collect::<Vec<_>>()),
         Some("pack") => pack(&args.collect::<Vec<_>>()),
