@@ -601,6 +601,32 @@ impl Registry {
         })
     }
 
+    /// 一个活体模块的函数表（`discover_with` 在活体映像上的条目），按 `module_id` 反查。
+    ///
+    /// 门是 `ReadMemory`，与 [`read_memory`](Self::read_memory) 同一道门：发现要读
+    /// 执行节的字节，读函数表不比它强。
+    ///
+    /// # Errors
+    /// `ReadError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ReadError::UnknownModule` when `module_id` is not one this target maps;
+    /// `ReadError::Host` when the read itself fails.
+    pub fn module_functions(
+        &self,
+        id: &str,
+        module_id: &str,
+    ) -> Result<Vec<kotama_host::FunctionEntry>, ReadError> {
+        // mutate: M53 (the function-table door answers on ListModules)
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle
+            .module_functions(module_id)
+            .map_err(|error| match error {
+                kotama_host::ReadModuleError::UnknownModule => ReadError::UnknownModule,
+                kotama_host::ReadModuleError::OutOfRange => ReadError::OutOfRange,
+                kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
+            })
+    }
+
     /// A module's PT_LOAD span, for a session whose grant names `ReadMemory`.
     ///
     /// Same door and same ruler as [`read_memory`](Self::read_memory).

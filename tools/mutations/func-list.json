@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "func_list_answers_the_live_function_table_of_one_module"
+  ],
+  "files": {
+    "s": "crates/server/src/mcp_call.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M50 func_list answers without a session",
+      "file": "s",
+      "find": "        .ok_or_else(|| JsonRpcError::invalid_params(\"func_list needs a session_id\"))?;",
+      "repl": "        .unwrap_or(\"s1\");"
+    },
+    {
+      "name": "M51 the table is not filtered",
+      "file": "s",
+      "find": "        if let Some(wanted) = evidence {\n            if !entry.evidence.iter().any(|e| e.short() == wanted) {\n                continue;\n            }\n        }",
+      "repl": ""
+    }
+  ]
+}

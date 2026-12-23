@@ -729,6 +729,44 @@ mod tests {
             std::panic::resume_unwind(panic);
         }
     }
+
+    /// A module's function table comes off its live image through the same
+    /// discovery the CLI's `live analyze` runs: rows in rva order, with the
+    /// evidence the bytes alone give (no symbol table is mapped). An unknown id
+    /// is refused by name.
+    ///
+    /// mutate: M52 (the table is not discovered on the live image) - an empty
+    /// table on the test binary is what catches it.
+    #[test]
+    fn a_live_modules_function_table_is_discovered_off_its_loads() {
+        let process =
+            crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        let image = live_main_elf(&process).expect("self main image");
+        let functions = process
+            .module_functions(&image.module_id().to_hex())
+            .expect("the table");
+        assert!(!functions.is_empty(), "the test binary has functions");
+        assert!(
+            functions.windows(2).all(|pair| pair[0].rva < pair[1].rva),
+            "rows are in rva order"
+        );
+        assert!(
+            functions
+                .iter()
+                .any(|f| f.evidence.contains(&kotama_scan::Evidence::Entry)),
+            "the entry point is one of them: {:?}",
+            functions
+                .iter()
+                .map(|f| (&f.evidence, f.rva))
+                .take(8)
+                .collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            process.module_functions(&"0".repeat(64)),
+            Err(crate::ReadModuleError::UnknownModule)
+        ));
+    }
     /// live_elf 的 maps 也来自 handle 的描述符：reap 之后读得到 ESRCH，按 pid 重读
     /// 会得到 ENOENT。这条钉的是调用点，不只是 maps_text 本身。
     ///

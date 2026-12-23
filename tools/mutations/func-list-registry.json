@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "--",
+    "the_function_table_door_refuses_a_ghost_and_leaves_a_trace"
+  ],
+  "files": {
+    "r": "crates/registry/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M53 the function-table door answers on ListModules",
+      "file": "r",
+      "find": "        // mutate: M53 (the function-table door answers on ListModules)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);",
+      "repl": "        // mutate: M53 (the function-table door answers on ListModules)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ListModules);"
+    }
+  ]
+}

@@ -49,6 +49,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use kotama::AddressSpace;
+pub use kotama::FunctionEntry;
 use kotama::ModuleId;
 use kotama::Perms;
 use kotama::Segment;
@@ -464,15 +465,13 @@ impl TargetProcess {
         }
         Ok(image.base + rva)
     }
-
-    /// 一个活体模块的 ELF 事实（见 [`ModuleFacts`]）：容器 / 架构 / 入口 / 段 /
-    /// `DT_NEEDED`。节级名字不可得（节头表不映射）；导入是库名级——符号级要
-    /// dynsym 经节表，活体没有。
+    /// 按 `module_id` 定位一个活体 ELF 映像：指纹反查 → `LiveElf`，读时复核
+    /// `path` 与指纹（替换的模块按名拒）。
     ///
     /// # Errors
-    /// 没有 `module_id` 对应的映像；读失败。
+    /// 没有 `module_id` 对应的映像。
     #[cfg(target_os = "linux")]
-    pub fn module_facts(&self, module_id: &str) -> Result<ModuleFacts, ReadModuleError> {
+    fn live_image(&self, module_id: &str) -> Result<crate::live_elf::LiveElf, ReadModuleError> {
         let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
         let Some(path) = fingerprints
             .iter()
@@ -486,6 +485,44 @@ impl TargetProcess {
         if image.path != path || image.module_id().to_hex() != module_id {
             return Err(ReadModuleError::UnknownModule);
         }
+        Ok(image)
+    }
+
+    /// 一个活体模块的函数表：`discover_with` 跑在活体映像上——节表取 PT_LOAD 合成的
+    /// `LOAD` 条目，符号表为空（活体无 symtab），所以证据来自入口点 / 调用目标 /
+    /// `.pdata` 等不依赖符号的来源。与 CLI `live analyze` 同一条管线。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn module_functions(&self, module_id: &str) -> Result<Vec<FunctionEntry>, ReadModuleError> {
+        let image = self.live_image(module_id)?;
+        // mutate: M52 (the table is not discovered on the live image)
+        Ok(kotama_scan::discover_with(
+            kotama_scan::ScanView {
+                container: image.container,
+                arch: image.arch,
+                image_base: image.base,
+                entry_rva: image.entry_rva,
+                sections: image.sections(),
+                symbols: &[],
+                dynamic_symbols: &[],
+                debug_functions: &[],
+                eh_frame_functions: &[],
+            },
+            &image,
+        ))
+    }
+
+    /// 一个活体模块的 ELF 事实（见 [`ModuleFacts`]）：容器 / 架构 / 入口 / 段 /
+    /// `DT_NEEDED`。节级名字不可得（节头表不映射）；导入是库名级——符号级要
+    /// dynsym 经节表，活体没有。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn module_facts(&self, module_id: &str) -> Result<ModuleFacts, ReadModuleError> {
+        let image = self.live_image(module_id)?;
         let (bytes, bias) = image.file_image(self).map_err(ReadModuleError::Host)?;
         // mutate: M40 (the libraries are not reported)
         let info = kotama_image::dynamic_info(&bytes, bias).map_err(|error| {
