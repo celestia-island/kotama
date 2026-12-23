@@ -2819,9 +2819,10 @@ mod tests {
         );
     }
 
-    /// A TLS callback inside a function another seed already found adds the
-    /// evidence to that function instead of becoming an overlapping entry of
-    /// its own - the rule any candidate inside a body follows.
+    /// A TLS callback inside a function whose boundary another seed pinned
+    /// exactly adds the evidence to that function instead of becoming an
+    /// overlapping entry of its own. (An inferred boundary does not hold it;
+    /// the unit test on the fold covers that arm.)
     ///
     /// mutate: M5 (a callback inside an entry becomes its own entry) - the
     /// absent entry is what catches it.
@@ -2836,8 +2837,8 @@ mod tests {
         let baseline = discover(&module);
         let host = baseline
             .iter()
-            .find(|function| function.size >= 8)
-            .expect("an entry with a body");
+            .find(|function| function.size >= 8 && !function.size_inferred)
+            .expect("an entry with an exact body");
         let interior = host.rva + 1;
         let host_rva = host.rva;
         let count = baseline.len();
