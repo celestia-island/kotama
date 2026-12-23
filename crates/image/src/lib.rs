@@ -677,6 +677,7 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             needed: Vec::new(),
             symbol_relocations: Vec::new(),
             ifuncs: Vec::new(),
+            imports: Vec::new(),
         });
     };
     // vaddr → file offset via the PT_LOAD that carries it.
@@ -803,6 +804,7 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
     }
     ifuncs.sort();
     let mut symbol_relocations = Vec::new();
+    let mut imports: Vec<String> = Vec::new();
     for (table_vaddr, size, is_rela, ent) in &tables {
         if *size == 0 {
             continue;
@@ -868,7 +870,29 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
             let r_offset = r_offset.checked_sub(lowest_vaddr).unwrap_or(r_offset);
             if let Some(name) = sym_name(sym_index) {
                 if !name.is_empty() {
-                    symbol_relocations.push((name, r_offset));
+                    symbol_relocations.push((name.clone(), r_offset));
+                    // st_shndx is a u16 at +14 (Elf32_Sym) or +6 (Elf64_Sym); zero means
+                    // the symbol is undefined here - defined in another library. Only
+                    // those are imports; a GOT slot for a symbol this image defines is
+                    // PIC addressing its own global.
+                    let sym_at = symtab_off
+                        + usize::try_from(sym_index * (if class == 1 { 16u64 } else { 24 }))
+                            .map_err(|_| malformed())?;
+                    let shndx_at = sym_at + if class == 1 { 14 } else { 6 };
+                    let shndx = data
+                        .get(shndx_at..shndx_at + 2)
+                        .and_then(|raw| raw.try_into().ok())
+                        .map_or(0, |raw: [u8; 2]| {
+                            if little {
+                                u16::from_le_bytes(raw)
+                            } else {
+                                u16::from_be_bytes(raw)
+                            }
+                        });
+                    // mutate: M42 (a symbol the image itself defines is reported as an import)
+                    if shndx == 0 {
+                        imports.push(name.clone());
+                    }
                 }
             }
         }
@@ -876,10 +900,13 @@ pub fn dynamic_info(data: &[u8], bias: u64) -> Result<DynamicInfo, ImageError> {
     symbol_relocations.sort();
     symbol_relocations.dedup();
     let needed = needed.into_iter().filter_map(str_at).collect();
+    imports.sort();
+    imports.dedup();
     Ok(DynamicInfo {
         needed,
         symbol_relocations,
         ifuncs,
+        imports,
     })
 }
 
@@ -892,6 +919,10 @@ pub struct DynamicInfo {
     pub symbol_relocations: Vec<(String, u64)>,
     /// dynsym 里 `STT_GNU_IFUNC` 的符号名——它们的 GOT 槽装的是 resolver 选出的实现。
     pub ifuncs: Vec<String>,
+    /// 真正的导入：GOT 形重定位所指、且 dynsym 条目 **undefined**（`st_shndx == 0`）的
+    /// 符号名，排序去重。`symbol_relocations` 不判这个——PIC 对自己定义的全局也走 GOT，
+    /// 对一个共享库它大半是模块自己的符号。
+    pub imports: Vec<String>,
 }
 
 /// 具名动态重定位的解析本体：`to_rva` 把绝对地址归一到映像基址。
@@ -3608,6 +3639,56 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_secs(2),
             "a corrupted size must not be walked: {elapsed:?}"
+        );
+    }
+    /// On a shared library, the imports are the undefined dynsym entries only.
+    /// PIC code reaches its own globals through the GOT too, so the GOT-shaped
+    /// relocations name mostly the library's own symbols; an import list built
+    /// from them would be three quarters self-references. `readelf --dyn-syms`
+    /// gives the truth: a defined symbol is never an import.
+    ///
+    /// mutate: M42 (a symbol the image itself defines is reported as an import)
+    /// - the empty intersection is what catches it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_librarys_imports_exclude_its_own_symbols() {
+        let libc = [
+            "/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).exists());
+        let Some(libc) = libc else {
+            eprintln!("skip: no libc.so.6 on this machine");
+            return;
+        };
+        let data = std::fs::read(libc).expect("reads");
+        let info = super::dynamic_info(&data, 0).expect("parses");
+        assert!(!info.imports.is_empty(), "a library imports symbols");
+        assert!(
+            info.symbol_relocations.len() > info.imports.len(),
+            "the GOT names more than the imports: {} vs {}",
+            info.symbol_relocations.len(),
+            info.imports.len()
+        );
+        // The oracle is `object` itself, read through the section table the file
+        // has (which a live image lacks): every dynsym entry it reports as a
+        // definition, against which the import list must be disjoint.
+        let file = object::File::parse(data.as_slice()).expect("the file parses");
+        let defined: std::collections::BTreeSet<String> = file
+            .dynamic_symbols()
+            .filter(|symbol| symbol.is_definition())
+            .filter_map(|symbol| symbol.name().ok().map(str::to_string))
+            .collect();
+        assert!(!defined.is_empty(), "a library defines symbols");
+        let overlap: Vec<&String> = info
+            .imports
+            .iter()
+            .filter(|name| defined.contains(*name))
+            .collect();
+        assert!(
+            overlap.is_empty(),
+            "imports that the library defines: {overlap:?}"
         );
     }
 }

@@ -683,32 +683,18 @@ mod tests {
         let source = dir.join("rx.c");
         let library = dir.join("libkorx.so");
         std::fs::write(&source, b"int korx_probe(void){return 7;}\n").expect("write the source");
-        let built = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-Wl,-z,noseparate-code", "-o"])
-            .arg(&library)
-            .arg(&source)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .output();
-        let cleanup = |reason: String| {
+        let compiled = crate::test_support::cc(&[
+            "-shared".as_ref(),
+            "-fPIC".as_ref(),
+            "-Wl,-z,noseparate-code".as_ref(),
+            "-o".as_ref(),
+            library.as_os_str(),
+            source.as_os_str(),
+        ]);
+        if compiled.is_none() {
             let _ = std::fs::remove_dir_all(&dir);
-            eprintln!("skip: {reason}");
-        };
-        match built {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                cleanup(format!(
-                    "cc could not build the RX-first probe: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                ));
-                return;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                cleanup("no cc to build an RX-first probe".to_string());
-                return;
-            }
-            Err(err) => panic!("cc could not be run: {err}"),
+            eprintln!("skip: no cc to build an RX-first probe");
+            return;
         }
         let (mut child, pid) = crate::test_support::spawned_after_exec_with(
             "/bin/sleep",

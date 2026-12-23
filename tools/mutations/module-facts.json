@@ -19,7 +19,7 @@
     {
       "name": "M41 the symbol-level imports are not reported",
       "file": "h",
-      "find": "            imports: info\n                .symbol_relocations\n                .into_iter()\n                .map(|(name, _)| name)\n                .collect(),",
+      "find": "            imports: info.imports,",
       "repl": "            imports: Vec::new(),"
     }
   ]

@@ -56,6 +56,7 @@ ALLOWED = (
     # it into a child, to cover the layout whose executable load sits at the
     # image base; the compiler is a machine tool, not a package.
     ("Facts lane: no cc to build an RX-first probe", "no cc to build an RX-first probe"),
+    ("Facts lane: no libc to read", "no libc.so.6 on this machine"),
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 

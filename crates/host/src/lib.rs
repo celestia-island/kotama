@@ -498,11 +498,10 @@ impl TargetProcess {
             sections: image.sections().to_vec(),
             needed: info.needed,
             // mutate: M41 (the symbol-level imports are not reported)
-            imports: info
-                .symbol_relocations
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect(),
+            // The parser reports only undefined dynsym entries, sorted and
+            // de-duplicated: a GOT slot for a symbol the image defines is not
+            // an import, and on a shared library most GOT slots are its own.
+            imports: info.imports,
         })
     }
 
