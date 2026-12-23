@@ -1334,3 +1334,44 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     ));
     drop(sentinel);
 }
+/// 一个模块的事实经 registry 的门读出：容器 / 架构 / 入口 / 段来自活体映像，
+/// 库名来自动态段——不经节头表。门是 `ReadMemory`。
+///
+/// mutate: M-facts-door (the facts door answers on ListModules) - the ghost
+/// test's audit row is what catches it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_modules_facts_come_through_the_read_memory_door() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (_path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let facts = registry.module_facts("s1", id).expect("the facts");
+    assert_eq!(facts.container.short(), "elf64");
+    assert!(facts.sections.iter().any(|section| section.executable));
+    assert!(
+        !facts.needed.is_empty(),
+        "a dynamically linked test binary names its libraries"
+    );
+    assert!(!facts.imports.is_empty(), "and the symbols it imports");
+}
+
+/// The facts door is the `ReadMemory` door: an unknown session is refused and
+/// the refusal is audited, like every other decision.
+#[test]
+fn the_facts_door_refuses_a_ghost_and_leaves_a_trace() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.module_facts("ghost", &"0".repeat(64)),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(registry
+        .audit()
+        .iter()
+        .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
+}

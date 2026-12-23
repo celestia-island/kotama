@@ -113,6 +113,25 @@ pub enum ReadModuleError {
     Host(HostError),
 }
 
+/// 一个活体模块的 ELF 事实：从程序头与 PT_DYNAMIC 读出的那部分——节头表在文件
+/// 末尾的 non-LOAD 区、内存里不存在，所以这里**没有**节级名字；段是 PT_LOAD。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleFacts {
+    /// 容器（ELF32 / ELF64）。
+    pub container: Container,
+    /// 指令集架构。
+    pub arch: Arch,
+    /// 入口 RVA（无入口为 `None`）。
+    pub entry_rva: Option<u64>,
+    /// PT_LOAD 合成的节视图（名 `LOAD`，与 [`LiveElf::sections`] 同一份）。
+    pub sections: Vec<SectionInfo>,
+    /// `DT_NEEDED` 列出的库名（`dynamic_info` 按程序头读，不经节表）。
+    pub needed: Vec<String>,
+    /// 符号级导入的名字（GOT 形重定位 GLOB_DAT / JUMP_SLOT 所指的 dynsym 条目，
+    /// 同样按程序头读）。不带库名：GOT 槽不记它来自哪个库。
+    pub imports: Vec<String>,
+}
+
 impl std::fmt::Display for ReadModuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -444,6 +463,46 @@ impl TargetProcess {
             return Err(ReadModuleError::OutOfRange);
         }
         Ok(image.base + rva)
+    }
+
+    /// 一个活体模块的 ELF 事实（见 [`ModuleFacts`]）：容器 / 架构 / 入口 / 段 /
+    /// `DT_NEEDED`。节级名字不可得（节头表不映射）；导入是库名级——符号级要
+    /// dynsym 经节表，活体没有。
+    ///
+    /// # Errors
+    /// 没有 `module_id` 对应的映像；读失败。
+    #[cfg(target_os = "linux")]
+    pub fn module_facts(&self, module_id: &str) -> Result<ModuleFacts, ReadModuleError> {
+        let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
+        let Some(path) = fingerprints
+            .iter()
+            .find(|(_, id)| id == module_id)
+            .map(|(path, _)| path.as_str())
+        else {
+            return Err(ReadModuleError::UnknownModule);
+        };
+        let image = crate::live_elf::live_elf_preferring(self, path, Some(path))
+            .map_err(|_| ReadModuleError::UnknownModule)?;
+        if image.path != path || image.module_id().to_hex() != module_id {
+            return Err(ReadModuleError::UnknownModule);
+        }
+        let (bytes, bias) = image.file_image(self).map_err(ReadModuleError::Host)?;
+        // mutate: M40 (the libraries are not reported)
+        let info = kotama_image::dynamic_info(&bytes, bias).map_err(|error| {
+            ReadModuleError::Host(HostError::Proc(format!("dynamic section: {error}")))
+        })?;
+        Ok(ModuleFacts {
+            container: image.container,
+            arch: image.arch,
+            entry_rva: image.entry_rva,
+            sections: image.sections().to_vec(),
+            needed: info.needed,
+            // mutate: M41 (the symbol-level imports are not reported)
+            // The parser reports only undefined dynsym entries, sorted and
+            // de-duplicated: a GOT slot for a symbol the image defines is not
+            // an import, and on a shared library most GOT slots are its own.
+            imports: info.imports,
+        })
     }
 
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
@@ -1056,13 +1115,24 @@ pub(crate) mod test_support {
     /// 自己为准。
     #[cfg(target_os = "linux")]
     pub(crate) fn spawned_after_exec(program: &str) -> (std::process::Child, i32) {
-        let child = std::process::Command::new("/bin/sh")
+        spawned_after_exec_with(program, &[])
+    }
+
+    /// 同 [`spawned_after_exec`]，但给子进程环境变量（如 `LD_PRELOAD`）。
+    pub(crate) fn spawned_after_exec_with(
+        program: &str,
+        env: &[(&str, &str)],
+    ) -> (std::process::Child, i32) {
+        let mut command = std::process::Command::new("/bin/sh");
+        command
             .args(["-c", &format!("exec {program} 30")])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn a target");
+            .stderr(std::process::Stdio::null());
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = command.spawn().expect("spawn a target");
         let pid = i32::try_from(child.id()).expect("pid fits");
         let exe = format!("/proc/{pid}/exe");
         let wanted = program.rsplit('/').next().unwrap_or(program);

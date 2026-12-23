@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-image",
+    "--",
+    "a_librarys_imports_exclude_its_own_symbols"
+  ],
+  "files": {
+    "i": "crates/image/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M42 a symbol the image itself defines is reported as an import",
+      "file": "i",
+      "find": "                    if shndx == 0 {\n                        imports.push(name.clone());",
+      "repl": "                    if shndx == 0 || true {\n                        imports.push(name.clone());"
+    }
+  ]
+}

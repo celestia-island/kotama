@@ -577,6 +577,30 @@ impl Registry {
                 kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
             })
     }
+    /// 一个活体模块的 ELF 事实（容器 / 架构 / 入口 / 段 / `DT_NEEDED` 库名），
+    /// 按 `module_id` 反查——从程序头与动态段读，不经节头表。
+    ///
+    /// 门是 `ReadMemory`，与 [`read_memory`](Self::read_memory) 同一道门：算指纹
+    /// 本来就要读段的字节，读事实不比它强。
+    ///
+    /// # Errors
+    /// `ReadError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ReadError::UnknownModule` when `module_id` is not one this target maps;
+    /// `ReadError::Host` when the read itself fails.
+    pub fn module_facts(
+        &self,
+        id: &str,
+        module_id: &str,
+    ) -> Result<kotama_host::ModuleFacts, ReadError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle.module_facts(module_id).map_err(|error| match error {
+            kotama_host::ReadModuleError::UnknownModule => ReadError::UnknownModule,
+            kotama_host::ReadModuleError::OutOfRange => ReadError::OutOfRange,
+            kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
+        })
+    }
+
     /// A module's PT_LOAD span, for a session whose grant names `ReadMemory`.
     ///
     /// Same door and same ruler as [`read_memory`](Self::read_memory).

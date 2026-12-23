@@ -52,6 +52,11 @@ ALLOWED = (
     # can be read. Both absences are named rather than passed over.
     ("Mapping lane: no large-page binary", "no large-page binary on this system"),
     ("Mapping lane: the sample exited", "exited before its maps could be read"),
+    # The module-facts lane builds an RX-first shared object with cc and preloads
+    # it into a child, to cover the layout whose executable load sits at the
+    # image base; the compiler is a machine tool, not a package.
+    ("Facts lane: no cc to build an RX-first probe", "no cc to build an RX-first probe"),
+    ("Facts lane: no libc to read", "no libc.so.6 on this machine"),
 )
 SKIP_LINE = re.compile(r"^skip[: ]\s*(.+)$", re.M)
 

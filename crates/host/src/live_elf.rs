@@ -631,6 +631,104 @@ fn arch_from_machine(machine: u16) -> Arch {
 #[cfg(test)]
 mod tests {
 
+    /// A module's facts come off its live image: the loads as sections, the
+    /// architecture and entry from the header, and the libraries from the
+    /// dynamic section - read through the program headers, since the process
+    /// never maps the section table the file has.
+    ///
+    /// mutate: M40 (the libraries are not reported) - the empty `needed` is
+    /// what catches it.
+    #[test]
+    fn a_live_modules_facts_come_off_its_loads_and_dynamic_section() {
+        let process =
+            crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid fits"))
+                .expect("open self");
+        let image = live_main_elf(&process).expect("self main image");
+        let facts = process
+            .module_facts(&image.module_id().to_hex())
+            .expect("the facts");
+        assert_eq!(facts.container, image.container);
+        assert_eq!(facts.arch, image.arch);
+        assert_eq!(facts.entry_rva, image.entry_rva);
+        assert_eq!(facts.sections, image.sections());
+        assert!(
+            facts.sections.iter().any(|section| section.executable),
+            "one of the loads is executable"
+        );
+        assert!(
+            !facts.needed.is_empty(),
+            "a dynamically linked test binary names its libraries"
+        );
+        assert!(
+            !facts.imports.is_empty(),
+            "and the symbols it imports through its GOT"
+        );
+        assert!(matches!(
+            process.module_facts(&"0".repeat(64)),
+            Err(crate::ReadModuleError::UnknownModule)
+        ));
+    }
+
+    /// The same for an image whose executable load sits at the image base
+    /// (RX-first layouts, the X11 helper libraries among them). Built here with
+    /// `cc -z noseparate-code` rather than picked off the system, so the test
+    /// depends on no machine package set; without `cc` it skips by name. The
+    /// child is waited for like every other spawned target: the loader must have
+    /// mapped the preload before the maps are read (a bare spawn races it).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exec_first_image_gives_its_facts_too() {
+        let dir = std::env::temp_dir().join(format!("kotama-rx-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("make the probe directory");
+        let source = dir.join("rx.c");
+        let library = dir.join("libkorx.so");
+        std::fs::write(&source, b"int korx_probe(void){return 7;}\n").expect("write the source");
+        let compiled = crate::test_support::cc(&[
+            "-shared".as_ref(),
+            "-fPIC".as_ref(),
+            "-Wl,-z,noseparate-code".as_ref(),
+            "-o".as_ref(),
+            library.as_os_str(),
+            source.as_os_str(),
+        ]);
+        if compiled.is_none() {
+            let _ = std::fs::remove_dir_all(&dir);
+            eprintln!("skip: no cc to build an RX-first probe");
+            return;
+        }
+        let (mut child, pid) = crate::test_support::spawned_after_exec_with(
+            "/bin/sleep",
+            &[("LD_PRELOAD", library.to_str().expect("a UTF-8 temp path"))],
+        );
+        let result = std::panic::catch_unwind(|| {
+            let process = crate::TargetProcess::open(pid).expect("open the child");
+            let image = live_elf(&process, "libkorx.so").expect("the preloaded library is mapped");
+            assert!(
+                image
+                    .sections()
+                    .first()
+                    .is_some_and(|s| s.executable && s.rva == 0),
+                "this library executable load is at the base: {:?}",
+                image.sections()
+            );
+            let facts = process
+                .module_facts(&image.module_id().to_hex())
+                .expect("the facts");
+            assert!(
+                facts
+                    .sections
+                    .first()
+                    .is_some_and(|s| s.executable && s.rva == 0),
+                "the executable load at RVA 0 is the first section"
+            );
+        });
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
     /// live_elf 的 maps 也来自 handle 的描述符：reap 之后读得到 ESRCH，按 pid 重读
     /// 会得到 ENOENT。这条钉的是调用点，不只是 maps_text 本身。
     ///

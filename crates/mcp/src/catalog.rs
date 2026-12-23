@@ -42,9 +42,12 @@ pub fn tools() -> Vec<Tool> {
             "module_overview",
             Group::StaticFacts,
             Some(ReadMemory),
-            "Container, architecture, entry, sections, imports and version of one module.",
-            json!({"module_id": {"type": "string", "description": "64 lowercase hex characters"}}),
-            &["module_id"],
+            "Container, architecture, entry, loads, needed libraries and imported symbols of one module, read off the image the session maps now.",
+            json!({
+                "session_id": {"type": "string", "description": "the session that maps the module"},
+                "module_id": {"type": "string", "description": "64 lowercase hex characters"}
+            }),
+            &["session_id", "module_id"],
             false,
         ),
         Tool::new(

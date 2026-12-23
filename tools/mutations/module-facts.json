@@ -1,0 +1,26 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--",
+    "facts"
+  ],
+  "files": {
+    "h": "crates/host/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M40 the libraries are not reported",
+      "file": "h",
+      "find": "            needed: info.needed,",
+      "repl": "            needed: Vec::new(),"
+    },
+    {
+      "name": "M41 the symbol-level imports are not reported",
+      "file": "h",
+      "find": "            imports: info.imports,",
+      "repl": "            imports: Vec::new(),"
+    }
+  ]
+}

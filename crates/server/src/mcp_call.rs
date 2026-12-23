@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Ten tools are wired. `session_open` and `session_status` are the door -
+//! Eleven tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other thirteen are declared in the catalog,
+//! The other twelve are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! thirteen is answered with an error that names it, not with a result invented to
+//! twelve is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the thirteen on purpose: #240 took it
+//! nothing behind it. `session_close` is among the twelve on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -70,6 +70,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "session_status" => session_status(registry, session_id()?),
         "live_modules" => live_modules(registry, session_id()?),
         "live_read" => live_read(registry, &arguments),
+        "module_overview" => module_overview(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
@@ -194,6 +195,52 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
         })
         .collect();
     Ok(json!({ "modules": modules }))
+}
+
+/// `module_overview`: one module's container, architecture, entry, loads and
+/// libraries, read off the image **as the target maps it now** - through the
+/// program headers and the dynamic section, since the process never maps the
+/// section table the file has. The facts are the live view's own.
+///
+/// The host checks the id when it locates the image (the fingerprint is the
+/// image's), so a module replaced under the session is refused there, by name,
+/// before any fact is read.
+fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("module_overview needs a session_id"))?;
+    let module_id = arguments
+        .get("module_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("module_overview needs a module_id"))?;
+    let facts = registry
+        .module_facts(session_id, module_id)
+        .map_err(|error| match error {
+            kotama_registry::ReadError::Host(_) => {
+                JsonRpcError::invalid_params("module_overview: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("module_overview: {other}")),
+        })?;
+    let hex = |value: u64| format!("0x{value:x}");
+    Ok(json!({
+        "module_id": module_id,
+        "container": facts.container.short(),
+        "arch": facts.arch.short(),
+        "bitness": facts.arch.bitness(),
+        "entry_rva": facts.entry_rva.map(hex),
+        "sections": facts.sections.iter().map(|section| json!({
+            "name": section.name,
+            "rva": hex(section.rva),
+            "size": section.size,
+            "executable": section.executable,
+        })).collect::<Vec<_>>(),
+        "needed": facts.needed,
+        // The symbol-level imports (the dynsym entries the GOT relocations name),
+        // read through the program headers like the libraries. A symbol does not
+        // carry its library: a GOT slot does not record it.
+        "imports": facts.imports,
+    }))
 }
 
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
@@ -670,6 +717,7 @@ mod tests {
             "session_status",
             "live_modules",
             "live_read",
+            "module_overview",
             "scan_start",
             "scan_next",
             "snapshot_diff",
@@ -683,7 +731,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 13,
+            refused.len() >= 12,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1136,6 +1184,113 @@ mod tests {
             "the host's words do not reach the caller"
         );
     }
+    /// `module_overview` answers one module of the session's target as it is
+    /// mapped now: container, architecture, entry, its loads, the libraries
+    /// it needs and the symbols it imports - read off the program headers,
+    /// since the process never maps the section table. The session is the
+    /// door, as for `live_read`.
+    ///
+    /// mutate: M2 (the tool answers without a session) - the refusal is what
+    /// catches it.
+    #[test]
+    fn module_overview_answers_one_module_of_the_session() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let row = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped");
+        let module_id = row["module_id"].as_str().expect("it has an id").to_string();
+        let overview = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(overview["module_id"], module_id.as_str());
+        assert_eq!(
+            overview["container"], "elf64",
+            "the test binary is an ELF64"
+        );
+        assert_eq!(overview["arch"], "x86_64");
+        assert_eq!(overview["bitness"], 64);
+        let sections = overview["sections"].as_array().expect("sections");
+        assert!(
+            sections.iter().any(|s| s["executable"] == true),
+            "one section is executable: {sections:?}"
+        );
+        // A live image has no section table: the sections are the PT_LOADs,
+        // named `LOAD`, the same shape the live view builds.
+        assert!(
+            sections.iter().all(|s| s["name"] == "LOAD"),
+            "a live image names its sections by segment: {sections:?}"
+        );
+        assert!(
+            sections
+                .iter()
+                .all(|s| s["rva"].as_str().is_some_and(|r| r.starts_with("0x"))),
+            "an address is a 0x string"
+        );
+        // Libraries (DT_NEEDED), not symbol-level imports: the dynamic symbol
+        // table is reached through the section table, which a live image lacks.
+        let needed = overview["needed"].as_array().expect("needed");
+        assert!(
+            !needed.is_empty(),
+            "a dynamically linked test binary names its libraries: {needed:?}"
+        );
+        assert!(needed
+            .iter()
+            .all(|n| n.as_str().is_some_and(|l| !l.is_empty())));
+        let imports = overview["imports"].as_array().expect("imports");
+        assert!(
+            !imports.is_empty(),
+            "a dynamically linked test binary imports symbols: {imports:?}"
+        );
+        assert!(imports
+            .iter()
+            .all(|i| i.as_str().is_some_and(|s| !s.is_empty())));
+        assert!(
+            overview.get("version").is_none(),
+            "no PE version resource on an ELF"
+        );
+        assert!(overview.get("base").is_none(), "no base on the wire");
+        assert!(overview.get("path").is_none(), "no path on the wire");
+        // Without a session the tool does not answer; with an unknown one it is refused.
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "module_overview", "arguments": { "module_id": module_id } }),
+        )
+        .expect_err("needs a session");
+        assert!(error.message.contains("session_id"), "{error:?}");
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "module_overview", "arguments": { "session_id": "ghost", "module_id": module_id } }),
+        )
+        .expect_err("refused");
+        assert!(error.message.contains("denied"), "{error:?}");
+    }
+
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
     /// 已知量：任何 ELF 模块的 rva 0..4 都是 `\x7fELF`。
     ///
