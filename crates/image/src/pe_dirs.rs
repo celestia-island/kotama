@@ -6,8 +6,8 @@
 //! an entry the loader - not the program's own call graph - reaches; kotama's
 //! discovery already finds these through `.pdata` and the pointer tables, so the
 //! directory's value is the label ("runs before entry") and the coverage
-//! when a packer strips both. The relocation blocks say which absolute pointers
-//! the loader will fix up, which is where a file's zeros stand for real
+//! when a packer strips both. The relocation blocks say which absolute pointers the
+//! loader will fix up, which is where a file's zeros stand for real
 //! pointers; and the debug directory is more than the CodeView record the
 //! PDB identity is read from - its other entries say what else the linker
 //! left behind. Every header struct and the relocation-block walk are the
@@ -15,6 +15,9 @@
 
 use crate::read_backed;
 use crate::{BackingRange, Container, DataDirectory};
+
+/// The most callback slots read: a list this long without a null is cut.
+const MAX_CALLBACKS: u64 = 1024;
 
 /// The TLS directory of a PE image, when it has one.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -24,6 +27,10 @@ pub struct PeTls {
     /// The callbacks, as RVAs, in the order the loader calls them.
     /// A null-terminated VA list minus the image base.
     pub callbacks: Vec<u64>,
+    /// The list was cut before its null: a slot ran past the backing or named an
+    /// address outside the image, or the slot cap was hit. The callbacks read
+    /// stand; this says the list is not the whole one.
+    pub truncated: bool,
 }
 
 /// The base-relocation table of a PE image, summarised per block.
@@ -42,6 +49,8 @@ pub struct PeRelocs {
     pub directory: DataDirectory,
     /// The blocks, in file order.
     pub blocks: Vec<PeRelocBlock>,
+    /// A block was malformed and ended the walk early; the blocks read stand.
+    pub truncated: bool,
 }
 
 /// One entry of the debug directory.
@@ -85,7 +94,7 @@ pub mod debug_kind {
     pub const RESERVED_10: u32 = 10;
     /// CLSID (the manifest / isolated-storage record).
     pub const CLSID: u32 = 11;
-    /// Visual C++ feature record (`/GH` guards, `/GL` state).
+    /// Visual C++ feature record.
     pub const VC_FEATURE: u32 = 12;
     /// Profile-guided optimisation layout.
     pub const POGO: u32 = 13;
@@ -95,7 +104,8 @@ pub mod debug_kind {
     pub const MPX: u32 = 15;
     /// The reproducible-build record (lld writes a zero-size one).
     pub const REPRO: u32 = 16;
-    /// 17 is unnamed by the spec.
+    /// 17 (`EMBEDDED_PORTABLE_PDB`) is not named by `object` 0.41; left out so
+    /// the table stays what the dependency can verify.
     /// Spectre mitigations (SPGO).
     pub const SPGO: u32 = 18;
     /// 19 is unnamed by the spec.
@@ -119,43 +129,65 @@ pub(crate) fn tls(data: &[u8], backing: &[BackingRange], container: Container) -
             object::from_bytes(header).ok()?;
         u64::from(header.address_of_call_backs.get(object::LittleEndian))
     };
-    // mutate: M5 (a null callback pointer is followed instead of respected)
+    // A null pointer is the one bad value that names an empty list outright:
+    // kept as its own arm so the answer is whole, not cut, without a read.
     if callbacks_va == 0 {
         return Some(PeTls {
             directory,
             callbacks: Vec::new(),
+            truncated: false,
         });
     }
-    let callbacks_rva = callbacks_va.checked_sub(image_base)?;
     let pointer_len = if matches!(container, Container::Pe64) {
         8
     } else {
         4
     };
     let mut callbacks = Vec::new();
-    // A null-terminated list; stop at the null, or at a page that is not
-    // backed - a list that runs past its section is not walked further.
-    for index in 0u64..1024 {
-        // mutate: M1 (a TLS callback slot read one slot off)
-        let at = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?)?;
-        let Some(slot) = read_backed(data, backing, at, pointer_len) else {
-            break;
-        };
-        let va = if pointer_len == 8 {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(slot);
-            u64::from_le_bytes(raw)
-        } else {
-            u64::from(u32::from_le_bytes(slot.try_into().ok()?))
-        };
-        if va == 0 {
-            break;
+    let mut truncated = false;
+    // A pointer below the image base names no list. The directory is kept and
+    // the list is empty: one bad field must not erase the directory.
+    // mutate: M6 (a bad callback pointer erases the whole directory)
+    if let Some(callbacks_rva) = callbacks_va.checked_sub(image_base) {
+        // A null-terminated list; stop at the null, or where the bytes stop -
+        // a list that runs past its section is not walked further, and the
+        // answer says so.
+        for index in 0..MAX_CALLBACKS {
+            // mutate: M1 (a TLS callback slot read one slot off)
+            let Some(at) = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?) else {
+                truncated = true;
+                break;
+            };
+            let Some(slot) = read_backed(data, backing, at, pointer_len) else {
+                truncated = true;
+                break;
+            };
+            let va = if pointer_len == 8 {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(slot);
+                u64::from_le_bytes(raw)
+            } else {
+                u64::from(u32::from_le_bytes(slot.try_into().ok()?))
+            };
+            if va == 0 {
+                break;
+            }
+            // A slot that names no address in the image ends the list: what
+            // came before it stands. mutate: M7 (a bad slot erases what came before)
+            let Some(rva) = va.checked_sub(image_base) else {
+                truncated = true;
+                break;
+            };
+            callbacks.push(rva);
+            if index + 1 == MAX_CALLBACKS {
+                truncated = true;
+            }
         }
-        callbacks.push(va.checked_sub(image_base)?);
     }
     Some(PeTls {
         directory,
         callbacks,
+        truncated,
     })
 }
 
@@ -173,8 +205,18 @@ pub(crate) fn relocs(
         usize::try_from(directory.size).ok()?,
     )?;
     let mut blocks = Vec::new();
+    let mut truncated = false;
     let mut walk = object::read::pe::RelocationBlockIterator::new(table);
-    while let Ok(Some(block)) = walk.next() {
+    loop {
+        let block = match walk.next() {
+            Ok(Some(block)) => block,
+            Ok(None) => break,
+            // A malformed block ends the walk; the blocks read before it stand.
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
         let page_rva = u64::from(block.virtual_address());
         // Type 0 is padding: it occupies a slot and fixes nothing. `object`
         // already skips the all-zero slot, so on every fixture today this
@@ -184,7 +226,11 @@ pub(crate) fn relocs(
         let entries = block.filter(|reloc| reloc.typ.0 != 0).count();
         blocks.push(PeRelocBlock { page_rva, entries });
     }
-    Some(PeRelocs { directory, blocks })
+    Some(PeRelocs {
+        directory,
+        blocks,
+        truncated,
+    })
 }
 
 /// The debug directory (index 6), every entry - not only the CodeView one.
@@ -195,8 +241,17 @@ pub(crate) fn debug(
 ) -> Option<Vec<PeDebugEntry>> {
     const ENTRY: u64 = 28;
     let directory = crate::pe_data_directory(data, container, 6)?;
+    // The directory's size is a header field and can say anything. The
+    // entries are read as far as the backing range that holds the directory
+    // goes, so a corrupted size cannot turn this into a long walk over
+    // nothing: a size that reaches past the section is cut, not trusted.
+    let backed = backing
+        .iter()
+        .find(|range| range.contains(directory.rva, 1))
+        .map_or(0, |range| range.end().saturating_sub(directory.rva));
+    let count = (directory.size / ENTRY).min(backed / ENTRY);
     let mut entries = Vec::new();
-    for index in 0..(directory.size / ENTRY) {
+    for index in 0..count {
         let rva = directory.rva.checked_add(index.checked_mul(ENTRY)?)?;
         let Some(raw) = read_backed(data, backing, rva, ENTRY as usize) else {
             continue;

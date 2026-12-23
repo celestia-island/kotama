@@ -3341,8 +3341,9 @@ mod tests {
     /// with the file offset derived from the section table (the PE format's
     /// own arithmetic, independent of the parser under test).
     ///
-    /// mutate: M5 (a null callback pointer is followed instead of respected) -
-    /// the empty list is what catches it.
+    /// mutate: M6 (a bad callback pointer erases the whole directory) - the
+    /// null-pointer half of this test is the same arm; a follow-instead mutant
+    /// is equivalent under that arm and is not a spec row.
     #[test]
     fn a_null_callback_pointer_yields_no_callbacks() {
         let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
@@ -3375,5 +3376,108 @@ mod tests {
         let tls = module.tls.as_ref().expect("still has the directory");
         assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
         assert!(tls.callbacks.is_empty(), "a null pointer is an empty list");
+    }
+
+    /// A TLS directory whose callback pointer is below the image base keeps the
+    /// directory with an empty list; a list with a slot that names nothing ends
+    /// there, keeps what it read, and says it was cut. One bad field must not
+    /// erase the directory - the first review's S1.
+    ///
+    /// mutate: M6 (a bad callback pointer erases the whole directory) and
+    /// mutate: M7 (a bad slot erases the callbacks read before it) - both caught.
+    #[test]
+    fn a_bad_callback_field_keeps_what_can_be_read() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        // The TLS directory's file offset, from the section table.
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let sections = pe
+            + 4
+            + 20
+            + u16::from_le_bytes(original[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let count = u16::from_le_bytes(original[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let tls_rva = 0x290a0_u64;
+        let offset = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&original, row + 12),
+                    u32_at(&original, row + 20),
+                    u32_at(&original, row + 16),
+                );
+                (tls_rva >= u64::from(va) && tls_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (tls_rva - u64::from(va)) as usize)
+            })
+            .expect("the TLS directory lies in a section");
+        // Pointer below the base: directory kept, list empty, not cut.
+        let mut data = original.clone();
+        data[offset + 24..offset + 32].copy_from_slice(&1_u64.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("the directory is kept");
+        assert_eq!((tls.directory.rva, tls.directory.size), (0x290a0, 0x28));
+        assert!(tls.callbacks.is_empty());
+        assert!(!tls.truncated, "an empty list is whole: {tls:?}");
+        // Second slot names nothing: the first callback stands, and it says so.
+        let mut data = original.clone();
+        let module = LoadedModule::parse(&data).expect("loads");
+        let first = module.tls.as_ref().expect("has TLS").callbacks[1];
+        let callbacks_rva = module.tls.as_ref().expect("has TLS").callbacks[0] - 0x14b0 + 0x324b0;
+        let callbacks_off = (0..count)
+            .find_map(|index| {
+                let row = sections + index * 40;
+                let (va, raw, size) = (
+                    u32_at(&data, row + 12),
+                    u32_at(&data, row + 20),
+                    u32_at(&data, row + 16),
+                );
+                (callbacks_rva >= u64::from(va) && callbacks_rva < u64::from(va) + u64::from(size))
+                    .then(|| raw as usize + (callbacks_rva - u64::from(va)) as usize)
+            })
+            .expect("the callback list lies in a section");
+        data[callbacks_off + 8..callbacks_off + 16].copy_from_slice(&1_u64.to_le_bytes());
+        let module = LoadedModule::parse(&data).expect("loads");
+        let tls = module.tls.as_ref().expect("has TLS");
+        assert_eq!(tls.callbacks, vec![0x14b0], "the first callback stands");
+        assert!(tls.truncated, "and the cut is said: {tls:?}");
+        let _ = first;
+    }
+
+    /// A debug directory whose size claims more entries than the section holds is
+    /// cut at the section, and the parse does not walk a corrupted count. The
+    /// first review's S2: a single u32 could make the parse take 20 seconds.
+    #[test]
+    fn a_debug_directory_size_beyond_its_section_is_cut_quickly() {
+        let Some(path) = fixture("x86_64-windows-gnu/-O2/loops.exe") else {
+            eprintln!("skip: no windows-gnu fixture");
+            return;
+        };
+        let original = std::fs::read(&path).expect("reads");
+        let u32_at = |d: &[u8], at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let pe = u32_at(&original, 0x3c) as usize;
+        let magic = u16::from_le_bytes(original[pe + 24..pe + 26].try_into().unwrap());
+        let directories = pe + 4 + 20 + if magic == 0x20b { 112 } else { 96 };
+        // Debug directory is entry 6: its size is the second u32 of the entry.
+        let mut data = original.clone();
+        data[directories + 6 * 8 + 4..directories + 6 * 8 + 8]
+            .copy_from_slice(&u32::MAX.to_le_bytes());
+        let started = std::time::Instant::now();
+        let module = LoadedModule::parse(&data).expect("loads");
+        let elapsed = started.elapsed();
+        // Cut at the section, not walked to u32::MAX: the section holds room
+        // for a few more entries than the directory names, and those are read -
+        // the point is that the count never leaves the backing.
+        let read = module.debug_entries.len();
+        assert!(
+            (2..64).contains(&read),
+            "read to the section's end and no further: {read} entries in {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "a corrupted size must not be walked: {elapsed:?}"
+        );
     }
 }

@@ -12,8 +12,8 @@
     {
       "name": "M1 a TLS callback slot read one slot off",
       "file": "d",
-      "find": "        // mutate: M1 (a TLS callback slot read one slot off)\n        let at = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?)?;",
-      "repl": "        // mutate: M1 (a TLS callback slot read one slot off)\n        let at = callbacks_rva.checked_add((index + 1).checked_mul(pointer_len as u64)?)?;"
+      "find": "            // mutate: M1 (a TLS callback slot read one slot off)\n            let Some(at) = callbacks_rva.checked_add(index.checked_mul(pointer_len as u64)?) else {\n",
+      "repl": "            // mutate: M1 (a TLS callback slot read one slot off)\n            let Some(at) = callbacks_rva.checked_add((index + 1).checked_mul(pointer_len as u64)?) else {\n"
     },
     {
       "name": "M3 the debug directory keeps only CodeView",
@@ -28,10 +28,17 @@
       "repl": "        // mutate: M4 (the PE32 TLS header read as the 64-bit one)\n        let header = read_backed(data, backing, directory.rva, 40)?;\n        let (header, _): (&object::pe::ImageTlsDirectory64, &[u8]) ="
     },
     {
-      "name": "M5 a null callback pointer is followed instead of respected",
+      "name": "M6 a bad callback pointer erases the whole directory",
       "file": "d",
-      "find": "    // mutate: M5 (a null callback pointer is followed instead of respected)\n    if callbacks_va == 0 {",
-      "repl": "    // mutate: M5 (a null callback pointer is followed instead of respected)\n    if false {"
+      "find": "    // mutate: M6 (a bad callback pointer erases the whole directory)\n    if let Some(callbacks_rva) = callbacks_va.checked_sub(image_base) {",
+      "repl": "    // mutate: M6 (a bad callback pointer erases the whole directory)\n    let callbacks_rva = callbacks_va.checked_sub(image_base)?;\n    {"
+    },
+    {
+      "name": "M7 a bad slot erases what came before",
+      "file": "d",
+      "find": "            let Some(rva) = va.checked_sub(image_base) else {\n                truncated = true;\n                break;\n            };",
+      "repl": "            let rva = va.checked_sub(image_base)?;"
     }
-  ]
+  ],
+  "note": "M5 (null pointer followed) was dropped: under the S1 semantics a null pointer is the bad-pointer case, and the arm keeps only the not-cut flag - equivalent on every input."
 }
