@@ -43,7 +43,7 @@
     {
       "name": "M6 no command registered",
       "file": "l",
-      "find": "    builder.invoke_handler(tauri::generate_handler![\n        cfg_command,\n        functions_command,\n        pseudo_command\n    ])",
+      "find": "    builder.invoke_handler(tauri::generate_handler![\n        cfg_command,\n        functions_command,\n        pseudo_command,\n        hex_command\n    ])",
       "repl": "    builder.invoke_handler(tauri::generate_handler![])"
     },
     {
@@ -75,6 +75,18 @@
       "file": "p",
       "find": "        parse_address(text)\n            .map(Some)\n            .ok_or_else(|| ArgError::Address {",
       "repl": "        Some(Some(text.len() as u64))\n            .ok_or_else(|| ArgError::Address {"
+    },
+    {
+      "name": "M13 an empty hex path is allowed",
+      "file": "p",
+      "find": "    // mutate: M13 (an empty path is not refused)\n    if args.path.is_empty() {",
+      "repl": "    // mutate: M13 (an empty path is not refused)\n    if false {"
+    },
+    {
+      "name": "M14 the hex start is passed through unparsed",
+      "file": "p",
+      "find": "    let rva = parse_address(text).ok_or_else(|| ArgError::Address {\n        field: \"rva\",",
+      "repl": "    let rva = Some(text.len() as u64).ok_or_else(|| ArgError::Address {\n        field: \"rva\","
     }
   ]
 }

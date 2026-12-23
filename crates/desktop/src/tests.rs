@@ -3,7 +3,8 @@
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
 use crate::params::{
-    functions_path, pseudo_request, request_from, ArgError, CfgArgs, FunctionsArgs, PseudoArgs,
+    functions_path, hex_request, pseudo_request, request_from, ArgError, CfgArgs, FunctionsArgs,
+    HexArgs, PseudoArgs,
 };
 use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
@@ -526,5 +527,143 @@ fn invoke_reaches_the_pseudo_command() {
             .as_str()
             .is_some_and(|uri| uri.starts_with("kotama://")),
         "{json}"
+    );
+}
+
+/// The shell's `hex` path gives the CLI's own document: same projection.
+///
+/// mutate: hex-not-the-cli (a shell that reads different bytes).
+#[test]
+fn hex_for_is_the_cli_projection() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let (module, _diagnostics) = load_module(sample).unwrap();
+    let direct = kotama_cfg::hex_window(&module, 0x1000, 64).unwrap();
+    let through = crate::hex_for(&HexArgs {
+        path: sample.to_string(),
+        rva: Some("0x1000".into()),
+        len: Some(64),
+    })
+    .unwrap();
+    assert_eq!(through.schema, "kotama.hex/1");
+    assert_eq!(
+        serde_json::to_string(&direct).unwrap(),
+        serde_json::to_string(&through).unwrap()
+    );
+}
+
+/// `rva` is required, `len` defaults to the CLI's 256, and a bad start names
+/// its field.
+///
+/// mutate: hex-rva-optional (a missing start reads from 0),
+/// mutate: hex-len-default-dropped (no default) - the equalities catch them.
+#[test]
+fn hex_request_needs_a_start_and_defaults_the_length() {
+    assert_eq!(
+        hex_request(&HexArgs {
+            path: "/bin/ls".into(),
+            ..HexArgs::default()
+        }),
+        Err(ArgError::MissingRva)
+    );
+    assert_eq!(
+        hex_request(&HexArgs {
+            path: "/bin/ls".into(),
+            rva: Some("0x1000".into()),
+            len: None,
+        }),
+        Ok(("/bin/ls", 0x1000, 256))
+    );
+    let err = hex_request(&HexArgs {
+        path: "/bin/ls".into(),
+        rva: Some("nonsense".into()),
+        len: None,
+    })
+    .unwrap_err();
+    assert_eq!(
+        err,
+        ArgError::Address {
+            field: "rva",
+            value: "nonsense".into()
+        }
+    );
+    assert_eq!(hex_request(&HexArgs::default()), Err(ArgError::EmptyPath));
+}
+
+/// The projection's own length rule reaches the caller in its words.
+#[test]
+fn hex_for_keeps_the_projection_errors() {
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let err = match crate::hex_for(&HexArgs {
+        path: sample.to_string(),
+        rva: Some("0x1000".into()),
+        len: Some(0),
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a zero length must not project"),
+    };
+    assert!(err.contains("len wants a positive number"), "{err}");
+    let err = match crate::hex_for(&HexArgs {
+        path: "/nonexistent/path/kotama-285".into(),
+        rva: Some("0x1000".into()),
+        len: None,
+    }) {
+        Err(err) => err,
+        Ok(_) => panic!("a missing path must not project"),
+    };
+    assert!(
+        err.starts_with("cannot read /nonexistent/path/kotama-285"),
+        "{err}"
+    );
+}
+
+/// The `hex` command is on the wire under its own name with `rva` and `len`
+/// arriving: the answer's `rva`/`len` are the request's.
+///
+/// mutate: hex-command-unregistered (the handler list loses it),
+/// mutate: hex-wire-drops-len (len never reaches the projection).
+#[test]
+fn invoke_reaches_the_hex_command() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let Some(sample) = host_sample() else {
+        return;
+    };
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = InvokeRequest {
+        cmd: "hex".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(serde_json::json!({ "path": sample, "rva": "0x1000", "len": 16 })),
+    };
+    let body = get_ipc_response(&webview, request).expect("hex should resolve");
+    let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+        panic!("hex should answer JSON");
+    };
+    let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(json["schema"], "kotama.hex/1", "{json}");
+    assert_eq!(json["rva"], "0x1000", "{json}");
+    assert_eq!(
+        json["len"], 16,
+        "the wire's len reached the projection: {json}"
+    );
+    assert_eq!(
+        json["bytes"].as_str().map(str::len),
+        Some(32),
+        "two hex chars per byte: {json}"
     );
 }
