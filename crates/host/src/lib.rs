@@ -237,6 +237,40 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// 分离失败的形状——**按构造无地址**：恢复断点的文案带绝对地址（只进日志），
+/// 离开 `detach` 的只有「哪一半失败」和 OS 的错误种类。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DetachError {
+    /// 恢复某个断点的原字节失败（目标可能仍带 `0xCC`）。
+    pub restore_failed: bool,
+    /// `PTRACE_DETACH` 本身被拒（目标可能仍停着）。
+    pub detach_refused: bool,
+    /// OS 错误种类（无地址）。
+    pub os: Option<std::io::ErrorKind>,
+}
+
+impl std::fmt::Display for DetachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        if self.restore_failed {
+            f.write_str("a breakpoint byte could not be restored")?;
+            first = false;
+        }
+        if self.detach_refused {
+            if !first {
+                f.write_str("; ")?;
+            }
+            f.write_str("PTRACE_DETACH was refused")?;
+        }
+        if let Some(kind) = self.os {
+            write!(f, " ({kind:?})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DetachError {}
+
 /// 一次 INT3 命中的统计（断点地址 + 次数）。纯数据，跨平台可命名——registry 的
 /// `trace` 门与面的桩都要能说出它的类型。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -261,12 +295,15 @@ pub enum TraceError {
     Attach(HostError),
     /// 跑的过程中失败。
     Run(HostError),
-    /// 跑完了、命中在手，但分离失败。命中随错误带回。
+    /// 跑完了但没能把目标停住——断点字节可能仍带 `0xCC`（文案无地址，可上线）。
+    Stuck(String),
+    /// 跑完了、命中在手，但分离失败。命中随错误带回；`error` 按构造无地址
+    /// （恢复断点的文案带绝对地址，留在 host 的日志里）。
     Detach {
         /// 跑期间收集到的命中。
         hits: Box<[HitReport]>,
-        /// 分离的错误。
-        error: HostError,
+        /// 分离的失败形状。
+        error: DetachError,
     },
     /// 数不出线程（`/proc/<pid>/task` 读不到）。
     Host(HostError),
@@ -283,6 +320,7 @@ impl std::fmt::Display for TraceError {
             Self::NotCode => f.write_str("trace sets a breakpoint in executable code only"),
             Self::Attach(error) => write!(f, "trace: attach or breakpoint failed: {error}"),
             Self::Run(error) => write!(f, "trace: run failed: {error}"),
+            Self::Stuck(reason) => write!(f, "trace: {reason}"),
             Self::Detach { hits, error } => write!(
                 f,
                 "trace: detach failed after {} hit(s): {error}",
@@ -580,9 +618,19 @@ impl TargetProcess {
         rva: u64,
         duration: std::time::Duration,
     ) -> Result<Vec<HitReport>, TraceError> {
-        let address = self
-            .resolve_module(module_id, rva, 1)
-            .map_err(TraceError::Resolve)?;
+        // One image read serves both the address and the permission check: the
+        // fingerprint (sha256 of the code) is the expensive half of it.
+        let image = self.live_image(module_id).map_err(TraceError::Resolve)?;
+        let span = image
+            .segments()
+            .last()
+            .map_or(0, |segment| segment.rva + segment.size);
+        let Some(end) = rva.checked_add(1) else {
+            return Err(TraceError::Resolve(ReadModuleError::OutOfRange));
+        };
+        if end > span {
+            return Err(TraceError::Resolve(ReadModuleError::OutOfRange));
+        }
         // Only the main thread is held: PTRACE_ATTACH does not follow clones,
         // so a worker that reaches the breakpoint takes a real SIGTRAP and the
         // process dies while this would answer Ok. A multi-threaded target is
@@ -596,7 +644,6 @@ impl TargetProcess {
         // executable code only. POKE carries FOLL_FORCE, so an rva that lands
         // in a data page would be patched with 0xCC for the whole run and
         // restored after - not read-only for those bytes. Refused by name.
-        let image = self.live_image(module_id).map_err(TraceError::Resolve)?;
         // mutate: M103 (a data page takes the breakpoint)
         if !image
             .segments()
@@ -605,7 +652,12 @@ impl TargetProcess {
         {
             return Err(TraceError::NotCode);
         }
-        let mut trace = crate::trace::TraceSession::attach(self.pid).map_err(TraceError::Attach)?;
+        let address = image.base + rva;
+        let mut trace =
+            crate::trace::TraceSession::attach(self.pid).map_err(|error| match error {
+                crate::trace::AttachError::MultiThreaded(threads) => TraceError::Refused(threads),
+                crate::trace::AttachError::Host(error) => TraceError::Attach(error),
+            })?;
         // Breakpoint on the resolved byte. A failure here leaves the target
         // stopped, so detach before answering.
         if let Err(error) = trace.set_breakpoint(address) {
@@ -622,7 +674,8 @@ impl TargetProcess {
                 hits: hits.into_boxed_slice(),
                 error,
             }),
-            (Err(error), _) => Err(TraceError::Run(error)),
+            (Err(crate::trace::RunError::Stuck(reason)), _) => Err(TraceError::Stuck(reason)),
+            (Err(crate::trace::RunError::Host(error)), _) => Err(TraceError::Run(error)),
         }
     }
 

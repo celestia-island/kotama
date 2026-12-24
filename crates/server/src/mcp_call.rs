@@ -639,8 +639,9 @@ fn live_trace(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
         .map_err(|error| match error {
             // The host's words carry the OS's - which target, which page - and
             // are folded like live_read does. A refusal by name (no Trace, a
-            // multi-threaded target, a failed detach) is the registry's own
-            // address-free wording and passes through.
+            // multi-threaded target, a data page, a failed detach, a target that
+            // could not be stopped) is the registry's address-free wording and
+            // passes through.
             kotama_registry::ScanError::Host(_) => {
                 JsonRpcError::invalid_params("live_trace: the trace failed")
             }

@@ -341,6 +341,50 @@ pub struct TraceOutcome {
     pub duration_ms: u64,
 }
 
+/// One host trace failure as the registry's answer: every refusal that carries
+/// **no address** is `Refused` (the face passes it through); only the OS's own
+/// wording, which may hold one, is `Host`.
+fn trace_error(error: kotama_host::TraceError) -> ScanError {
+    match error {
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {
+            ScanError::Refused {
+                reason: "no module has that id".to_string(),
+            }
+        }
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::OutOfRange) => {
+            ScanError::Refused {
+                reason: "rva leaves the module".to_string(),
+            }
+        }
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::Host(error))
+        | kotama_host::TraceError::Attach(error)
+        | kotama_host::TraceError::Run(error)
+        | kotama_host::TraceError::Host(error) => ScanError::Host(error),
+        kotama_host::TraceError::Refused(threads) => ScanError::Refused {
+            reason: format!(
+                "trace attaches the main thread only; this target has {threads} threads"
+            ),
+        },
+        kotama_host::TraceError::NotCode => ScanError::Refused {
+            reason: "trace sets a breakpoint in executable code only".to_string(),
+        },
+        // The target would not be put into a stop: its breakpoint bytes may
+        // still be 0xCC. Address-free by construction.
+        kotama_host::TraceError::Stuck(reason) => ScanError::Refused { reason },
+        // A failed detach after hits were counted: the hits ride inside the
+        // error and are not answered as a result - a target left stopped is a
+        // failure whatever was seen. One breakpoint, so the count is the sum,
+        // not the number of reports.
+        kotama_host::TraceError::Detach { hits, error } => ScanError::Refused {
+            reason: format!(
+                "detach failed after {} hit(s); the target may still be stopped: {error}",
+                // mutate: M104 (a detach count is the number of reports, not the sum)
+                hits.iter().map(|hit| hit.hits).sum::<u64>()
+            ),
+        },
+    }
+}
+
 /// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
 #[derive(Clone, Debug)]
 pub struct PtrChain {
@@ -1283,9 +1327,10 @@ impl Registry {
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `Trace`;
-    /// `ScanError::Host` for a multi-threaded target, an attach/breakpoint failure,
-    /// or a detach failure (the hits come back inside the host's error and are
-    /// not answered as a success).
+    /// `ScanError::Refused` for an address-free refusal (multi-threaded target, a
+    /// data page, an unknown module, a detach failure with its hit count, or a
+    /// target that could not be stopped); `ScanError::Host` for an attach,
+    /// breakpoint or run failure whose OS wording may carry an address.
     #[cfg(target_os = "linux")]
     pub fn trace(
         &self,
@@ -1300,43 +1345,7 @@ impl Registry {
         let reports = handle
             // mutate: M102 (a multi-threaded target is answered as zero hits)
             .trace_module(module_id, rva, duration)
-            .map_err(|error| match error {
-                // Every refusal that carries no address is answered by name - the
-                // face passes `Refused` through and folds only `Host`, whose OS
-                // wording may hold an absolute address.
-                kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {
-                    ScanError::Refused {
-                        reason: "no module has that id".to_string(),
-                    }
-                }
-                kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::OutOfRange) => {
-                    ScanError::Refused {
-                        reason: "rva leaves the module".to_string(),
-                    }
-                }
-                kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::Host(error))
-                | kotama_host::TraceError::Attach(error)
-                | kotama_host::TraceError::Run(error)
-                | kotama_host::TraceError::Host(error) => ScanError::Host(error),
-                kotama_host::TraceError::Refused(threads) => ScanError::Refused {
-                    reason: format!(
-                        "trace attaches the main thread only; this target has {threads} threads"
-                    ),
-                },
-                kotama_host::TraceError::NotCode => ScanError::Refused {
-                    reason: "trace sets a breakpoint in executable code only".to_string(),
-                },
-                // A failed detach after hits were counted: the hits ride inside the
-                // error and are not answered as a result - a target left stopped is
-                // a failure whatever was seen. One breakpoint, so the count is the
-                // sum, not the number of reports.
-                kotama_host::TraceError::Detach { hits, error } => ScanError::Refused {
-                    reason: format!(
-                        "detach failed after {} hit(s); the target may still be stopped: {error}",
-                        hits.iter().map(|hit| hit.hits).sum::<u64>()
-                    ),
-                },
-            })?;
+            .map_err(trace_error)?;
         // The host reports the breakpoint's absolute address; the wire gets the
         // rva it was asked for. One breakpoint, so every hit is at that address.
         let hits = reports.iter().map(|report| report.hits).sum();

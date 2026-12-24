@@ -1704,3 +1704,59 @@ fn trace_is_gated_on_trace_and_refuses_a_multi_threaded_target_by_name() {
         "{reason}"
     );
 }
+
+/// 按名拒的每一条都**不带绝对地址**（`Refused.reason` 会原样上线）。`Detach` 的恢复
+/// 失败文案曾经带 `restore 0x7f…` 原样进 `reason`（#296 adv S1）；`Attach` 内的线程
+/// 守卫现在是类型化拒（`Refused`），不再被折成 `Host`。
+#[cfg(target_os = "linux")]
+#[test]
+fn every_trace_refusal_is_address_free() {
+    use kotama_host::DetachError;
+    use kotama_host::{HitReport, TraceError};
+    let refused = |error: TraceError| match trace_error(error) {
+        ScanError::Refused { reason } => reason,
+        other => panic!("expected Refused, got {other:?}"),
+    };
+    // Detach: two reports of one breakpoint add up (2 + 3), and the restored
+    // wording carries no address even though the host's own log line does.
+    let reason = refused(TraceError::Detach {
+        hits: vec![
+            HitReport {
+                address: 0x7f5c_2a00_1234,
+                hits: 2,
+            },
+            HitReport {
+                address: 0x7f5c_2a00_1240,
+                hits: 3,
+            },
+        ]
+        .into_boxed_slice(),
+        error: DetachError {
+            restore_failed: true,
+            detach_refused: false,
+            os: None,
+        },
+    });
+    assert!(reason.contains("after 5 hit(s)"), "{reason}");
+    assert!(!reason.contains("0x"), "{reason}");
+    // The other refusals travel by name too.
+    assert!(refused(TraceError::Refused(2)).contains("2 threads"));
+    assert!(refused(TraceError::NotCode).contains("executable code only"));
+    assert!(refused(TraceError::Stuck(
+        "could not put the target into a stop".into()
+    ))
+    .contains("could not put the target into a stop"));
+    assert!(refused(TraceError::Resolve(
+        kotama_host::ReadModuleError::UnknownModule
+    ))
+    .contains("no module"));
+    assert!(refused(TraceError::Resolve(
+        kotama_host::ReadModuleError::OutOfRange
+    ))
+    .contains("leaves the module"));
+    // Only the OS's own wording, which may carry an address, stays folded.
+    let folded = trace_error(TraceError::Run(kotama_host::HostError::Proc(
+        "POKEDATA 0x7f5c2a001234 refused".into(),
+    )));
+    assert!(matches!(folded, ScanError::Host(_)), "{folded:?}");
+}
