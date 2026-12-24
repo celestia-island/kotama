@@ -557,20 +557,28 @@ fn write_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     }))
 }
 
-/// `write_apply`: apply a plan by id. Needs `WriteMemory`, an unexpired plan,
-/// and the old bytes still to match; the write is read back before it is
-/// called done, and a plan is used up once it goes through.
+/// `write_apply`: apply a plan by id, under the session that made it. Needs
+/// `WriteMemory`, an unexpired plan, and the old bytes still to match; the
+/// write is read back before it is called done, and a plan is used up once it
+/// goes through. The plan id is not a bearer token: another session asking for
+/// it is answered as unknown.
 fn write_apply(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_apply needs a session_id"))?;
     let plan_id = arguments
         .get("plan_id")
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("write_apply needs a plan_id"))?;
-    let applied = registry.write_apply(plan_id).map_err(|error| match error {
-        kotama_registry::PlanError::Host(_) => {
-            JsonRpcError::invalid_params("write_apply: the write failed")
-        }
-        other => JsonRpcError::invalid_params(&format!("write_apply: {other}")),
-    })?;
+    let applied = registry
+        .write_apply(session_id, plan_id)
+        .map_err(|error| match error {
+            kotama_registry::PlanError::Host(_) => {
+                JsonRpcError::invalid_params("write_apply: the write failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("write_apply: {other}")),
+        })?;
     Ok(json!({
         "plan_id": applied.plan_id,
         "module_id": applied.module_id,
@@ -2441,19 +2449,40 @@ mod tests {
             .expect("reads"),
         );
         assert_eq!(again["bytes"], json!(old_hex), "write_plan does not write");
-        // A read-only session cannot apply the plan: the door is WriteMemory.
+        // A read-only session cannot apply its own plan: the door is WriteMemory.
         let plan_id = plan["plan_id"].as_str().expect("a plan id");
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": id, "plan_id": plan_id } }),
+        )
+        .expect_err("a read-only session cannot apply");
+        assert!(refused.message.contains("denied"), "{}", refused.message);
+        // The plan id is not a bearer token: another session asking for it is
+        // answered as unknown, whatever its own grant.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": "s-other", "plan_id": plan_id } }),
+        )
+        .expect_err("another session's plan");
+        assert!(
+            refused.message.contains("no plan has that id"),
+            "{}",
+            refused.message
+        );
+        // Both arguments are named when missing.
         let refused = tools_call(
             &registry,
             &json!({ "name": "write_apply", "arguments": { "plan_id": plan_id } }),
         )
-        .expect_err("a read-only session cannot apply");
-        assert!(refused.message.contains("denied"), "{}", refused.message);
-        // And the same plan applied through a write session goes through —
-        // but never through this read-only one.
+        .expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
         let refused = tools_call(
             &registry,
-            &json!({ "name": "write_apply", "arguments": {} }),
+            &json!({ "name": "write_apply", "arguments": { "session_id": id } }),
         )
         .expect_err("no plan id");
         assert!(refused.message.contains("plan_id"), "{}", refused.message);

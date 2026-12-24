@@ -1522,7 +1522,7 @@ fn a_write_plan_is_what_write_apply_writes() {
     // Nothing is written by planning: the target still holds the old value.
     assert_eq!(SCRATCH.load(Ordering::SeqCst), 0x1122_3344_5566_7788);
     // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)
-    let applied = registry.write_apply(&plan.plan_id).expect("applies");
+    let applied = registry.write_apply("w1", &plan.plan_id).expect("applies");
     assert_eq!(applied.length, 8);
     assert_eq!(applied.rva, rva);
     assert_eq!(SCRATCH.load(Ordering::SeqCst), 0xdead_beef_cafe_1234);
@@ -1532,7 +1532,7 @@ fn a_write_plan_is_what_write_apply_writes() {
     assert_eq!(back, new);
     // A plan is used up by applying it.
     assert!(matches!(
-        registry.write_apply(&plan.plan_id),
+        registry.write_apply("w1", &plan.plan_id),
         Err(PlanError::UnknownPlan)
     ));
     // A plan naming the current bytes says so - and still does not write.
@@ -1599,14 +1599,23 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
     let plan_b = registry
         .write_plan("w2", &module_id, rva, &[0xbb; 8])
         .expect("plan B");
-    registry.write_apply(&plan_b.plan_id).expect("B applies");
+    registry
+        .write_apply("w2", &plan_b.plan_id)
+        .expect("B applies");
     assert_eq!(
         SCRATCH.load(Ordering::SeqCst),
         u64::from_le_bytes([0xbb; 8])
     );
     assert!(matches!(
-        registry.write_apply(&plan_a.plan_id),
+        registry.write_apply("w2", &plan_a.plan_id),
         Err(PlanError::Stale)
+    ));
+    // A plan is not a bearer token: another session asking for it by id is
+    // answered as unknown - not applied, not refused-by-grant (which would say
+    // the plan exists).
+    assert!(matches!(
+        registry.write_apply("ro", &plan_a.plan_id),
+        Err(PlanError::UnknownPlan)
     ));
     // A read-only session may plan (ReadMemory) but not apply (WriteMemory).
     registry
@@ -1616,11 +1625,11 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
         .write_plan("ro", &module_id, rva, &[0xcc; 8])
         .expect("a read-only session can plan");
     assert!(matches!(
-        registry.write_apply(&plan_ro.plan_id),
+        registry.write_apply("ro", &plan_ro.plan_id),
         Err(PlanError::Denied(_))
     ));
     assert!(matches!(
-        registry.write_apply("plan-does-not-exist"),
+        registry.write_apply("w2", "plan-does-not-exist"),
         Err(PlanError::UnknownPlan)
     ));
     assert!(matches!(

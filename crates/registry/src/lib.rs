@@ -1180,12 +1180,19 @@ impl Registry {
     /// `PlanError::Stale` when the bytes changed since the plan; `PlanError::Host`
     /// when the write itself fails (a read-only handle's `CapabilityDenied` is
     /// here too); `PlanError::VerifyFailed` when the read-back is not the new bytes.
-    pub fn write_apply(&self, plan_id: &str) -> Result<WriteApplied, PlanError> {
+    pub fn write_apply(&self, session_id: &str, plan_id: &str) -> Result<WriteApplied, PlanError> {
         let (session_id, module_id, rva, old, new, created, plan_session) = {
             let state = self.lock();
             let Some(plan) = state.plans.get(plan_id) else {
                 return Err(PlanError::UnknownPlan);
             };
+            // The caller names the session the plan was made under. A plan is
+            // not a bearer token: another session's id - or a guess at the
+            // sequence - is answered as unknown, not as someone else's plan.
+            // mutate: M93 (a plan is applied under any session that asks for it)
+            if plan.session_id != session_id {
+                return Err(PlanError::UnknownPlan);
+            }
             (
                 plan.session_id.clone(),
                 plan.module_id.clone(),

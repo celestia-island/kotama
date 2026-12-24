@@ -225,8 +225,11 @@ pub fn tools() -> Vec<Tool> {
             Group::Mutation,
             Some(WriteMemory),
             "Apply a plan: requires write-memory, the plan to be unexpired, and the old bytes still to match. Reads back and verifies.",
-            json!({"plan_id": {"type": "string", "description": "the id write_plan returned"}}),
-            &["plan_id"],
+            json!({
+                "session_id": {"type": "string", "description": "the session the plan was made under"},
+                "plan_id": {"type": "string", "description": "the id write_plan returned"}
+            }),
+            &["session_id", "plan_id"],
             true,
         ),
         Tool::new(

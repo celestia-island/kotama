@@ -22,6 +22,12 @@
       "file": "r",
       "find": "        // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)\n        let (verdict, handle) = self.authorize_handle(&session_id, Capability::WriteMemory);",
       "repl": "        // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)\n        let (verdict, handle) = self.authorize_handle(&session_id, Capability::ReadMemory);"
+    },
+    {
+      "name": "M93 a plan is applied under any session that asks for it",
+      "file": "r",
+      "find": "            // mutate: M93 (a plan is applied under any session that asks for it)\n            if plan.session_id != session_id {\n                return Err(PlanError::UnknownPlan);\n            }",
+      "repl": "            // mutate: M93 (a plan is applied under any session that asks for it)\n            let _ = &session_id;"
     }
   ]
 }
