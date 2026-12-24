@@ -84,7 +84,7 @@ impl std::fmt::Display for OriginError {
         match self {
             Self::Unsupported => f.write_str("no decoder for this architecture"),
             Self::UnknownRule => f.write_str("not a rule discovery uses"),
-            Self::NotFound => f.write_str("no site points at that address"),
+            Self::NotFound => f.write_str("no site of this rule points there"),
             Self::NotAnswered => f.write_str("this rule has no origin here"),
         }
     }
@@ -282,8 +282,9 @@ pub fn origin_with(
         .filter(|site| site.points_at == target)
         .collect();
     if found.is_empty() {
-        let end = body_end(view, space, target);
-        if end > target {
+        // Only an entry has a body: an address discovery does not list is
+        // nobody's host, whatever sites happen to resolve nearby.
+        if let Some(end) = body_end(view, space, target) {
             found = sites
                 .iter()
                 .filter(|site| site.points_at > target && site.points_at < end)
@@ -310,9 +311,9 @@ pub fn origin_with(
 }
 
 /// The end of the function whose entry is `target`, from discovery - asked only
-/// when the exact lookup found nothing (a merged candidate). `target` when the
-/// address is not an entry.
-fn body_end(view: &crate::ScanView<'_>, space: &dyn AddressSpace, target: u64) -> u64 {
+/// when the exact lookup found nothing (a merged candidate). `None` when the
+/// address is not an entry, so no body is claimed for it.
+fn body_end(view: &crate::ScanView<'_>, space: &dyn AddressSpace, target: u64) -> Option<u64> {
     crate::discover_with(
         crate::ScanView {
             container: view.container,
@@ -329,7 +330,7 @@ fn body_end(view: &crate::ScanView<'_>, space: &dyn AddressSpace, target: u64) -
     )
     .into_iter()
     .find(|entry| entry.rva == target)
-    .map_or(target, |entry| target.saturating_add(entry.size.max(1)))
+    .map(|entry| target.saturating_add(entry.size.max(1)))
 }
 
 /// How long the instruction at `site` is, read back and decoded once.
@@ -861,5 +862,68 @@ mod tests {
             origin_with(&view, &space, 0x1000, Evidence::PrologueTarget),
             Err(OriginError::NotAnswered)
         ));
+    }
+
+    /// The fallback names only the sites inside the body, not every site in
+    /// the image: a second candidate just past the function's end is left out,
+    /// and an address that is not an entry has no body to fall back to.
+    #[test]
+    fn the_fallback_is_bounded_by_the_body_and_an_entry_it_needs() {
+        use kotama_image::{Arch, Container, SymbolInfo};
+        let mut space = Space::new((0x1000, 0x1000), None);
+        // f (0x1000, size 0x40) carries `push 0x401020` - a candidate inside.
+        space.write(0x1000, &[0x68, 0x20, 0x10, 0x40, 0x00, 0xC3]);
+        // g (0x1040) is its own entry, carrying `push 0x401060` - outside f.
+        space.write(0x1040, &[0x68, 0x60, 0x10, 0x40, 0x00, 0xC3]);
+        space.write(0x1020, &[0x55, 0x8B, 0xEC, 0xC3]);
+        space.write(0x1060, &[0x55, 0x8B, 0xEC, 0xC3]);
+        let symbols = [
+            SymbolInfo {
+                rva: 0x1000,
+                size: 0x40,
+                name: "f".into(),
+            },
+            SymbolInfo {
+                rva: 0x1040,
+                size: 0x40,
+                name: "g".into(),
+            },
+        ];
+        let sections = [section(0x1000, 0x1000, true)];
+        let view = crate::ScanView {
+            container: Container::Pe32,
+            arch: Arch::X86,
+            image_base: 0x400_000,
+            entry_rva: Some(0x1000),
+            sections: &sections,
+            symbols: &symbols,
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        // f's answer is the one site inside f (resolving to 0x1020); g's own
+        // site (resolving to 0x1060) is not f's.
+        let f = origin_with(&view, &space, 0x1000, Evidence::ImmediateTarget).expect("f's origins");
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!((f[0].site, f[0].points_at), (0x1000, 0x1020));
+        // g's answer is its own site.
+        let g = origin_with(&view, &space, 0x1040, Evidence::ImmediateTarget).expect("g's origins");
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert_eq!((g[0].site, g[0].points_at), (0x1040, 0x1060));
+        // An address that is not an entry has no body: every reference rule
+        // says NotFound rather than reaching for a nearby function's sites.
+        for rule in [
+            Evidence::CallTarget,
+            Evidence::PointerTarget,
+            Evidence::ImmediateTarget,
+        ] {
+            assert!(
+                matches!(
+                    origin_with(&view, &space, 0x1030, rule),
+                    Err(OriginError::NotFound)
+                ),
+                "{rule:?}"
+            );
+        }
     }
 }

@@ -4033,16 +4033,21 @@ mod tests {
         assert_eq!(answer["count"], json!(sites.len()));
         assert!(!sites.is_empty(), "{answer}");
         assert!(answer.get("base").is_none(), "{answer}");
+        let callee_rva = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
         for site in sites {
             assert_eq!(site["kind"], json!("call"));
-            // The wire carries the site's width and the address it resolves to.
+            // The wire carries the site's width and the address it resolves to -
+            // for a direct hit that is the entry asked about, not the site.
             assert_eq!(site["length"], json!(5), "{site}");
-            assert!(
+            let points_at = u64::from_str_radix(
                 site["points_at"]
                     .as_str()
-                    .is_some_and(|points_at| points_at.starts_with("0x")),
-                "{site}"
-            );
+                    .expect("points_at is hex")
+                    .trim_start_matches("0x"),
+                16,
+            )
+            .expect("an rva");
+            assert_eq!(points_at, callee_rva, "{site}");
             let site_rva = u64::from_str_radix(
                 site["site"].as_str().expect("hex").trim_start_matches("0x"),
                 16,
