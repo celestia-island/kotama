@@ -557,9 +557,9 @@ fn discover_impl(
             .evidence
             .insert(Evidence::PrologueTarget);
     }
-    for target in thunk_jumps {
+    for target in thunk_jumps.keys() {
         table
-            .entry(target)
+            .entry(*target)
             .or_default()
             .evidence
             .insert(Evidence::CallTarget);
@@ -1600,7 +1600,7 @@ fn data_pointer_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) ->
 pub(crate) fn data_pointer_slots(
     module: &ViewAdapter<'_>,
     exec_ranges: &[(u64, u64)],
-) -> BTreeMap<u64, BTreeSet<u64>> {
+) -> BTreeMap<u64, BTreeMap<u64, u64>> {
     let space = module.address_space();
     let image_base = if module.image_base != 0 {
         module.image_base
@@ -1621,7 +1621,8 @@ pub(crate) fn data_pointer_slots(
             .iter()
             .any(|(start, size)| rva >= *start && rva < start.saturating_add(*size))
     };
-    let mut slots: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    // target → (slot rva → 槽宽)：宽 8 的指针字与宽 4 的 RVA 表项各记各的。
+    let mut slots: BTreeMap<u64, BTreeMap<u64, u64>> = BTreeMap::new();
     for section in module
         .sections
         .iter()
@@ -1672,10 +1673,10 @@ pub(crate) fn data_pointer_slots(
             let aligned = target % pointer_size as u64 == 0
                 && (!matches!(module.arch, Arch::X86) || target % 16 == 0);
             if aligned && plausible && has_code_boundary_before(space, target) {
-                slots
-                    .entry(target)
-                    .or_default()
-                    .insert(section.rva + (index * pointer_size) as u64);
+                slots.entry(target).or_default().insert(
+                    section.rva + (index * pointer_size) as u64,
+                    pointer_size as u64,
+                );
             }
         }
         // 连续 RVA 表：编译器生成的 vtable/分派表通常是一串 4 字节 RVA。
@@ -1695,7 +1696,7 @@ pub(crate) fn data_pointer_slots(
                         let aligned = value % 4 == 0
                             && (!matches!(module.arch, Arch::X86) || value % 16 == 0);
                         if aligned && has_code_boundary_before(space, value) {
-                            slots.entry(value).or_default().insert(slot);
+                            slots.entry(value).or_default().insert(slot, 4);
                         }
                     }
                 } else {
@@ -1708,7 +1709,7 @@ pub(crate) fn data_pointer_slots(
                 let aligned =
                     value % 4 == 0 && (!matches!(module.arch, Arch::X86) || value % 16 == 0);
                 if aligned && has_code_boundary_before(space, value) {
-                    slots.entry(value).or_default().insert(slot);
+                    slots.entry(value).or_default().insert(slot, 4);
                 }
             }
         }
@@ -1721,6 +1722,7 @@ fn immediate_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BT
     immediate_sites(module, exec_ranges).into_keys().collect()
 }
 
+/// 扫描代码里的绝对地址立即数（静态回调注册 / 函数指针赋值）。
 /// The instructions that carry a function start's address as an immediate,
 /// grouped by the address they carry - the map `immediate_targets` is the
 /// keys of, so `origin` answers with exactly the sites discovery kept.
@@ -2249,7 +2251,7 @@ fn is_packed_thunk_tail(bytes: &[u8], tail: usize) -> bool {
 fn thunk_targets(
     module: &ViewAdapter<'_>,
     exec_ranges: &[(u64, u64)],
-) -> (BTreeSet<u64>, BTreeSet<u64>) {
+) -> (BTreeSet<u64>, BTreeMap<u64, BTreeSet<u64>>) {
     let space = module.address_space();
     let image_base = if module.image_base != 0 {
         module.image_base
@@ -2257,7 +2259,8 @@ fn thunk_targets(
         pe_image_base(space, module.container).unwrap_or(0)
     };
     let mut starts = BTreeSet::new();
-    let mut jumps = BTreeSet::new();
+    // 每个 `jmp` 目标 → 跳到它的那些 `jmp` 指令的 rva（`origin` 的 `call` 规则也读这张表）。
+    let mut jumps: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for (start, size) in exec_ranges {
         let Some(bytes) = space.read(*start, usize::try_from(*size).unwrap_or(usize::MAX)) else {
             continue;
@@ -2269,8 +2272,8 @@ fn thunk_targets(
             let rva = *start + u64::try_from(offset).unwrap_or(0);
             let adjustor = if has_structural_boundary(bytes, offset, rva, exec_ranges) {
                 adjustor_thunk_shape(window)
-                    .and_then(|(len, at)| rel32_at(window, at).map(|rel| (len, rel)))
-                    .filter(|(len, _)| is_packed_thunk_tail(bytes, offset + len))
+                    .and_then(|(len, at)| rel32_at(window, at).map(|rel| (len, at, rel)))
+                    .filter(|(len, _, _)| is_packed_thunk_tail(bytes, offset + len))
             } else {
                 None
             };
@@ -2280,7 +2283,7 @@ fn thunk_targets(
                 && matches!(bytes[offset - 1], 0xCC | 0x90)
                 && matches!(bytes[offset - 2], 0xCC | 0x90)
             {
-                rel32_at(window, 0).map(|rel| (5usize, rel))
+                rel32_at(window, 0).map(|rel| (5usize, 0usize, rel))
             } else {
                 None
             };
@@ -2311,7 +2314,7 @@ fn thunk_targets(
                 }
                 continue;
             }
-            let Some((len, rel)) = adjustor.or(stub) else {
+            let Some((len, at, rel)) = adjustor.or(stub) else {
                 continue;
             };
             let next = rva.saturating_add(u64::try_from(len).unwrap_or(0));
@@ -2324,7 +2327,10 @@ fn thunk_targets(
             };
             starts.insert(rva);
             if !is_frame_relative_start(space, jump) || looks_like_padded_start(space, jump) {
-                jumps.insert(jump);
+                jumps
+                    .entry(jump)
+                    .or_default()
+                    .insert(rva.saturating_add(u64::try_from(at).unwrap_or(0)));
             }
         }
     }
@@ -2511,7 +2517,8 @@ pub fn vtables_with_rtti(module: &LoadedModule, functions: &[FunctionEntry]) -> 
     tables
 }
 
-/// 直接（rel）call 的位置 → 目标，按目标归组（用于判断候选是否被外部函数调用）。
+/// 直接（rel）call 的位置 → 目标，按目标归组：`direct_call_targets` 的 slots 内核，
+/// `origin` 的 `call` 规则也读它（一份判定、两个读者）。
 pub(crate) fn direct_call_sites(
     module: &ViewAdapter<'_>,
     exec_ranges: &[(u64, u64)],
@@ -2541,34 +2548,16 @@ pub(crate) fn direct_call_sites(
 }
 
 fn direct_call_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BTreeSet<u64> {
-    let mut targets = BTreeSet::new();
-    let bitness = module.arch.bitness();
-    let space = module.address_space();
-    for (start, size) in exec_ranges {
-        let Some(bytes) = space.read(*start, usize::try_from(*size).unwrap_or(usize::MAX)) else {
-            continue;
-        };
-        let mut decoder = Decoder::with_ip(bitness, bytes, *start, DecoderOptions::NONE);
-        let mut buffer = Instruction::default();
-        while decoder.can_decode() {
-            decoder.decode_out(&mut buffer);
+    direct_call_sites(module, exec_ranges).into_keys().collect()
+}
 
-            let direct_target = match buffer.flow_control() {
-                FlowControl::Call => direct_near_target(&buffer),
-                _ => None,
-            };
-            if let Some(target) = direct_target {
-                if exec_ranges
-                    .iter()
-                    .any(|(s, sz)| target >= *s && target < s + sz)
-                    && !is_frame_relative_start(space, target)
-                {
-                    targets.insert(target);
-                }
-            }
-        }
-    }
-    targets
+/// 跳转 thunk 的 `jmp` 目标 → 那些 `jmp` 指令的 rva：`CallTarget` 的第二来源
+/// （`thunk_targets` 的 jumps 半边），`origin` 的 `call` 规则与 direct call 合并读它。
+pub(crate) fn thunk_jump_sites(
+    module: &ViewAdapter<'_>,
+    exec_ranges: &[(u64, u64)],
+) -> BTreeMap<u64, BTreeSet<u64>> {
+    thunk_targets(module, exec_ranges).1
 }
 
 /// 取直接 rel 转移的目标地址（近转移操作数）；间接转移返回 `None`。

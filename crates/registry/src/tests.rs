@@ -2055,4 +2055,12 @@ fn evidence_get_answers_the_call_sites_of_a_call_target() {
         .evidence_get("ghost", &module_id, callee.rva, "call")
         .expect_err("ghost");
     assert!(matches!(ghost, ScanError::Denied(_)), "{ghost:?}");
+    // An unknown module is a refusal by name, not an empty list.
+    let unknown = registry
+        .evidence_get("ro", "no-such-module", callee.rva, "call")
+        .expect_err("unknown module");
+    assert!(
+        matches!(&unknown, ScanError::Refused { reason } if reason.contains("no module")),
+        "{unknown:?}"
+    );
 }

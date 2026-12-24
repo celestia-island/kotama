@@ -968,8 +968,10 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
 /// `kotama://<module_id>/<rva>#<rule>` - a function's uri plus the rule's
 /// short name from the function table. The answer names each site the rule
 /// kept (the call, the pointer slot, the immediate, the table entry), as rvas:
-/// no base goes out. A rule with no origin here, or nothing pointing at the
-/// address, is a refusal by name, not an empty list.
+/// no base goes out; `points_at` is the address a site resolves to (the entry,
+/// or a candidate discovery merged inside its body). A rule with no origin
+/// here, or nothing pointing at the address, is a refusal by name, not an
+/// empty list.
 fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -1004,6 +1006,7 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
             let mut site = json!({
                 "kind": origin.kind.short(),
                 "site": format!("0x{:x}", origin.site),
+                "points_at": format!("0x{:x}", origin.points_at),
                 "length": origin.length,
             });
             if let Some(name) = &origin.name {
@@ -4032,6 +4035,14 @@ mod tests {
         assert!(answer.get("base").is_none(), "{answer}");
         for site in sites {
             assert_eq!(site["kind"], json!("call"));
+            // The wire carries the site's width and the address it resolves to.
+            assert_eq!(site["length"], json!(5), "{site}");
+            assert!(
+                site["points_at"]
+                    .as_str()
+                    .is_some_and(|points_at| points_at.starts_with("0x")),
+                "{site}"
+            );
             let site_rva = u64::from_str_radix(
                 site["site"].as_str().expect("hex").trim_start_matches("0x"),
                 16,
@@ -4047,6 +4058,40 @@ mod tests {
             );
             let bytes = code["bytes"].as_str().expect("hex");
             assert!(bytes.starts_with("e8"), "{site}: {bytes}");
+        }
+        // Another rule on the wire: a function the table lists under `pointer`
+        // answers with `pointer_slot` sites, each as wide as the pointer word or
+        // the 4-byte RVA table entry it came from.
+        let pointer_function = functions["functions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|function| {
+                function["evidence"]
+                    .as_array()
+                    .is_some_and(|evidence| evidence.contains(&json!("pointer")))
+            })
+            .expect("a function the table lists under pointer");
+        let pointer_rva = pointer_function["rva"].as_str().expect("hex").to_string();
+        let pointer_id = format!(
+            "kotama://{module_id}/{}#pointer",
+            pointer_rva.trim_start_matches("0x")
+        );
+        let pointer = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "evidence_get", "arguments": { "session_id": id, "evidence_id": pointer_id } }),
+            )
+            .expect("answers"),
+        );
+        let pointer_sites = pointer["sites"].as_array().expect("sites");
+        assert!(!pointer_sites.is_empty(), "{pointer}");
+        for site in pointer_sites {
+            assert_eq!(site["kind"], json!("pointer_slot"), "{pointer}");
+            assert!(
+                site["length"] == json!(4) || site["length"] == json!(8),
+                "a slot is 4 or 8 wide: {pointer}"
+            );
         }
         // Refusals by name: not a rule, a rule not answered here, a malformed id.
         for (bad, word) in [
