@@ -1795,3 +1795,55 @@ fn open_write_grants_write_memory_and_open_read_only_does_not() {
     assert!(!ro.grant.has(Capability::WriteMemory));
     assert!(w.grant.has(Capability::WriteMemory));
 }
+
+/// `hook_plan` 是只读规划（门 `ReadMemory`，只读会话可用）；不能放是**答案**
+///（`feasible=false` + 相对原因、无字节），未知模块是 `Refused`。
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_plan_reads_a_plan_for_a_read_only_session_and_refuses_unknown_modules() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    let entry = registry
+        .live_image("ro", &module_id)
+        .expect("image")
+        .entry_rva
+        .expect("an entry");
+    let plan = registry
+        .hook_plan("ro", &module_id, entry, &module_id, entry)
+        .expect("a plan");
+    assert!(plan.feasible, "{plan:?}");
+    assert_eq!(plan.jump.len(), 5);
+    assert_eq!(plan.original.len(), plan.overwrite);
+    assert!(plan.overwrite >= 5);
+    assert_eq!(
+        plan.trampoline_offset,
+        kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET
+    );
+    assert!(!plan.via_relay);
+    // A data-page entry is an answer: feasible false, reason only, no bytes.
+    let data = registry
+        .hook_plan("ro", &module_id, 0, &module_id, 0)
+        .expect("an answer");
+    assert!(!data.feasible, "{data:?}");
+    assert!(
+        data.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("executable code"),
+        "{data:?}"
+    );
+    assert!(data.jump.is_empty() && data.original.is_empty());
+    // An unknown module is refused by name.
+    let unknown = registry
+        .hook_plan("ro", &"0".repeat(64), 0, &module_id, 0)
+        .expect_err("unknown module");
+    assert!(matches!(unknown, ScanError::Refused { .. }), "{unknown:?}");
+}

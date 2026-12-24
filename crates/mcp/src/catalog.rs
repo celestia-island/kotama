@@ -250,11 +250,11 @@ pub fn tools() -> Vec<Tool> {
             "hook_plan",
             Group::Mutation,
             Some(ReadMemory),
-            "Whether a hook can be placed: the trampoline, the overwrite, and why not if not. Read-only; the point is to know before touching the process.",
+            "Whether a hook can be placed at an entry, jumping to a hook body: the overwrite, the jump, the trampoline the plan assumes at entry+0x10000 (hypothetical; nothing is allocated or written), and why not if not. Read-only.",
             json!({
                 "session_id": {"type": "string"},
-                "entry_uri": {"type": "string"},
-                "hook_uri": {"type": "string"}
+                "entry_uri": {"type": "string", "description": "kotama://<module_id>/<rva>"},
+                "hook_uri": {"type": "string", "description": "kotama://<module_id>/<rva>"}
             }),
             &["session_id", "entry_uri", "hook_uri"],
             false,

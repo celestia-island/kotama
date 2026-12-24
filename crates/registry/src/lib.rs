@@ -341,6 +341,30 @@ pub struct TraceOutcome {
     pub duration_ms: u64,
 }
 
+/// 一次钩子规划的结果：**只读**（不写目标）。`feasible=false` 时只有 `reason`
+///（相对偏移，无绝对地址）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HookPlanOutcome {
+    /// 能不能放。
+    pub feasible: bool,
+    /// 放不了的原因；能放时为 `None`。
+    pub reason: Option<String>,
+    /// 32 或 64（放不了时为 0）。
+    pub bitness: u32,
+    /// 入口会被跳转覆盖的字节数。
+    pub overwrite: usize,
+    /// 入口将被覆盖的原字节。
+    pub original: Vec<u8>,
+    /// 入口上的跳转字节（`E9 rel32`）。
+    pub jump: Vec<u8>,
+    /// trampoline 字节（假定在入口 + `trampoline_offset`）。
+    pub trampoline: Vec<u8>,
+    /// 钩子超出 rel32 可达、trampoline 带 relay。
+    pub via_relay: bool,
+    /// 假定的 trampoline 偏移（相对入口）。
+    pub trampoline_offset: u64,
+}
+
 /// One host trace failure as the registry's answer: every refusal that carries
 /// **no address** is `Refused` (the face passes it through); only the OS's own
 /// wording, which may hold one, is `Host`.
@@ -382,6 +406,34 @@ fn trace_error(error: kotama_host::TraceError) -> ScanError {
                 // mutate: M104 (a detach count is the number of reports, not the sum)
                 hits.iter().map(|hit| hit.hits).sum::<u64>()
             ),
+        },
+    }
+}
+
+/// One host hook-plan failure as the registry's answer.
+fn hook_plan_error(error: kotama_host::HookPlanError) -> ScanError {
+    match error {
+        kotama_host::HookPlanError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {
+            ScanError::Refused {
+                reason: "no module has that id".to_string(),
+            }
+        }
+        kotama_host::HookPlanError::Resolve(kotama_host::ReadModuleError::OutOfRange) => {
+            ScanError::Refused {
+                reason: "rva leaves the module".to_string(),
+            }
+        }
+        kotama_host::HookPlanError::Resolve(kotama_host::ReadModuleError::Host(error)) => {
+            ScanError::Host(error)
+        }
+        kotama_host::HookPlanError::Unsupported => ScanError::Refused {
+            reason: "no decoder for this architecture".to_string(),
+        },
+        kotama_host::HookPlanError::NotCode => ScanError::Refused {
+            reason: "the entry is not in executable code".to_string(),
+        },
+        kotama_host::HookPlanError::Refused(error) => ScanError::Refused {
+            reason: error.to_string(),
         },
     }
 }
@@ -1383,6 +1435,67 @@ impl Registry {
             hits,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
         })
+    }
+
+    /// 规划一个钩子（只读，不写目标）：入口 `entry_module`+`entry_rva` 跳到
+    /// `hook_module`+`hook_rva`，trampoline 假定在入口 + `HOOK_PLAN_TRAMPOLINE_OFFSET`。
+    /// 门 `ReadMemory`（规划只读内存）。不能放是**答案**不是错误：`feasible=false` +
+    /// `reason`（相对偏移）；模块解析不到才是 `ScanError::Refused`。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Refused` for an unknown module / an out-of-range rva / an
+    /// architecture without an x86 decoder; `ScanError::Host` for an OS read failure.
+    pub fn hook_plan(
+        &self,
+        id: &str,
+        entry_module: &str,
+        entry_rva: u64,
+        hook_module: &str,
+        hook_rva: u64,
+    ) -> Result<HookPlanOutcome, ScanError> {
+        // mutate: M107 (hook_plan asks WriteMemory: a read-only session may not even plan)
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        match handle.plan_hook(entry_module, entry_rva, hook_module, hook_rva) {
+            Ok(plan) => Ok(HookPlanOutcome {
+                feasible: true,
+                reason: None,
+                bitness: plan.bitness,
+                overwrite: plan.overwrite,
+                original: plan.original,
+                jump: plan.jump,
+                trampoline: plan.trampoline,
+                via_relay: plan.via_relay,
+                trampoline_offset: plan.trampoline_offset,
+            }),
+            // A jump that cannot be placed is an answer: feasible false with the
+            // reason (offsets only).
+            Err(kotama_host::HookPlanError::Refused(error)) => Ok(HookPlanOutcome {
+                feasible: false,
+                reason: Some(error.to_string()),
+                bitness: 0,
+                overwrite: 0,
+                original: Vec::new(),
+                jump: Vec::new(),
+                trampoline: Vec::new(),
+                via_relay: false,
+                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,
+            }),
+            // mutate: M108 (an entry that is not code is answered as feasible)
+            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {
+                feasible: false,
+                reason: Some("the entry is not in executable code".to_string()),
+                bitness: 0,
+                overwrite: 0,
+                original: Vec::new(),
+                jump: Vec::new(),
+                trampoline: Vec::new(),
+                via_relay: false,
+                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,
+            }),
+            Err(error) => Err(hook_plan_error(error)),
+        }
     }
 
     /// 非 Linux 平台没有 INT3 车道（host 恒 `Unsupported`）。

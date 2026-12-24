@@ -333,6 +333,60 @@ impl std::fmt::Display for TraceError {
 
 impl std::error::Error for TraceError {}
 
+/// How far past the entry `hook_plan` assumes its trampoline: within rel32
+/// reach, and nothing is allocated (the position is hypothetical).
+pub const HOOK_PLAN_TRAMPOLINE_OFFSET: u64 = 0x1_0000;
+
+/// A hook plan: the bytes a jump at the entry would overwrite, the jump, and
+/// the trampoline at a hypothetical address near the entry. **Read-only** -
+/// nothing is written; it answers whether a hook could be placed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HookPlan {
+    /// 32 (x86) or 64 (x86-64).
+    pub bitness: u32,
+    /// How many bytes at the entry the jump overwrites.
+    pub overwrite: usize,
+    /// The bytes at the entry the jump would overwrite.
+    pub original: Vec<u8>,
+    /// The jump over the entry (`E9 rel32`).
+    pub jump: Vec<u8>,
+    /// The trampoline for the hypothetical address `entry + trampoline_offset`.
+    pub trampoline: Vec<u8>,
+    /// True when the hook is out of rel32 reach and the trampoline carries a
+    /// relay (`jmp [rip+0]` + absolute target) the entry jump falls into.
+    pub via_relay: bool,
+    /// Where the hypothetical trampoline was placed, relative to the entry.
+    pub trampoline_offset: u64,
+}
+
+/// Why a hook could not be planned.
+#[derive(Debug)]
+pub enum HookPlanError {
+    /// The entry or hook module cannot be resolved (unknown module / out of
+    /// range / a host read failure with OS wording).
+    Resolve(ReadModuleError),
+    /// The architecture has no x86 decoder (bitness 0).
+    Unsupported,
+    /// The entry RVA is not inside an executable segment.
+    NotCode,
+    /// The entry cannot take the jump (prefix / stranded entry / RIP-relative /
+    /// out of rel32 reach at 32 bits). All offsets in the message are relative.
+    Refused(kotama_scan::install::InstallError),
+}
+
+impl std::fmt::Display for HookPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resolve(error) => write!(f, "hook plan: {error}"),
+            Self::Unsupported => f.write_str("no decoder for this architecture"),
+            Self::NotCode => f.write_str("the entry is not in executable code"),
+            Self::Refused(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HookPlanError {}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -679,6 +733,89 @@ impl TargetProcess {
             (Err(crate::trace::RunError::Stuck(reason)), _) => Err(TraceError::Stuck(reason)),
             (Err(crate::trace::RunError::Host(error)), _) => Err(TraceError::Run(error)),
         }
+    }
+
+    /// Plan a hook: a jump from `entry_module`+`entry_rva` to `hook_module`+
+    /// `hook_rva`, with the trampoline assumed at `entry + HOOK_PLAN_TRAMPOLINE_OFFSET`.
+    /// **Read-only** - nothing is written; it answers whether the entry can
+    /// take the jump.
+    ///
+    /// The plan comes from `kotama_scan::install::plan_for` on the bytes at the
+    /// entry and the known function entries of the entry's module; an entry
+    /// inside the overwritten range strands and is refused. At 32 bits a hook
+    /// out of rel32 reach is refused; at 64 the trampoline carries a relay and
+    /// `via_relay` says so.
+    ///
+    /// # Errors
+    /// `Resolve` when either module cannot be resolved or its bytes read;
+    /// `Unsupported` for an architecture with no x86 decoder; `NotCode` when
+    /// the entry is not executable; `Refused` when the entry cannot take the
+    /// jump (offsets in the message are relative).
+    #[cfg(target_os = "linux")]
+    pub fn plan_hook(
+        &self,
+        entry_module: &str,
+        entry_rva: u64,
+        hook_module: &str,
+        hook_rva: u64,
+    ) -> Result<crate::HookPlan, crate::HookPlanError> {
+        use crate::HookPlanError;
+        let entry_image = self
+            .live_image(entry_module)
+            .map_err(HookPlanError::Resolve)?;
+        let hook_image = self
+            .live_image(hook_module)
+            .map_err(HookPlanError::Resolve)?;
+        let bitness = entry_image.arch.bitness();
+        if bitness == 0 {
+            return Err(HookPlanError::Unsupported);
+        }
+        // A jump over data is not a hook: the prefix check would be decoding
+        // bytes that are not code.
+        if !entry_image
+            .segments()
+            .iter()
+            .any(|segment| segment.contains(entry_rva, 1) && segment.perms.execute)
+        {
+            return Err(HookPlanError::NotCode);
+        }
+        let span = entry_image
+            .segments()
+            .last()
+            .map_or(0, |segment| segment.rva + segment.size);
+        if entry_rva >= span {
+            return Err(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange));
+        }
+        // Up to 16 bytes from the entry: a 5-byte `E9 rel32` prefix covers at
+        // most a 15-byte instruction ahead of it.
+        let len = usize::try_from((span - entry_rva).min(16)).unwrap_or(16);
+        let code = self
+            .read_module(entry_module, entry_rva, len)
+            .map_err(HookPlanError::Resolve)?;
+        // Other known function entries of that module, relative to this entry.
+        let entries: Vec<u64> = self
+            .module_functions(entry_module)
+            .map_err(HookPlanError::Resolve)?
+            .into_iter()
+            .filter(|function| function.rva != entry_rva)
+            .map(|function| function.rva.wrapping_sub(entry_rva))
+            .collect();
+        let entry = entry_image.base + entry_rva;
+        let hook = hook_image.base + hook_rva;
+        let trampoline = entry.wrapping_add(crate::HOOK_PLAN_TRAMPOLINE_OFFSET);
+        let install =
+            kotama_scan::install::plan_for(&code, &entries, bitness, entry, hook, trampoline)
+                .map_err(HookPlanError::Refused)?;
+        let via_relay = kotama_scan::install::jump_bytes(entry, hook).is_err();
+        Ok(crate::HookPlan {
+            bitness,
+            overwrite: install.original.len(),
+            original: install.original,
+            jump: install.jump.bytes,
+            trampoline: install.trampoline.bytes,
+            via_relay,
+            trampoline_offset: crate::HOOK_PLAN_TRAMPOLINE_OFFSET,
+        })
     }
 
     /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。

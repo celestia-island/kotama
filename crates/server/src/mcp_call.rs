@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Seventeen tools are wired. `session_open` and `session_status` are the door -
+//! Eighteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other six are declared in the catalog,
+//! The other five are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! six is answered with an error that names it, not with a result invented to
+//! five is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the six on purpose: #240 took it
+//! nothing behind it. `session_close` is among the five on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -94,6 +94,8 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "schema_get" => schema_get(&arguments),
         "live_stacks" => live_stacks(registry, &arguments),
         "live_trace" => live_trace(registry, &arguments),
+        // mutate: M109 (hook_plan is on the wired list but not dispatched)
+        "hook_plan" => hook_plan(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -961,6 +963,68 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
     }))
 }
 
+/// `hook_plan`: whether a hook can be placed at an entry, jumping to a hook
+/// body - the overwrite, the jump, and the trampoline the plan assumes near
+/// the entry (`hypothetical` - nothing is allocated or written). An entry that
+/// cannot take the jump is an answer (`feasible: false` + `reason`), not an
+/// error. Read-only; the gate is `ReadMemory`.
+fn hook_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("hook_plan needs a session_id"))?;
+    let entry_uri = arguments
+        .get("entry_uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("hook_plan needs an entry_uri"))?;
+    let hook_uri = arguments
+        .get("hook_uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("hook_plan needs a hook_uri"))?;
+    let entry = kotama_cfg::FuncKey::parse(entry_uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("hook_plan: entry_uri is kotama://<module_id>/<rva>")
+    })?;
+    let hook = kotama_cfg::FuncKey::parse(hook_uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("hook_plan: hook_uri is kotama://<module_id>/<rva>")
+    })?;
+    let outcome = registry
+        .hook_plan(
+            session_id,
+            &entry.module.to_hex(),
+            entry.rva,
+            &hook.module.to_hex(),
+            hook.rva,
+        )
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("hook_plan: cannot read the target's module")
+            }
+            other => JsonRpcError::invalid_params(&format!("hook_plan: {other}")),
+        })?;
+    if !outcome.feasible {
+        return Ok(json!({
+            "entry_uri": entry_uri,
+            "hook_uri": hook_uri,
+            "feasible": false,
+            "reason": outcome.reason.unwrap_or_default(),
+            "hypothetical": true,
+        }));
+    }
+    Ok(json!({
+        "entry_uri": entry_uri,
+        "hook_uri": hook_uri,
+        "feasible": true,
+        "hypothetical": true,
+        "bitness": outcome.bitness,
+        "overwrite": outcome.overwrite,
+        "original_hex": hex_bytes(&outcome.original),
+        "jump_hex": hex_bytes(&outcome.jump),
+        "trampoline_hex": hex_bytes(&outcome.trampoline),
+        "via_relay": outcome.via_relay,
+        "trampoline_offset": format!("0x{:x}", outcome.trampoline_offset),
+    }))
+}
+
 fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -1160,6 +1224,7 @@ mod tests {
             "ptr_scan",
             "live_stacks",
             "live_trace",
+            "hook_plan",
             "schema_get",
         ];
         let refused = kotama_mcp::tools()
@@ -1174,7 +1239,7 @@ mod tests {
         // arguments first - so the list and the count are what hold it.)
         assert_eq!(
             refused.len(),
-            6,
+            5,
             "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
@@ -3590,5 +3655,103 @@ mod tests {
         )
         .expect_err("null is not a boolean");
         assert!(bad.message.contains("boolean"), "{bad:?}");
+    }
+
+    /// `hook_plan` 答一份活体规划（overwrite / jump / trampoline 假定在 entry+0x10000）：
+    /// 无绝对地址；数据页入口是 `feasible:false` 的答案而不是错误；错 uri 按名拒。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hook_plan_answers_a_plan_without_an_address() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped")["module_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let overview = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("overview"),
+        );
+        let entry = overview["entry_rva"]
+            .as_str()
+            .expect("an entry")
+            .to_string();
+        let uri = format!("kotama://{module_id}/{}", entry.trim_start_matches("0x"));
+        let plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "hook_plan", "arguments": { "session_id": id, "entry_uri": uri, "hook_uri": uri } }),
+            )
+            .expect("plans"),
+        );
+        assert_eq!(plan["feasible"], json!(true), "{plan}");
+        assert_eq!(plan["hypothetical"], json!(true));
+        assert_eq!(plan["bitness"], json!(64));
+        let overwrite = plan["overwrite"].as_u64().expect("a length");
+        assert!(overwrite >= 5, "{plan}");
+        assert_eq!(plan["jump_hex"].as_str().expect("jump").len(), 10);
+        assert_eq!(
+            plan["original_hex"].as_str().expect("orig").len(),
+            overwrite as usize * 2
+        );
+        assert_eq!(plan["trampoline_offset"], json!("0x10000"));
+        assert_eq!(plan["via_relay"], json!(false));
+        assert!(plan.get("base").is_none() && plan.get("address").is_none());
+        // A data-page entry is an answer, not a decode of noise.
+        let data_uri = format!("kotama://{module_id}/0");
+        let refused = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "hook_plan", "arguments": { "session_id": id, "entry_uri": data_uri, "hook_uri": uri } }),
+            )
+            .expect("an answer"),
+        );
+        assert_eq!(refused["feasible"], json!(false), "{refused}");
+        assert!(
+            refused["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("executable code")),
+            "{refused}"
+        );
+        assert!(refused.get("jump_hex").is_none());
+        // A malformed uri and an unknown module are refused by name.
+        let bad = tools_call(
+            &registry,
+            &json!({ "name": "hook_plan", "arguments": { "session_id": id, "entry_uri": "nope", "hook_uri": uri } }),
+        )
+        .expect_err("bad uri");
+        assert!(bad.message.contains("entry_uri"), "{bad:?}");
+        let ghost = tools_call(
+            &registry,
+            &json!({ "name": "hook_plan", "arguments": { "session_id": id, "entry_uri": format!("kotama://{}/0", "0".repeat(64)), "hook_uri": uri } }),
+        )
+        .expect_err("unknown module");
+        assert!(ghost.message.contains("no module"), "{ghost:?}");
     }
 }

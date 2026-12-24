@@ -96,6 +96,12 @@
       "file": "c",
       "find": "    let write = arguments\n        .get(\"write\")\n        .and_then(Value::as_bool)\n        .unwrap_or(false);",
       "repl": "    let write = false;"
+    },
+    {
+      "name": "M109 hook_plan is on the wired list but not dispatched",
+      "file": "c",
+      "find": "        // mutate: M109 (hook_plan is on the wired list but not dispatched)\n        \"hook_plan\" => hook_plan(registry, &arguments),\n",
+      "repl": ""
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."

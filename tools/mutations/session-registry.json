@@ -80,6 +80,18 @@
       "file": "r",
       "find": "        self.register(\n            id,\n            session,\n            Grant::read_only().with(Capability::WriteMemory),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session",
       "repl": "        self.register(\n            id,\n            session,\n            Grant::read_only(),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session"
+    },
+    {
+      "name": "M107 hook_plan asks WriteMemory: a read-only session may not even plan",
+      "file": "r",
+      "find": "        // mutate: M107 (hook_plan asks WriteMemory: a read-only session may not even plan)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);",
+      "repl": "        // mutate: M107 (hook_plan asks WriteMemory: a read-only session may not even plan)\n        let (verdict, handle) = self.authorize_handle(id, Capability::WriteMemory);"
+    },
+    {
+      "name": "M108 an entry that is not code is answered as feasible",
+      "file": "r",
+      "find": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: false,",
+      "repl": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: true,"
     }
   ]
 }
