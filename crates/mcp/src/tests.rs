@@ -358,10 +358,10 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 10932, "all 23 tools on the wire");
+    assert_eq!(report.total_bytes, 10898, "all 23 tools on the wire");
     // 18: the fresh session cannot call live_stacks / live_trace (they need Trace).
     assert_eq!(
-        report.default_bytes, 8648,
+        report.default_bytes, 8614,
         "the 18 a fresh session can call"
     );
 }
@@ -967,6 +967,36 @@ fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
         assert_eq!(
             offender, None,
             "{}: a keyword the gate does not implement",
+            tool.name
+        );
+    }
+    // The type names the gate implements, too: a value it does not know
+    // would fall through its `_ => true` arm and go unchecked.
+    const TYPES: &[&str] = &["object", "string", "integer", "array", "boolean"];
+    fn walk_types(value: &serde_json::Value, offender: &mut Option<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "type" {
+                        if let Some(name) = child.as_str() {
+                            if !TYPES.contains(&name) && offender.is_none() {
+                                *offender = Some(name.to_string());
+                            }
+                        }
+                    }
+                    walk_types(child, offender);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| walk_types(i, offender)),
+            _ => {}
+        }
+    }
+    for tool in tools() {
+        let mut offender = None;
+        walk_types(&tool.schema, &mut offender);
+        assert_eq!(
+            offender, None,
+            "{}: a type the gate does not implement",
             tool.name
         );
     }

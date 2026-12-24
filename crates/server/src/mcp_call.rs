@@ -14,10 +14,10 @@
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
-//! What a session is opened with is fixed here: the target's pid, a read-only
-//! grant. Opening with a write capability is not a parameter a caller gets to
-//! pass - the grant is the registry's record, and widening it is not this
-//! method's to do.
+//! What a session is opened with is fixed here: the target's pid and, when
+//! the caller asks with `write: true`, a grant that adds WriteMemory (round
+//! 106 ruling). A caller asks for a write session; it never hands in a
+//! capability list - the grant is still the registry's record.
 
 use plana::jsonrpc::JsonRpcError;
 use serde_json::{json, Value};
@@ -1246,9 +1246,9 @@ mod tests {
     fn opening_with_a_write_capability_is_not_a_parameter() {
         let registry = Registry::new();
         // The shape gate refuses the argument by name: a grant is not something
-        // a caller passes, and before the gate this call opened a read-only
-        // session and silently dropped the grant. Either way the caller gets no
-        // write capability; a refusal is the louder answer.
+        // a caller passes (a write session is asked for with `write: true`, and
+        // the registry builds the grant). Before the gate this call opened a
+        // read-only session and silently dropped the grant; a refusal is louder.
         let error = tools_call(
             &registry,
             &json!({ "name": "session_open", "arguments": {
@@ -1273,8 +1273,8 @@ mod tests {
         assert!(error.message.contains("file"), "{error:?}");
     }
     /// The grant reported is the one the registry holds, not a constant. A
-    /// session registered through the public API with a write capability - which
-    /// this face's own `session_open` never does - must be reported as holding it.
+    /// session registered through the public API with a write capability - the
+    /// same shape `session_open(write: true)` builds - must be reported as holding it.
     #[test]
     fn a_wider_session_is_reported_as_what_it_was_granted() {
         use kotama_host::control::Session;
@@ -1501,8 +1501,8 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
-        // A session opened on this face is read-only: it may read the target
-        // but not stop it. live_stacks is refused by name, saying Trace.
+        // A read-only session (the default) may read the target but not stop
+        // it. live_stacks is refused by name, saying Trace.
         let refused = tools_call(
             &registry,
             &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
@@ -1599,7 +1599,7 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
-        // The face opens sessions read-only and live_stacks needs Trace: widen
+        // The face opens sessions read-only by default and live_stacks needs Trace: widen
         // the registered grant here (the face itself does not hand it out) so
         // the call reaches the host, whose words are what this test folds.
         let reference = registry.reference(&id).expect("the session is registered");
@@ -3476,6 +3476,7 @@ mod tests {
     /// 写会话入口（round 106 裁决）：`session_open(write:true)` 开 `s<pid>w` 并带
     /// `WriteMemory`；只读会话仍能同时存在（另一个 id）且仍无写能力。写会话能
     /// apply 自己的计划（同一字节的 no-op 写）。
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_write_session_opens_by_flag_and_applies_a_plan() {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -3555,7 +3556,7 @@ mod tests {
             .expect("applies with the write session"),
         );
         assert_eq!(applied["length"], json!(8));
-        // The read-only session cannot apply that plan (bound to the writer).
+        // The plan is gone after apply: any session asking for it now gets no plan.
         let refused = tools_call(
             &registry,
             &json!({ "name": "write_apply", "arguments": { "session_id": id_ro, "plan_id": plan_id } }),
@@ -3569,5 +3570,12 @@ mod tests {
         )
         .expect_err("write must be a boolean");
         assert!(bad.message.contains("write"), "{bad:?}");
+        // null is not a boolean either: the gate refuses it rather than reading it as absent.
+        let bad = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": null } }),
+        )
+        .expect_err("null is not a boolean");
+        assert!(bad.message.contains("boolean"), "{bad:?}");
     }
 }

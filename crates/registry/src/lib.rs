@@ -622,7 +622,8 @@ impl Registry {
 
     /// Open a live process by pid as a read-only session, registered under `id`.
     ///
-    /// This is the one way a face opens a target: the registry owns the
+    /// This is the read-only way a face opens a target (`open_write` is the
+    /// other): the registry owns the
     /// session's lifetime from the first moment, and the grant is built here
     /// rather than taken from the caller - a face cannot hand in a wider one.
     /// Opening the process is `kotama-host`'s to do, and the registry is the
@@ -1293,8 +1294,10 @@ impl Registry {
             // asked for under another session is answered as unknown. This is
             // not authentication - the session id is caller-supplied on this
             // face - it just keeps a plan from being spent under someone else's
-            // name. (When a write grant can be opened on the wire, the id has to
-            // stop being guessable, or the transport has to bind it.)
+            // name. A write grant *can* be opened on the wire now
+            // (`session_open(write: true)`, round 106) and the session id is still
+            // a self-reported string - the trust model is the same as the read-only
+            // door: whoever can reach the face is the local agent.
             // mutate: M93 (a plan is applied under any session that asks for it)
             if plan.session_id != session_id {
                 return Err(PlanError::UnknownPlan);

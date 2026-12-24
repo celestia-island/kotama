@@ -11,7 +11,7 @@ pub fn tools() -> Vec<Tool> {
             "session_open",
             Group::Session,
             Some(ListModules),
-            "Open a target and get a session id. kind: file (a path on disk) | pid (a live process) | snapshot (a saved image); the face serves pid today and refuses the others by name. The id is all an agent holds; the pid and base are diagnostic only. Read-only unless write is true: then the session carries WriteMemory (id s<pid>w) and the write group is registered.",
+            "Open a target and get a session id. kind: file (a path on disk) | pid (a live process) | snapshot (a saved image); the face serves pid today and refuses the others by name. The id is all an agent holds; the pid and base are diagnostic only. Read-only unless write is true: then the session carries WriteMemory (id s<pid>w).",
             json!({
                 "kind": {"type": "string", "enum": ["file", "pid", "snapshot"]},
                 "target": {"type": "string"},
