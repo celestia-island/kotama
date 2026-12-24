@@ -21,6 +21,8 @@ arch: string,
  */
 bitness: number, 
 /**
- * 映像基址（小写 `0x%x` 字符串）。
+ * 映像基址（小写 `0x%x` 字符串）。**文件**：链接期基址（PIE 为 `0x0`，ET_EXEC 为
+ * `0x400000` 一类）；**活体**：缺省——那是 ASLR 装载地址，#258 规定不上线，agent
+ * 只持 `kotama://<id>/<rva>`，相对地址不需要基址。
  */
-base: string, };
+base?: string, };

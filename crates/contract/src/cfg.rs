@@ -47,8 +47,12 @@ pub struct ModuleJson {
     pub arch: &'static str,
     /// 位宽（32 / 64）。
     pub bitness: u32,
-    /// 映像基址（小写 `0x%x` 字符串）。
-    pub base: String,
+    /// 映像基址（小写 `0x%x` 字符串）。**文件**：链接期基址（PIE 为 `0x0`，ET_EXEC 为
+    /// `0x400000` 一类）；**活体**：缺省——那是 ASLR 装载地址，#258 规定不上线，agent
+    /// 只持 `kotama://<id>/<rva>`，相对地址不需要基址。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base: Option<String>,
 }
 
 /// 函数元信息：身份、符号、长度与边界可信度。

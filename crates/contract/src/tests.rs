@@ -340,7 +340,8 @@ fn every_field_has_the_documented_type() {
                 "container: string,",
                 "arch: string,",
                 "bitness: number,",
-                "base: string,",
+                // Optional: a live projection leaves it out (#258).
+                "base?: string,",
             ],
         ),
         (
@@ -616,7 +617,7 @@ fn functions_json_serialises_with_the_documented_types() {
             container: "elf64",
             arch: "x86_64",
             bitness: 64,
-            base: "0x0".to_string(),
+            base: Some("0x0".to_string()),
         },
         count: 1,
         functions: vec![FunctionRowJson {

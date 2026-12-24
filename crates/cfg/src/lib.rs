@@ -380,14 +380,16 @@ fn module_json_of(
     module_id: ModuleId,
     container: Container,
     arch: Arch,
-    image_base: u64,
+    _image_base: u64,
 ) -> ModuleJson {
     ModuleJson {
         id: module_id.to_hex(),
         container: container.short(),
         arch: arch.short(),
         bitness: arch.bitness(),
-        base: hex(image_base),
+        // A loaded image's base is the ASLR address; #258 keeps it off the wire.
+        // mutate: M73 (the live base goes out on the wire)
+        base: None,
     }
 }
 
@@ -398,7 +400,7 @@ fn module_json(module: &LoadedModule) -> ModuleJson {
         container: module.container.short(),
         arch: module.arch.short(),
         bitness: module.arch.bitness(),
-        base: hex(module.image_base),
+        base: Some(hex(module.image_base)),
     }
 }
 

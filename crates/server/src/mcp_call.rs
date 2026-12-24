@@ -398,17 +398,26 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // page": the gate checks the type, not the value, and a bad hex string is
     // still a string. (Same rule as func_list's next.)
     // mutate: M74 (a malformed cursor is taken as the first page)
+    // The cursor is the hex `page.next` writes (with its 0x) or the bare form -
+    // lowercase hex either way, no sign, like a uri's rva. Not the first page.
     let cursor = match arguments.get("cursor") {
         None => None,
         Some(value) => match value.as_u64().or_else(|| {
-            value
-                .as_str()
-                .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+            value.as_str().and_then(|s| {
+                let digits = s.strip_prefix("0x").unwrap_or(s);
+                let plain = !digits.is_empty()
+                    && digits
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                plain
+                    .then(|| u64::from_str_radix(digits, 16).ok())
+                    .flatten()
+            })
         }) {
             Some(rva) => Some(rva),
             None => {
                 return Err(JsonRpcError::invalid_params(
-                    "func_detail: cursor is an rva (hex, with or without 0x)",
+                    "func_detail: cursor is an rva (lowercase hex, with or without 0x)",
                 ));
             }
         },
@@ -440,13 +449,9 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     )
     .map_err(|error| JsonRpcError::invalid_params(&format!("func_detail: {error}")))?;
     let mut answer = serde_json::to_value(&page).expect("the page serializes");
-    // #258: no base on the wire, ever. The contract's module block carries the
-    // load address because the CLI prints it for a file; a live one is the
-    // ASLR address, and an agent must not hold it. Taken off here, at the door.
-    // mutate: M73 (the live base goes out on the wire)
-    if let Some(module) = answer["module"].as_object_mut() {
-        module.remove("base");
-    }
+    // The page's module block has no base: a live one is the ASLR address, and
+    // #258 keeps it off the wire - the contract's field is optional for exactly
+    // this, so the absence is the contract's shape and not a key stripped here.
     answer["pseudo"] = json!(pseudo);
     Ok(answer)
 }
@@ -1861,7 +1866,7 @@ mod tests {
         );
         // A malformed cursor is refused by name, not taken as the first page.
         // (The shape gate checks the type; a bad hex string is still a string.)
-        for bad in ["zzz", "", "0x", "0X1640"] {
+        for bad in ["zzz", "", "0x", "0X1640", "+10", "1A", " 10"] {
             let refused = call(json!({ "session_id": id, "uri": uri, "cursor": bad }))
                 .expect_err("a malformed cursor");
             assert!(

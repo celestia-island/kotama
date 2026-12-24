@@ -33,9 +33,11 @@
 schema, module, function, page, nodes[], edges[], symbols[], layout, incomplete[]
 ```
 
-- `module` = `{id, container, arch, bitness, base}`。`container` 取 `elf64` /
+- `module` = `{id, container, arch, bitness, base?}`。`container` 取 `elf64` /
   `elf32` / `pe64` / `pe32` / `macho64` / `macho32` / `coff` 等（容器名，不是
-  「elf / pe」二值）。
+  「elf / pe」二值）。`base` 是**可选**的：文件投影给链接期基址（PIE 为
+  `0x0`）；活体投影（`func_detail`）**缺省**——那是 ASLR 装载地址，不上线
+  （#258）。消费方不得依赖 `base` 在场。
 - `function` = `{uri, rva, name, size, covered, size_inferred, truncated, evidence[],
   bounds{trust, limit}}`。`size` 是条目声称的长度（`size_inferred` 时为推断值）；
   `bounds.trust` ∈ `exact` / `inferred`；`name` 在未发现符号时是 **`null`**（字段始终出现）。
