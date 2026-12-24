@@ -148,10 +148,10 @@ pub fn tools() -> Vec<Tool> {
             "live_trace",
             Group::LiveReadOnly,
             Some(Trace),
-            "Count INT3 breakpoint hits for a bounded time, then detach. Invasive but read-only. Addresses are given as uris.",
+            "Count INT3 breakpoint hits at one live function's entry for a bounded time, then detach. Holds the target's main thread for that long (the Trace capability; a read-only session does not have it). Main thread only: a multi-threaded target is refused by name. Answers hits at the rva asked for; no base.",
             json!({
                 "session_id": {"type": "string"},
-                "uri": {"type": "string"},
+                "uri": {"type": "string", "description": "kotama://<module_id>/<rva>"},
                 "duration_ms": {"type": "integer", "minimum": 1, "maximum": 60000}
             }),
             &["session_id", "uri", "duration_ms"],

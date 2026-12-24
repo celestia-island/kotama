@@ -237,31 +237,78 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// 分离失败的形状——**按构造无地址**：恢复断点的文案带绝对地址（随 `HostError` 丢弃，不上线），
+/// 离开 `detach` 的只有「哪一半失败」和 OS 的错误种类。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DetachError {
+    /// 恢复某个断点的原字节失败（目标可能仍带 `0xCC`）。
+    pub restore_failed: bool,
+    /// `PTRACE_DETACH` 本身被拒（目标可能仍停着）。
+    pub detach_refused: bool,
+    /// OS 错误种类（无地址）。
+    pub os: Option<std::io::ErrorKind>,
+}
+
+impl std::fmt::Display for DetachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut first = true;
+        if self.restore_failed {
+            f.write_str("a breakpoint byte could not be restored")?;
+            first = false;
+        }
+        if self.detach_refused {
+            if !first {
+                f.write_str("; ")?;
+            }
+            f.write_str("PTRACE_DETACH was refused")?;
+        }
+        if let Some(kind) = self.os {
+            write!(f, " ({kind:?})")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DetachError {}
+
+/// 一次 INT3 命中的统计（断点地址 + 次数）。纯数据，跨平台可命名——registry 的
+/// `trace` 门与面的桩都要能说出它的类型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HitReport {
+    /// 断点地址（绝对；面换成 rva 再上线）。
+    pub address: u64,
+    /// 命中次数。
+    pub hits: u64,
+}
+
 /// trace 路口的错误。分离失败时把已收集的命中带回——丢了它们就是
 /// 把 trace 看见的东西藏起来。
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub enum TraceError {
     /// uri 解不出（同 `read_module`）。
     Resolve(ReadModuleError),
     /// 多线程目标——车道只附加主线程。带线程数。
     Refused(usize),
+    /// rva 不在可执行段里：断点是一个写进目标的字节，只落在代码上。
+    NotCode,
     /// `PTRACE_ATTACH` 或写断点失败。
     Attach(HostError),
     /// 跑的过程中失败。
     Run(HostError),
-    /// 跑完了、命中在手，但分离失败。命中随错误带回。
+    /// 跑完了但没能把目标停住——断点字节可能仍带 `0xCC`（文案无地址，可上线）。
+    Stuck(String),
+    /// 跑完了、命中在手，但分离失败。命中随错误带回；`error` 按构造无地址
+    /// （恢复断点的文案带绝对地址，随 `HostError` 丢弃、不上线）。
     Detach {
         /// 跑期间收集到的命中。
-        hits: Box<[crate::trace::HitReport]>,
-        /// 分离的错误。
-        error: HostError,
+        hits: Box<[HitReport]>,
+        /// 分离的失败形状。
+        error: DetachError,
     },
     /// 数不出线程（`/proc/<pid>/task` 读不到）。
     Host(HostError),
 }
 
-#[cfg(target_os = "linux")]
 impl std::fmt::Display for TraceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -270,19 +317,20 @@ impl std::fmt::Display for TraceError {
                 f,
                 "trace attaches the main thread only; this target has {threads} threads"
             ),
+            Self::NotCode => f.write_str("trace sets a breakpoint in executable code only"),
             Self::Attach(error) => write!(f, "trace: attach or breakpoint failed: {error}"),
             Self::Run(error) => write!(f, "trace: run failed: {error}"),
+            Self::Stuck(reason) => write!(f, "trace: {reason}"),
             Self::Detach { hits, error } => write!(
                 f,
                 "trace: detach failed after {} hit(s): {error}",
-                hits.len()
+                hits.iter().map(|hit| hit.hits).sum::<u64>()
             ),
             Self::Host(error) => write!(f, "trace: {error}"),
         }
     }
 }
 
-#[cfg(target_os = "linux")]
 impl std::error::Error for TraceError {}
 
 impl TargetProcess {
@@ -428,8 +476,9 @@ impl TargetProcess {
     }
     /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
     ///
-    /// [`read_module`](Self::read_module) 与 [`trace_module`](Self::trace_module) 共用：
-    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。
+    /// [`read_module`](Self::read_module) 与 `Session::write_module`（`control.rs`，经本函数）共用：
+    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。`trace_module` 用 `live_image` 算同一答案
+    /// （`image.base + rva`、`end > span`）——两处必须同口径。
     ///
     /// # Errors
     /// 同 [`read_module`](Self::read_module)。
@@ -550,8 +599,8 @@ impl TargetProcess {
     /// 这是侵入式观察：目标被 `PTRACE_ATTACH` 停住、一个字节被
     /// 换成 `0xCC`、跑、再换回来——目标内存改了一瞬，线程也停了。
     /// 门是 `Capability::Trace`（2026-12-23 裁决；catalog 已这样声明），不在只读集里。
-    /// registry 侧的门随面上接线一起落：接 `Registry::trace` 时以 `Trace` 判，
-    /// 并镜像 `a_read_only_session_may_not_stop_the_target`。
+    /// registry 的 `trace` 门以 `Trace` 判（#296 接线，M100 钉），面经它到这里。
+    /// **断点只落在可执行段**（下面的 `NotCode` 守卫）。
     ///
     /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
     /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
@@ -560,28 +609,57 @@ impl TargetProcess {
     /// 期间新建的线程不在守卫内。
     ///
     /// # Errors
-    /// 地址解不出（同 [`read_module`](Self::read_module)）；多线程目标
-    /// （`TraceError::Refused`）；附加或写断点失败；分离失败——此时命中
-    /// 随错误带回（`TraceError::Detach`），不丢。
+    /// 地址解不出（同 [`read_module`](Self::read_module)：未知模块 / 越界）；多线程目标
+    /// （`TraceError::Refused`）；rva 不在可执行段（`TraceError::NotCode`）；附加或写断点
+    /// 失败；跑的过程中失败（`TraceError::Run`）；目标停不下来（`TraceError::Stuck`）；
+    /// 分离失败——此时命中随错误带回（`TraceError::Detach`），不丢。
     #[cfg(target_os = "linux")]
     pub fn trace_module(
         &self,
         module_id: &str,
         rva: u64,
         duration: std::time::Duration,
-    ) -> Result<Vec<crate::trace::HitReport>, TraceError> {
-        let address = self
-            .resolve_module(module_id, rva, 1)
-            .map_err(TraceError::Resolve)?;
+    ) -> Result<Vec<HitReport>, TraceError> {
+        // One image read serves both the address and the permission check: the
+        // fingerprint (sha256 of the code) is the expensive half of it.
+        let image = self.live_image(module_id).map_err(TraceError::Resolve)?;
+        let span = image
+            .segments()
+            .last()
+            .map_or(0, |segment| segment.rva + segment.size);
+        let Some(end) = rva.checked_add(1) else {
+            return Err(TraceError::Resolve(ReadModuleError::OutOfRange));
+        };
+        if end > span {
+            return Err(TraceError::Resolve(ReadModuleError::OutOfRange));
+        }
         // Only the main thread is held: PTRACE_ATTACH does not follow clones,
         // so a worker that reaches the breakpoint takes a real SIGTRAP and the
         // process dies while this would answer Ok. A multi-threaded target is
-        // refused by name until the lane follows clones.
+        // refused by name until the lane follows clones. This guard comes first:
+        // it is about the target, not the address, and holds whatever rva was asked.
         let threads = crate::trace::thread_count(self.pid).map_err(TraceError::Host)?;
         if threads > 1 {
             return Err(TraceError::Refused(threads));
         }
-        let mut trace = crate::trace::TraceSession::attach(self.pid).map_err(TraceError::Attach)?;
+        // The breakpoint is a byte written into the target: it goes into
+        // executable code only. POKE carries FOLL_FORCE, so an rva that lands
+        // in a data page would be patched with 0xCC for the whole run and
+        // restored after - not read-only for those bytes. Refused by name.
+        // mutate: M103 (a data page takes the breakpoint)
+        if !image
+            .segments()
+            .iter()
+            .any(|segment| segment.contains(rva, 1) && segment.perms.execute)
+        {
+            return Err(TraceError::NotCode);
+        }
+        let address = image.base + rva;
+        let mut trace =
+            crate::trace::TraceSession::attach(self.pid).map_err(|error| match error {
+                crate::trace::AttachError::MultiThreaded(threads) => TraceError::Refused(threads),
+                crate::trace::AttachError::Host(error) => TraceError::Attach(error),
+            })?;
         // Breakpoint on the resolved byte. A failure here leaves the target
         // stopped, so detach before answering.
         if let Err(error) = trace.set_breakpoint(address) {
@@ -598,7 +676,8 @@ impl TargetProcess {
                 hits: hits.into_boxed_slice(),
                 error,
             }),
-            (Err(error), _) => Err(TraceError::Run(error)),
+            (Err(crate::trace::RunError::Stuck(reason)), _) => Err(TraceError::Stuck(reason)),
+            (Err(crate::trace::RunError::Host(error)), _) => Err(TraceError::Run(error)),
         }
     }
 
@@ -1447,6 +1526,32 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
         std::thread::sleep(std::time::Duration::from_millis(200));
         let pid = i32::try_from(spawned.child.id()).expect("pid fits");
         Some(TwoThread { spawned, dir, pid })
+    }
+
+    /// 断点是一个写进目标的字节：只落在可执行段。数据页上的 rva 按名拒
+    /// （`NotCode`），而不是把 `0xCC` 写进数据里跑完再恢复。
+    ///
+    /// mutate: no-code-guard (a data page takes the breakpoint).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_refuses_a_data_page_by_name() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let id = process
+            .module_fingerprints()
+            .expect("fingerprints")
+            .into_iter()
+            .find(|(p, _)| p.ends_with("sleep"))
+            .expect("sleep is mapped")
+            .1;
+        // rva 0 is the ELF header: mapped, readable, not executable.
+        let refused = process
+            .trace_module(&id, 0, std::time::Duration::from_millis(50))
+            .expect_err("a data page is refused");
+        assert!(matches!(refused, TraceError::NotCode), "{refused}");
+        // The target was never attached: it is still running and exits normally.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。

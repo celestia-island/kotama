@@ -191,6 +191,14 @@ pub enum ScanError {
     NoBaseline,
     /// 区域枚举失败。
     Host(kotama_host::HostError),
+    /// 按名拒，且文案里**没有任何地址**——面可以原样放行。`Trace` 门用它：
+    /// 多线程目标（车道只附加主线程）、detach 失败（目标可能仍停着，命中数在手）、
+    /// 未知模块、越界。与 `Host` 分开是因为 `Host` 的 OS 文案可能带绝对地址，
+    /// 面只能折成一句。
+    Refused {
+        /// 不含地址的原因（会进线上文案）。
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ScanError {
@@ -200,6 +208,7 @@ impl std::fmt::Display for ScanError {
             Self::UnknownScan => f.write_str("no scan has that id"),
             Self::NoBaseline => f.write_str("no snapshot baseline in this session"),
             Self::Host(error) => write!(f, "scan failed: {error}"),
+            Self::Refused { reason } => f.write_str(reason),
         }
     }
 }
@@ -208,7 +217,7 @@ impl std::error::Error for ScanError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Host(error) => Some(error),
-            Self::Denied(_) | Self::UnknownScan | Self::NoBaseline => None,
+            Self::Denied(_) | Self::UnknownScan | Self::NoBaseline | Self::Refused { .. } => None,
         }
     }
 }
@@ -317,6 +326,64 @@ pub struct StackOutcome {
     pub threads: Vec<ThreadFrames>,
     /// 没抓到的线程数。
     pub skipped: u32,
+}
+
+/// 一次 INT3 断点计数的结果：命中按 rva 报（**不带绝对地址**，#258）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TraceOutcome {
+    /// 断点所在的模块内容指纹。
+    pub module_id: String,
+    /// 断点 RVA（请求的那个——host 只会在这一个地址上命中）。
+    pub rva: u64,
+    /// 命中次数。
+    pub hits: u64,
+    /// 目标线程被停住的毫秒数（请求的 `duration`）。
+    pub duration_ms: u64,
+}
+
+/// One host trace failure as the registry's answer: every refusal that carries
+/// **no address** is `Refused` (the face passes it through); only the OS's own
+/// wording, which may hold one, is `Host`.
+#[cfg(target_os = "linux")]
+fn trace_error(error: kotama_host::TraceError) -> ScanError {
+    match error {
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {
+            ScanError::Refused {
+                reason: "no module has that id".to_string(),
+            }
+        }
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::OutOfRange) => {
+            ScanError::Refused {
+                reason: "rva leaves the module".to_string(),
+            }
+        }
+        kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::Host(error))
+        | kotama_host::TraceError::Attach(error)
+        | kotama_host::TraceError::Run(error)
+        | kotama_host::TraceError::Host(error) => ScanError::Host(error),
+        kotama_host::TraceError::Refused(threads) => ScanError::Refused {
+            reason: format!(
+                "trace attaches the main thread only; this target has {threads} threads"
+            ),
+        },
+        kotama_host::TraceError::NotCode => ScanError::Refused {
+            reason: "trace sets a breakpoint in executable code only".to_string(),
+        },
+        // The target would not be put into a stop: its breakpoint bytes may
+        // still be 0xCC. Address-free by construction.
+        kotama_host::TraceError::Stuck(reason) => ScanError::Refused { reason },
+        // A failed detach after hits were counted: the hits ride inside the
+        // error and are not answered as a result - a target left stopped is a
+        // failure whatever was seen. One breakpoint, so the count is the sum,
+        // not the number of reports.
+        kotama_host::TraceError::Detach { hits, error } => ScanError::Refused {
+            reason: format!(
+                "detach failed after {} hit(s); the target may still be stopped: {error}",
+                // mutate: M104 (a detach count is the number of reports, not the sum)
+                hits.iter().map(|hit| hit.hits).sum::<u64>()
+            ),
+        },
+    }
 }
 
 /// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
@@ -1252,6 +1319,66 @@ impl Registry {
             rva,
             length: new.len(),
         })
+    }
+    /// 在一个活体函数入口下 INT3 断点、跑 `duration_ms`、数命中、分离。门是 `Trace`
+    /// （与 [`stack`](Self::stack) 同：停目标线程不是读它）。**只附加主线程**：多线程
+    /// 目标按名拒。host 回的 `HitReport.address` 是绝对地址；门**不转发它**，只回请求的
+    /// rva（一个断点，命中都在那里）——基址不上线。按名拒走 `ScanError::Refused`（文案无
+    /// 地址，面直通）；只有 OS 的读 / 附加 / 跑失败走 `Host`（面折叠）。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `Trace`;
+    /// `ScanError::Refused` for an address-free refusal (multi-threaded target, a
+    /// data page, an unknown module, a detach failure with its hit count, or a
+    /// target that could not be stopped); `ScanError::Host` for an attach,
+    /// breakpoint or run failure whose OS wording may carry an address.
+    #[cfg(target_os = "linux")]
+    pub fn trace(
+        &self,
+        id: &str,
+        module_id: &str,
+        rva: u64,
+        duration: std::time::Duration,
+    ) -> Result<TraceOutcome, ScanError> {
+        // mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)
+        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let reports = handle
+            // mutate: M102 (a multi-threaded target is answered as zero hits)
+            .trace_module(module_id, rva, duration)
+            .map_err(trace_error)?;
+        // The host reports the breakpoint's absolute address; the wire gets the
+        // rva it was asked for. One breakpoint, so every hit is at that address.
+        let hits = reports.iter().map(|report| report.hits).sum();
+        Ok(TraceOutcome {
+            module_id: module_id.to_string(),
+            rva,
+            hits,
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// 非 Linux 平台没有 INT3 车道（host 恒 `Unsupported`）。
+    ///
+    /// # Errors
+    /// 恒 `ScanError::Host(Unsupported)`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn trace(
+        &self,
+        id: &str,
+        _module_id: &str,
+        _rva: u64,
+        _duration: std::time::Duration,
+    ) -> Result<TraceOutcome, ScanError> {
+        let (verdict, _handle) = self.authorize_handle(id, Capability::Trace);
+        // The decision is still audited; a granted session on a platform with
+        // no ptrace lane is answered Unsupported, not silently empty.
+        if _handle.is_none() {
+            return Err(ScanError::Denied(verdict));
+        }
+        Err(ScanError::Host(kotama_host::HostError::Unsupported(
+            "INT3 tracing comes from the Linux ptrace lane",
+        )))
     }
     /// The reference for a session, if it is registered.
     #[must_use]

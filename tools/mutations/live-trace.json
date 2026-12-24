@@ -1,0 +1,33 @@
+{
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "--",
+    "trace"
+  ],
+  "files": {
+    "r": "crates/registry/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M100 trace gated on ReadMemory",
+      "file": "r",
+      "find": "        // mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);",
+      "repl": "        // mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);"
+    },
+    {
+      "name": "M102 a multi-threaded target is answered as zero hits",
+      "file": "r",
+      "find": "            // mutate: M102 (a multi-threaded target is answered as zero hits)\n            .trace_module(module_id, rva, duration)\n            .map_err(trace_error)?;",
+      "repl": "            // mutate: M102 (a multi-threaded target is answered as zero hits)\n            .trace_module(module_id, rva, duration)\n            .or_else(|_| Ok(Vec::new()))\n            .map_err(trace_error)?;"
+    },
+    {
+      "name": "M104 a detach count is the number of reports, not the sum",
+      "file": "r",
+      "find": "                // mutate: M104 (a detach count is the number of reports, not the sum)\n                hits.iter().map(|hit| hit.hits).sum::<u64>()",
+      "repl": "                // mutate: M104 (a detach count is the number of reports, not the sum)\n                hits.len()"
+    }
+  ]
+}

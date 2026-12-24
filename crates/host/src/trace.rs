@@ -9,7 +9,7 @@
 //! 安全性：本模块是 kotama 中第一个 `unsafe` 密集区（ptrace 是 C ABI）。约束：
 //! - 只对自己的会话 pid 发 ptrace 请求，参数由 [`TraceSession`] 的状态派生；
 //! - `PTRACE_PEEKDATA` 的 -1/errno 歧义按 man 语义处理（调用前后清 errno 再比对）；
-//! - 一切失败路径都走 [`HostError`]，不 panic 跨 FFI；
+//! - 失败按类型分（`AttachError` / `RunError` / `DetachError`；内部 helper 仍 `HostError`），不 panic 跨 FFI；
 //! - 会话 Drop 保证分离（尽力而为；目标已死时分离失败按静默处理）。
 
 #![allow(unsafe_code)] // ptrace C ABI；安全性论据见模块文档。
@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 
 use crate::HostError;
+
+use crate::DetachError;
 
 /// 一个已装载的断点（地址 + 被替换出的原字节）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -27,15 +29,7 @@ struct Breakpoint {
     original: u8,
 }
 
-/// 一次命中的统计。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct HitReport {
-    /// 断点地址。
-    pub address: u64,
-    /// 命中次数。
-    pub hits: u64,
-}
-
+use crate::HitReport;
 /// ptrace 会话：附加 → 下断点 → 跑 → 分离。
 pub struct TraceSession {
     pid: i32,
@@ -57,9 +51,55 @@ enum HoldFailure {
     /// 目标已经退出（或已经 wait 不到它）：没有字节要恢复，命中照常返回。
     Gone,
     /// 目标还在，但没能把它停住——断点字节可能仍是 `0xCC`，而跑着的 tracee
-    /// 对 POKE 答 ESRCH，恢复不了。这是必须说出去的事。
-    Stuck(HostError),
+    /// 对 POKE 答 ESRCH，恢复不了。这是必须说出去的事。文案**无地址**（io 错误
+    /// 与固定句），可直接上线。
+    Stuck(String),
+    /// 收停路上处理 SIGTRAP 时 peek/poke 失败：OS 文案可能带地址，走 `Host` 折叠。
+    Trap(HostError),
 }
+
+/// `attach` 的失败：多线程按名拒（无地址）vs host 错误。
+#[derive(Debug)]
+pub enum AttachError {
+    /// 多线程目标（带线程数）：车道只附加主线程。
+    MultiThreaded(usize),
+    /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）。
+    Host(HostError),
+}
+
+impl std::fmt::Display for AttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MultiThreaded(threads) => write!(
+                f,
+                "trace attaches the main thread only; this target has {threads} threads"
+            ),
+            Self::Host(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for AttachError {}
+
+/// `run` 的失败：按名、无地址的「停不下来」（可上线）vs 其它 host 错误。
+#[derive(Debug)]
+pub enum RunError {
+    /// 目标还在，但没能停住——断点字节可能仍带 `0xCC`（文案无地址）。
+    Stuck(String),
+    /// 其它 host 错误（OS 文案，可能带地址）。
+    Host(HostError),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stuck(reason) => f.write_str(reason),
+            Self::Host(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RunError {}
 
 impl TraceSession {
     /// 附加到目标进程（`PTRACE_ATTACH` + 等待就位）。
@@ -71,26 +111,24 @@ impl TraceSession {
     ///
     /// # Errors
     /// 附加失败（权限 / 进程不存在 / 已被别的 tracer 持有）；多线程目标。
-    pub fn attach(pid: i32) -> Result<Self, HostError> {
-        let threads = thread_count(pid)?;
+    pub fn attach(pid: i32) -> Result<Self, AttachError> {
+        let threads = thread_count(pid).map_err(AttachError::Host)?;
         if threads > 1 {
-            return Err(HostError::Process(format!(
-                "trace attaches the main thread only; this target has {threads} threads"
-            )));
+            return Err(AttachError::MultiThreaded(threads));
         }
         let rc = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, 0, 0) };
         if rc == -1 {
-            return Err(HostError::Process(format!(
+            return Err(AttachError::Host(HostError::Process(format!(
                 "PTRACE_ATTACH {pid}: {}",
                 std::io::Error::last_os_error()
-            )));
+            ))));
         }
         let mut status = 0;
         if unsafe { libc::waitpid(pid, &mut status, 0) } == -1 {
-            return Err(HostError::Process(format!(
+            return Err(AttachError::Host(HostError::Process(format!(
                 "waitpid after attach: {}",
                 std::io::Error::last_os_error()
-            )));
+            ))));
         }
         Ok(Self {
             pid,
@@ -133,11 +171,11 @@ impl TraceSession {
     /// 期间退出也是 `Ok(hits)`。**目标还活着却停不下来**（`hold_with_sigstop`
     /// 给 `Stuck`）是错误——断点字节可能仍是 `0xCC`，而跑着的 tracee 对
     /// POKE 答 ESRCH，恢复不了。
-    pub fn run(&mut self, duration: std::time::Duration) -> Result<Vec<HitReport>, HostError> {
+    pub fn run(&mut self, duration: std::time::Duration) -> Result<Vec<HitReport>, RunError> {
         let mut hits: BTreeMap<u64, u64> = BTreeMap::new();
         let deadline = std::time::Instant::now() + duration;
         // 先继续运行（附加后目标停在就位点）。
-        self.continue_all(0)?;
+        self.continue_all(0).map_err(RunError::Host)?;
         while std::time::Instant::now() < deadline {
             let mut status = 0;
             let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
@@ -152,13 +190,13 @@ impl TraceSession {
             if libc::WIFSTOPPED(status) {
                 let signal = libc::WSTOPSIG(status);
                 if signal == libc::SIGTRAP {
-                    if let Some(report) = self.handle_trap(&mut hits)? {
+                    if let Some(report) = self.handle_trap(&mut hits).map_err(RunError::Host)? {
                         let _ = report;
                     }
                     continue;
                 }
                 // 非断点信号：原样转发，保持目标语义。
-                self.continue_all(signal)?;
+                self.continue_all(signal).map_err(RunError::Host)?;
             } else if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 break;
             }
@@ -172,10 +210,11 @@ impl TraceSession {
             // breakpoint bytes may still be 0xCC, and a running tracee answers
             // ESRCH to a poke, so they cannot be put back from here. Say so
             // instead of answering Ok with the hits.
-            Err(HoldFailure::Stuck(error)) => Err(HostError::Proc(format!(
+            Err(HoldFailure::Stuck(why)) => Err(RunError::Stuck(format!(
                 "could not put the target into a stop to restore breakpoints; \
-                 breakpoint bytes may still be armed: {error}"
+                 breakpoint bytes may still be armed: {why}"
             ))),
+            Err(HoldFailure::Trap(error)) => Err(RunError::Host(error)),
         }
     }
 
@@ -188,7 +227,7 @@ impl TraceSession {
                 return Err(if error.raw_os_error() == Some(libc::ESRCH) {
                     HoldFailure::Gone
                 } else {
-                    HoldFailure::Stuck(HostError::Proc(format!("kill SIGSTOP: {error}")))
+                    HoldFailure::Stuck(format!("kill SIGSTOP: {error}"))
                 });
             }
             let mut status = 0;
@@ -199,23 +238,21 @@ impl TraceSession {
                 return Err(if error.raw_os_error() == Some(libc::ECHILD) {
                     HoldFailure::Gone
                 } else {
-                    HoldFailure::Stuck(HostError::Proc(format!("waitpid for SIGSTOP: {error}")))
+                    HoldFailure::Stuck(format!("waitpid for SIGSTOP: {error}"))
                 });
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGSTOP {
                 return Ok(());
             }
             if libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTRAP {
-                self.handle_trap(hits).map_err(HoldFailure::Stuck)?;
+                self.handle_trap(hits).map_err(HoldFailure::Trap)?;
                 continue;
             }
             if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
                 return Err(HoldFailure::Gone);
             }
         }
-        Err(HoldFailure::Stuck(HostError::Proc(
-            "could not reach a SIGSTOP hold".into(),
-        )))
+        Err(HoldFailure::Stuck("could not reach a SIGSTOP hold".into()))
     }
 
     /// 处理一次 SIGTRAP：断点往返（恢复 → 单步 → 重装）。
@@ -272,8 +309,10 @@ impl TraceSession {
     ///
     /// # Errors
     /// 恢复或分离失败（目标存活时的失败才是错误）。
-    pub fn detach(mut self) -> Result<(), HostError> {
-        let result = self.restore_all();
+    pub fn detach(mut self) -> Result<(), DetachError> {
+        // The restore wording carries absolute addresses (dropped, never on the wire);
+        // what leaves this function is only which half failed and the OS's kind.
+        let restore = self.restore_all().err();
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };
         if rc == -1 {
             let error = std::io::Error::last_os_error();
@@ -282,10 +321,21 @@ impl TraceSession {
             // 无字节可恢复，静默成功；后者带着 0xCC 继续跑——调用方已从 run
             // 的 Err 里听到了。
             if error.raw_os_error() != Some(libc::ESRCH) {
-                return Err(HostError::Proc(format!("PTRACE_DETACH: {error}")));
+                return Err(DetachError {
+                    restore_failed: restore.is_some(),
+                    detach_refused: true,
+                    os: Some(error.kind()),
+                });
             }
         }
-        result
+        match restore {
+            Some(_) => Err(DetachError {
+                restore_failed: true,
+                detach_refused: false,
+                os: None,
+            }),
+            None => Ok(()),
+        }
     }
 
     fn restore_all(&mut self) -> Result<(), HostError> {

@@ -1650,3 +1650,124 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
     ));
     SCRATCH.store(0x0102_0304_0506_0708, Ordering::SeqCst);
 }
+
+/// `trace` 门是 `Trace`（只读会话拒）；自进程是多线程目标——按名拒，且**不**把它答成
+/// 零命中。停目标线程是自己的能力，不是读它。
+///
+/// mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)
+#[cfg(target_os = "linux")]
+#[test]
+fn trace_is_gated_on_trace_and_refuses_a_multi_threaded_target_by_name() {
+    let registry = Registry::new();
+    registry
+        .register("ro", live_session(), Grant::read_only())
+        .expect("registers");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    // A read-only session is refused, and the refusal is audited.
+    let before = registry.audit().len();
+    assert!(matches!(
+        registry.trace("ro", &module_id, 0, std::time::Duration::from_millis(10)),
+        Err(ScanError::Denied(_))
+    ));
+    let audit = registry.audit();
+    let decision = audit[before..]
+        .iter()
+        .find(|d| d.capability == Capability::Trace)
+        .expect("the trace decision is on the audit");
+    assert_eq!(decision.verdict, Verdict::Refused);
+    // A session with Trace, on this multi-threaded test process: refused by
+    // name with the thread count, not answered as zero hits.
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    registry
+        .register(
+            "tr",
+            Session::read_only(process),
+            Grant::read_only().with(Capability::Trace),
+        )
+        .expect("registers");
+    // The refusal is the address-free `Refused` variant - the face passes it
+    // through by name - and carries the thread count.
+    let Err(ScanError::Refused { reason }) =
+        registry.trace("tr", &module_id, 0, std::time::Duration::from_millis(10))
+    else {
+        panic!("a multi-threaded target is refused, not traced");
+    };
+    assert!(
+        reason.contains("main thread only") && reason.contains("threads"),
+        "{reason}"
+    );
+}
+
+/// 按名拒的每一条都**不带绝对地址**（`Refused.reason` 会原样上线）。`Detach` 的恢复
+/// 失败文案曾经带 `restore 0x7f…` 原样进 `reason`（#296 adv S1）；`Attach` 内的线程
+/// 守卫现在是类型化拒（`Refused`），不再被折成 `Host`。
+#[cfg(target_os = "linux")]
+#[test]
+fn every_trace_refusal_is_address_free() {
+    use kotama_host::DetachError;
+    use kotama_host::{HitReport, TraceError};
+    let refused = |error: TraceError| match trace_error(error) {
+        ScanError::Refused { reason } => reason,
+        other => panic!("expected Refused, got {other:?}"),
+    };
+    // Detach: two reports of one breakpoint add up (2 + 3); the detach shape is
+    // address-free (the host's restore wording is dropped, never on the wire).
+    let reason = refused(TraceError::Detach {
+        hits: vec![
+            HitReport {
+                address: 0x7f5c_2a00_1234,
+                hits: 2,
+            },
+            HitReport {
+                address: 0x7f5c_2a00_1240,
+                hits: 3,
+            },
+        ]
+        .into_boxed_slice(),
+        error: DetachError {
+            restore_failed: true,
+            detach_refused: false,
+            os: None,
+        },
+    });
+    assert!(reason.contains("after 5 hit(s)"), "{reason}");
+    // The other refusals travel by name too.
+    let others = [
+        refused(TraceError::Refused(2)),
+        refused(TraceError::NotCode),
+        refused(TraceError::Stuck(
+            "could not put the target into a stop".into(),
+        )),
+        refused(TraceError::Resolve(
+            kotama_host::ReadModuleError::UnknownModule,
+        )),
+        refused(TraceError::Resolve(
+            kotama_host::ReadModuleError::OutOfRange,
+        )),
+    ];
+    assert!(others[0].contains("2 threads"), "{}", others[0]);
+    assert!(others[1].contains("executable code only"), "{}", others[1]);
+    assert!(
+        others[2].contains("could not put the target into a stop"),
+        "{}",
+        others[2]
+    );
+    assert!(others[3].contains("no module"), "{}", others[3]);
+    assert!(others[4].contains("leaves the module"), "{}", others[4]);
+    // Every refusal that reaches the wire is address-free - not just the detach one.
+    for text in std::iter::once(&reason).chain(others.iter()) {
+        assert!(!text.contains("0x"), "{text}");
+    }
+    // Only the OS's own wording, which may carry an address, stays folded.
+    let folded = trace_error(TraceError::Run(kotama_host::HostError::Proc(
+        "POKE 0x7f5c2a001234 refused".into(),
+    )));
+    assert!(matches!(folded, ScanError::Host(_)), "{folded:?}");
+}
