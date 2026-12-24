@@ -3498,6 +3498,18 @@ mod tests {
             .as_array()
             .expect("grant")
             .contains(&json!("write-memory")));
+        // Explicit write: false is not "the key is present": it asks for the same
+        // read-only session, which is already open under s<pid> - a duplicate.
+        let dup = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": false } }),
+        )
+        .expect_err("false asks for the same read-only session");
+        assert!(
+            dup.message
+                .contains(&format!("session id \"s{}\" is already", self_pid())),
+            "{dup:?}"
+        );
         let w = tool_json(
             &tools_call(
                 &registry,
@@ -3571,14 +3583,6 @@ mod tests {
         )
         .expect_err("write must be a boolean");
         assert!(bad.message.contains("write"), "{bad:?}");
-        // Explicit write: false is not "the key is present": it asks for the same
-        // read-only session, which is already open under s<pid> - a duplicate.
-        let dup = tools_call(
-            &registry,
-            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": false } }),
-        )
-        .expect_err("false asks for the same read-only session");
-        assert!(dup.message.contains("already registered"), "{dup:?}");
         // null is not a boolean either: the gate refuses it rather than reading it as absent.
         let bad = tools_call(
             &registry,
