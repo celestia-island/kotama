@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "func_detail_answers_one_live_function_as_a_cfg_page"
+  ],
+  "files": {
+    "s": "crates/server/src/mcp_call.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M71 a malformed uri is answered with the first function",
+      "file": "s",
+      "find": "    // mutate: M71 (a malformed uri is answered with the first function)\n    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {\n        JsonRpcError::invalid_params(\"func_detail: uri is kotama://<module_id>/<rva>\")\n    })?;",
+      "repl": "    // mutate: M71 (a malformed uri is answered with the first function)\n    let key = kotama_cfg::FuncKey::parse(uri).unwrap_or_else(|| {\n        kotama_cfg::FuncKey::parse(\"kotama://0000000000000000000000000000000000000000000000000000000000000000/0\").expect(\"a well-formed fallback\")\n    });"
+    }
+  ]
+}

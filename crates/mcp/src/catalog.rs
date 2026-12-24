@@ -70,9 +70,14 @@ pub fn tools() -> Vec<Tool> {
             "func_detail",
             Group::StaticFacts,
             Some(ReadMemory),
-            "One function: the first page of its CFG, pseudo-C, evidence, and how far the boundaries are trusted. Takes a kotama:// uri, never an address.",
-            json!({"uri": {"type": "string", "description": "kotama://<module>/<rva>"}}),
-            &["uri"],
+            "One function off the image the session maps now, as kotama.cfg/1: the first page of its CFG, pseudo-C, evidence, and how far the boundaries are trusted. uri is kotama://<module_id>/<rva> with the id live_modules or func_list gave; page_size (default 64) and cursor page the blocks.",
+            json!({
+                "session_id": {"type": "string"},
+                "uri": {"type": "string", "description": "kotama://<module_id>/<rva>"},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": 1024},
+                "cursor": {"type": "string"}
+            }),
+            &["session_id", "uri"],
             false,
         ),
         Tool::new(

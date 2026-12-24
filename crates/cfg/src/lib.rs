@@ -41,7 +41,13 @@
 #![forbid(unsafe_code)]
 
 use kotama::AddressSpace as _;
+pub use kotama::FuncKey;
+use kotama::FunctionEntry;
+use kotama::ModuleId;
+use kotama_image::Arch;
+use kotama_image::Container;
 use kotama_image::LoadedModule;
+use kotama_image::SectionInfo;
 use std::path::Path;
 
 fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
@@ -221,7 +227,13 @@ pub fn project(module: &LoadedModule, request: &PageRequest) -> Result<CfgJson, 
     .ok_or_else(|| CfgError::NoGraph {
         arch: module.arch.short().to_string(),
     })?;
-    Ok(self::project_json(module, &cfg, function, request))
+    Ok(self::project_json(
+        module_json(module),
+        &module.symbols,
+        &cfg,
+        function,
+        request,
+    ))
 }
 
 /// 函数体上界 = 下一个函数起点；没有后继时退到所在节尾。
@@ -244,6 +256,139 @@ fn body_limit(
                         .map(|section| section.rva + section.size)
                 })
         })
+}
+
+/// A live image's function, projected the way `project` projects a file's:
+/// the first page of its CFG as `kotama.cfg/1`, plus the function's pseudo-C.
+/// The inputs are what the host reads off a loaded image - its id, container,
+/// architecture, base, entry, the loads as sections, the bytes as an address
+/// space - and the pipeline is the same one (`discover_with` -> `build_cfg` ->
+/// `project_json`), so an agent reads one dialect whether the module came from
+/// disk or from the target. The symbol table is empty by construction: a
+/// loaded image has no symtab.
+///
+/// Returns the page and the pseudo-C text together: both are built from the
+/// same discovery, and discovery on a loaded image is the expensive step.
+///
+/// # Errors
+/// [`CfgError::NoFunction`] when `request.function` names no discovered
+/// function; [`CfgError::NoGraph`] on an architecture without a decompiler.
+pub fn live_project(
+    LiveImage {
+        module_id,
+        container,
+        arch,
+        image_base,
+        entry_rva,
+        sections,
+        space,
+    }: LiveImage<'_, &dyn kotama::AddressSpace>,
+    request: &PageRequest,
+) -> Result<(CfgJson, String), CfgError> {
+    // mutate: M72 (the live page is built off nothing: no sections reach discovery)
+    let functions = kotama_scan::discover_with(
+        kotama_scan::ScanView {
+            container,
+            arch,
+            image_base,
+            entry_rva,
+            sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        },
+        space,
+    );
+    let Some(function) = pick_function(&functions, request.function) else {
+        return Err(CfgError::NoFunction {
+            requested: request.function,
+            discovered: functions.len(),
+        });
+    };
+    let body_limit = live_body_limit(&functions, sections, function);
+    let cfg = kotama_decomp::build_cfg(space, module_id, arch, function, body_limit, &[])
+        .ok_or_else(|| CfgError::NoGraph {
+            arch: arch.short().to_string(),
+        })?;
+    let page = project_json(
+        module_json_of(module_id, container, arch, image_base),
+        &[],
+        &cfg,
+        function,
+        request,
+    );
+    let pseudo = kotama_decomp::decompile_function_bounded_with_exceptions(
+        space,
+        module_id,
+        arch,
+        function,
+        body_limit,
+        &[],
+    )
+    .text;
+    Ok((page, pseudo))
+}
+
+/// What a loaded image hands the projection: the facts and the bytes, by
+/// reference - nothing is copied here, the host's snapshot is read in place.
+pub struct LiveImage<'a, S> {
+    /// The content fingerprint `live_modules` reports.
+    pub module_id: ModuleId,
+    /// ELF32 or ELF64.
+    pub container: Container,
+    /// The instruction set.
+    pub arch: Arch,
+    /// RVA 0's absolute address in the target.
+    pub image_base: u64,
+    /// The entry point, if the image has one.
+    pub entry_rva: Option<u64>,
+    /// The loads as sections.
+    pub sections: &'a [SectionInfo],
+    /// The bytes as an address space.
+    pub space: S,
+}
+
+/// `body_limit` for a live image: the next function's start, or the load's end.
+fn live_body_limit(
+    functions: &[FunctionEntry],
+    sections: &[SectionInfo],
+    function: &FunctionEntry,
+) -> Option<u64> {
+    functions
+        .iter()
+        .find(|entry| entry.rva == function.rva)
+        .and_then(|entry| {
+            functions
+                .iter()
+                .find(|next| next.rva > entry.rva)
+                .map(|next| next.rva)
+                .or_else(|| {
+                    sections
+                        .iter()
+                        .find(|section| {
+                            entry.rva >= section.rva
+                                && entry.rva < section.rva.saturating_add(section.size)
+                        })
+                        .map(|section| section.rva + section.size)
+                })
+        })
+}
+
+/// The identity block of a module, from the fields a loaded image already has.
+fn module_json_of(
+    module_id: ModuleId,
+    container: Container,
+    arch: Arch,
+    image_base: u64,
+) -> ModuleJson {
+    ModuleJson {
+        id: module_id.to_hex(),
+        container: container.short(),
+        arch: arch.short(),
+        bitness: arch.bitness(),
+        base: hex(image_base),
+    }
 }
 
 /// 模块身份与容器信息（`kotama.cfg/1` 与 `kotama.functions/1` 共用这份形状）。
@@ -782,7 +927,8 @@ fn pick_function(
 
 /// 把结构投影成 JSON 文档（分页只切输出切片，不改语义）。
 fn project_json(
-    module: &LoadedModule,
+    identity: ModuleJson,
+    symbols: &[kotama_image::SymbolInfo],
     cfg: &FunctionCfg,
     function: &kotama::FunctionEntry,
     request: &PageRequest,
@@ -827,7 +973,7 @@ fn project_json(
     let complete = last >= blocks_total;
     CfgJson {
         schema: SCHEMA,
-        module: module_json(module),
+        module: identity,
         function: FunctionMetaJson {
             uri: cfg.uri.clone(),
             rva: hex(cfg.rva),
@@ -861,7 +1007,7 @@ fn project_json(
         },
         nodes: page.iter().map(node_json).collect(),
         edges,
-        symbols: symbols_for(module, cfg),
+        symbols: symbols_for(symbols, cfg),
         layout: layout_for(cfg),
         incomplete: cfg.incomplete.iter().map(hole_json).collect(),
     }
@@ -917,7 +1063,7 @@ fn hole_json(hole: &Hole) -> HoleJson {
 }
 
 /// 地址 → 符号（函数名 + 来源证据）；未命名的块不出现。
-fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
+fn symbols_for(known: &[kotama_image::SymbolInfo], cfg: &FunctionCfg) -> Vec<SymbolJson> {
     let mut symbols: Vec<SymbolJson> = Vec::new();
     if let Some(name) = &cfg.name {
         symbols.push(SymbolJson {
@@ -932,7 +1078,7 @@ fn symbols_for(module: &LoadedModule, cfg: &FunctionCfg) -> Vec<SymbolJson> {
         if edge.kind != EdgeKind::Call {
             continue;
         }
-        let Some(symbol) = module.symbols.iter().find(|symbol| symbol.rva == edge.to) else {
+        let Some(symbol) = known.iter().find(|symbol| symbol.rva == edge.to) else {
             continue;
         };
         if symbol.name.is_empty() || symbols.iter().any(|entry| entry.addr == hex(edge.to)) {

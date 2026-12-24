@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "func_detail_answers_one_live_function_as_a_cfg_page"
+  ],
+  "files": {
+    "c": "crates/cfg/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M72 the live page is built off nothing",
+      "file": "c",
+      "find": "            entry_rva,\n            sections,\n            symbols: &[],",
+      "repl": "            entry_rva,\n            sections: &[],\n            symbols: &[],"
+    }
+  ]
+}

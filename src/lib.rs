@@ -34,6 +34,19 @@ impl ModuleId {
         Self(bytes)
     }
 
+    /// 从 64 位小写十六进制解析；长度或字符不对返回 `None`。
+    #[must_use]
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (index, slot) in bytes.iter_mut().enumerate() {
+            *slot = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+        }
+        Some(Self(bytes))
+    }
+
     /// 原始字节。
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
@@ -89,6 +102,20 @@ impl FuncKey {
 impl fmt::Display for FuncKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "kotama://{}/{:x}", self.module, self.rva)
+    }
+}
+
+impl FuncKey {
+    /// 从 URI 形式（`kotama://<模块指纹>/<rva>`）解析；格式不对返回 `None`。
+    /// `rva` 收小写十六进制（与 `fmt::Display` 对称），不带 `0x` 前缀。
+    #[must_use]
+    pub fn parse(uri: &str) -> Option<Self> {
+        let rest = uri.strip_prefix("kotama://")?;
+        let (module, rva) = rest.split_once('/')?;
+        Some(Self::new(
+            ModuleId::from_hex(module)?,
+            u64::from_str_radix(rva, 16).ok()?,
+        ))
     }
 }
 
@@ -378,6 +405,31 @@ mod tests {
         assert_eq!(
             declarations, sorted,
             "the array is the enum's declaration order (Ord order)"
+        );
+    }
+    /// The URI form parses back to what it displays: 64 lowercase hex, a slash,
+    /// the rva in hex. Anything else is None, not a guess.
+    #[test]
+    fn func_key_uri_round_trips() {
+        let id = ModuleId::from_bytes([7; 32]);
+        let key = FuncKey::new(id, 0x1a30);
+        assert_eq!(FuncKey::parse(&key.to_string()), Some(key));
+        assert_eq!(FuncKey::parse("kotama://nope/1"), None, "a short id");
+        assert_eq!(
+            FuncKey::parse(&format!("kotama://{}/", id.to_hex().to_uppercase())),
+            None,
+            "an uppercase id is not the form"
+        );
+        assert_eq!(FuncKey::parse(&format!("kotama://{id}/")), None, "no rva");
+        assert_eq!(
+            FuncKey::parse(&format!("kotama://{id}/0x10")),
+            None,
+            "no 0x prefix"
+        );
+        assert_eq!(
+            FuncKey::parse("http://x/10"),
+            None,
+            "the scheme is part of the form"
         );
     }
 }

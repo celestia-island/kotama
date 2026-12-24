@@ -627,6 +627,29 @@ impl Registry {
             })
     }
 
+    /// 一个活体 ELF 映像的快照，按 `module_id` 反查——自带字节、不含句柄，消费方
+    /// 拿它建 CFG / 伪 C（`kotama_cfg::live_project`）。门是 `ReadMemory`：快照就是
+    /// 读出来的内存。
+    ///
+    /// # Errors
+    /// `ReadError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ReadError::UnknownModule` when `module_id` is not one this target maps;
+    /// `ReadError::Host` when the read itself fails.
+    pub fn live_image(
+        &self,
+        id: &str,
+        module_id: &str,
+    ) -> Result<kotama_host::live_elf::LiveElf, ReadError> {
+        // mutate: M70 (the live-image door answers on ListModules)
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ReadError::Denied(verdict))?;
+        handle.live_image(module_id).map_err(|error| match error {
+            kotama_host::ReadModuleError::UnknownModule => ReadError::UnknownModule,
+            kotama_host::ReadModuleError::OutOfRange => ReadError::OutOfRange,
+            kotama_host::ReadModuleError::Host(error) => ReadError::Host(error),
+        })
+    }
+
     /// A module's PT_LOAD span, for a session whose grant names `ReadMemory`.
     ///
     /// Same door and same ruler as [`read_memory`](Self::read_memory).

@@ -1409,3 +1409,50 @@ fn the_function_table_door_refuses_a_ghost_and_leaves_a_trace() {
         .iter()
         .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
 }
+/// The live-image door hands out a snapshot: the same fingerprint the table
+/// reports, the loads as sections, bytes readable through the address space -
+/// and no handle, so it can be taken across threads. Gated on `ReadMemory`.
+///
+/// mutate: M70 (the live-image door answers on ListModules) - the ghost test's
+/// audit row is what catches it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_live_image_door_hands_out_a_snapshot() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (_path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let image = registry.live_image("s1", id).expect("the snapshot");
+    assert_eq!(
+        image.module_id().to_hex(),
+        *id,
+        "the same id the table gave"
+    );
+    assert!(image.sections().iter().any(|section| section.executable));
+    use kotama_host::AddressSpace as _;
+    let entry = image.entry_rva.expect("the test binary has an entry");
+    assert!(
+        image.read(entry, 1).is_some(),
+        "the snapshot reads where the entry point is"
+    );
+}
+
+/// The live-image door is the `ReadMemory` door: an unknown session is refused
+/// and the refusal is audited, like every other decision.
+#[test]
+fn the_live_image_door_refuses_a_ghost_and_leaves_a_trace() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.live_image("ghost", &"0".repeat(64)),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(registry
+        .audit()
+        .iter()
+        .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
+}
