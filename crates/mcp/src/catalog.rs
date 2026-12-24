@@ -54,15 +54,16 @@ pub fn tools() -> Vec<Tool> {
             "func_list",
             Group::StaticFacts,
             Some(ReadMemory),
-            "List functions with a cursor. filter: name_contains | evidence | addr_range, each optional; page with next.",
+            "List functions with a cursor, discovered off the image the session maps now. No symbol table is mapped, so every name is null and name_contains is refused by name. filter: evidence | addr_range, each optional; page with next.",
             json!({
+                "session_id": {"type": "string"},
                 "module_id": {"type": "string"},
-                "name_contains": {"type": "string"},
+                "name_contains": {"type": "string", "description": "refused on a live image: no symbol names are mapped"},
                 "evidence": {"type": "string", "description": "an Evidence kind"},
                 "addr_range": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
                 "next": {"type": "string"}
             }),
-            &["module_id"],
+            &["session_id", "module_id"],
             false,
         ),
         Tool::new(

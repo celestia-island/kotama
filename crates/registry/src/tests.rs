@@ -1375,3 +1375,37 @@ fn the_facts_door_refuses_a_ghost_and_leaves_a_trace() {
         .iter()
         .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
 }
+/// 函数表经 registry 的门读出：发现跑在活体映像上，门是 `ReadMemory`。
+///
+/// mutate: M53 (the function-table door answers on ListModules) - the ghost
+/// test's audit row is what catches it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_modules_function_table_comes_through_the_read_memory_door() {
+    let registry = Registry::new();
+    registry
+        .register("s1", live_session(), Grant::read_only())
+        .unwrap();
+    let rows = registry.module_fingerprints("s1").expect("fingerprints");
+    let (_path, id) = rows
+        .iter()
+        .find(|(p, _)| p.contains("kotama_registry"))
+        .expect("self");
+    let functions = registry.module_functions("s1", id).expect("the table");
+    assert!(!functions.is_empty(), "the test binary has functions");
+}
+
+/// The function-table door is the `ReadMemory` door: an unknown session is
+/// refused and the refusal is audited, like every other decision.
+#[test]
+fn the_function_table_door_refuses_a_ghost_and_leaves_a_trace() {
+    let registry = Registry::new();
+    assert!(matches!(
+        registry.module_functions("ghost", &"0".repeat(64)),
+        Err(ReadError::Denied(Verdict::Unknown))
+    ));
+    assert!(registry
+        .audit()
+        .iter()
+        .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
+}
