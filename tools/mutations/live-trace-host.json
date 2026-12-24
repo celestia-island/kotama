@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "--",
+    "trace_module"
+  ],
+  "files": {
+    "h": "crates/host/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M103 a data page takes the breakpoint",
+      "file": "h",
+      "find": "        // mutate: M103 (a data page takes the breakpoint)\n        if !image\n            .segments()\n            .iter()\n            .any(|segment| segment.contains(rva, 1) && segment.perms.execute)\n        {\n            return Err(TraceError::NotCode);\n        }",
+      "repl": "        // mutate: M103 (a data page takes the breakpoint)\n        let _ = &image;"
+    }
+  ]
+}

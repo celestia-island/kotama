@@ -1692,14 +1692,15 @@ fn trace_is_gated_on_trace_and_refuses_a_multi_threaded_target_by_name() {
             Grant::read_only().with(Capability::Trace),
         )
         .expect("registers");
-    let Err(ScanError::Host(error)) =
+    // The refusal is the address-free `Refused` variant - the face passes it
+    // through by name - and carries the thread count.
+    let Err(ScanError::Refused { reason }) =
         registry.trace("tr", &module_id, 0, std::time::Duration::from_millis(10))
     else {
         panic!("a multi-threaded target is refused, not traced");
     };
-    let words = error.to_string();
     assert!(
-        words.contains("main thread only") && words.contains("threads"),
-        "{words}"
+        reason.contains("main thread only") && reason.contains("threads"),
+        "{reason}"
     );
 }

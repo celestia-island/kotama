@@ -639,9 +639,13 @@ fn live_trace(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
         .map_err(|error| match error {
             // The host's words carry the OS's - which target, which page - and
             // are folded like live_read does. A refusal by name (no Trace, a
-            // multi-threaded target) is the registry's own words and passes through.
+            // multi-threaded target, a failed detach) is the registry's own
+            // address-free wording and passes through.
             kotama_registry::ScanError::Host(_) => {
                 JsonRpcError::invalid_params("live_trace: the trace failed")
+            }
+            kotama_registry::ScanError::Refused { reason } => {
+                JsonRpcError::invalid_params(&format!("live_trace: {reason}"))
             }
             other => JsonRpcError::invalid_params(&format!("live_trace: {other}")),
         })?;
@@ -2675,6 +2679,53 @@ mod tests {
         .expect_err("no session");
         assert!(
             refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        // A multi-threaded target is refused by name, and the name reaches the
+        // wire: the test harness itself is multi-threaded, so tracing this
+        // process answers with the thread count - not "the trace failed", and
+        // not zero hits.
+        let process = kotama_host::TargetProcess::open(self_pid()).expect("open self");
+        registry
+            .register(
+                "self",
+                kotama_host::control::Session::read_only(process),
+                kotama_proto::Grant::read_only().with(kotama_proto::Capability::Trace),
+            )
+            .expect("registers");
+        let self_id = registry
+            .module_fingerprints("self")
+            .expect("fingerprints")
+            .into_iter()
+            .find(|(path, _)| path.contains("kotama_server"))
+            .map(|(_, id)| id)
+            .expect("the test binary is mapped");
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_trace", "arguments": { "session_id": "self", "uri": format!("kotama://{self_id}/1000"), "duration_ms": 20 } }),
+        )
+        .expect_err("a multi-threaded target is refused by name");
+        assert!(
+            refused.message.contains("main thread only") && refused.message.contains("threads"),
+            "{}",
+            refused.message
+        );
+        assert!(
+            !refused.message.contains("trace failed"),
+            "the refusal must not be folded: {}",
+            refused.message
+        );
+        // A breakpoint goes into executable code only: the ELF header (rva 0) is
+        // data, and the single-threaded sleeper is refused there by name too -
+        // the thread guard runs first, so this is the sleeper, not the harness.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_trace", "arguments": { "session_id": "tr", "uri": format!("kotama://{module_id}/0"), "duration_ms": 20 } }),
+        )
+        .expect_err("a data page is refused by name");
+        assert!(
+            refused.message.contains("executable code only"),
             "{}",
             refused.message
         );

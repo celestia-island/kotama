@@ -255,6 +255,8 @@ pub enum TraceError {
     Resolve(ReadModuleError),
     /// 多线程目标——车道只附加主线程。带线程数。
     Refused(usize),
+    /// rva 不在可执行段里：断点是一个写进目标的字节，只落在代码上。
+    NotCode,
     /// `PTRACE_ATTACH` 或写断点失败。
     Attach(HostError),
     /// 跑的过程中失败。
@@ -278,12 +280,13 @@ impl std::fmt::Display for TraceError {
                 f,
                 "trace attaches the main thread only; this target has {threads} threads"
             ),
+            Self::NotCode => f.write_str("trace sets a breakpoint in executable code only"),
             Self::Attach(error) => write!(f, "trace: attach or breakpoint failed: {error}"),
             Self::Run(error) => write!(f, "trace: run failed: {error}"),
             Self::Detach { hits, error } => write!(
                 f,
                 "trace: detach failed after {} hit(s): {error}",
-                hits.len()
+                hits.iter().map(|hit| hit.hits).sum::<u64>()
             ),
             Self::Host(error) => write!(f, "trace: {error}"),
         }
@@ -557,8 +560,8 @@ impl TargetProcess {
     /// 这是侵入式观察：目标被 `PTRACE_ATTACH` 停住、一个字节被
     /// 换成 `0xCC`、跑、再换回来——目标内存改了一瞬，线程也停了。
     /// 门是 `Capability::Trace`（2026-12-23 裁决；catalog 已这样声明），不在只读集里。
-    /// registry 侧的门随面上接线一起落：接 `Registry::trace` 时以 `Trace` 判，
-    /// 并镜像 `a_read_only_session_may_not_stop_the_target`。
+    /// registry 的 `trace` 门以 `Trace` 判（#296 接线，M100 钉），面经它到这里。
+    /// **断点只落在可执行段**（下面的 `NotCode` 守卫）。
     ///
     /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
     /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
@@ -583,10 +586,24 @@ impl TargetProcess {
         // Only the main thread is held: PTRACE_ATTACH does not follow clones,
         // so a worker that reaches the breakpoint takes a real SIGTRAP and the
         // process dies while this would answer Ok. A multi-threaded target is
-        // refused by name until the lane follows clones.
+        // refused by name until the lane follows clones. This guard comes first:
+        // it is about the target, not the address, and holds whatever rva was asked.
         let threads = crate::trace::thread_count(self.pid).map_err(TraceError::Host)?;
         if threads > 1 {
             return Err(TraceError::Refused(threads));
+        }
+        // The breakpoint is a byte written into the target: it goes into
+        // executable code only. POKE carries FOLL_FORCE, so an rva that lands
+        // in a data page would be patched with 0xCC for the whole run and
+        // restored after - not read-only for those bytes. Refused by name.
+        let image = self.live_image(module_id).map_err(TraceError::Resolve)?;
+        // mutate: M103 (a data page takes the breakpoint)
+        if !image
+            .segments()
+            .iter()
+            .any(|segment| segment.contains(rva, 1) && segment.perms.execute)
+        {
+            return Err(TraceError::NotCode);
         }
         let mut trace = crate::trace::TraceSession::attach(self.pid).map_err(TraceError::Attach)?;
         // Breakpoint on the resolved byte. A failure here leaves the target
@@ -1454,6 +1471,32 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
         std::thread::sleep(std::time::Duration::from_millis(200));
         let pid = i32::try_from(spawned.child.id()).expect("pid fits");
         Some(TwoThread { spawned, dir, pid })
+    }
+
+    /// 断点是一个写进目标的字节：只落在可执行段。数据页上的 rva 按名拒
+    /// （`NotCode`），而不是把 `0xCC` 写进数据里跑完再恢复。
+    ///
+    /// mutate: no-code-guard (a data page takes the breakpoint).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn trace_module_refuses_a_data_page_by_name() {
+        let (mut child, pid) = crate::test_support::spawned_after_exec("/bin/sleep");
+        let process = TargetProcess::open(pid).expect("open the child");
+        let id = process
+            .module_fingerprints()
+            .expect("fingerprints")
+            .into_iter()
+            .find(|(p, _)| p.ends_with("sleep"))
+            .expect("sleep is mapped")
+            .1;
+        // rva 0 is the ELF header: mapped, readable, not executable.
+        let refused = process
+            .trace_module(&id, 0, std::time::Duration::from_millis(50))
+            .expect_err("a data page is refused");
+        assert!(matches!(refused, TraceError::NotCode), "{refused}");
+        // The target was never attached: it is still running and exits normally.
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 多线程目标按名拒掉，而不是让 worker 撞上断点把进程杀掉还报 Ok。
