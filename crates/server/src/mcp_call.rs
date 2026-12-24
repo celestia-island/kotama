@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Thirteen tools are wired. `session_open` and `session_status` are the door -
+//! Fourteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other ten are declared in the catalog,
+//! The other nine are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! ten is answered with an error that names it, not with a result invented to
+//! nine is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the ten on purpose: #240 took it
+//! nothing behind it. `session_close` is among the nine on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -83,6 +83,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "module_overview" => module_overview(registry, &arguments),
         "func_list" => func_list(registry, &arguments),
         "func_detail" => func_detail(registry, &arguments),
+        "xref_query" => xref_query(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
@@ -457,6 +458,59 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // this, so the absence is the contract's shape and not a key stripped here.
     answer["pseudo"] = json!(pseudo);
     Ok(answer)
+}
+/// `xref_query`: a live function's call cross-references - who calls it and
+/// who it calls - off the image the session maps now. `kind` is `calls`; the
+/// other kinds the catalogue names (`strings`, `fields`, `vtables`) have no
+/// live reading today and are refused by name rather than answered empty.
+/// The uri is `kotama://<module_id>/<rva>`: a `module_id` alone names no
+/// function, and the catalogue carries no such parameter - the shape gate
+/// refuses one as an unknown key before the handler is reached.
+fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("xref_query needs a session_id"))?;
+    let kind = arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("xref_query needs a kind"))?;
+    // mutate: M80 (a kind with no live reading is answered with empty lists)
+    if kind != "calls" {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "xref_query: {kind} has no live reading today (calls only)"
+        )));
+    }
+    let uri = arguments
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            JsonRpcError::invalid_params("xref_query: needs a kotama://<module_id>/<rva> uri")
+        })?;
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("xref_query: uri is kotama://<module_id>/<rva>")
+    })?;
+    let image = registry
+        .live_image(session_id, &key.module.to_hex())
+        .map_err(|error| match error {
+            kotama_registry::ReadError::Host(_) => {
+                JsonRpcError::invalid_params("xref_query: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("xref_query: {other}")),
+        })?;
+    kotama_cfg::live_xrefs(
+        kotama_cfg::LiveImage {
+            module_id: image.module_id(),
+            container: image.container,
+            arch: image.arch,
+            image_base: image.base,
+            entry_rva: image.entry_rva,
+            sections: image.sections(),
+            space: &image,
+        },
+        key.rva,
+    )
+    .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")))
 }
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
@@ -935,6 +989,7 @@ mod tests {
             "module_overview",
             "func_list",
             "func_detail",
+            "xref_query",
             "scan_start",
             "scan_next",
             "snapshot_diff",
@@ -947,9 +1002,15 @@ mod tests {
             .filter(|tool| !wired.contains(&tool.name))
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        assert!(
-            refused.len() >= 10,
-            "most of the catalog is not served: {refused:?}"
+        // The count is exact, not a floor: a name dropped from this list (and
+        // so pushed into refused) has to fail here, or a tool can fall out of
+        // the wired list unnoticed. (Empty calls never reach the dispatch's
+        // "not served" branch - the shape gate refuses missing required
+        // arguments first - so the list and the count are what hold it.)
+        assert_eq!(
+            refused.len(),
+            9,
+            "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
             let error = tools_call(&registry, &json!({ "name": name, "arguments": {} }))
@@ -957,6 +1018,9 @@ mod tests {
             assert_eq!(error.code, -32602, "{name}: {error:?}");
             assert!(error.message.contains(name), "{name}: {error:?}");
         }
+        // The other direction - a wired name with no dispatch arm - is held by
+        // the wired tool's own test, which calls it for real and would hear
+        // "declared but not served" if the arm were gone.
     }
 
     #[test]
@@ -1879,6 +1943,301 @@ mod tests {
                 refused.message
             );
         }
+    }
+
+    /// `xref_query` answers one live function's call cross-references off the
+    /// image: `callees` agrees with the `call` edges of the same function's
+    /// `func_detail` page, every `callers` entry names a discovered function,
+    /// and a kind with no live reading is refused by name - not answered empty.
+    ///
+    /// M80 (a kind with no live reading is answered with empty lists) and M81
+    /// (the xrefs are built off nothing) are anchored at the handler and the
+    /// cfg door; this is the test that catches them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xref_query_answers_the_live_call_graph_of_one_function() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let row = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped");
+        let module_id = row["module_id"].as_str().expect("an id").to_string();
+        let list = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id, "evidence": "call" } }),
+            )
+            .expect("lists"),
+        );
+        let rows = list["functions"].as_array().expect("rows");
+        let call = |arguments: Value| {
+            tools_call(
+                &registry,
+                &json!({ "name": "xref_query", "arguments": arguments }),
+            )
+        };
+        // The call-evidence list is mostly PLT targets (calls through the PLT
+        // are indirect edges), so a picked one may have neither callers nor a
+        // named callee. Try a few around the middle until one has an edge to
+        // look at.
+        let mid = rows.len() / 2;
+        let mut picked = None;
+        for offset in 0..3 {
+            let candidate_rva = rows[(mid + offset) % rows.len()]["rva"]
+                .as_str()
+                .expect("hex")
+                .to_string();
+            let candidate_uri = format!(
+                "kotama://{module_id}/{}",
+                candidate_rva.trim_start_matches("0x")
+            );
+            let got = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": candidate_uri }))
+                    .expect("answers"),
+            );
+            let has_edge = !got["callers"].as_array().unwrap().is_empty()
+                || got["callees"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["uri"].is_string());
+            if has_edge {
+                picked = Some((candidate_rva, candidate_uri, got));
+                break;
+            }
+        }
+        let Some((rva, uri, xrefs)) = picked else {
+            panic!("three picks around the middle all had no edge");
+        };
+        assert_eq!(xrefs["kind"], "calls");
+        assert_eq!(xrefs["module_id"], module_id.as_str());
+        assert_eq!(xrefs["uri"], uri.as_str());
+        assert!(xrefs["callers"].is_array());
+        assert!(xrefs["callees"].is_array());
+        assert!(xrefs.get("base").is_none(), "no base on the wire");
+        // The picked function is a call target, which does not mean a Call edge
+        // lands on its entry: calls through the PLT are indirect edges. Its
+        // caller list may be empty; the inbound edge is checked below, on one of
+        // its own callees - that edge is a Call by construction.
+        let callers = xrefs["callers"].as_array().unwrap();
+        // Every caller names a discovered function of this module, its rva is
+        // that function's own entry (matching a callee's target), and insn is
+        // where the call is.
+        for caller in callers {
+            let name = caller["uri"].as_str().expect("uri");
+            let rva_hex = caller["rva"].as_str().expect("rva");
+            assert!(
+                name.starts_with(&format!("kotama://{module_id}/")),
+                "{caller}"
+            );
+            assert!(
+                name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
+                "a caller's rva is its own entry: {caller}"
+            );
+            assert!(caller["insn"].as_str().is_some_and(|s| s.starts_with("0x")));
+            // `external` is the edge's own flag (the target lies outside the
+            // function whose blocks the edge starts in), the same meaning the
+            // cfg page's edges carry - not "is not a discovered function".
+            assert!(caller["external"].is_boolean(), "{caller}");
+            assert!(
+                caller["via"].as_str().is_some_and(|v| !v.is_empty()),
+                "{caller}"
+            );
+        }
+        for callee in xrefs["callees"].as_array().unwrap() {
+            assert!(callee["external"].is_boolean(), "{callee}");
+            assert!(
+                callee["via"].as_str().is_some_and(|v| !v.is_empty()),
+                "{callee}"
+            );
+            // `uri: null` marks a target that is not a discovered function; the
+            // address is still given. A named target is this module's.
+            if callee["uri"].is_null() {
+                assert!(callee["rva"].as_str().is_some_and(|s| s.starts_with("0x")));
+            } else {
+                assert!(callee["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("kotama://{module_id}/")));
+            }
+        }
+        // Both lists are strictly ascending by (rva, insn) and de-duplicated.
+        for list in [&xrefs["callers"], &xrefs["callees"]] {
+            let mut prev: Option<(u64, u64)> = None;
+            for row in list.as_array().unwrap() {
+                let rva =
+                    u64::from_str_radix(row["rva"].as_str().unwrap().trim_start_matches("0x"), 16)
+                        .unwrap();
+                let insn =
+                    u64::from_str_radix(row["insn"].as_str().unwrap().trim_start_matches("0x"), 16)
+                        .unwrap();
+                if let Some(p) = prev {
+                    assert!(
+                        p < (rva, insn),
+                        "strictly ascending by (rva, insn): {p:?} then {:?}",
+                        (rva, insn)
+                    );
+                }
+                prev = Some((rva, insn));
+            }
+        }
+        // A self-call is both an outbound and an inbound edge.
+        if xrefs["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["rva"] == rva.as_str())
+        {
+            assert!(
+                callers
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a self-call is in callers too: {xrefs}"
+            );
+        }
+        // The callees are the function's call edges: the same set, by target,
+        // as the func_detail page of the same uri reports. Both sides cut their
+        // graph at the same body width (`live_body_limit`), so the page's call
+        // edges and these callees are the same edge set. Pages are walked to
+        // the end - a function can have more blocks than one page holds.
+        let mut page_targets: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments = json!({ "session_id": id, "uri": uri, "page_size": 1024 });
+            if let Some(c) = &cursor {
+                arguments["cursor"] = json!(c);
+            }
+            let page = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "func_detail", "arguments": arguments }),
+                )
+                .expect("page"),
+            );
+            page_targets.extend(
+                page["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["kind"] == "call")
+                    .map(|e| e["to"].as_str().unwrap().to_string()),
+            );
+            match page["page"]["next"].as_str() {
+                Some(next) if page["page"]["complete"] == json!(false) => {
+                    cursor = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
+        page_targets.sort();
+        page_targets.dedup();
+        let mut xref_targets: Vec<String> = xrefs["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["rva"].as_str().unwrap().to_string())
+            .collect();
+        xref_targets.sort();
+        xref_targets.dedup();
+        assert_eq!(
+            xref_targets, page_targets,
+            "callees == the page's call edges by target"
+        );
+        // An inbound edge is what makes the graph a graph. Ask for the callers
+        // of a callee that is a known function - the picked function must be
+        // among them, by its own uri and entry - or, if the picked function has
+        // no named callee, look at the callees of one of its callers.
+        let callee_uri = xrefs["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["uri"].as_str())
+            .next()
+            .map(str::to_string);
+        if let Some(callee_uri) = callee_uri {
+            let back = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": callee_uri }))
+                    .expect("answers"),
+            );
+            let back_callers = back["callers"].as_array().expect("callers");
+            assert!(
+                back_callers
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a callee's callers hold the picked function, by uri and entry: {back}"
+            );
+            for caller in back_callers {
+                let name = caller["uri"].as_str().expect("uri");
+                let rva_hex = caller["rva"].as_str().expect("rva");
+                assert!(
+                    name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
+                    "{caller}"
+                );
+            }
+        } else {
+            let caller_uri = callers
+                .iter()
+                .filter_map(|c| c["uri"].as_str())
+                .next()
+                .expect("the picked function has a caller (it was picked for its edge)")
+                .to_string();
+            let back = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": caller_uri }))
+                    .expect("answers"),
+            );
+            assert!(
+                back["callees"]
+                    .as_array()
+                    .expect("callees")
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a caller's callees hold the picked function, by uri and entry: {back}"
+            );
+        }
+        // Kinds with no live reading are refused by name, not answered empty.
+        for kind in ["strings", "fields", "vtables"] {
+            let refused = call(json!({ "session_id": id, "kind": kind, "uri": uri }))
+                .expect_err("no live reading");
+            assert!(
+                refused.message.contains("no live reading"),
+                "{kind}: {}",
+                refused.message
+            );
+        }
+        // A module_id alone names no function.
+        let refused = call(json!({ "session_id": id, "kind": "calls" })).expect_err("no uri");
+        assert!(refused.message.contains("uri"), "{}", refused.message);
+        let refused = call(json!({ "kind": "calls", "uri": uri })).expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        let ghost = format!("kotama://{}/1", "0".repeat(64));
+        let refused = call(json!({ "session_id": id, "kind": "calls", "uri": ghost }))
+            .expect_err("no module");
+        assert!(refused.message.contains("no module"), "{}", refused.message);
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的

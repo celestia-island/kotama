@@ -349,30 +349,173 @@ pub struct LiveImage<'a, S> {
     pub space: S,
 }
 
+/// Who calls a live function and who it calls - the `calls` cross-references
+/// of one `kotama://<module_id>/<rva>`, read off the image as the target maps
+/// it now. One discovery and one `build_cfg` per discovered function build the
+/// whole call graph - at the same body width `live_project` gives its
+/// function, `live_body_limit`, so the two ports see the same call edges (a
+/// `None` width reads only the inferred size and disagrees on 13-28% of the
+/// functions). Each `build_cfg` is bounded by the next discovered function,
+/// so the pass costs about three times a discovery on a test binary.
+/// The shape is the face's own - `callers` / `callees` of
+/// `{uri, rva, insn, via, external}` - not a contract DTO yet: there is no
+/// consumer besides the wire.
+///
+/// `external` is the edge's own flag (the target lies outside the function
+/// whose blocks the edge starts in), the same meaning the cfg page's edges
+/// carry. A `callees` entry whose target is not a discovered function has
+/// `uri: null`: the address is given, the function is not known to exist. A
+/// self-call lands in `callers` as well as `callees`. The other kinds the
+/// catalogue names (`strings`, `fields`, `vtables`) have no live reading
+/// today.
+///
+/// # Errors
+/// [`CfgError::NoFunction`] when `function` names no discovered function;
+/// [`CfgError::NoGraph`] when the lifter cannot read the architecture (any
+/// architecture but x86 / x86_64) - refused by name, not answered as an empty
+/// graph.
+pub fn live_xrefs(
+    LiveImage {
+        module_id,
+        container,
+        arch,
+        image_base,
+        entry_rva,
+        sections,
+        space,
+    }: LiveImage<'_, &dyn kotama::AddressSpace>,
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
+    let functions = kotama_scan::discover_with(
+        kotama_scan::ScanView {
+            container,
+            arch,
+            image_base,
+            entry_rva,
+            sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        },
+        space,
+    );
+    let Some(entry) = functions.iter().find(|f| f.rva == function) else {
+        return Err(CfgError::NoFunction {
+            requested: Some(function),
+            discovered: functions.len(),
+        });
+    };
+    let uri_of = |rva: u64| FuncKey::new(module_id, rva).to_string();
+    // `external` is the edge's own flag - the target is outside this
+    // function's blocks, the same meaning the cfg page's edges carry. Whether
+    // the target is a *discovered function* is `uri: null`.
+    let row = |uri: Option<String>, rva: u64, insn: u64, via: &'static str, external: bool| serde_json::json!({ "uri": uri, "rva": hex(rva), "insn": hex(insn), "via": via, "external": external });
+    // A graph the lifter cannot read (any architecture but x86 / x86_64) is
+    // refused by name, not answered as an empty one - the same rule as
+    // func_detail's page.
+    if kotama_decomp::build_cfg(
+        space,
+        module_id,
+        arch,
+        entry,
+        live_body_limit(&functions, sections, entry),
+        &[],
+    )
+    .is_none()
+    {
+        return Err(CfgError::NoGraph {
+            arch: arch.short().to_string(),
+        });
+    }
+    let mut callers: Vec<serde_json::Value> = Vec::new();
+    let mut callees: Vec<serde_json::Value> = Vec::new();
+    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)
+    for f in &functions {
+        // The same width live_project gives its function: the next discovered
+        // function (or the load's end) bounds the body. A narrower or wider
+        // window reads a different set of call edges.
+        let limit = live_body_limit(&functions, sections, f);
+        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {
+            continue;
+        };
+        for edge in cfg
+            .edges
+            .iter()
+            .filter(|e| e.kind == kotama_decomp::EdgeKind::Call)
+        {
+            let via = edge.via.short();
+            if f.rva == function {
+                let target = functions.iter().find(|t| t.rva == edge.to);
+                callees.push(row(
+                    target.map(|t| uri_of(t.rva)),
+                    edge.to,
+                    edge.insn,
+                    via,
+                    edge.external,
+                ));
+            }
+            // A self-call is both an outbound edge of the function and an
+            // inbound one; the two checks are independent for that reason.
+            if edge.to == function {
+                // `rva` is the peer (the caller function's entry, matching a
+                // callee's target); `insn` is where the call is.
+                callers.push(row(
+                    Some(uri_of(f.rva)),
+                    f.rva,
+                    edge.insn,
+                    via,
+                    edge.external,
+                ));
+            }
+        }
+    }
+    // By address, not by the spelling: hex has no leading zeros, so the
+    // strings would sort 0x1000 before 0x800.
+    let sort = |list: &mut Vec<serde_json::Value>| {
+        let number = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(u64::MAX)
+        };
+        list.sort_by_key(|row| (number(&row["rva"]), number(&row["insn"])));
+        list.dedup_by(|a, b| a["rva"] == b["rva"] && a["insn"] == b["insn"]);
+    };
+    sort(&mut callers);
+    sort(&mut callees);
+    Ok(serde_json::json!({
+        "kind": "calls",
+        "module_id": module_id.to_hex(),
+        "uri": uri_of(function),
+        "rva": hex(function),
+        "name": entry.name,
+        "callers": callers,
+        "callees": callees,
+    }))
+}
+
 /// `body_limit` for a live image: the next function's start, or the load's end.
 fn live_body_limit(
     functions: &[FunctionEntry],
     sections: &[SectionInfo],
     function: &FunctionEntry,
 ) -> Option<u64> {
-    functions
-        .iter()
-        .find(|entry| entry.rva == function.rva)
-        .and_then(|entry| {
-            functions
-                .iter()
-                .find(|next| next.rva > entry.rva)
-                .map(|next| next.rva)
-                .or_else(|| {
-                    sections
-                        .iter()
-                        .find(|section| {
-                            entry.rva >= section.rva
-                                && entry.rva < section.rva.saturating_add(section.size)
-                        })
-                        .map(|section| section.rva + section.size)
-                })
-        })
+    // `functions` is sorted by rva (discovery sorts), so the next entry is a
+    // binary search away. A linear find here made the pass that asks for every
+    // function's bound quadratic: 34.6k functions spent 6 s just on limits.
+    let at = functions
+        .binary_search_by_key(&function.rva, |entry| entry.rva)
+        .ok()?;
+    functions.get(at + 1).map(|next| next.rva).or_else(|| {
+        sections
+            .iter()
+            .find(|section| {
+                function.rva >= section.rva
+                    && function.rva < section.rva.saturating_add(section.size)
+            })
+            .map(|section| section.rva + section.size)
+    })
 }
 
 /// The identity block of a module, from the fields a loaded image already has.
