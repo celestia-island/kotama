@@ -1010,7 +1010,10 @@ fn hook_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
             "hypothetical": true,
         }));
     }
-    Ok(json!({
+    // A relay trampoline ends in the hook body's absolute address; the base is
+    // not the wire's to know (#258), so a relay plan answers its shape and
+    // says the bytes are withheld rather than sending them.
+    let mut answer = json!({
         "entry_uri": entry_uri,
         "hook_uri": hook_uri,
         "feasible": true,
@@ -1019,10 +1022,16 @@ fn hook_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "overwrite": outcome.overwrite,
         "original_hex": hex_bytes(&outcome.original),
         "jump_hex": hex_bytes(&outcome.jump),
-        "trampoline_hex": hex_bytes(&outcome.trampoline),
         "via_relay": outcome.via_relay,
         "trampoline_offset": format!("0x{:x}", outcome.trampoline_offset),
-    }))
+    });
+    if outcome.via_relay {
+        answer["trampoline_withheld"] =
+            json!("a relay trampoline carries the hook's absolute address");
+    } else {
+        answer["trampoline_hex"] = json!(hex_bytes(&outcome.trampoline));
+    }
+    Ok(answer)
 }
 
 fn live_stacks(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
@@ -3753,5 +3762,111 @@ mod tests {
         )
         .expect_err("unknown module");
         assert!(ghost.message.contains("no module"), "{ghost:?}");
+    }
+
+    /// adv @8adb92fa 的 S1-1：relay 的 trampoline 带钩子体绝对地址——线上
+    /// **不下发**（`trampoline_withheld`），其余形状照答。exe → libc 恒超 rel32。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_relay_plan_never_puts_the_hook_address_on_the_wire() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let modules = table["modules"].as_array().expect("a list");
+        let module_id = |part: &str| {
+            modules
+                .iter()
+                .find(|m| m["path"].as_str().is_some_and(|p| p.contains(part)))
+                .unwrap_or_else(|| panic!("{} is mapped", part))["module_id"]
+                .as_str()
+                .expect("an id")
+                .to_string()
+        };
+        let exe_id = module_id("kotama_server");
+        let libc_id = module_id("libc.so");
+        let overview = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": id, "module_id": exe_id } }),
+            )
+            .expect("overview"),
+        );
+        let entry = overview["entry_rva"]
+            .as_str()
+            .expect("an entry")
+            .to_string();
+        let libc = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": id, "module_id": libc_id } }),
+            )
+            .expect("libc overview"),
+        );
+        let code_rva = libc["sections"]
+            .as_array()
+            .expect("loads")
+            .iter()
+            .find(|load| load["executable"] == json!(true))
+            .map(|load| {
+                let rva = u64::from_str_radix(
+                    load["rva"].as_str().expect("hex").trim_start_matches("0x"),
+                    16,
+                )
+                .expect("an rva");
+                rva + 0x10
+            })
+            .expect("libc has an executable load");
+        let plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "hook_plan", "arguments": {
+                "session_id": id,
+                "entry_uri": format!("kotama://{exe_id}/{}", entry.trim_start_matches("0x")),
+                "hook_uri": format!("kotama://{libc_id}/{code_rva:x}"),
+            } }),
+            )
+            .expect("plans"),
+        );
+        assert_eq!(plan["feasible"], json!(true), "{plan}");
+        assert_eq!(plan["via_relay"], json!(true), "{plan}");
+        assert!(plan.get("trampoline_hex").is_none(), "{plan}");
+        assert!(plan["trampoline_withheld"]
+            .as_str()
+            .is_some_and(|w| w.contains("absolute address")));
+        // The whole answer carries no 6-byte little-endian pointer: decode every
+        // hex field and look for the libc base, which the test knows from /proc.
+        let text = plan.to_string();
+        let base = std::fs::read_to_string("/proc/self/maps")
+            .expect("maps")
+            .lines()
+            .find(|line| line.contains("libc.so") && line.contains("r-xp"))
+            .map(|line| {
+                u64::from_str_radix(line.split('-').next().expect("start"), 16).expect("hex")
+            })
+            .expect("libc's executable mapping");
+        let hook = base + code_rva;
+        for bytes in 6..8 {
+            let needle = hook.to_le_bytes()[..bytes]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            assert!(
+                !text.contains(&needle),
+                "the hook address {hook:#x} leaks in the answer: {text}"
+            );
+        }
     }
 }

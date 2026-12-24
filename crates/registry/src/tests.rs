@@ -1847,3 +1847,74 @@ fn hook_plan_reads_a_plan_for_a_read_only_session_and_refuses_unknown_modules() 
         .expect_err("unknown module");
     assert!(matches!(unknown, ScanError::Refused { .. }), "{unknown:?}");
 }
+
+/// adv @8adb92fa 的两条 S1：relay 的 trampoline 末尾是钩子体的**绝对地址**——
+/// `via_relay` 时字节**不下发**（只答形状）；hook 的 rva 与 entry 同序检查（映像内 +
+/// 可执行段），越界 / 数据页都是答案或拒，不是 panic。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_relay_plan_withholds_its_trampoline_and_the_hook_rva_is_guarded() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let rows = registry.module_fingerprints("ro").expect("fingerprints");
+    let exe_id = rows
+        .iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id.clone())
+        .expect("the test binary");
+    let (libc_id, libc) = rows
+        .iter()
+        .find(|(path, _)| path.contains("libc.so"))
+        .map(|(path, id)| (id.clone(), path.clone()))
+        .expect("libc is mapped");
+    let entry = registry
+        .live_image("ro", &exe_id)
+        .expect("exe image")
+        .entry_rva
+        .expect("an entry");
+    let libc_facts = registry.module_facts("ro", &libc_id).expect("libc facts");
+    let code_rva = libc_facts
+        .sections
+        .iter()
+        .find(|section| section.executable)
+        .map(|section| section.rva + 0x10)
+        .expect("libc has an executable section");
+    // The test binary and libc are mapped far apart: the plan goes via a relay.
+    let plan = registry
+        .hook_plan("ro", &exe_id, entry, &libc_id, code_rva)
+        .expect("a plan");
+    assert!(plan.feasible, "{plan:?}");
+    assert!(
+        plan.via_relay,
+        "exe to libc is out of rel32 reach: {plan:?}"
+    );
+    assert!(
+        plan.trampoline.is_empty(),
+        "a relay trampoline carries the hook's absolute address: {:?}",
+        plan.trampoline
+    );
+    assert_eq!(plan.jump.len(), 5);
+    let _ = libc;
+    // The hook's rva is guarded like the entry's: past the image is an answer
+    // with a reason (or a refusal), never a panic.
+    let span = libc_facts
+        .sections
+        .last()
+        .map_or(0, |section| section.rva + section.size);
+    // Past the image is a refusal by name (the same as an out-of-range entry),
+    // and u64::MAX is the same refusal and never an add overflow.
+    for rva in [span + 0x1000, u64::MAX] {
+        let Err(ScanError::Refused { reason }) =
+            registry.hook_plan("ro", &exe_id, entry, &libc_id, rva)
+        else {
+            panic!("an rva past the image is refused, rva {rva:#x}");
+        };
+        assert!(reason.contains("leaves the module"), "{reason}");
+    }
+    // Data is not a hook target either.
+    let data = registry
+        .hook_plan("ro", &exe_id, entry, &libc_id, 0)
+        .expect("an answer");
+    assert!(!data.feasible && data.jump.is_empty(), "{data:?}");
+}

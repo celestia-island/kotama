@@ -357,9 +357,10 @@ pub struct HookPlanOutcome {
     pub original: Vec<u8>,
     /// 入口上的跳转字节（`E9 rel32`）。
     pub jump: Vec<u8>,
-    /// trampoline 字节（假定在入口 + `trampoline_offset`）。
+    /// trampoline 字节（假定在入口 + `trampoline_offset`）。**`via_relay` 时为空**：
+    /// relay 末尾是钩子体的绝对地址，基址不上线（#258）——只答形状，不给字节。
     pub trampoline: Vec<u8>,
-    /// 钩子超出 rel32 可达、trampoline 带 relay。
+    /// 钩子超出 rel32 可达、trampoline 带 relay（此时 `trampoline` 为空）。
     pub via_relay: bool,
     /// 假定的 trampoline 偏移（相对入口）。
     pub trampoline_offset: u64,
@@ -410,7 +411,24 @@ fn trace_error(error: kotama_host::TraceError) -> ScanError {
     }
 }
 
-/// One host hook-plan failure as the registry's answer.
+/// An answer that says no: feasible false, a reason in relative offsets, no bytes.
+fn infeasible(reason: String) -> HookPlanOutcome {
+    HookPlanOutcome {
+        feasible: false,
+        reason: Some(reason),
+        bitness: 0,
+        overwrite: 0,
+        original: Vec::new(),
+        jump: Vec::new(),
+        trampoline: Vec::new(),
+        via_relay: false,
+        trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,
+    }
+}
+
+/// The hook-plan failures that are errors rather than answers: a module that
+/// cannot be resolved, an rva outside it, an architecture with no decoder.
+/// (`Refused` and `NotCode` are answers and never reach here.)
 fn hook_plan_error(error: kotama_host::HookPlanError) -> ScanError {
     match error {
         kotama_host::HookPlanError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {
@@ -429,12 +447,9 @@ fn hook_plan_error(error: kotama_host::HookPlanError) -> ScanError {
         kotama_host::HookPlanError::Unsupported => ScanError::Refused {
             reason: "no decoder for this architecture".to_string(),
         },
-        kotama_host::HookPlanError::NotCode => ScanError::Refused {
-            reason: "the entry is not in executable code".to_string(),
-        },
-        kotama_host::HookPlanError::Refused(error) => ScanError::Refused {
-            reason: error.to_string(),
-        },
+        kotama_host::HookPlanError::NotCode | kotama_host::HookPlanError::Refused(_) => {
+            unreachable!("answered as infeasible before this point")
+        }
     }
 }
 
@@ -1440,7 +1455,8 @@ impl Registry {
     /// 规划一个钩子（只读，不写目标）：入口 `entry_module`+`entry_rva` 跳到
     /// `hook_module`+`hook_rva`，trampoline 假定在入口 + `HOOK_PLAN_TRAMPOLINE_OFFSET`。
     /// 门 `ReadMemory`（规划只读内存）。不能放是**答案**不是错误：`feasible=false` +
-    /// `reason`（相对偏移）；模块解析不到才是 `ScanError::Refused`。
+    /// `reason`（相对偏移）——两个 rva 都查「在映像内」与「在可执行段」，同序；
+    /// 模块解析不到 / rva 越界才是 `ScanError::Refused`。
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
@@ -1470,30 +1486,12 @@ impl Registry {
                 trampoline_offset: plan.trampoline_offset,
             }),
             // A jump that cannot be placed is an answer: feasible false with the
-            // reason (offsets only).
-            Err(kotama_host::HookPlanError::Refused(error)) => Ok(HookPlanOutcome {
-                feasible: false,
-                reason: Some(error.to_string()),
-                bitness: 0,
-                overwrite: 0,
-                original: Vec::new(),
-                jump: Vec::new(),
-                trampoline: Vec::new(),
-                via_relay: false,
-                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,
-            }),
+            // reason (offsets only). A target that is not code is the same answer.
+            Err(kotama_host::HookPlanError::Refused(error)) => Ok(infeasible(error.to_string())),
             // mutate: M108 (an entry that is not code is answered as feasible)
-            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {
-                feasible: false,
-                reason: Some("the entry is not in executable code".to_string()),
-                bitness: 0,
-                overwrite: 0,
-                original: Vec::new(),
-                jump: Vec::new(),
-                trampoline: Vec::new(),
-                via_relay: false,
-                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,
-            }),
+            Err(kotama_host::HookPlanError::NotCode) => Ok(infeasible(
+                "the target is not in executable code".to_string(),
+            )),
             Err(error) => Err(hook_plan_error(error)),
         }
     }

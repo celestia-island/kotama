@@ -763,56 +763,101 @@ impl TargetProcess {
         let entry_image = self
             .live_image(entry_module)
             .map_err(HookPlanError::Resolve)?;
-        let hook_image = self
-            .live_image(hook_module)
-            .map_err(HookPlanError::Resolve)?;
+        // The same module for both is the common case (hooking one function
+        // of a module from another of it): one image read, not two.
+        let hook_image_own = if entry_module == hook_module {
+            None
+        } else {
+            Some(
+                self.live_image(hook_module)
+                    .map_err(HookPlanError::Resolve)?,
+            )
+        };
+        let hook_image = hook_image_own.as_ref().unwrap_or(&entry_image);
         let bitness = entry_image.arch.bitness();
         if bitness == 0 {
             return Err(HookPlanError::Unsupported);
         }
-        // A jump over data is not a hook: the prefix check would be decoding
-        // bytes that are not code.
-        if !entry_image
-            .segments()
-            .iter()
-            .any(|segment| segment.contains(entry_rva, 1) && segment.perms.execute)
-        {
-            return Err(HookPlanError::NotCode);
-        }
+        // Both addresses are checked the same way, and in the same order: in
+        // the image first, then in executable code. The hook target is code
+        // too - a jump into data is not a hook, and an rva past the image
+        // would otherwise add to an address that is nowhere.
+        let in_code = |image: &crate::live_elf::LiveElf, rva: u64| -> Result<(), HookPlanError> {
+            use kotama::AddressSpace as _;
+            let span = image
+                .segments()
+                .last()
+                .map_or(0, |segment| segment.rva + segment.size);
+            if rva >= span {
+                return Err(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange));
+            }
+            if !image
+                .segments()
+                .iter()
+                .any(|segment| segment.contains(rva, 1) && segment.perms.execute)
+            {
+                return Err(HookPlanError::NotCode);
+            }
+            Ok(())
+        };
+        in_code(&entry_image, entry_rva)?;
+        in_code(hook_image, hook_rva)?;
+        // The functions table is read once: it bounds the window and names
+        // the entries a jump must not strand.
+        let functions = self
+            .module_functions(entry_module)
+            .map_err(HookPlanError::Resolve)?;
+        // Up to 16 bytes from the entry - a 5-byte `E9 rel32` prefix covers at
+        // most a 15-byte instruction ahead of it - and never past the function
+        // when its length is known: the prefix must not read into the next one.
         let span = entry_image
             .segments()
             .last()
             .map_or(0, |segment| segment.rva + segment.size);
-        if entry_rva >= span {
-            return Err(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange));
-        }
-        // Up to 16 bytes from the entry: a 5-byte `E9 rel32` prefix covers at
-        // most a 15-byte instruction ahead of it.
-        let len = usize::try_from((span - entry_rva).min(16)).unwrap_or(16);
+        let function_end = functions
+            .iter()
+            .find(|function| function.rva == entry_rva)
+            .map(|function| entry_rva.saturating_add(function.size.max(1)));
+        let window = span
+            .saturating_sub(entry_rva)
+            .min(16)
+            .min(function_end.map_or(u64::MAX, |end| end.saturating_sub(entry_rva).max(1)));
+        let len = usize::try_from(window).map_err(|_| HookPlanError::Unsupported)?;
         let code = self
             .read_module(entry_module, entry_rva, len)
             .map_err(HookPlanError::Resolve)?;
         // Other known function entries of that module, relative to this entry.
-        let entries: Vec<u64> = self
-            .module_functions(entry_module)
-            .map_err(HookPlanError::Resolve)?
-            .into_iter()
-            .filter(|function| function.rva != entry_rva)
-            .map(|function| function.rva.wrapping_sub(entry_rva))
+        // A function before the entry wraps to a huge offset, which the prefix
+        // check cannot see as stranded - filtered here rather than relied on.
+        let entries: Vec<u64> = functions
+            .iter()
+            .filter(|function| function.rva > entry_rva)
+            .map(|function| function.rva - entry_rva)
             .collect();
         let entry = entry_image.base + entry_rva;
-        let hook = hook_image.base + hook_rva;
+        let hook = hook_image
+            .base
+            .checked_add(hook_rva)
+            .ok_or(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange))?;
         let trampoline = entry.wrapping_add(crate::HOOK_PLAN_TRAMPOLINE_OFFSET);
         let install =
             kotama_scan::install::plan_for(&code, &entries, bitness, entry, hook, trampoline)
                 .map_err(HookPlanError::Refused)?;
         let via_relay = kotama_scan::install::jump_bytes(entry, hook).is_err();
+        // The relay carries the hook's absolute address (8 bytes after `jmp
+        // [rip+0]`), and the base is not the wire's to know (#258): a relay
+        // plan answers its shape and withholds the trampoline bytes.
+        let trampoline = if via_relay {
+            Vec::new()
+        } else {
+            install.trampoline.bytes
+        };
         Ok(crate::HookPlan {
             bitness,
             overwrite: install.original.len(),
             original: install.original,
             jump: install.jump.bytes,
-            trampoline: install.trampoline.bytes,
+            trampoline,
             via_relay,
             trampoline_offset: crate::HOOK_PLAN_TRAMPOLINE_OFFSET,
         })

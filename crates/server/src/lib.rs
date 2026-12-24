@@ -21,7 +21,7 @@
 //!   that difference is inherited and documented in the module, not papered over.
 //!
 //! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
-//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules`, `live_read`, `module_overview`, `func_list`, `func_detail`, `xref_query`, `write_plan`, `write_apply`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks`, `live_trace` and `schema_get` run - each checked against the
+//! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules`, `live_read`, `module_overview`, `func_list`, `func_detail`, `xref_query`, `write_plan`, `write_apply`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks`, `live_trace`, `hook_plan` and `schema_get` run - each checked against the
 //!   catalogue's schema before it is dispatched; the other five are refused by name. Results are the protocol's
 //!   `CallToolResult` - one text block - not a bare object.
 //!

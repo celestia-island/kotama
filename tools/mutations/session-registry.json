@@ -90,8 +90,8 @@
     {
       "name": "M108 an entry that is not code is answered as feasible",
       "file": "r",
-      "find": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: false,",
-      "repl": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: true,"
+      "find": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(infeasible(\n                \"the target is not in executable code\".to_string(),\n            )),",
+      "repl": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: true,\n                reason: None,\n                bitness: 64,\n                overwrite: 5,\n                original: vec![0x90; 5],\n                jump: vec![0xE9, 0, 0, 0, 0],\n                trampoline: Vec::new(),\n                via_relay: false,\n                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,\n            }),"
     }
   ]
 }
