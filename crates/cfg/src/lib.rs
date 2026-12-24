@@ -501,24 +501,21 @@ fn live_body_limit(
     sections: &[SectionInfo],
     function: &FunctionEntry,
 ) -> Option<u64> {
-    functions
-        .iter()
-        .find(|entry| entry.rva == function.rva)
-        .and_then(|entry| {
-            functions
-                .iter()
-                .find(|next| next.rva > entry.rva)
-                .map(|next| next.rva)
-                .or_else(|| {
-                    sections
-                        .iter()
-                        .find(|section| {
-                            entry.rva >= section.rva
-                                && entry.rva < section.rva.saturating_add(section.size)
-                        })
-                        .map(|section| section.rva + section.size)
-                })
-        })
+    // `functions` is sorted by rva (discovery sorts), so the next entry is a
+    // binary search away. A linear find here made the pass that asks for every
+    // function's bound quadratic: 34.6k functions spent 6 s just on limits.
+    let at = functions
+        .binary_search_by_key(&function.rva, |entry| entry.rva)
+        .ok()?;
+    functions.get(at + 1).map(|next| next.rva).or_else(|| {
+        sections
+            .iter()
+            .find(|section| {
+                function.rva >= section.rva
+                    && function.rva < section.rva.saturating_add(section.size)
+            })
+            .map(|section| section.rva + section.size)
+    })
 }
 
 /// The identity block of a module, from the fields a loaded image already has.
