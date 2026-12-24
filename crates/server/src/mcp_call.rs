@@ -1702,9 +1702,10 @@ mod tests {
     /// malformed uri, a missing session or a module the target does not map is
     /// refused by name.
     ///
-    /// M71 (a malformed uri answered with the first function) and M72 (the page
-    /// is built off the file, not the image) are anchored at the handler and the
-    /// cfg door; this is the test that catches them.
+    /// M71 (a malformed uri answered with the first function), M73 (the live
+    /// base on the wire) and M74 (a malformed cursor taken as the first page) are
+    /// anchored at the handler and the projection, M72 (the page built off
+    /// nothing) at the cfg door; this is the test that catches them.
     #[cfg(target_os = "linux")]
     #[test]
     fn func_detail_answers_one_live_function_as_a_cfg_page() {
