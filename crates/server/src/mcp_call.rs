@@ -141,7 +141,8 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
         .and_then(Value::as_bool)
         .unwrap_or(false);
     // The registry opens the process: it is the crate that depends on the host,
-    // and the grant is built there - a face does not widen what a caller may hold.
+    // and the grant is built there. A face picks one of the two fixed shapes
+    // (read-only, or the write flag) - it never hands in a capability list.
     // A write session gets its own id so a read-only one for the same pid can
     // stay open beside it.
     let id = if write {
@@ -1243,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_with_a_write_capability_is_not_a_parameter() {
+    fn a_grant_object_is_not_a_parameter_a_caller_passes() {
         let registry = Registry::new();
         // The shape gate refuses the argument by name: a grant is not something
         // a caller passes (a write session is asked for with `write: true`, and
@@ -3570,6 +3571,14 @@ mod tests {
         )
         .expect_err("write must be a boolean");
         assert!(bad.message.contains("write"), "{bad:?}");
+        // Explicit write: false is not "the key is present": it asks for the same
+        // read-only session, which is already open under s<pid> - a duplicate.
+        let dup = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": false } }),
+        )
+        .expect_err("false asks for the same read-only session");
+        assert!(dup.message.contains("already registered"), "{dup:?}");
         // null is not a boolean either: the gate refuses it rather than reading it as absent.
         let bad = tools_call(
             &registry,

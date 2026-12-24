@@ -1000,4 +1000,36 @@ fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
             tool.name
         );
     }
+    // And where each type may sit: the root is an object, a property is a scalar
+    // or an array, and array items are the two types the array arm checks.
+    // Anything else would reach the gate and fall through without a check.
+    for tool in tools() {
+        let schema = &tool.schema;
+        assert_eq!(
+            schema["type"],
+            serde_json::json!("object"),
+            "{}: root",
+            tool.name
+        );
+        if let Some(properties) = schema["properties"].as_object() {
+            for (name, property) in properties {
+                let Some(kind) = property["type"].as_str() else {
+                    continue;
+                };
+                assert!(
+                    matches!(kind, "string" | "integer" | "array" | "boolean"),
+                    "{}: property {name} is a {kind} the gate would not check",
+                    tool.name
+                );
+                if kind == "array" {
+                    let item = property["items"]["type"].as_str().unwrap_or("");
+                    assert!(
+                        matches!(item, "string" | "integer"),
+                        "{}: items of {name} are {item}, not checked",
+                        tool.name
+                    );
+                }
+            }
+        }
+    }
 }
