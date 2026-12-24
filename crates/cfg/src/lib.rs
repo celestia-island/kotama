@@ -421,7 +421,9 @@ pub fn live_xrefs(
                     target.is_none(),
                 ));
             } else if edge.to == function {
-                callers.push(row(Some(uri_of(f.rva)), edge.insn, edge.insn, via, false));
+                // `rva` is the peer (the caller function's entry, matching a
+                // callee's target); `insn` is where the call is.
+                callers.push(row(Some(uri_of(f.rva)), f.rva, edge.insn, via, false));
             }
         }
     }

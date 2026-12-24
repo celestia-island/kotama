@@ -1011,6 +1011,18 @@ mod tests {
             assert_eq!(error.code, -32602, "{name}: {error:?}");
             assert!(error.message.contains(name), "{name}: {error:?}");
         }
+        // The other direction too: a name in the wired list must have a
+        // dispatch arm. An empty call may fail for its own reason, but it must
+        // not be answered as "declared but not served" - a tool listed here and
+        // dropped from the dispatch would otherwise pass this test.
+        for name in wired {
+            if let Err(error) = tools_call(&registry, &json!({ "name": name, "arguments": {} })) {
+                assert!(
+                    !error.message.contains("declared but not served"),
+                    "{name} is in the wired list but the dispatch does not serve it: {error:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2001,12 +2013,25 @@ mod tests {
         assert!(xrefs["callers"].is_array());
         assert!(xrefs["callees"].is_array());
         assert!(xrefs.get("base").is_none(), "no base on the wire");
-        // Every caller names a discovered function of this module and carries
-        // the call instruction; callees that are not functions say so.
-        for caller in xrefs["callers"].as_array().unwrap() {
-            assert!(caller["uri"]
-                .as_str()
-                .is_some_and(|u| u.starts_with(&format!("kotama://{module_id}/"))));
+        // The picked function is a call target, which does not mean a Call edge
+        // lands on its entry: calls through the PLT are indirect edges. Its
+        // caller list may be empty; the inbound edge is checked below, on one of
+        // its own callees - that edge is a Call by construction.
+        let callers = xrefs["callers"].as_array().unwrap();
+        // Every caller names a discovered function of this module, its rva is
+        // that function's own entry (matching a callee's target), and insn is
+        // where the call is.
+        for caller in callers {
+            let name = caller["uri"].as_str().expect("uri");
+            let rva_hex = caller["rva"].as_str().expect("rva");
+            assert!(
+                name.starts_with(&format!("kotama://{module_id}/")),
+                "{caller}"
+            );
+            assert!(
+                name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
+                "a caller's rva is its own entry: {caller}"
+            );
             assert!(caller["insn"].as_str().is_some_and(|s| s.starts_with("0x")));
             assert_eq!(caller["external"], json!(false));
         }
@@ -2017,6 +2042,26 @@ mod tests {
                 external,
                 "a uri iff the target is a function: {callee}"
             );
+        }
+        // Both lists are strictly ascending by (rva, insn) and de-duplicated.
+        for list in [&xrefs["callers"], &xrefs["callees"]] {
+            let mut prev: Option<(u64, u64)> = None;
+            for row in list.as_array().unwrap() {
+                let rva =
+                    u64::from_str_radix(row["rva"].as_str().unwrap().trim_start_matches("0x"), 16)
+                        .unwrap();
+                let insn =
+                    u64::from_str_radix(row["insn"].as_str().unwrap().trim_start_matches("0x"), 16)
+                        .unwrap();
+                if let Some(p) = prev {
+                    assert!(
+                        p < (rva, insn),
+                        "strictly ascending by (rva, insn): {p:?} then {:?}",
+                        (rva, insn)
+                    );
+                }
+                prev = Some((rva, insn));
+            }
         }
         // The callees are the function's call edges: the same set, by target,
         // as the func_detail page of the same uri reports.
@@ -2048,6 +2093,40 @@ mod tests {
             xref_targets, page_targets,
             "callees == the page's call edges by target"
         );
+        // An inbound edge is what makes the graph a graph: ask for the callers
+        // of a callee that is a known function - the picked function must be
+        // among them, by its own uri and entry.
+        let callee_uri = xrefs["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c["uri"].as_str())
+            .next()
+            .expect("the picked function calls a discovered function")
+            .to_string();
+        let back = tool_json(
+            &call(json!({ "session_id": id, "kind": "calls", "uri": callee_uri }))
+                .expect("answers"),
+        );
+        let back_callers = back["callers"].as_array().expect("callers");
+        assert!(
+            !back_callers.is_empty(),
+            "a callee of the picked function has a caller: {back}"
+        );
+        assert!(
+            back_callers
+                .iter()
+                .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+            "and it is the picked function, by uri and entry: {back}"
+        );
+        for caller in back_callers {
+            let name = caller["uri"].as_str().expect("uri");
+            let rva_hex = caller["rva"].as_str().expect("rva");
+            assert!(
+                name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
+                "{caller}"
+            );
+        }
         // Kinds with no live reading are refused by name, not answered empty.
         for kind in ["strings", "fields", "vtables"] {
             let refused = call(json!({ "session_id": id, "kind": kind, "uri": uri }))
