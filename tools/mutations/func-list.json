@@ -12,15 +12,21 @@
   "anchor_comments": true,
   "mutations": [
     {
-      "name": "M50 func_list answers without a session",
-      "file": "s",
-      "find": "        .ok_or_else(|| JsonRpcError::invalid_params(\"func_list needs a session_id\"))?;",
-      "repl": "        .unwrap_or(\"s1\");"
-    },
-    {
       "name": "M51 the table is not filtered",
       "file": "s",
       "find": "        if let Some(wanted) = evidence {\n            if !entry.evidence.iter().any(|e| e.short() == wanted) {\n                continue;\n            }\n        }",
+      "repl": ""
+    },
+    {
+      "name": "M54 a wrong-typed optional argument is taken as absent",
+      "file": "s",
+      "find": "    if let Some(tool) = kotama_mcp::tools().iter().find(|tool| tool.name == name) {\n        if let Some(violation) = kotama_mcp::check_arguments(tool, &arguments) {\n            return Err(JsonRpcError::invalid_params(&violation));\n        }\n    }",
+      "repl": ""
+    },
+    {
+      "name": "M55 name_contains on a live image answers an empty table instead of refusing",
+      "file": "s",
+      "find": "    if arguments.get(\"name_contains\").is_some() {\n        return Err(JsonRpcError::invalid_params(\n            \"func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)\",\n        ));\n    }",
       "repl": ""
     }
   ]

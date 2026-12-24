@@ -490,7 +490,8 @@ impl TargetProcess {
 
     /// 一个活体模块的函数表：`discover_with` 跑在活体映像上——节表取 PT_LOAD 合成的
     /// `LOAD` 条目，符号表为空（活体无 symtab），所以证据来自入口点 / 调用目标 /
-    /// `.pdata` 等不依赖符号的来源。与 CLI `live analyze` 同一条管线。
+    /// 指向可执行段的指针 / 序言目标——不依赖符号的来源（`.pdata` 是 PE 专属，
+    /// 活体 ELF 到不了）。与 CLI `live analyze` 同一条管线。
     ///
     /// # Errors
     /// 没有 `module_id` 对应的映像；读失败。

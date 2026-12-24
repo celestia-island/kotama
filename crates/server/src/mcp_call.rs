@@ -59,6 +59,16 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // Shape first, by the catalogue's own schema: a wrong-typed optional
+    // argument would otherwise read as absent in the handler and answer a
+    // question nobody asked. The check covers the declared-but-unserved tools
+    // too, so a refusal there is the same refusal whatever the shape.
+    // mutate: M54 (a wrong-typed optional argument is taken as absent)
+    if let Some(tool) = kotama_mcp::tools().iter().find(|tool| tool.name == name) {
+        if let Some(violation) = kotama_mcp::check_arguments(tool, &arguments) {
+            return Err(JsonRpcError::invalid_params(&violation));
+        }
+    }
     let session_id = || {
         arguments
             .get("session_id")
@@ -247,12 +257,16 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
 /// `kotama.functions/1` rows - the same shape the CLI and the desktop give - so
 /// an agent reads one dialect everywhere. Discovery runs on the live image
 /// with the symbol tables empty (a loaded image has no symtab), so the evidence
-/// is what the bytes alone give: the entry point, call targets, `.pdata`.
+/// is what the bytes alone give: the entry point, call targets, pointers into
+/// executable loads, prologue targets. (`.pdata` is PE-only; a live ELF never
+/// reaches it.)
 ///
 /// `next` is the last row's `rva`; the page continues after it.
 fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
-    // mutate: M50 (func_list answers without a session) and M51 (the table is not
-    // filtered) - the refusals and the filtered counts are what catch them.
+    // The session check is a second guard behind the shape gate (which already
+    // refuses a missing required argument); either alone makes the other dead
+    // code, so neither is a mutation row.
+    // mutate: M51 (the table is not filtered) - the filtered counts catch it.
     let session_id = arguments
         .get("session_id")
         .and_then(Value::as_str)
@@ -261,7 +275,15 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         .get("module_id")
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("func_list needs a module_id"))?;
-    let name_contains = arguments.get("name_contains").and_then(Value::as_str);
+    // A live image has no symbol table (it is not mapped), so every row's name
+    // is null: a name filter would answer "count: 0" for any name at all, which
+    // reads as "no such function". Refused by name; names come from the file.
+    // mutate: M55 (name_contains on a live image answers an empty table instead of refusing)
+    if arguments.get("name_contains").is_some() {
+        return Err(JsonRpcError::invalid_params(
+            "func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)",
+        ));
+    }
     let evidence = arguments.get("evidence").and_then(Value::as_str);
     let addr_range = match arguments.get("addr_range") {
         Some(Value::Array(range)) if range.len() == 2 => {
@@ -311,15 +333,6 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     for entry in functions {
         if let Some(low) = after {
             if entry.rva <= low {
-                continue;
-            }
-        }
-        if let Some(needle) = name_contains {
-            if !entry
-                .name
-                .as_deref()
-                .is_some_and(|name| name.contains(needle))
-            {
                 continue;
             }
         }
@@ -916,20 +929,20 @@ mod tests {
     #[test]
     fn opening_with_a_write_capability_is_not_a_parameter() {
         let registry = Registry::new();
-        let opened = tool_json(
-            &tools_call(
-                &registry,
-                &json!({ "name": "session_open", "arguments": {
-                "kind": "pid", "target": self_pid().to_string(),
-                "grant": { "capabilities": ["write-memory"] },
-            } }),
-            )
-            .expect("opens"),
-        );
-        let id = opened["session_id"].as_str().expect("an id");
-        let reference = registry.reference(id).expect("registered");
-        // The grant is what this method built, not what the caller sent.
-        assert!(!reference.grant.has(kotama_proto::Capability::WriteMemory));
+        // The shape gate refuses the argument by name: a grant is not something
+        // a caller passes, and before the gate this call opened a read-only
+        // session and silently dropped the grant. Either way the caller gets no
+        // write capability; a refusal is the louder answer.
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": {
+            "kind": "pid", "target": self_pid().to_string(),
+            "grant": { "capabilities": ["write-memory"] },
+        } }),
+        )
+        .expect_err("a grant is not an argument");
+        assert!(error.message.contains("grant"), "{error:?}");
+        assert!(registry.is_empty(), "no session was opened");
     }
 
     #[test]
@@ -1474,20 +1487,72 @@ mod tests {
                 && row["evidence"].is_array()
         }));
         assert_eq!(page["count"].as_u64().expect("count") as usize, rows.len());
-        // A full page hands back a cursor; the next page starts after the last row.
-        if let Some(next) = page["next"].as_str() {
-            let after = u64::from_str_radix(next.trim_start_matches("0x"), 16).expect("an rva");
-            assert_eq!(Some(after), rvas.last().copied());
-            let second = tool_json(
-                &call(json!({ "session_id": id, "module_id": module_id, "next": next }))
-                    .expect("answers"),
-            );
-            let first = parse(&second["functions"][0]);
-            assert!(
-                first > after,
-                "the cursor is exclusive: {first:x} > {after:x}"
-            );
-        }
+        // A full page is 256 rows, and the next page really continues after it.
+        assert_eq!(
+            rows.len(),
+            256,
+            "the first page of the test binary is full: {}",
+            rows.len()
+        );
+        let next = page["next"]
+            .as_str()
+            .expect("a full page hands back a cursor");
+        let second = tool_json(
+            &call(json!({ "session_id": id, "module_id": module_id, "next": next }))
+                .expect("answers"),
+        );
+        let second_rows = second["functions"].as_array().expect("rows");
+        assert!(!second_rows.is_empty(), "there is a second page: {second}");
+        assert_eq!(
+            second["module_id"],
+            module_id.as_str(),
+            "the next page names the module too"
+        );
+        let first_rva = u64::from_str_radix(
+            second_rows[0]["rva"]
+                .as_str()
+                .expect("hex")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("an rva");
+        assert!(
+            first_rva > rvas[rvas.len() - 1],
+            "the cursor is exclusive: {first_rva:x} > {:x}",
+            rvas[rvas.len() - 1]
+        );
+        // name_contains is refused by name: a live image has no symbol names.
+        let refused =
+            call(json!({ "session_id": id, "module_id": module_id, "name_contains": "main" }))
+                .expect_err("no names on a live image");
+        assert!(
+            refused.message.contains("no symbol names"),
+            "{}",
+            refused.message
+        );
+        // A wrong-typed optional argument is refused by the schema, not taken as absent.
+        let refused =
+            call(json!({ "session_id": id, "module_id": module_id, "evidence": ["entry"] }))
+                .expect_err("an array where a string belongs");
+        assert!(
+            refused.message.contains("evidence is a string"),
+            "{}",
+            refused.message
+        );
+        let refused = call(json!({ "session_id": id, "module_id": module_id, "next": 4096 }))
+            .expect_err("a number where a string belongs");
+        assert!(
+            refused.message.contains("next is a string"),
+            "{}",
+            refused.message
+        );
+        let refused = call(json!({ "session_id": id, "module_id": module_id, "no_such_arg": 1 }))
+            .expect_err("an unknown argument");
+        assert!(
+            refused.message.contains("not an argument"),
+            "{}",
+            refused.message
+        );
         // The evidence filter narrows to rows that carry it; an unknown kind gives none.
         let evidence = rows[0]["evidence"][0]
             .as_str()
@@ -1722,7 +1787,7 @@ mod tests {
         &json!({ "name": "scan_start", "arguments": { "session_id": id, "kind": "i16", "value": 1 } }),
     )
     .expect_err("unknown kind");
-        assert!(format!("{bad:?}").contains("unknown kind"), "{bad:?}");
+        assert!(format!("{bad:?}").contains("kind is one of"), "{bad:?}");
         drop(sentinel);
     }
 

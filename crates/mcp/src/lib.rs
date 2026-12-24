@@ -180,6 +180,117 @@ pub struct ToolSpec {
 }
 
 mod catalog;
+
+/// Check `arguments` against a tool's schema before it reaches the handler.
+///
+/// The catalogue's schemas are a fixed subset - `type` (string / integer /
+/// array), `enum`, `minimum`, `items`, `minItems` / `maxItems`, `required`,
+/// and `additionalProperties: false` - so this is that subset and nothing
+/// more: no pattern, no reference. A handler that reads an optional argument
+/// with `and_then(Value::as_str)` would otherwise take a wrong-typed value
+/// as absent and answer a question nobody asked; the door refuses it by name
+/// instead. Semantics stay with the handler: this checks shape, not meaning.
+///
+/// Returns the first violation as a message, or `None` when the shape fits.
+#[must_use]
+pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let object = arguments.as_object()?;
+    let schema = &tool.schema;
+    let properties = schema.get("properties").and_then(Value::as_object)?;
+    let name = tool.name;
+    // A key the schema does not declare: the schema says additionalProperties
+    // is false, so this is a refusal and not a silent drop.
+    if let Some(unknown) = object.keys().find(|key| !properties.contains_key(*key)) {
+        return Some(format!(
+            "{name}: {unknown:?} is not an argument of this tool"
+        ));
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        if let Some(missing) = required
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|key| !object.contains_key(*key))
+        {
+            return Some(format!("{name} needs {missing}"));
+        }
+    }
+    for (key, value) in object {
+        let property = &properties[key];
+        let expected = property.get("type").and_then(Value::as_str).unwrap_or("");
+        let fits = match expected {
+            "string" => value.is_string(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "array" => value.is_array(),
+            _ => true,
+        };
+        if !fits {
+            return Some(format!(
+                "{name}: {key} is a {expected}, not {}",
+                kind(value)
+            ));
+        }
+        if let Some(choices) = property.get("enum").and_then(Value::as_array) {
+            if !choices.contains(value) {
+                return Some(format!("{name}: {key} is one of {choices:?}"));
+            }
+        }
+        if let Some(minimum) = property.get("minimum").and_then(Value::as_i64) {
+            if let Some(number) = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+            {
+                if number < i128::from(minimum) {
+                    return Some(format!("{name}: {key} is at least {minimum}"));
+                }
+            }
+        }
+        if let Some(items) = value.as_array() {
+            let count = items.len();
+            if let Some(min) = property.get("minItems").and_then(Value::as_u64) {
+                if u64::try_from(count).ok().is_some_and(|n| n < min) {
+                    return Some(format!("{name}: {key} has at least {min} items"));
+                }
+            }
+            if let Some(max) = property.get("maxItems").and_then(Value::as_u64) {
+                if u64::try_from(count).ok().is_some_and(|n| n > max) {
+                    return Some(format!("{name}: {key} has at most {max} items"));
+                }
+            }
+            if let Some(item_type) = property
+                .get("items")
+                .and_then(|items| items.get("type"))
+                .and_then(Value::as_str)
+            {
+                if let Some(bad) = items.iter().position(|item| match item_type {
+                    "string" => !item.is_string(),
+                    "integer" => !item.is_i64() && !item.is_u64(),
+                    _ => false,
+                }) {
+                    return Some(format!(
+                        "{name}: {key}[{bad}] is a {item_type}, not {}",
+                        kind(&items[bad])
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn kind(value: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+        Value::Object(_) => "an object",
+    }
+}
+
 pub use budget::wire_tools;
 pub use catalog::tools;
 mod budget;
