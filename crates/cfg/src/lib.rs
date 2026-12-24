@@ -352,18 +352,28 @@ pub struct LiveImage<'a, S> {
 /// Who calls a live function and who it calls - the `calls` cross-references
 /// of one `kotama://<module_id>/<rva>`, read off the image as the target maps
 /// it now. One discovery and one `build_cfg` per discovered function build the
-/// whole call graph (a few seconds on a test binary), and both lists are cut
-/// from it. The shape is the face's own - `callers` / `callees` of
+/// whole call graph - at the same body width `live_project` gives its
+/// function, `live_body_limit`, so the two ports see the same call edges (a
+/// `None` width reads only the inferred size and disagrees on a tenth to half
+/// of the functions). Each `build_cfg` is bounded by the next discovered
+/// function, so the pass costs about four times a discovery on a test binary.
+/// The shape is the face's own - `callers` / `callees` of
 /// `{uri, rva, insn, via, external}` - not a contract DTO yet: there is no
 /// consumer besides the wire.
 ///
-/// A `callees` entry whose target is not a discovered function has `uri: null`
-/// and `external: true`: the address is given, the function is not known to
-/// exist. The other kinds the catalogue names (`strings`, `fields`, `vtables`)
-/// have no live reading today.
+/// `external` is the edge's own flag (the target lies outside the function
+/// whose blocks the edge starts in), the same meaning the cfg page's edges
+/// carry. A `callees` entry whose target is not a discovered function has
+/// `uri: null`: the address is given, the function is not known to exist. A
+/// self-call lands in `callers` as well as `callees`. The other kinds the
+/// catalogue names (`strings`, `fields`, `vtables`) have no live reading
+/// today.
 ///
 /// # Errors
-/// [`CfgError::NoFunction`] when `function` names no discovered function.
+/// [`CfgError::NoFunction`] when `function` names no discovered function;
+/// [`CfgError::NoGraph`] when the lifter cannot read the architecture (any
+/// architecture but x86 / x86_64) - refused by name, not answered as an empty
+/// graph.
 pub fn live_xrefs(
     LiveImage {
         module_id,

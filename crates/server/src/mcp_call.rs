@@ -463,8 +463,9 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
 /// who it calls - off the image the session maps now. `kind` is `calls`; the
 /// other kinds the catalogue names (`strings`, `fields`, `vtables`) have no
 /// live reading today and are refused by name rather than answered empty.
-/// The uri is `kotama://<module_id>/<rva>`; a `module_id` alone names no
-/// function and is refused the same way.
+/// The uri is `kotama://<module_id>/<rva>`: a `module_id` alone names no
+/// function, and the catalogue carries no such parameter - the shape gate
+/// refuses one as an unknown key before the handler is reached.
 fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
