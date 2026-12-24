@@ -874,6 +874,14 @@ fn check_arguments_enforces_each_keyword_it_implements() {
             serde_json::json!({ "s": "a", "n": "1", "arr": [1, 2] }),
             "n is a integer, not a string",
         ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": 5 }),
+            "arr is a array, not a number",
+        ),
+        (
+            serde_json::json!({ "s": 1, "n": 1, "arr": [1, 2] }),
+            "s is a string, not a number",
+        ),
         (serde_json::json!({ "s": "a", "n": 1 }), "needs arr"),
         (
             serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "extra": 1 }),
