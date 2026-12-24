@@ -534,7 +534,12 @@ fn write_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
         JsonRpcError::invalid_params("write_plan: uri is kotama://<module_id>/<rva>")
     })?;
-    let bytes = parse_hex_bytes("write_plan", kotama_registry::MAX_PLAN_BYTES, bytes_hex)?;
+    let bytes = parse_hex_bytes(
+        "write_plan",
+        "bytes_hex",
+        kotama_registry::MAX_PLAN_BYTES,
+        bytes_hex,
+    )?;
     let plan = registry
         .write_plan(session_id, &key.module.to_hex(), key.rva, &bytes)
         .map_err(|error| match error {
@@ -708,7 +713,7 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                     .ok_or_else(|| {
                         JsonRpcError::invalid_params("scan_start: bytes value must be a hex string")
                     })
-                    .and_then(|v| parse_hex_bytes("scan_start", 64, v))?,
+                    .and_then(|v| parse_hex_bytes("scan_start", "bytes", 64, v))?,
             ),
             other => {
                 return Err(JsonRpcError::invalid_params(&format!(
@@ -741,10 +746,15 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
 
 /// 十六进制字节串：可选 `0x` 前缀、非空、偶数长、全为 hex 数字、至多 `max_bytes` 字节。
 /// 错误文案带 `tool` 名——`scan_start` 的搜索模式与 `write_plan` 的写入内容共用这一条
-/// 路径，负例只需钉一次。
-fn parse_hex_bytes(tool: &str, max_bytes: usize, text: &str) -> Result<Vec<u8>, JsonRpcError> {
+/// 路径；负例按工具各钉一次（两边的参数名不同，文案要对得上）。
+fn parse_hex_bytes(
+    tool: &str,
+    parameter: &str,
+    max_bytes: usize,
+    text: &str,
+) -> Result<Vec<u8>, JsonRpcError> {
     let body = text.strip_prefix("0x").unwrap_or(text);
-    let say = |what: &str| JsonRpcError::invalid_params(&format!("{tool}: bytes value {what}"));
+    let say = |what: &str| JsonRpcError::invalid_params(&format!("{tool}: {parameter} {what}"));
     if body.is_empty() {
         return Err(say("must not be empty"));
     }
@@ -762,12 +772,8 @@ fn parse_hex_bytes(tool: &str, max_bytes: usize, text: &str) -> Result<Vec<u8>, 
     }
     let mut out = Vec::with_capacity(body.len() / 2);
     for pair in body.as_bytes().chunks(2) {
-        let pair = std::str::from_utf8(pair).map_err(|_| {
-            JsonRpcError::invalid_params(&format!("{tool}: bytes hex must be ASCII"))
-        })?;
-        let byte = u8::from_str_radix(pair, 16).map_err(|_| {
-            JsonRpcError::invalid_params(&format!("{tool}: bytes hex has a bad digit"))
-        })?;
+        let pair = std::str::from_utf8(pair).map_err(|_| say("must be ASCII"))?;
+        let byte = u8::from_str_radix(pair, 16).map_err(|_| say("has a bad digit"))?;
         out.push(byte);
     }
     Ok(out)
@@ -2470,7 +2476,7 @@ mod tests {
             )
             .expect_err("a malformed hex string");
             assert!(
-                refused.message.contains("write_plan: bytes value"),
+                refused.message.contains("write_plan: bytes_hex"),
                 "{bad:?}: {}",
                 refused.message
             );
