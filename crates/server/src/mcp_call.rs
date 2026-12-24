@@ -2481,14 +2481,30 @@ mod tests {
                 refused.message
             );
         }
+        // Exactly at the ceiling is a plan; one byte more is refused by name,
+        // with the number in the message - the boundary is the registry's own.
+        let at_ceiling = "00".repeat(kotama_registry::MAX_PLAN_BYTES);
+        let full_plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": at_ceiling } }),
+            )
+            .expect("a plan at the ceiling"),
+        );
+        assert_eq!(full_plan["length"], json!(kotama_registry::MAX_PLAN_BYTES));
         let huge = "00".repeat(kotama_registry::MAX_PLAN_BYTES + 1);
         let refused = tools_call(
             &registry,
             &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": huge } }),
         )
         .expect_err("over the ceiling");
-        assert!(refused.message.contains("at most"), "{}", refused.message);
-        // With the 0x and in either case the same bytes are planned.
+        assert_eq!(
+            refused.message,
+            format!(
+                "Invalid params: write_plan: bytes_hex is at most {} bytes",
+                kotama_registry::MAX_PLAN_BYTES
+            )
+        );
         let with_prefix = tool_json(&tools_call(
             &registry,
             &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": "0x9090" } }),
