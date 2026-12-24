@@ -2671,7 +2671,8 @@ mod tests {
                 .any(|h| h.as_str() == Some(&format!("0x{blob_address:x}"))),
             "the sentinel blob is a hit: {bytes}"
         );
-        // An odd or empty hex string is refused before any scan runs.
+        // An odd or empty hex string is refused before any scan runs, and so is
+        // one byte over the 64-byte pattern ceiling; exactly 64 is accepted.
         for bad_value in ["abc", "", "zz", "00+a", &"ab".repeat(65)] {
             let bad = tools_call(
                 &registry,
@@ -2682,6 +2683,19 @@ mod tests {
             .expect_err("bad bytes");
             assert!(format!("{bad:?}").contains("scan_start: bytes"), "{bad:?}");
         }
+        let at_ceiling = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id, "kind": "bytes", "value": "ab".repeat(64),
+            } }),
+            )
+            .expect("a 64-byte pattern scans"),
+        );
+        assert!(
+            at_ceiling["count"].is_u64(),
+            "answered a scan: {at_ceiling}"
+        );
         // A session that does not exist is refused by the door, not answered.
         let ghost = tools_call(
             &registry,
