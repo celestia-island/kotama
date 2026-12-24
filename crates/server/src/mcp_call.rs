@@ -1001,9 +1001,15 @@ mod tests {
             .filter(|tool| !wired.contains(&tool.name))
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
-        assert!(
-            refused.len() >= 9,
-            "most of the catalog is not served: {refused:?}"
+        // The count is exact, not a floor: a name dropped from this list (and
+        // so pushed into refused) has to fail here, or a tool can fall out of
+        // the wired list unnoticed. (Empty calls never reach the dispatch's
+        // "not served" branch - the shape gate refuses missing required
+        // arguments first - so the list and the count are what hold it.)
+        assert_eq!(
+            refused.len(),
+            9,
+            "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
             let error = tools_call(&registry, &json!({ "name": name, "arguments": {} }))
@@ -1011,18 +1017,9 @@ mod tests {
             assert_eq!(error.code, -32602, "{name}: {error:?}");
             assert!(error.message.contains(name), "{name}: {error:?}");
         }
-        // The other direction too: a name in the wired list must have a
-        // dispatch arm. An empty call may fail for its own reason, but it must
-        // not be answered as "declared but not served" - a tool listed here and
-        // dropped from the dispatch would otherwise pass this test.
-        for name in wired {
-            if let Err(error) = tools_call(&registry, &json!({ "name": name, "arguments": {} })) {
-                assert!(
-                    !error.message.contains("declared but not served"),
-                    "{name} is in the wired list but the dispatch does not serve it: {error:?}"
-                );
-            }
-        }
+        // The other direction - a wired name with no dispatch arm - is held by
+        // the wired tool's own test, which calls it for real and would hear
+        // "declared but not served" if the arm were gone.
     }
 
     #[test]

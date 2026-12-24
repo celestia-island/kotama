@@ -427,17 +427,16 @@ pub fn live_xrefs(
             }
         }
     }
+    // By address, not by the spelling: hex has no leading zeros, so the
+    // strings would sort 0x1000 before 0x800.
     let sort = |list: &mut Vec<serde_json::Value>| {
-        list.sort_by(|a, b| {
-            (
-                &a["rva"].as_str().unwrap_or(""),
-                &a["insn"].as_str().unwrap_or(""),
-            )
-                .cmp(&(
-                    &b["rva"].as_str().unwrap_or(""),
-                    &b["insn"].as_str().unwrap_or(""),
-                ))
-        });
+        let number = |value: &serde_json::Value| {
+            value
+                .as_str()
+                .and_then(|hex| u64::from_str_radix(hex.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(u64::MAX)
+        };
+        list.sort_by_key(|row| (number(&row["rva"]), number(&row["insn"])));
         list.dedup_by(|a, b| a["rva"] == b["rva"] && a["insn"] == b["insn"]);
     };
     sort(&mut callers);
