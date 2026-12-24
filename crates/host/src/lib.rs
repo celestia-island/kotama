@@ -237,9 +237,18 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// 一次 INT3 命中的统计（断点地址 + 次数）。纯数据，跨平台可命名——registry 的
+/// `trace` 门与面的桩都要能说出它的类型。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HitReport {
+    /// 断点地址（绝对；面换成 rva 再上线）。
+    pub address: u64,
+    /// 命中次数。
+    pub hits: u64,
+}
+
 /// trace 路口的错误。分离失败时把已收集的命中带回——丢了它们就是
 /// 把 trace 看见的东西藏起来。
-#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub enum TraceError {
     /// uri 解不出（同 `read_module`）。
@@ -253,7 +262,7 @@ pub enum TraceError {
     /// 跑完了、命中在手，但分离失败。命中随错误带回。
     Detach {
         /// 跑期间收集到的命中。
-        hits: Box<[crate::trace::HitReport]>,
+        hits: Box<[HitReport]>,
         /// 分离的错误。
         error: HostError,
     },
@@ -261,7 +270,6 @@ pub enum TraceError {
     Host(HostError),
 }
 
-#[cfg(target_os = "linux")]
 impl std::fmt::Display for TraceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -282,7 +290,6 @@ impl std::fmt::Display for TraceError {
     }
 }
 
-#[cfg(target_os = "linux")]
 impl std::error::Error for TraceError {}
 
 impl TargetProcess {
@@ -569,7 +576,7 @@ impl TargetProcess {
         module_id: &str,
         rva: u64,
         duration: std::time::Duration,
-    ) -> Result<Vec<crate::trace::HitReport>, TraceError> {
+    ) -> Result<Vec<HitReport>, TraceError> {
         let address = self
             .resolve_module(module_id, rva, 1)
             .map_err(TraceError::Resolve)?;

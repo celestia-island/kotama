@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Sixteen tools are wired. `session_open` and `session_status` are the door -
+//! Seventeen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other seven are declared in the catalog,
+//! The other six are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! seven is answered with an error that names it, not with a result invented to
+//! six is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the seven on purpose: #240 took it
+//! nothing behind it. `session_close` is among the six on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -93,6 +93,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         // mutate: M15 (schema_get dropped from the dispatch: the tool answers nothing)
         "schema_get" => schema_get(&arguments),
         "live_stacks" => live_stacks(registry, &arguments),
+        "live_trace" => live_trace(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -601,6 +602,57 @@ fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// `live_trace`: count INT3 breakpoint hits at one live function's entry for a
+/// bounded time, then detach. The target's main thread is held for that long -
+/// the gate is `Trace`, which no read-only session holds - and a multi-threaded
+/// target is refused by name (the lane attaches the main thread only). Hits are
+/// reported at the rva asked for; no absolute address goes out.
+fn live_trace(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_trace needs a session_id"))?;
+    let uri = arguments
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_trace needs a uri"))?;
+    let duration_ms = arguments
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| JsonRpcError::invalid_params("live_trace needs duration_ms"))?;
+    // The catalogue says 1..=60000; the face checks it again.
+    if !(1..=60000).contains(&duration_ms) {
+        return Err(JsonRpcError::invalid_params(
+            "live_trace: duration_ms is 1..=60000",
+        ));
+    }
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("live_trace: uri is kotama://<module_id>/<rva>")
+    })?;
+    let outcome = registry
+        .trace(
+            session_id,
+            &key.module.to_hex(),
+            key.rva,
+            std::time::Duration::from_millis(duration_ms),
+        )
+        .map_err(|error| match error {
+            // The host's words carry the OS's - which target, which page - and
+            // are folded like live_read does. A refusal by name (no Trace, a
+            // multi-threaded target) is the registry's own words and passes through.
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("live_trace: the trace failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("live_trace: {other}")),
+        })?;
+    Ok(json!({
+        "module_id": outcome.module_id,
+        "uri": uri,
+        "rva": format!("0x{:x}", outcome.rva),
+        "hits": outcome.hits,
+        "duration_ms": outcome.duration_ms,
+    }))
+}
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -1084,6 +1136,7 @@ mod tests {
             "snapshot_diff",
             "ptr_scan",
             "live_stacks",
+            "live_trace",
             "schema_get",
         ];
         let refused = kotama_mcp::tools()
@@ -1098,7 +1151,7 @@ mod tests {
         // arguments first - so the list and the count are what hold it.)
         assert_eq!(
             refused.len(),
-            7,
+            6,
             "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
@@ -2511,6 +2564,122 @@ mod tests {
         )
         .expect("plans"));
         assert_eq!(with_prefix["new_hex"], json!("9090"));
+    }
+
+    /// `live_trace` is gated on `Trace` (a read-only session is refused by
+    /// name, not answered zero), and a session that holds it gets the hits at
+    /// the rva it asked for - no absolute address on the wire.
+    ///
+    /// M100 (trace gated on ReadMemory) is anchored at the registry door; this
+    /// is the test that catches it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_trace_needs_trace_and_answers_hits_at_the_rva() {
+        let registry = Registry::new();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i32::try_from(child.id()).expect("pid fits");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // Granted Trace through the registry (the face does not hand it out):
+        // open read-only, then re-register the same handle with the wider grant.
+        registry.open_read_only("ro", pid).expect("opens");
+        let reference = registry.reference("ro").expect("registered");
+        let process = kotama_host::TargetProcess::open(reference.target.pid()).expect("open");
+        registry
+            .register(
+                "tr",
+                kotama_host::control::Session::read_only(process),
+                kotama_proto::Grant::read_only().with(kotama_proto::Capability::Trace),
+            )
+            .expect("registers");
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": "tr" } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| m["path"].as_str().is_some_and(|p| p.ends_with("sleep")))
+            .expect("sleep is mapped")["module_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let overview = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": "tr", "module_id": module_id } }),
+            )
+            .expect("overview"),
+        );
+        let entry = overview["entry_rva"]
+            .as_str()
+            .expect("an entry")
+            .to_string();
+        let uri = format!("kotama://{module_id}/{}", entry.trim_start_matches("0x"));
+        // A read-only session is refused by name: stopping a thread is not reading it.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_trace", "arguments": { "session_id": "ro", "uri": uri, "duration_ms": 50 } }),
+        )
+        .expect_err("a read-only session cannot trace");
+        assert!(refused.message.contains("denied"), "{}", refused.message);
+        // The boundary is enforced at the door: the shape gate reads the
+        // catalogue's minimum/maximum before the handler is reached.
+        for (bad, word) in [(0u64, "at least 1"), (60001, "at most 60000")] {
+            let refused = tools_call(
+                &registry,
+                &json!({ "name": "live_trace", "arguments": { "session_id": "tr", "uri": uri, "duration_ms": bad } }),
+            )
+            .expect_err("out of range");
+            assert!(refused.message.contains(word), "{bad}: {}", refused.message);
+        }
+        // A session with Trace gets the shape back at the rva asked for. The
+        // target's entry ran before the breakpoint went in, so zero hits is the
+        // honest count here; the positive count is the host e2e's to pin.
+        let traced = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_trace", "arguments": { "session_id": "tr", "uri": uri, "duration_ms": 50 } }),
+            )
+            .expect("traces"),
+        );
+        assert_eq!(traced["module_id"], module_id.as_str());
+        assert_eq!(traced["uri"], uri.as_str());
+        assert_eq!(traced["rva"], entry.as_str());
+        assert_eq!(traced["hits"], json!(0), "{traced}");
+        assert_eq!(traced["duration_ms"], json!(50));
+        assert!(traced.get("base").is_none(), "no base on the wire");
+        assert!(
+            traced.get("address").is_none(),
+            "no absolute address on the wire"
+        );
+        // A malformed uri and a missing session are refused by name.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_trace", "arguments": { "session_id": "tr", "uri": "nope", "duration_ms": 50 } }),
+        )
+        .expect_err("a malformed uri");
+        assert!(refused.message.contains("uri"), "{}", refused.message);
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_trace", "arguments": { "uri": uri, "duration_ms": 50 } }),
+        )
+        .expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的

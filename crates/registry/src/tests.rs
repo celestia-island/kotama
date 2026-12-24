@@ -1650,3 +1650,56 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
     ));
     SCRATCH.store(0x0102_0304_0506_0708, Ordering::SeqCst);
 }
+
+/// `trace` 门是 `Trace`（只读会话拒）；自进程是多线程目标——按名拒，且**不**把它答成
+/// 零命中。停目标线程是自己的能力，不是读它。
+///
+/// mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)
+#[cfg(target_os = "linux")]
+#[test]
+fn trace_is_gated_on_trace_and_refuses_a_multi_threaded_target_by_name() {
+    let registry = Registry::new();
+    registry
+        .register("ro", live_session(), Grant::read_only())
+        .expect("registers");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    // A read-only session is refused, and the refusal is audited.
+    let before = registry.audit().len();
+    assert!(matches!(
+        registry.trace("ro", &module_id, 0, std::time::Duration::from_millis(10)),
+        Err(ScanError::Denied(_))
+    ));
+    let audit = registry.audit();
+    let decision = audit[before..]
+        .iter()
+        .find(|d| d.capability == Capability::Trace)
+        .expect("the trace decision is on the audit");
+    assert_eq!(decision.verdict, Verdict::Refused);
+    // A session with Trace, on this multi-threaded test process: refused by
+    // name with the thread count, not answered as zero hits.
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    registry
+        .register(
+            "tr",
+            Session::read_only(process),
+            Grant::read_only().with(Capability::Trace),
+        )
+        .expect("registers");
+    let Err(ScanError::Host(error)) =
+        registry.trace("tr", &module_id, 0, std::time::Duration::from_millis(10))
+    else {
+        panic!("a multi-threaded target is refused, not traced");
+    };
+    let words = error.to_string();
+    assert!(
+        words.contains("main thread only") && words.contains("threads"),
+        "{words}"
+    );
+}

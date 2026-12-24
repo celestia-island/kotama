@@ -319,6 +319,19 @@ pub struct StackOutcome {
     pub skipped: u32,
 }
 
+/// 一次 INT3 断点计数的结果：命中按 rva 报（**不带绝对地址**，#258）。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TraceOutcome {
+    /// 断点所在的模块内容指纹。
+    pub module_id: String,
+    /// 断点 RVA（请求的那个——host 只会在这一个地址上命中）。
+    pub rva: u64,
+    /// 命中次数。
+    pub hits: u64,
+    /// 目标线程被停住的毫秒数（请求的 `duration`）。
+    pub duration_ms: u64,
+}
+
 /// 一条稳定身份的指针链：锚是 `kotama://<module_id>/<rva>`，不是裸指针。
 #[derive(Clone, Debug)]
 pub struct PtrChain {
@@ -1252,6 +1265,86 @@ impl Registry {
             rva,
             length: new.len(),
         })
+    }
+    /// 在一个活体函数入口下 INT3 断点、跑 `duration_ms`、数命中、分离。门是 `Trace`
+    /// （与 [`stack`](Self::stack) 同：停目标线程不是读它）。**只附加主线程**：多线程
+    /// 目标按名拒（host 的 `Refused`）。命中的绝对地址在这里换成 rva——`HitReport.address`
+    /// 减去映像 bias（`live_image().base`，不是 `ModuleInfo.base`）；基址不上线。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `Trace`;
+    /// `ScanError::Host` for a multi-threaded target, an attach/breakpoint failure,
+    /// or a detach failure (the hits come back inside the host's error and are
+    /// not answered as a success).
+    #[cfg(target_os = "linux")]
+    pub fn trace(
+        &self,
+        id: &str,
+        module_id: &str,
+        rva: u64,
+        duration: std::time::Duration,
+    ) -> Result<TraceOutcome, ScanError> {
+        // mutate: M100 (trace gated on ReadMemory: a read-only session may stop the target)
+        let (verdict, handle) = self.authorize_handle(id, Capability::Trace);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let reports = handle
+            // mutate: M102 (a multi-threaded target is answered as zero hits)
+            .trace_module(module_id, rva, duration)
+            .map_err(|error| match error {
+                kotama_host::TraceError::Resolve(read) => match read {
+                    kotama_host::ReadModuleError::Host(error) => ScanError::Host(error),
+                    other => ScanError::Host(kotama_host::HostError::Proc(other.to_string())),
+                },
+                kotama_host::TraceError::Refused(threads) => {
+                    ScanError::Host(kotama_host::HostError::Proc(format!(
+                        "trace attaches the main thread only; this target has {threads} threads"
+                    )))
+                }
+                kotama_host::TraceError::Attach(error)
+                | kotama_host::TraceError::Run(error)
+                | kotama_host::TraceError::Host(error) => ScanError::Host(error),
+                // A failed detach after hits were counted: the hits ride inside the
+                // error and are not answered as a result - a target left stopped is
+                // a failure whatever was seen.
+                kotama_host::TraceError::Detach { hits, error } => {
+                    ScanError::Host(kotama_host::HostError::Proc(format!(
+                        "detach failed after {} hit(s): {error}",
+                        hits.len()
+                    )))
+                }
+            })?;
+        // The host reports the breakpoint's absolute address; the wire gets the
+        // rva it was asked for. One breakpoint, so every hit is at that address.
+        let hits = reports.iter().map(|report| report.hits).sum();
+        Ok(TraceOutcome {
+            module_id: module_id.to_string(),
+            rva,
+            hits,
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+
+    /// 非 Linux 平台没有 INT3 车道（host 恒 `Unsupported`）。
+    ///
+    /// # Errors
+    /// 恒 `ScanError::Host(Unsupported)`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn trace(
+        &self,
+        id: &str,
+        _module_id: &str,
+        _rva: u64,
+        _duration: std::time::Duration,
+    ) -> Result<TraceOutcome, ScanError> {
+        let (verdict, _handle) = self.authorize_handle(id, Capability::Trace);
+        // The decision is still audited; a granted session on a platform with
+        // no ptrace lane is answered Unsupported, not silently empty.
+        if _handle.is_none() {
+            return Err(ScanError::Denied(verdict));
+        }
+        Err(ScanError::Host(kotama_host::HostError::Unsupported(
+            "INT3 tracing comes from the Linux ptrace lane",
+        )))
     }
     /// The reference for a session, if it is registered.
     #[must_use]

@@ -27,15 +27,7 @@ struct Breakpoint {
     original: u8,
 }
 
-/// 一次命中的统计。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct HitReport {
-    /// 断点地址。
-    pub address: u64,
-    /// 命中次数。
-    pub hits: u64,
-}
-
+use crate::HitReport;
 /// ptrace 会话：附加 → 下断点 → 跑 → 分离。
 pub struct TraceSession {
     pid: i32,
