@@ -449,8 +449,9 @@ impl std::error::Error for PlanError {
     }
 }
 
-/// 写计划 / 应用最多覆盖的字节数。
-const MAX_PLAN_BYTES: usize = 4096;
+/// 写计划 / 应用最多覆盖的字节数。公开：面在解析 `bytes_hex` 时就按它拒，不必把 8192 个
+/// hex 字符先解成字节再被注册表拒掉。
+pub const MAX_PLAN_BYTES: usize = 4096;
 /// 一份计划活多久（秒）。
 const PLAN_TTL_SECONDS: u64 = 600;
 /// 同时活着的计划数上限——像扫描会话一样有界，最旧的被挤掉。

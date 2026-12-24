@@ -534,7 +534,7 @@ fn write_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
         JsonRpcError::invalid_params("write_plan: uri is kotama://<module_id>/<rva>")
     })?;
-    let bytes = decode_hex_bytes("write_plan", bytes_hex)?;
+    let bytes = parse_hex_bytes("write_plan", kotama_registry::MAX_PLAN_BYTES, bytes_hex)?;
     let plan = registry
         .write_plan(session_id, &key.module.to_hex(), key.rva, &bytes)
         .map_err(|error| match error {
@@ -590,36 +590,12 @@ fn write_apply(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     }))
 }
 
-/// Byte strings on the wire are lower-case hex, no separator (the same spelling
-/// `live_read` uses); `decode_hex_bytes` takes either case and an optional 0x -
-/// bytes are data, not an address to normalise.
+/// Byte strings on the wire are lower-case hex, no separator - the same spelling
+/// `live_read` uses. Bytes are data, not an address to normalise.
 fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn decode_hex_bytes(tool: &str, value: &str) -> Result<Vec<u8>, JsonRpcError> {
-    let digits = value.strip_prefix("0x").unwrap_or(value);
-    if digits.is_empty() || !digits.len().is_multiple_of(2) {
-        return Err(JsonRpcError::invalid_params(&format!(
-            "{tool}: bytes_hex is a non-empty even number of hex digits"
-        )));
-    }
-    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(JsonRpcError::invalid_params(&format!(
-            "{tool}: bytes_hex is not hex"
-        )));
-    }
-    let mut out = Vec::with_capacity(digits.len() / 2);
-    for pair in digits.as_bytes().chunks(2) {
-        let Ok(byte) = u8::from_str_radix(std::str::from_utf8(pair).unwrap_or(""), 16) else {
-            return Err(JsonRpcError::invalid_params(&format!(
-                "{tool}: bytes_hex is not hex"
-            )));
-        };
-        out.push(byte);
-    }
-    Ok(out)
-}
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -732,7 +708,7 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                     .ok_or_else(|| {
                         JsonRpcError::invalid_params("scan_start: bytes value must be a hex string")
                     })
-                    .and_then(parse_hex_bytes)?,
+                    .and_then(|v| parse_hex_bytes("scan_start", 64, v))?,
             ),
             other => {
                 return Err(JsonRpcError::invalid_params(&format!(
@@ -763,38 +739,35 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     }))
 }
 
-/// 十六进制字节串（可选 `0x` 前缀，长度须偶数、非空、至多 64 字节、全为 hex 数字）。
-fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
+/// 十六进制字节串：可选 `0x` 前缀、非空、偶数长、全为 hex 数字、至多 `max_bytes` 字节。
+/// 错误文案带 `tool` 名——`scan_start` 的搜索模式与 `write_plan` 的写入内容共用这一条
+/// 路径，负例只需钉一次。
+fn parse_hex_bytes(tool: &str, max_bytes: usize, text: &str) -> Result<Vec<u8>, JsonRpcError> {
     let body = text.strip_prefix("0x").unwrap_or(text);
+    let say = |what: &str| JsonRpcError::invalid_params(&format!("{tool}: bytes value {what}"));
     if body.is_empty() {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value must not be empty",
-        ));
+        return Err(say("must not be empty"));
     }
     if !body.len().is_multiple_of(2) {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes hex must have an even number of digits",
-        ));
+        return Err(say("hex must have an even number of digits"));
     }
-    // A pattern wider than 64 bytes would make every hit hold that much: the
-    // hit list is capped at 200000, so an unbounded pattern is gigabytes.
-    const MAX_PATTERN: usize = 64 * 2;
-    if body.len() > MAX_PATTERN {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value is at most 64 bytes",
-        ));
+    // A pattern wider than the ceiling would make every hit hold that much (the
+    // hit list is capped at 200000), or - for a plan - ask for one write that
+    // big: both are bounded here, before anything is read or planned.
+    if body.len() > max_bytes * 2 {
+        return Err(say(&format!("is at most {max_bytes} bytes")));
     }
     if !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value must be hex digits",
-        ));
+        return Err(say("must be hex digits"));
     }
     let mut out = Vec::with_capacity(body.len() / 2);
     for pair in body.as_bytes().chunks(2) {
-        let pair = std::str::from_utf8(pair)
-            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex must be ASCII"))?;
-        let byte = u8::from_str_radix(pair, 16)
-            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex has a bad digit"))?;
+        let pair = std::str::from_utf8(pair).map_err(|_| {
+            JsonRpcError::invalid_params(&format!("{tool}: bytes hex must be ASCII"))
+        })?;
+        let byte = u8::from_str_radix(pair, 16).map_err(|_| {
+            JsonRpcError::invalid_params(&format!("{tool}: bytes hex has a bad digit"))
+        })?;
         out.push(byte);
     }
     Ok(out)
@@ -2487,6 +2460,35 @@ mod tests {
         )
         .expect_err("no plan id");
         assert!(refused.message.contains("plan_id"), "{}", refused.message);
+        // The hex string is checked by the same parser scan_start uses: an odd
+        // digit count is refused rather than silently read as a shifted byte,
+        // and the ceiling is enforced before a byte is decoded.
+        for bad in ["909", "zz"] {
+            let refused = tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": bad } }),
+            )
+            .expect_err("a malformed hex string");
+            assert!(
+                refused.message.contains("write_plan: bytes value"),
+                "{bad:?}: {}",
+                refused.message
+            );
+        }
+        let huge = "00".repeat(kotama_registry::MAX_PLAN_BYTES + 1);
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": huge } }),
+        )
+        .expect_err("over the ceiling");
+        assert!(refused.message.contains("at most"), "{}", refused.message);
+        // With the 0x and in either case the same bytes are planned.
+        let with_prefix = tool_json(&tools_call(
+            &registry,
+            &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": "0x9090" } }),
+        )
+        .expect("plans"));
+        assert_eq!(with_prefix["new_hex"], json!("9090"));
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
