@@ -50,6 +50,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 pub use kotama::AddressSpace;
+pub use kotama::Evidence;
 pub use kotama::FunctionEntry;
 use kotama::ModuleId;
 use kotama::Perms;
@@ -391,6 +392,31 @@ impl std::fmt::Display for HookPlanError {
 
 impl std::error::Error for HookPlanError {}
 
+/// Why an evidence origin could not be given.
+#[derive(Debug)]
+pub enum EvidenceOriginError {
+    /// The module cannot be resolved or read.
+    Resolve(ReadModuleError),
+    /// The scan's own answer: unsupported architecture, unknown rule, not
+    /// answered here, or nothing points at the address.
+    Origin(kotama_scan::origin::OriginError),
+}
+
+impl std::fmt::Display for EvidenceOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resolve(error) => write!(f, "evidence origin: {error}"),
+            Self::Origin(error) => write!(f, "evidence origin: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EvidenceOriginError {}
+
+/// The evidence-origin types the scan crate defines, reachable through the host
+/// so a face that only links the host can name them.
+pub use kotama_scan::origin::{EvidenceOrigin, OriginError, OriginKind};
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -649,6 +675,61 @@ impl TargetProcess {
             // an import, and on a shared library most GOT slots are its own.
             imports: info.imports,
         })
+    }
+
+    /// Where one rule pointed at `rva` in a live module: the live twin of
+    /// [`kotama_scan::origin`], on the image read now. Table rules answer
+    /// `NotFound` on a live image (it has no symbol tables); the reference
+    /// rules - `call`, `pointer`, `immediate` - are answered from discovery's own
+    /// site maps, read from the image now.
+    ///
+    /// # Errors
+    /// `Resolve` when the module cannot be read; `NotAnswered` for a rule whose
+    /// origin is a shape or a data directory the view does not carry; `NotFound`
+    /// when the rule has nothing pointing at `rva` here.
+    #[cfg(target_os = "linux")]
+    pub fn evidence_origin(
+        &self,
+        module_id: &str,
+        rva: u64,
+        rule: Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, EvidenceOriginError> {
+        let image = self
+            .live_image(module_id)
+            .map_err(EvidenceOriginError::Resolve)?;
+        kotama_scan::origin::origin_with(
+            &kotama_scan::ScanView {
+                container: image.container,
+                arch: image.arch,
+                image_base: image.base,
+                entry_rva: image.entry_rva,
+                sections: image.sections(),
+                symbols: &[],
+                dynamic_symbols: &[],
+                debug_functions: &[],
+                eh_frame_functions: &[],
+            },
+            &image,
+            rva,
+            rule,
+        )
+        .map_err(EvidenceOriginError::Origin)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 `EvidenceOriginError::Resolve(ReadModuleError::Host(HostError::Unsupported(..)))`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn evidence_origin(
+        &self,
+        _module_id: &str,
+        _rva: u64,
+        _rule: Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, EvidenceOriginError> {
+        Err(EvidenceOriginError::Resolve(crate::ReadModuleError::Host(
+            HostError::Unsupported("evidence origins come from the Linux maps view"),
+        )))
     }
 
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑

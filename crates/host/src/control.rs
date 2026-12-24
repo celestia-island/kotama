@@ -281,6 +281,39 @@ impl Session {
         )))
     }
 
+    /// Where one rule pointed at `rva` in a live module (see
+    /// `TargetProcess::evidence_origin`), through this handle. Linux only.
+    ///
+    /// # Errors
+    /// As [`EvidenceOriginError`](crate::EvidenceOriginError).
+    #[cfg(target_os = "linux")]
+    pub fn evidence_origin(
+        &self,
+        module_id: &str,
+        rva: u64,
+        rule: kotama::Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, crate::EvidenceOriginError> {
+        self.process.evidence_origin(module_id, rva, rule)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 `EvidenceOriginError::Resolve(ReadModuleError::Host(HostError::Unsupported(..)))`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn evidence_origin(
+        &self,
+        _module_id: &str,
+        _rva: u64,
+        _rule: kotama::Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, crate::EvidenceOriginError> {
+        Err(crate::EvidenceOriginError::Resolve(
+            crate::ReadModuleError::Host(HostError::Unsupported(
+                "evidence origins come from the Linux maps view",
+            )),
+        ))
+    }
+
     /// 在一个活体函数入口下 INT3 断点、跑 `duration`、数命中、分离（见
     /// `TargetProcess::trace_module`），经这个 handle。**只附加主线程**：多线程
     /// 目标按名拒（`TraceError::Refused`），因为 PTRACE_ATTACH 不跟 clone——

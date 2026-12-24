@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Eighteen tools are wired. `session_open` and `session_status` are the door -
+//! Nineteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other five are declared in the catalog,
+//! The other four are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! five is answered with an error that names it, not with a result invented to
+//! four is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the five on purpose: #240 took it
+//! nothing behind it. `session_close` is among the four on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -96,6 +96,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "live_trace" => live_trace(registry, &arguments),
         // mutate: M109 (hook_plan is on the wired list but not dispatched)
         "hook_plan" => hook_plan(registry, &arguments),
+        "evidence_get" => evidence_get(registry, &arguments),
         // `close` changes the registry's state with no grant gate and no audit
         // entry - and unlike `open`, it acts on any session, not only a new one.
         // #240 took it off the wire for that reason
@@ -963,6 +964,65 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
     }))
 }
 
+/// `evidence_get`: where one piece of evidence came from. `evidence_id` is
+/// `kotama://<module_id>/<rva>#<rule>` - a function's uri plus the rule's
+/// short name from the function table. The answer names each site the rule
+/// kept (the call, the pointer slot, the immediate, the table entry), as rvas:
+/// no base goes out; `points_at` is the address a site resolves to (the entry,
+/// or a candidate discovery merged inside its body). A rule with no origin
+/// here, or nothing pointing at the address, is a refusal by name, not an
+/// empty list.
+fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("evidence_get needs a session_id"))?;
+    let evidence_id = arguments
+        .get("evidence_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("evidence_get needs an evidence_id"))?;
+    // mutate: M111 (an evidence_id with no rule is answered as if it asked for call)
+    let Some((uri, rule)) = evidence_id.split_once('#') else {
+        return Err(JsonRpcError::invalid_params(
+            "evidence_get: evidence_id is kotama://<module_id>/<rva>#<rule>",
+        ));
+    };
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params(
+            "evidence_get: evidence_id is kotama://<module_id>/<rva>#<rule>",
+        )
+    })?;
+    let origins = registry
+        .evidence_get(session_id, &key.module.to_hex(), key.rva, rule)
+        .map_err(|error| match error {
+            kotama_registry::ScanError::Host(_) => {
+                JsonRpcError::invalid_params("evidence_get: cannot read the target's module")
+            }
+            other => JsonRpcError::invalid_params(&format!("evidence_get: {other}")),
+        })?;
+    let sites: Vec<Value> = origins
+        .iter()
+        .map(|origin| {
+            let mut site = json!({
+                "kind": origin.kind.short(),
+                "site": format!("0x{:x}", origin.site),
+                "points_at": format!("0x{:x}", origin.points_at),
+                "length": origin.length,
+            });
+            if let Some(name) = &origin.name {
+                site["name"] = json!(name);
+            }
+            site
+        })
+        .collect();
+    Ok(json!({
+        "evidence_id": evidence_id,
+        "rule": rule,
+        "count": sites.len(),
+        "sites": sites,
+    }))
+}
+
 /// `hook_plan`: whether a hook can be placed at an entry, jumping to a hook
 /// body - the overwrite, the jump, and the trampoline the plan assumes near
 /// the entry (`hypothetical` - nothing is allocated or written). An entry that
@@ -1235,6 +1295,7 @@ mod tests {
             "live_stacks",
             "live_trace",
             "hook_plan",
+            "evidence_get",
             "schema_get",
         ];
         let refused = kotama_mcp::tools()
@@ -1249,7 +1310,7 @@ mod tests {
         // arguments first - so the list and the count are what hold it.)
         assert_eq!(
             refused.len(),
-            5,
+            4,
             "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
@@ -3902,6 +3963,169 @@ mod tests {
                 !text.contains(&needle),
                 "the hook address {hook:#x} leaks in the answer: {text}"
             );
+        }
+    }
+
+    /// `evidence_get` 的 evidence_id = `kotama://<m>/<rva>#<rule>`：对一个有 `call` 证据的
+    /// 函数问 `#call`，答真实 call 指令的 rva（回读 E8 + disp32 指向它）；无 base；
+    /// 不是规则的短名 / 本片不答的规则 / 畸形 id 按名拒。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evidence_get_answers_the_sites_a_rule_kept() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped")["module_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let functions = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("functions"),
+        );
+        let callee = functions["functions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|function| {
+                function["evidence"]
+                    .as_array()
+                    .is_some_and(|evidence| evidence.contains(&json!("call")))
+            })
+            .expect("a function the table lists under call");
+        let rva = callee["rva"].as_str().expect("hex").to_string();
+        let evidence_id = format!("kotama://{module_id}/{}#call", rva.trim_start_matches("0x"));
+        let answer = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "evidence_get", "arguments": { "session_id": id, "evidence_id": evidence_id } }),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(answer["evidence_id"], json!(evidence_id));
+        assert_eq!(answer["rule"], json!("call"));
+        let sites = answer["sites"].as_array().expect("sites");
+        assert_eq!(answer["count"], json!(sites.len()));
+        assert!(!sites.is_empty(), "{answer}");
+        assert!(answer.get("base").is_none(), "{answer}");
+        let callee_rva = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
+        for site in sites {
+            assert_eq!(site["kind"], json!("call"));
+            // The wire carries the site's width and the address it resolves to -
+            // for a direct hit that is the entry asked about, not the site.
+            assert_eq!(site["length"], json!(5), "{site}");
+            // Wire addresses are lower-case `0x%x` strings (the contract).
+            assert_eq!(
+                site["points_at"],
+                json!(format!("0x{callee_rva:x}")),
+                "{site}"
+            );
+            let site_rva = u64::from_str_radix(
+                site["site"].as_str().expect("hex").trim_start_matches("0x"),
+                16,
+            )
+            .expect("an rva");
+            // Read the site back through the face: E8 + disp32 to the callee.
+            let code = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": site_rva, "len": 5 } }),
+                )
+                .expect("reads the site"),
+            );
+            let bytes = code["bytes"].as_str().expect("hex");
+            assert!(bytes.starts_with("e8"), "{site}: {bytes}");
+        }
+        // Another rule on the wire: a function the table lists under `pointer`
+        // answers with `pointer_slot` sites, each as wide as the pointer word or
+        // the 4-byte RVA table entry it came from.
+        let pointer_function = functions["functions"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|function| {
+                function["evidence"]
+                    .as_array()
+                    .is_some_and(|evidence| evidence.contains(&json!("pointer")))
+            })
+            .expect("a function the table lists under pointer");
+        let pointer_rva = pointer_function["rva"].as_str().expect("hex").to_string();
+        let pointer_id = format!(
+            "kotama://{module_id}/{}#pointer",
+            pointer_rva.trim_start_matches("0x")
+        );
+        let pointer = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "evidence_get", "arguments": { "session_id": id, "evidence_id": pointer_id } }),
+            )
+            .expect("answers"),
+        );
+        let pointer_sites = pointer["sites"].as_array().expect("sites");
+        assert!(!pointer_sites.is_empty(), "{pointer}");
+        for site in pointer_sites {
+            assert_eq!(site["kind"], json!("pointer_slot"), "{pointer}");
+            assert!(
+                site["length"] == json!(4) || site["length"] == json!(8),
+                "a slot is 4 or 8 wide: {pointer}"
+            );
+        }
+        // Refusals by name: not a rule, a rule not answered here, a malformed id.
+        for (bad, word) in [
+            (
+                format!("kotama://{module_id}/{}#nope", rva.trim_start_matches("0x")),
+                "not a rule",
+            ),
+            (
+                format!(
+                    "kotama://{module_id}/{}#prologue",
+                    rva.trim_start_matches("0x")
+                ),
+                "no origin",
+            ),
+            ("kotama://nope".to_string(), "evidence_id"),
+            // A well-formed uri with no rule at all is not a question about
+            // `call`: it is refused, not answered as if it asked for one.
+            (
+                format!("kotama://{module_id}/{}", rva.trim_start_matches("0x")),
+                "evidence_id",
+            ),
+            (
+                format!("kotama://{module_id}/{}#", rva.trim_start_matches("0x")),
+                "not a rule",
+            ),
+        ] {
+            let refused = tools_call(
+                &registry,
+                &json!({ "name": "evidence_get", "arguments": { "session_id": id, "evidence_id": bad } }),
+            )
+            .expect_err("refused by name");
+            assert!(refused.message.contains(word), "{refused:?}");
         }
     }
 }

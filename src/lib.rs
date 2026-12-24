@@ -248,6 +248,31 @@ impl Evidence {
             Self::PrologueTarget => "prologue",
         }
     }
+
+    /// The rule a short name names, or `None` for a name no rule uses.
+    /// The inverse of [`short`](Self::short): what the function table prints
+    /// is what a question about one rule can hand back.
+    #[must_use]
+    pub fn from_short(short: &str) -> Option<Self> {
+        [
+            Self::Symtab,
+            Self::Dynsym,
+            Self::Dwarf,
+            Self::Pdb,
+            Self::Pdata,
+            Self::UnwindInfo,
+            Self::EhFrame,
+            Self::FunctionStarts,
+            Self::TlsCallback,
+            Self::Entry,
+            Self::CallTarget,
+            Self::PointerTarget,
+            Self::ImmediateTarget,
+            Self::PrologueTarget,
+        ]
+        .into_iter()
+        .find(|rule| rule.short() == short)
+    }
 }
 
 /// 发现的一个函数（入口 + 长度 + 名字 + 证据集合）。

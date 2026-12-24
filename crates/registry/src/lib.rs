@@ -1496,6 +1496,53 @@ impl Registry {
         }
     }
 
+    /// 一条证据从哪来：`rva` 上的函数被 `rule` 指到的**来源**（哪条 call 指令 /
+    /// 哪个指针槽 / 哪条立即数指令）。门 `ReadMemory`（要读执行节的字节）。按规则
+    /// 答不出来是 `ScanError::Refused`（`NotAnswered`：prologue / 数据目录类规则；
+    /// `NotFound`：没有来源指向它），不是空表。
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Refused` when the rule has no origin here or nothing points
+    /// at the address (unknown module / out of range included); `ScanError::Host`
+    /// for an OS read failure.
+    pub fn evidence_get(
+        &self,
+        id: &str,
+        module_id: &str,
+        rva: u64,
+        rule: &str,
+    ) -> Result<Vec<kotama_host::EvidenceOrigin>, ScanError> {
+        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(ScanError::Denied(verdict))?;
+        let Some(rule) = kotama_host::Evidence::from_short(rule) else {
+            return Err(ScanError::Refused {
+                reason: "not a rule discovery uses".to_string(),
+            });
+        };
+        handle
+            .evidence_origin(module_id, rva, rule)
+            .map_err(|error| match error {
+                kotama_host::EvidenceOriginError::Resolve(
+                    kotama_host::ReadModuleError::UnknownModule,
+                ) => ScanError::Refused {
+                    reason: "no module has that id".to_string(),
+                },
+                kotama_host::EvidenceOriginError::Resolve(
+                    kotama_host::ReadModuleError::OutOfRange,
+                ) => ScanError::Refused {
+                    reason: "rva leaves the module".to_string(),
+                },
+                kotama_host::EvidenceOriginError::Resolve(kotama_host::ReadModuleError::Host(
+                    error,
+                )) => ScanError::Host(error),
+                kotama_host::EvidenceOriginError::Origin(error) => ScanError::Refused {
+                    reason: error.to_string(),
+                },
+            })
+    }
+
     /// 非 Linux 平台没有 INT3 车道（host 恒 `Unsupported`）。
     ///
     /// # Errors

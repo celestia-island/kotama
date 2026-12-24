@@ -284,11 +284,14 @@ pub fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "evidence_get",
-            Group::Contract,
-            None,
-            "Where one piece of evidence came from: the rule, the byte range, the table entry, so a conclusion can be checked rather than trusted.",
-            json!({"evidence_id": {"type": "string"}}),
-            &["evidence_id"],
+            Group::StaticFacts,
+            Some(ReadMemory),
+            "Where one piece of evidence came from: evidence_id is a function's uri plus #<rule> (kotama://<module_id>/<rva>#call). Answers the sites the rule kept - call instruction, pointer slot, immediate, table entry - as rvas; no base. points_at is what each site resolves to (the entry, or a merged candidate inside its body). A rule with no origin here, or nothing pointing there, is refused by name.",
+            json!({
+                "session_id": {"type": "string"},
+                "evidence_id": {"type": "string", "description": "kotama://<module_id>/<rva>#<rule>; rule is a name from the function table's evidence[]"}
+            }),
+            &["session_id", "evidence_id"],
             false,
         ),
     ]
