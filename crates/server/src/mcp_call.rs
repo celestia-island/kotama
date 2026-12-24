@@ -4039,15 +4039,12 @@ mod tests {
             // The wire carries the site's width and the address it resolves to -
             // for a direct hit that is the entry asked about, not the site.
             assert_eq!(site["length"], json!(5), "{site}");
-            let points_at = u64::from_str_radix(
-                site["points_at"]
-                    .as_str()
-                    .expect("points_at is hex")
-                    .trim_start_matches("0x"),
-                16,
-            )
-            .expect("an rva");
-            assert_eq!(points_at, callee_rva, "{site}");
+            // Wire addresses are lower-case `0x%x` strings (the contract).
+            assert_eq!(
+                site["points_at"],
+                json!(format!("0x{callee_rva:x}")),
+                "{site}"
+            );
             let site_rva = u64::from_str_radix(
                 site["site"].as_str().expect("hex").trim_start_matches("0x"),
                 16,
