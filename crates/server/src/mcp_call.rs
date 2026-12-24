@@ -14,10 +14,10 @@
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
-//! What a session is opened with is fixed here: the target's pid, a read-only
-//! grant. Opening with a write capability is not a parameter a caller gets to
-//! pass - the grant is the registry's record, and widening it is not this
-//! method's to do.
+//! What a session is opened with is fixed here: the target's pid and, when
+//! the caller asks with `write: true`, a grant that adds WriteMemory (round
+//! 106 ruling). A caller asks for a write session; it never hands in a
+//! capability list - the grant is still the registry's record.
 
 use plana::jsonrpc::JsonRpcError;
 use serde_json::{json, Value};
@@ -132,20 +132,38 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
             "session_open: pid {target:?} is not a number"
         )));
     };
+    // A write session is asked for by flag, never by handing in a grant: the
+    // grant is still built in the registry (the mapped ruling: pid + a
+    // self-reported session id, same trust model as the read-only door).
+    // mutate: M105 (the write flag is ignored: every session is read-only)
+    let write = arguments
+        .get("write")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     // The registry opens the process: it is the crate that depends on the host,
-    // and the grant is built there - a face does not widen what a caller may hold.
-    let id = format!("s{}", pid);
-    let reference = registry
-        .open_read_only(&id, pid)
-        .map_err(|error| match error {
-            // The host's own words carry the OS's: "no such file" against
-            // "permission denied" tells a caller which pids exist. The CLI folds
-            // the two into one phrase for the same reason, and so does this face.
-            kotama_registry::OpenError::Host(_) => JsonRpcError::invalid_params(
-                "session_open: cannot open pid (gone or not permitted)",
-            ),
-            other => JsonRpcError::invalid_params(&format!("session_open: {other}")),
-        })?;
+    // and the grant is built there. A face picks one of the two fixed shapes
+    // (read-only, or the write flag) - it never hands in a capability list.
+    // A write session gets its own id so a read-only one for the same pid can
+    // stay open beside it.
+    let id = if write {
+        format!("s{}w", pid)
+    } else {
+        format!("s{}", pid)
+    };
+    let opened = if write {
+        registry.open_write(&id, pid)
+    } else {
+        registry.open_read_only(&id, pid)
+    };
+    let reference = opened.map_err(|error| match error {
+        // The host's own words carry the OS's: "no such file" against
+        // "permission denied" tells a caller which pids exist. The CLI folds
+        // the two into one phrase for the same reason, and so does this face.
+        kotama_registry::OpenError::Host(_) => {
+            JsonRpcError::invalid_params("session_open: cannot open pid (gone or not permitted)")
+        }
+        other => JsonRpcError::invalid_params(&format!("session_open: {other}")),
+    })?;
     Ok(json!({
         "session_id": reference.id,
         "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
@@ -1226,12 +1244,12 @@ mod tests {
     }
 
     #[test]
-    fn opening_with_a_write_capability_is_not_a_parameter() {
+    fn a_grant_object_is_not_a_parameter_a_caller_passes() {
         let registry = Registry::new();
         // The shape gate refuses the argument by name: a grant is not something
-        // a caller passes, and before the gate this call opened a read-only
-        // session and silently dropped the grant. Either way the caller gets no
-        // write capability; a refusal is the louder answer.
+        // a caller passes (a write session is asked for with `write: true`, and
+        // the registry builds the grant). Before the gate this call opened a
+        // read-only session and silently dropped the grant; a refusal is louder.
         let error = tools_call(
             &registry,
             &json!({ "name": "session_open", "arguments": {
@@ -1256,8 +1274,8 @@ mod tests {
         assert!(error.message.contains("file"), "{error:?}");
     }
     /// The grant reported is the one the registry holds, not a constant. A
-    /// session registered through the public API with a write capability - which
-    /// this face's own `session_open` never does - must be reported as holding it.
+    /// session registered through the public API with a write capability - the
+    /// same shape `session_open(write: true)` builds - must be reported as holding it.
     #[test]
     fn a_wider_session_is_reported_as_what_it_was_granted() {
         use kotama_host::control::Session;
@@ -1484,8 +1502,8 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
-        // A session opened on this face is read-only: it may read the target
-        // but not stop it. live_stacks is refused by name, saying Trace.
+        // A read-only session (the default) may read the target but not stop
+        // it. live_stacks is refused by name, saying Trace.
         let refused = tools_call(
             &registry,
             &json!({ "name": "live_stacks", "arguments": { "session_id": id } }),
@@ -1582,7 +1600,7 @@ mod tests {
             .expect("opens"),
         );
         let id = opened["session_id"].as_str().expect("an id").to_string();
-        // The face opens sessions read-only and live_stacks needs Trace: widen
+        // The face opens sessions read-only by default and live_stacks needs Trace: widen
         // the registered grant here (the face itself does not hand it out) so
         // the call reaches the host, whose words are what this test folds.
         let reference = registry.reference(&id).expect("the session is registered");
@@ -3454,5 +3472,123 @@ mod tests {
         assert!(format!("{deep:?}").contains("at most 7"), "{deep:?}");
         SLOT.store(0, Ordering::SeqCst);
         drop(target);
+    }
+
+    /// 写会话入口（round 106 裁决）：`session_open(write:true)` 开 `s<pid>w` 并带
+    /// `WriteMemory`；只读会话仍能同时存在（另一个 id）且仍无写能力。写会话能
+    /// apply 自己的计划（同一字节的 no-op 写）。
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_write_session_opens_by_flag_and_applies_a_plan() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SCRATCH: AtomicU64 = AtomicU64::new(0x1122_3344_5566_7788);
+        // Make sure the static is touched so it sits in the data segment.
+        let _ = SCRATCH.load(Ordering::SeqCst);
+        let registry = Registry::new();
+        let ro = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens read-only"),
+        );
+        let id_ro = ro["session_id"].as_str().expect("an id").to_string();
+        assert_eq!(id_ro, format!("s{}", self_pid()));
+        assert!(!ro["grant"]
+            .as_array()
+            .expect("grant")
+            .contains(&json!("write-memory")));
+        // Explicit write: false is not "the key is present": it asks for the same
+        // read-only session, which is already open under s<pid> - a duplicate.
+        let dup = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": false } }),
+        )
+        .expect_err("false asks for the same read-only session");
+        assert!(
+            dup.message
+                .contains(&format!("session id \"s{}\" is already", self_pid())),
+            "{dup:?}"
+        );
+        let w = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": true } }),
+            )
+            .expect("opens a write session"),
+        );
+        let id = w["session_id"].as_str().expect("an id").to_string();
+        assert_eq!(id, format!("s{}w", self_pid()));
+        assert!(w["grant"]
+            .as_array()
+            .expect("grant")
+            .contains(&json!("write-memory")));
+        // Both sessions exist for the same pid.
+        assert!(registry.reference(&id_ro).is_some());
+        assert!(registry.reference(&id).is_some());
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped")["module_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let base = registry.live_image(&id, &module_id).expect("image").base;
+        let address = (&SCRATCH as *const AtomicU64) as u64;
+        let rva = address - base;
+        let old = registry
+            .read_memory(&id, &module_id, rva, 8)
+            .expect("reads the old bytes");
+        // Plan the same bytes: a no-op write that still goes through the door.
+        let plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": format!("kotama://{module_id}/{rva:x}"), "bytes_hex": hex_bytes(&old) } }),
+            )
+            .expect("plans"),
+        );
+        let plan_id = plan["plan_id"].as_str().expect("a plan id");
+        let applied = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "write_apply", "arguments": { "session_id": id, "plan_id": plan_id } }),
+            )
+            .expect("applies with the write session"),
+        );
+        assert_eq!(applied["length"], json!(8));
+        // The plan is gone after apply: any session asking for it now gets no plan.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": id_ro, "plan_id": plan_id } }),
+        )
+        .expect_err("the plan is gone after apply");
+        assert!(refused.message.contains("no plan"), "{}", refused.message);
+        // A non-boolean write is refused by the shape gate, not read as absent.
+        let bad = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": "yes" } }),
+        )
+        .expect_err("write must be a boolean");
+        assert!(bad.message.contains("write"), "{bad:?}");
+        // null is not a boolean either: the gate refuses it rather than reading it as absent.
+        let bad = tools_call(
+            &registry,
+            &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string(), "write": null } }),
+        )
+        .expect_err("null is not a boolean");
+        assert!(bad.message.contains("boolean"), "{bad:?}");
     }
 }

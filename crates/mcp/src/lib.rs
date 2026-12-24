@@ -184,7 +184,7 @@ mod catalog;
 /// Check `arguments` against a tool's schema before it reaches the handler.
 ///
 /// The catalogue's schemas are a fixed subset - `type` (string / integer /
-/// array), `enum`, `minimum` / `maximum`, `items`, `minItems` / `maxItems`,
+/// array / boolean), `enum`, `minimum` / `maximum`, `items`, `minItems` / `maxItems`,
 /// `required`, and `additionalProperties: false` - so this is that subset and nothing more: no
 /// pattern, no reference. A test pins that the catalogue uses no keyword this
 /// does not implement. A handler that reads an optional argument
@@ -232,6 +232,8 @@ pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<Str
             // mutate: M60 (an integer above i64::MAX is refused)
             "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
             "array" => value.is_array(),
+            // mutate: M22 (a boolean is not checked: `write: "yes"` reads as absent)
+            "boolean" => value.is_boolean(),
             _ => true,
         };
         if !fits {

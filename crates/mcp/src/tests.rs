@@ -358,10 +358,10 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 10732, "all 23 tools on the wire");
+    assert_eq!(report.total_bytes, 10898, "all 23 tools on the wire");
     // 18: the fresh session cannot call live_stacks / live_trace (they need Trace).
     assert_eq!(
-        report.default_bytes, 8448,
+        report.default_bytes, 8614,
         "the 18 a fresh session can call"
     );
 }
@@ -827,13 +827,16 @@ fn check_arguments_enforces_each_keyword_it_implements() {
             "s": {"type": "string", "enum": ["a", "b"]},
             "n": {"type": "integer", "minimum": 1, "maximum": 65536},
             "arr": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+            "flag": {"type": "boolean"},
             "opt": {"type": "string"},
         }),
         &["s", "n", "arr"],
         false,
     );
-    let ok = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2] });
+    let ok = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": true });
     assert_eq!(check_arguments(&tool, &ok), None);
+    let ok_false = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": false });
+    assert_eq!(check_arguments(&tool, &ok_false), None);
     // A number above i64::MAX is an integer too (the full u64 range) - both as
     // a bounded property (the maximum must still hold) and as an array item.
     let big = serde_json::json!({ "s": "a", "n": u64::MAX, "arr": [1, u64::MAX] });
@@ -881,6 +884,14 @@ fn check_arguments_enforces_each_keyword_it_implements() {
         (
             serde_json::json!({ "s": 1, "n": 1, "arr": [1, 2] }),
             "s is a string, not a number",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": "yes" }),
+            "flag is a boolean, not a string",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": 1 }),
+            "flag is a boolean, not a number",
         ),
         (serde_json::json!({ "s": "a", "n": 1 }), "needs arr"),
         (
@@ -958,5 +969,67 @@ fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
             "{}: a keyword the gate does not implement",
             tool.name
         );
+    }
+    // The type names the gate implements, too: a value it does not know
+    // would fall through its `_ => true` arm and go unchecked.
+    const TYPES: &[&str] = &["object", "string", "integer", "array", "boolean"];
+    fn walk_types(value: &serde_json::Value, offender: &mut Option<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "type" {
+                        if let Some(name) = child.as_str() {
+                            if !TYPES.contains(&name) && offender.is_none() {
+                                *offender = Some(name.to_string());
+                            }
+                        }
+                    }
+                    walk_types(child, offender);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|i| walk_types(i, offender)),
+            _ => {}
+        }
+    }
+    for tool in tools() {
+        let mut offender = None;
+        walk_types(&tool.schema, &mut offender);
+        assert_eq!(
+            offender, None,
+            "{}: a type the gate does not implement",
+            tool.name
+        );
+    }
+    // And where each type may sit: the root is an object, a property is a scalar
+    // or an array, and array items are the two types the array arm checks.
+    // Anything else would reach the gate and fall through without a check.
+    for tool in tools() {
+        let schema = &tool.schema;
+        assert_eq!(
+            schema["type"],
+            serde_json::json!("object"),
+            "{}: root",
+            tool.name
+        );
+        if let Some(properties) = schema["properties"].as_object() {
+            for (name, property) in properties {
+                let Some(kind) = property["type"].as_str() else {
+                    continue;
+                };
+                assert!(
+                    matches!(kind, "string" | "integer" | "array" | "boolean"),
+                    "{}: property {name} is a {kind} the gate would not check",
+                    tool.name
+                );
+                if kind == "array" {
+                    let item = property["items"]["type"].as_str().unwrap_or("");
+                    assert!(
+                        matches!(item, "string" | "integer"),
+                        "{}: items of {name} are {item}, not checked",
+                        tool.name
+                    );
+                }
+            }
+        }
     }
 }
