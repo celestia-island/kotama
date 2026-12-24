@@ -400,6 +400,7 @@ fn module_json(module: &LoadedModule) -> ModuleJson {
         container: module.container.short(),
         arch: module.arch.short(),
         bitness: module.arch.bitness(),
+        // mutate: M75 (the file projection drops its base)
         base: Some(hex(module.image_base)),
     }
 }

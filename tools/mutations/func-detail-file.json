@@ -1,0 +1,22 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "cfg_cli",
+    "--",
+    "cfg_output_is_byte_identical_across_runs"
+  ],
+  "files": {
+    "c": "crates/cfg/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M75 the file projection drops its base",
+      "file": "c",
+      "find": "        // mutate: M75 (the file projection drops its base)\n        base: Some(hex(module.image_base)),",
+      "repl": "        // mutate: M75 (the file projection drops its base)\n        base: None,"
+    }
+  ]
+}
