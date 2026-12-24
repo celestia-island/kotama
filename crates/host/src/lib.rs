@@ -476,7 +476,7 @@ impl TargetProcess {
     }
     /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
     ///
-    /// [`read_module`](Self::read_module) 与 [`write_module`](Self::write_module) 共用：
+    /// [`read_module`](Self::read_module) 与 `Session::write_module`（`control.rs`，经本函数）共用：
     /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。`trace_module` 用 `live_image` 算同一答案
     /// （`image.base + rva`、`end > span`）——两处必须同口径。
     ///
