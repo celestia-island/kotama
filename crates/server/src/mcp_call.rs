@@ -1990,20 +1990,45 @@ mod tests {
             .expect("lists"),
         );
         let rows = list["functions"].as_array().expect("rows");
-        let rva = rows[rows.len() / 2]["rva"]
-            .as_str()
-            .expect("hex")
-            .to_string();
-        let uri = format!("kotama://{module_id}/{}", rva.trim_start_matches("0x"));
         let call = |arguments: Value| {
             tools_call(
                 &registry,
                 &json!({ "name": "xref_query", "arguments": arguments }),
             )
         };
-        let xrefs = tool_json(
-            &call(json!({ "session_id": id, "kind": "calls", "uri": uri })).expect("answers"),
-        );
+        // The call-evidence list is mostly PLT targets (calls through the PLT
+        // are indirect edges), so a picked one may have neither callers nor a
+        // named callee. Try a few around the middle until one has an edge to
+        // look at.
+        let mid = rows.len() / 2;
+        let mut picked = None;
+        for offset in 0..3 {
+            let candidate_rva = rows[(mid + offset) % rows.len()]["rva"]
+                .as_str()
+                .expect("hex")
+                .to_string();
+            let candidate_uri = format!(
+                "kotama://{module_id}/{}",
+                candidate_rva.trim_start_matches("0x")
+            );
+            let got = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": candidate_uri }))
+                    .expect("answers"),
+            );
+            let has_edge = !got["callers"].as_array().unwrap().is_empty()
+                || got["callees"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["uri"].is_string());
+            if has_edge {
+                picked = Some((candidate_rva, candidate_uri, got));
+                break;
+            }
+        }
+        let Some((rva, uri, xrefs)) = picked else {
+            panic!("three picks around the middle all had no edge");
+        };
         assert_eq!(xrefs["kind"], "calls");
         assert_eq!(xrefs["module_id"], module_id.as_str());
         assert_eq!(xrefs["uri"], uri.as_str());
@@ -2030,15 +2055,31 @@ mod tests {
                 "a caller's rva is its own entry: {caller}"
             );
             assert!(caller["insn"].as_str().is_some_and(|s| s.starts_with("0x")));
-            assert_eq!(caller["external"], json!(false));
+            // `external` is the edge's own flag (the target lies outside the
+            // function whose blocks the edge starts in), the same meaning the
+            // cfg page's edges carry - not "is not a discovered function".
+            assert!(caller["external"].is_boolean(), "{caller}");
+            assert!(
+                caller["via"].as_str().is_some_and(|v| !v.is_empty()),
+                "{caller}"
+            );
         }
         for callee in xrefs["callees"].as_array().unwrap() {
-            let external = callee["external"].as_bool().unwrap_or(false);
-            assert_eq!(
-                callee["uri"].is_null(),
-                external,
-                "a uri iff the target is a function: {callee}"
+            assert!(callee["external"].is_boolean(), "{callee}");
+            assert!(
+                callee["via"].as_str().is_some_and(|v| !v.is_empty()),
+                "{callee}"
             );
+            // `uri: null` marks a target that is not a discovered function; the
+            // address is still given. A named target is this module's.
+            if callee["uri"].is_null() {
+                assert!(callee["rva"].as_str().is_some_and(|s| s.starts_with("0x")));
+            } else {
+                assert!(callee["uri"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&format!("kotama://{module_id}/")));
+            }
         }
         // Both lists are strictly ascending by (rva, insn) and de-duplicated.
         for list in [&xrefs["callers"], &xrefs["callees"]] {
@@ -2060,22 +2101,54 @@ mod tests {
                 prev = Some((rva, insn));
             }
         }
-        // The callees are the function's call edges: the same set, by target,
-        // as the func_detail page of the same uri reports.
-        let page = tool_json(
-            &tools_call(
-                &registry,
-                &json!({ "name": "func_detail", "arguments": { "session_id": id, "uri": uri, "page_size": 1024 } }),
-            )
-            .expect("page"),
-        );
-        let mut page_targets: Vec<String> = page["edges"]
+        // A self-call is both an outbound and an inbound edge.
+        if xrefs["callees"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["kind"] == "call")
-            .map(|e| e["to"].as_str().unwrap().to_string())
-            .collect();
+            .any(|c| c["rva"] == rva.as_str())
+        {
+            assert!(
+                callers
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a self-call is in callers too: {xrefs}"
+            );
+        }
+        // The callees are the function's call edges: the same set, by target,
+        // as the func_detail page of the same uri reports. Both sides cut their
+        // graph at the same body width (`live_body_limit`), so the page's call
+        // edges and these callees are the same edge set. Pages are walked to
+        // the end - a function can have more blocks than one page holds.
+        let mut page_targets: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments = json!({ "session_id": id, "uri": uri, "page_size": 1024 });
+            if let Some(c) = &cursor {
+                arguments["cursor"] = json!(c);
+            }
+            let page = tool_json(
+                &tools_call(
+                    &registry,
+                    &json!({ "name": "func_detail", "arguments": arguments }),
+                )
+                .expect("page"),
+            );
+            page_targets.extend(
+                page["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["kind"] == "call")
+                    .map(|e| e["to"].as_str().unwrap().to_string()),
+            );
+            match page["page"]["next"].as_str() {
+                Some(next) if page["page"]["complete"] == json!(false) => {
+                    cursor = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
         page_targets.sort();
         page_targets.dedup();
         let mut xref_targets: Vec<String> = xrefs["callees"]
@@ -2090,38 +2163,55 @@ mod tests {
             xref_targets, page_targets,
             "callees == the page's call edges by target"
         );
-        // An inbound edge is what makes the graph a graph: ask for the callers
+        // An inbound edge is what makes the graph a graph. Ask for the callers
         // of a callee that is a known function - the picked function must be
-        // among them, by its own uri and entry.
+        // among them, by its own uri and entry - or, if the picked function has
+        // no named callee, look at the callees of one of its callers.
         let callee_uri = xrefs["callees"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|c| c["uri"].as_str())
             .next()
-            .expect("the picked function calls a discovered function")
-            .to_string();
-        let back = tool_json(
-            &call(json!({ "session_id": id, "kind": "calls", "uri": callee_uri }))
-                .expect("answers"),
-        );
-        let back_callers = back["callers"].as_array().expect("callers");
-        assert!(
-            !back_callers.is_empty(),
-            "a callee of the picked function has a caller: {back}"
-        );
-        assert!(
-            back_callers
-                .iter()
-                .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
-            "and it is the picked function, by uri and entry: {back}"
-        );
-        for caller in back_callers {
-            let name = caller["uri"].as_str().expect("uri");
-            let rva_hex = caller["rva"].as_str().expect("rva");
+            .map(str::to_string);
+        if let Some(callee_uri) = callee_uri {
+            let back = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": callee_uri }))
+                    .expect("answers"),
+            );
+            let back_callers = back["callers"].as_array().expect("callers");
             assert!(
-                name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
-                "{caller}"
+                back_callers
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a callee's callers hold the picked function, by uri and entry: {back}"
+            );
+            for caller in back_callers {
+                let name = caller["uri"].as_str().expect("uri");
+                let rva_hex = caller["rva"].as_str().expect("rva");
+                assert!(
+                    name.ends_with(&format!("/{}", rva_hex.trim_start_matches("0x"))),
+                    "{caller}"
+                );
+            }
+        } else {
+            let caller_uri = callers
+                .iter()
+                .filter_map(|c| c["uri"].as_str())
+                .next()
+                .expect("the picked function has a caller (it was picked for its edge)")
+                .to_string();
+            let back = tool_json(
+                &call(json!({ "session_id": id, "kind": "calls", "uri": caller_uri }))
+                    .expect("answers"),
+            );
+            assert!(
+                back["callees"]
+                    .as_array()
+                    .expect("callees")
+                    .iter()
+                    .any(|c| c["uri"] == uri.as_str() && c["rva"] == rva.as_str()),
+                "a caller's callees hold the picked function, by uri and entry: {back}"
             );
         }
         // Kinds with no live reading are refused by name, not answered empty.

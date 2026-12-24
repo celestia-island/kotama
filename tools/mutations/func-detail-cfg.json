@@ -14,8 +14,8 @@
     {
       "name": "M72 the live page is built off nothing",
       "file": "c",
-      "find": "            entry_rva,\n            sections,\n            symbols: &[],",
-      "repl": "            entry_rva,\n            sections: &[],\n            symbols: &[],"
+      "find": "    // mutate: M72 (the live page is built off nothing: no sections reach discovery)\n    let functions = kotama_scan::discover_with(\n        kotama_scan::ScanView {\n            container,\n            arch,\n            image_base,\n            entry_rva,\n            sections,\n            symbols: &[],",
+      "repl": "    // mutate: M72 (the live page is built off nothing: no sections reach discovery)\n    let functions = kotama_scan::discover_with(\n        kotama_scan::ScanView {\n            container,\n            arch,\n            image_base,\n            entry_rva,\n            sections: &[],\n            symbols: &[],"
     }
   ]
 }

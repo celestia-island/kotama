@@ -397,12 +397,36 @@ pub fn live_xrefs(
         });
     };
     let uri_of = |rva: u64| FuncKey::new(module_id, rva).to_string();
+    // `external` is the edge's own flag - the target is outside this
+    // function's blocks, the same meaning the cfg page's edges carry. Whether
+    // the target is a *discovered function* is `uri: null`.
     let row = |uri: Option<String>, rva: u64, insn: u64, via: &'static str, external: bool| serde_json::json!({ "uri": uri, "rva": hex(rva), "insn": hex(insn), "via": via, "external": external });
+    // A graph the lifter cannot read (any architecture but x86 / x86_64) is
+    // refused by name, not answered as an empty one - the same rule as
+    // func_detail's page.
+    if kotama_decomp::build_cfg(
+        space,
+        module_id,
+        arch,
+        entry,
+        live_body_limit(&functions, sections, entry),
+        &[],
+    )
+    .is_none()
+    {
+        return Err(CfgError::NoGraph {
+            arch: arch.short().to_string(),
+        });
+    }
     let mut callers: Vec<serde_json::Value> = Vec::new();
     let mut callees: Vec<serde_json::Value> = Vec::new();
     // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)
     for f in &functions {
-        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, None, &[]) else {
+        // The same width live_project gives its function: the next discovered
+        // function (or the load's end) bounds the body. A narrower or wider
+        // window reads a different set of call edges.
+        let limit = live_body_limit(&functions, sections, f);
+        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {
             continue;
         };
         for edge in cfg
@@ -418,12 +442,21 @@ pub fn live_xrefs(
                     edge.to,
                     edge.insn,
                     via,
-                    target.is_none(),
+                    edge.external,
                 ));
-            } else if edge.to == function {
+            }
+            // A self-call is both an outbound edge of the function and an
+            // inbound one; the two checks are independent for that reason.
+            if edge.to == function {
                 // `rva` is the peer (the caller function's entry, matching a
                 // callee's target); `insn` is where the call is.
-                callers.push(row(Some(uri_of(f.rva)), f.rva, edge.insn, via, false));
+                callers.push(row(
+                    Some(uri_of(f.rva)),
+                    f.rva,
+                    edge.insn,
+                    via,
+                    edge.external,
+                ));
             }
         }
     }
