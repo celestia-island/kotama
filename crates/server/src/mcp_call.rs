@@ -964,16 +964,10 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
     }))
 }
 
-/// `hook_plan`: whether a hook can be placed at an entry, jumping to a hook
-/// body - the overwrite, the jump, and the trampoline the plan assumes near
-/// the entry (`hypothetical` - nothing is allocated or written). An entry that
-/// cannot take the jump is an answer (`feasible: false` + `reason`), not an
-/// error. A relay plan withholds the trampoline bytes (they end in the hook's
-/// absolute address). Read-only; the gate is `ReadMemory`.
 /// `evidence_get`: where one piece of evidence came from. `evidence_id` is
 /// `kotama://<module_id>/<rva>#<rule>` - a function's uri plus the rule's
 /// short name from the function table. The answer names each site the rule
-/// kept (the call, the pointer slot, the immediate, the table entry), as rvos:
+/// kept (the call, the pointer slot, the immediate, the table entry), as rvas:
 /// no base goes out. A rule with no origin here, or nothing pointing at the
 /// address, is a refusal by name, not an empty list.
 fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
@@ -1026,6 +1020,12 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     }))
 }
 
+/// `hook_plan`: whether a hook can be placed at an entry, jumping to a hook
+/// body - the overwrite, the jump, and the trampoline the plan assumes near
+/// the entry (`hypothetical` - nothing is allocated or written). An entry that
+/// cannot take the jump is an answer (`feasible: false` + `reason`), not an
+/// error. A relay plan withholds the trampoline bytes (they end in the hook's
+/// absolute address). Read-only; the gate is `ReadMemory`.
 fn hook_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")

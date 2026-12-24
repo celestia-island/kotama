@@ -9,13 +9,10 @@
 //! Everything here is read-only and deterministic: the same image and the same
 //! question give the same answer twice.
 
-use crate::{
-    direct_near_target, has_code_boundary_before, in_exec_range, is_frame_relative_start,
-    looks_like_function_start, pe_image_base, ViewAdapter,
-};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
+use crate::ViewAdapter;
+use iced_x86::{Decoder, DecoderOptions};
 use kotama::{AddressSpace, Evidence};
-use kotama_image::{Arch, LoadedModule, SymbolInfo};
+use kotama_image::{LoadedModule, SymbolInfo};
 
 /// What kind of thing the site is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -192,149 +189,83 @@ pub fn origin_with(
         .filter(|section| section.executable && section.size > 0)
         .map(|section| (section.rva, section.size))
         .collect();
-    let kind = match rule {
-        Evidence::CallTarget => OriginKind::Call,
-        Evidence::PointerTarget => OriginKind::PointerSlot,
-        Evidence::ImmediateTarget => OriginKind::Immediate,
+    // The reference rules are answered from discovery's own site maps, not from
+    // a second copy of their tests: a site is named here exactly when the rule
+    // kept it there. One kernel per rule, two readers.
+    let bitness = view.arch.bitness();
+    let (kind, sites): (OriginKind, Vec<u64>) = match rule {
+        Evidence::CallTarget => {
+            if bitness == 0 {
+                return Err(OriginError::Unsupported);
+            }
+            (
+                OriginKind::Call,
+                crate::direct_call_sites(&module, &exec_ranges)
+                    .get(&target)
+                    .map(|sites| sites.iter().copied().collect())
+                    .unwrap_or_default(),
+            )
+        }
+        Evidence::PointerTarget => {
+            if bitness == 0 {
+                return Err(OriginError::Unsupported);
+            }
+            (
+                OriginKind::PointerSlot,
+                crate::data_pointer_slots(&module, &exec_ranges)
+                    .get(&target)
+                    .map(|sites| sites.iter().copied().collect())
+                    .unwrap_or_default(),
+            )
+        }
+        Evidence::ImmediateTarget => {
+            if bitness == 0 {
+                return Err(OriginError::Unsupported);
+            }
+            (
+                OriginKind::Immediate,
+                crate::immediate_sites(&module, &exec_ranges)
+                    .get(&target)
+                    .map(|sites| sites.iter().copied().collect())
+                    .unwrap_or_default(),
+            )
+        }
         Evidence::PrologueTarget => return Err(OriginError::NotAnswered),
         _ => return Err(OriginError::UnknownRule),
     };
-    let bitness = view.arch.bitness();
-    if bitness == 0 {
-        return Err(OriginError::Unsupported);
-    }
-    let mut found = Vec::new();
-    match rule {
-        Evidence::CallTarget => {
-            for (start, size) in &exec_ranges {
-                let Some(bytes) = space.read(*start, usize::try_from(*size).unwrap_or(usize::MAX))
-                else {
-                    continue;
-                };
-                let mut decoder = Decoder::with_ip(bitness, bytes, *start, DecoderOptions::NONE);
-                let mut buffer = Instruction::default();
-                while decoder.can_decode() {
-                    decoder.decode_out(&mut buffer);
-                    if buffer.flow_control() == FlowControl::Call
-                        && direct_near_target(&buffer) == Some(target)
-                        && !is_frame_relative_start(space, target)
-                    {
-                        found.push(EvidenceOrigin {
-                            rule,
-                            kind,
-                            site: buffer.ip(),
-                            length: buffer.len() as u64,
-                            name: None,
-                        });
-                    }
-                }
-            }
-        }
-        Evidence::PointerTarget => {
-            let image_base = if module.image_base != 0 {
-                module.image_base
-            } else {
-                pe_image_base(space, module.container).ok_or(OriginError::NotFound)?
-            };
-            let preferred_base = pe_image_base(space, module.container).unwrap_or(image_base);
-            let pointer_size = usize::try_from(bitness / 8).unwrap_or(0);
-            if pointer_size != 4 && pointer_size != 8 {
-                return Err(OriginError::Unsupported);
-            }
-            for section in view.sections.iter().filter(|s| !s.executable && s.size > 0) {
-                let Ok(size) = usize::try_from(section.size) else {
-                    continue;
-                };
-                let Some(bytes) = space.read(section.rva, size) else {
-                    continue;
-                };
-                for (index, chunk) in bytes.chunks_exact(pointer_size).enumerate() {
-                    let value = if pointer_size == 4 {
-                        let mut b = [0u8; 4];
-                        b.copy_from_slice(chunk);
-                        u64::from(u32::from_le_bytes(b))
-                    } else {
-                        let mut b = [0u8; 8];
-                        b.copy_from_slice(chunk);
-                        u64::from_le_bytes(b)
-                    };
-                    let hits = value.checked_sub(image_base) == Some(target)
-                        || in_exec_range(&exec_ranges, value) && value == target
-                        || value.checked_sub(preferred_base) == Some(target);
-                    if hits {
-                        found.push(EvidenceOrigin {
-                            rule,
-                            kind,
-                            site: section.rva + (index * pointer_size) as u64,
-                            length: pointer_size as u64,
-                            name: None,
-                        });
-                    }
-                }
-            }
-        }
-        Evidence::ImmediateTarget | Evidence::PrologueTarget => {
-            let image_base = if module.image_base != 0 {
-                module.image_base
-            } else {
-                pe_image_base(space, module.container).ok_or(OriginError::NotFound)?
-            };
-            let preferred_base = pe_image_base(space, module.container).unwrap_or(image_base);
-            for (start, size) in &exec_ranges {
-                let Some(bytes) = space.read(*start, usize::try_from(*size).unwrap_or(usize::MAX))
-                else {
-                    continue;
-                };
-                let mut decoder = Decoder::with_ip(bitness, bytes, *start, DecoderOptions::NONE);
-                let mut buffer = Instruction::default();
-                while decoder.can_decode() {
-                    decoder.decode_out(&mut buffer);
-                    for index in 0..buffer.op_count() {
-                        let value = match buffer.op_kind(index) {
-                            OpKind::Immediate32 => u64::from(buffer.immediate32()),
-                            OpKind::Immediate64 => buffer.immediate64(),
-                            _ => continue,
-                        };
-                        let resolved = value
-                            .checked_sub(image_base)
-                            .filter(|rva| in_exec_range(&exec_ranges, *rva))
-                            .or_else(|| in_exec_range(&exec_ranges, value).then_some(value))
-                            .or_else(|| {
-                                value
-                                    .checked_sub(preferred_base)
-                                    .filter(|rva| in_exec_range(&exec_ranges, *rva))
-                            });
-                        // Discovery keeps an immediate only when it lands on an
-                        // aligned address that looks like a function start with a
-                        // boundary before it; the same gate, so the origins are
-                        // the ones it kept.
-                        let aligned = target.is_multiple_of(4)
-                            && (!matches!(module.arch, Arch::X86) || target.is_multiple_of(16));
-                        if resolved == Some(target)
-                            && aligned
-                            && looks_like_function_start(space, target)
-                            && has_code_boundary_before(space, target)
-                        {
-                            found.push(EvidenceOrigin {
-                                rule,
-                                kind,
-                                site: buffer.ip(),
-                                length: buffer.len() as u64,
-                                name: None,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        _ => unreachable!("gated above"),
-    }
-    if found.is_empty() {
+    if sites.is_empty() {
         return Err(OriginError::NotFound);
     }
-    found.sort_by_key(|origin| origin.site);
-    found.dedup_by(|a, b| a.site == b.site);
+    // The site's own length: a call or an immediate is one instruction, read
+    // back and decoded for its length; a pointer slot is one pointer wide.
+    let pointer_size = u64::from(bitness / 8);
+    let found = sites
+        .into_iter()
+        .map(|site| EvidenceOrigin {
+            rule,
+            kind,
+            site,
+            length: match kind {
+                OriginKind::PointerSlot => pointer_size,
+                _ => instruction_length(space, bitness, site).unwrap_or(0),
+            },
+            name: None,
+        })
+        .collect();
     Ok(found)
+}
+
+/// How long the instruction at `site` is, read back and decoded once.
+fn instruction_length(space: &dyn AddressSpace, bitness: u32, site: u64) -> Option<u64> {
+    let code = space.read(site, 15)?;
+    let mut decoder = Decoder::with_ip(bitness, code, site, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let instruction = decoder.decode();
+    (!instruction.is_invalid())
+        .then(|| u64::try_from(instruction.len()).ok())
+        .flatten()
 }
 
 /// Where `rule` pointed at `target` in a loaded module: the static-file twin
@@ -365,6 +296,7 @@ pub fn origin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kotama::AddressSpace;
 
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -397,16 +329,20 @@ mod tests {
             let Some(code) = space.read(origin.site, 16) else {
                 panic!("the site is not readable: {origin:?}");
             };
-            let mut decoder = Decoder::with_ip(
+            let mut decoder = iced_x86::Decoder::with_ip(
                 module.arch.bitness(),
                 code,
                 origin.site,
-                DecoderOptions::NONE,
+                iced_x86::DecoderOptions::NONE,
             );
             let instruction = decoder.decode();
-            assert_eq!(instruction.flow_control(), FlowControl::Call, "{origin:?}");
             assert_eq!(
-                direct_near_target(&instruction),
+                instruction.flow_control(),
+                iced_x86::FlowControl::Call,
+                "{origin:?}"
+            );
+            assert_eq!(
+                crate::direct_near_target(&instruction),
                 Some(callee.rva),
                 "{origin:?}"
             );
@@ -484,5 +420,178 @@ mod tests {
             assert_eq!(Evidence::from_short(rule.short()), Some(rule));
         }
         assert_eq!(Evidence::from_short("nope"), None);
+    }
+
+    /// A tiny address space the tests lay bytes into: one executable section
+    /// and, for the pointer rule, one data section.
+    struct Space {
+        base: u64,
+        bytes: Vec<u8>,
+        segments: Vec<kotama::Segment>,
+    }
+
+    impl Space {
+        fn new(exec: (u64, u64), data: Option<(u64, u64)>) -> Self {
+            let segment = |rva, size, execute| kotama::Segment {
+                rva,
+                size,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute,
+                },
+            };
+            let end = data.map_or(exec.1 + exec.0, |d| d.0 + d.1);
+            let mut segments = vec![segment(exec.0, exec.1, true)];
+            if let Some(d) = data {
+                segments.push(segment(d.0, d.1, false));
+            }
+            Self {
+                base: exec.0,
+                bytes: vec![0u8; usize::try_from(end - exec.0).unwrap()],
+                segments,
+            }
+        }
+
+        fn write(&mut self, rva: u64, bytes: &[u8]) {
+            let offset = usize::try_from(rva - self.base).unwrap();
+            self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        }
+    }
+
+    impl AddressSpace for Space {
+        fn segments(&self) -> &[kotama::Segment] {
+            &self.segments
+        }
+
+        fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+            let offset = usize::try_from(rva.checked_sub(self.base)?).ok()?;
+            self.bytes.get(offset..offset.checked_add(len)?)
+        }
+    }
+
+    fn section(rva: u64, size: u64, executable: bool) -> kotama_image::SectionInfo {
+        kotama_image::SectionInfo {
+            rva,
+            size,
+            name: if executable { ".text" } else { ".data" }.into(),
+            executable,
+        }
+    }
+
+    /// The pointer rule's origin is the slot discovery kept: the same synthetic
+    /// image discovery's own test seeds a function from, the same slot, and a
+    /// data address that is nobody's target has no origin. The immediate rule
+    /// likewise names the instruction that carries the address.
+    #[test]
+    fn pointer_and_immediate_origins_are_the_sites_discovery_kept() {
+        use kotama_image::{Arch, Container};
+        // `.text` at 0x1000 (0x1000 long), `.data` at 0x2000 (0x1000 long), PE32,
+        // preferred base 0x400000 - discovery's pointer-seed test verbatim.
+        let mut space = Space::new((0x1000, 0x1000), Some((0x2000, 0x1000)));
+        space.write(0x1000, &[0xC3]);
+        space.write(0x1010, &[0x55, 0x8B, 0xEC, 0xC3]);
+        space.write(0x2000, &0x40_1010u32.to_le_bytes());
+        // push 0x401020; ret at 0x1020, and a function start at 0x1030.
+        space.write(0x1020, &[0x68, 0x30, 0x10, 0x40, 0x00, 0xC3]);
+        space.write(0x1030, &[0x55, 0x8B, 0xEC, 0xC3]);
+        let sections = [
+            section(0x1000, 0x1000, true),
+            section(0x2000, 0x1000, false),
+        ];
+        let view = crate::ScanView {
+            container: Container::Pe32,
+            arch: Arch::X86,
+            image_base: 0x400_000,
+            entry_rva: Some(0x1000),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let discovered = crate::discover_with(
+            crate::ScanView {
+                container: Container::Pe32,
+                arch: Arch::X86,
+                image_base: 0x400_000,
+                entry_rva: Some(0x1000),
+                sections: &sections,
+                symbols: &[],
+                dynamic_symbols: &[],
+                debug_functions: &[],
+                eh_frame_functions: &[],
+            },
+            &space,
+        );
+        let has = |rva: u64, rule: Evidence| {
+            discovered
+                .iter()
+                .any(|function| function.rva == rva && function.evidence.contains(&rule))
+        };
+        assert!(has(0x1010, Evidence::PointerTarget), "{discovered:?}");
+        assert!(has(0x1030, Evidence::ImmediateTarget), "{discovered:?}");
+        // The pointer origin is the slot at 0x2000, four bytes wide.
+        let pointer = origin_with(&view, &space, 0x1010, Evidence::PointerTarget).expect("origins");
+        assert_eq!(pointer.len(), 1, "{pointer:?}");
+        assert_eq!(pointer[0].kind, OriginKind::PointerSlot);
+        assert_eq!(pointer[0].site, 0x2000);
+        assert_eq!(pointer[0].length, 4);
+        // The immediate origin is the `push` at 0x1020, five bytes long.
+        let immediate =
+            origin_with(&view, &space, 0x1030, Evidence::ImmediateTarget).expect("origins");
+        assert_eq!(immediate.len(), 1, "{immediate:?}");
+        assert_eq!(immediate[0].kind, OriginKind::Immediate);
+        assert_eq!(immediate[0].site, 0x1020);
+        assert_eq!(immediate[0].length, 5);
+        // The slot itself is data: no rule points at it, and a rule that is not
+        // a reference rule is not answered here.
+        assert!(matches!(
+            origin_with(&view, &space, 0x2000, Evidence::PointerTarget),
+            Err(OriginError::NotFound)
+        ));
+        assert!(matches!(
+            origin_with(&view, &space, 0x1010, Evidence::PrologueTarget),
+            Err(OriginError::NotAnswered)
+        ));
+    }
+
+    /// A direct call's origin is the call, and a data address nobody calls has
+    /// none - the call rule keeps a site only for a target in executable code.
+    #[test]
+    fn a_call_origin_needs_its_target_in_code() {
+        use kotama_image::{Arch, Container};
+        let mut space = Space::new((0x1000, 0x1000), Some((0x2000, 0x1000)));
+        // call rel32 from 0x1000 to 0x1010: E8 0B 00 00 00 (0x1005 + 0xB = 0x1010).
+        space.write(0x1000, &[0xE8, 0x0B, 0x00, 0x00, 0x00, 0xC3]);
+        space.write(0x1010, &[0x55, 0x8B, 0xEC, 0xC3]);
+        let sections = [
+            section(0x1000, 0x1000, true),
+            section(0x2000, 0x1000, false),
+        ];
+        let view = crate::ScanView {
+            container: Container::Pe32,
+            arch: Arch::X86,
+            image_base: 0x400_000,
+            entry_rva: Some(0x1000),
+            sections: &sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        };
+        let calls = origin_with(&view, &space, 0x1010, Evidence::CallTarget).expect("origins");
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            (calls[0].kind, calls[0].site, calls[0].length),
+            (OriginKind::Call, 0x1000, 5)
+        );
+        // The data section is not a call target discovery keeps, even if a call
+        // instruction's displacement happens to land there.
+        space.write(0x1000, &[0xE8, 0xFB, 0x0F, 0x00, 0x00, 0xC3]);
+        assert!(matches!(
+            origin_with(&view, &space, 0x2000, Evidence::CallTarget),
+            Err(OriginError::NotFound)
+        ));
     }
 }

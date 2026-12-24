@@ -281,13 +281,6 @@ impl Session {
         )))
     }
 
-    /// 在一个活体函数入口下 INT3 断点、跑 `duration`、数命中、分离（见
-    /// `TargetProcess::trace_module`），经这个 handle。**只附加主线程**：多线程
-    /// 目标按名拒（`TraceError::Refused`），因为 PTRACE_ATTACH 不跟 clone——
-    /// 工作线程撞上断点会拿到真 SIGTRAP、目标死在这里却答 Ok。命中的 `address`
-    /// 是绝对地址，**面必须换成 rva 再上线**（#258）。
-    ///
-    /// # Errors
     /// Where one rule pointed at `rva` in a live module (see
     /// `TargetProcess::evidence_origin`), through this handle. Linux only.
     ///
@@ -321,6 +314,13 @@ impl Session {
         ))
     }
 
+    /// 在一个活体函数入口下 INT3 断点、跑 `duration`、数命中、分离（见
+    /// `TargetProcess::trace_module`），经这个 handle。**只附加主线程**：多线程
+    /// 目标按名拒（`TraceError::Refused`），因为 PTRACE_ATTACH 不跟 clone——
+    /// 工作线程撞上断点会拿到真 SIGTRAP、目标死在这里却答 Ok。命中的 `address`
+    /// 是绝对地址，**面必须换成 rva 再上线**（#258）。
+    ///
+    /// # Errors
     /// 见 `TraceError`(crate::TraceError)。
     #[cfg(target_os = "linux")]
     pub fn trace_module(

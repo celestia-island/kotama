@@ -1588,27 +1588,40 @@ pub(crate) fn looks_like_function_start(space: &dyn AddressSpace, rva: u64) -> b
 /// 指针可能是绝对 VA 或已经归一过的 RVA；两者都接受。目标必须在执行节内、
 /// 按指针宽度对齐，且看起来像函数起点，避免把普通整数误认成函数入口。
 fn data_pointer_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BTreeSet<u64> {
+    data_pointer_slots(module, exec_ranges)
+        .into_keys()
+        .collect()
+}
+
+/// The pointer slots that point at function starts, grouped by the target they
+/// name - the map `data_pointer_targets` is the keys of. One kernel, so a
+/// question about where a target's pointer evidence came from (`origin`)
+/// answers with exactly the slots discovery kept.
+pub(crate) fn data_pointer_slots(
+    module: &ViewAdapter<'_>,
+    exec_ranges: &[(u64, u64)],
+) -> BTreeMap<u64, BTreeSet<u64>> {
     let space = module.address_space();
     let image_base = if module.image_base != 0 {
         module.image_base
     } else if let Some(base) = pe_image_base(space, module.container) {
         base
     } else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     // 活体映像里 .eh_frame / DWARF 的地址引用不会被加载器重定位，仍按 PE 头里的首选
     // 基址书写；解引用时在（活体）实际基址之后回退到它。静态分析两者相同。
     let preferred_base = pe_image_base(space, module.container).unwrap_or(image_base);
     let pointer_size = usize::try_from(module.arch.bitness() / 8).unwrap_or(0);
     if pointer_size != 4 && pointer_size != 8 {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let in_exec = |rva: u64| {
         exec_ranges
             .iter()
             .any(|(start, size)| rva >= *start && rva < start.saturating_add(*size))
     };
-    let mut targets = BTreeSet::new();
+    let mut slots: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for section in module
         .sections
         .iter()
@@ -1620,7 +1633,7 @@ fn data_pointer_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) ->
         let Some(bytes) = space.read(section.rva, size) else {
             continue;
         };
-        for chunk in bytes.chunks_exact(pointer_size) {
+        for (index, chunk) in bytes.chunks_exact(pointer_size).enumerate() {
             let value = if pointer_size == 4 {
                 let mut bytes = [0u8; 4];
                 bytes.copy_from_slice(chunk);
@@ -1659,27 +1672,30 @@ fn data_pointer_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) ->
             let aligned = target % pointer_size as u64 == 0
                 && (!matches!(module.arch, Arch::X86) || target % 16 == 0);
             if aligned && plausible && has_code_boundary_before(space, target) {
-                targets.insert(target);
+                slots
+                    .entry(target)
+                    .or_default()
+                    .insert(section.rva + (index * pointer_size) as u64);
             }
         }
         // 连续 RVA 表：编译器生成的 vtable/分派表通常是一串 4 字节 RVA。
         // 只要连续 8 项都能按 RVA 解释且像函数起点，就整段收下；这能
         // 纠正“错误 VA 目标恰好也像起点”时的逐个值误判。
-        let mut run = Vec::new();
-        for chunk in bytes.as_chunks::<4>().0 {
+        let mut run: Vec<(u64, u64)> = Vec::new();
+        for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let value = u64::from(u32::from_le_bytes(*chunk));
             if in_exec(value)
                 && (looks_like_function_start_weak(space, value)
                     || looks_like_padded_start(space, value))
             {
-                run.push(value);
+                run.push((value, section.rva + (index * 4) as u64));
             } else {
                 if run.len() >= 8 {
-                    for value in run.drain(..) {
+                    for (value, slot) in run.drain(..) {
                         let aligned = value % 4 == 0
                             && (!matches!(module.arch, Arch::X86) || value % 16 == 0);
                         if aligned && has_code_boundary_before(space, value) {
-                            targets.insert(value);
+                            slots.entry(value).or_default().insert(slot);
                         }
                     }
                 } else {
@@ -1688,29 +1704,37 @@ fn data_pointer_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) ->
             }
         }
         if run.len() >= 8 {
-            for value in run {
+            for (value, slot) in run {
                 let aligned =
                     value % 4 == 0 && (!matches!(module.arch, Arch::X86) || value % 16 == 0);
                 if aligned && has_code_boundary_before(space, value) {
-                    targets.insert(value);
+                    slots.entry(value).or_default().insert(slot);
                 }
             }
         }
     }
-    targets
+    slots
 }
 
 /// 扫描代码里的绝对地址立即数（静态回调注册 / 函数指针赋值）。
-///
-/// 只接受落在执行节内、按 4 字节对齐的值；绝对 VA 与已经归一过的 RVA 都接受。
 fn immediate_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BTreeSet<u64> {
+    immediate_sites(module, exec_ranges).into_keys().collect()
+}
+
+/// The instructions that carry a function start's address as an immediate,
+/// grouped by the address they carry - the map `immediate_targets` is the
+/// keys of, so `origin` answers with exactly the sites discovery kept.
+pub(crate) fn immediate_sites(
+    module: &ViewAdapter<'_>,
+    exec_ranges: &[(u64, u64)],
+) -> BTreeMap<u64, BTreeSet<u64>> {
     let space = module.address_space();
     let image_base = if module.image_base != 0 {
         module.image_base
     } else if let Some(base) = pe_image_base(space, module.container) {
         base
     } else {
-        return BTreeSet::new();
+        return BTreeMap::new();
     };
     let preferred_base = pe_image_base(space, module.container).unwrap_or(image_base);
     let in_exec = |rva: u64| {
@@ -1718,7 +1742,7 @@ fn immediate_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BT
             .iter()
             .any(|(start, size)| rva >= *start && rva < start.saturating_add(*size))
     };
-    let mut targets = BTreeSet::new();
+    let mut sites: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     let bitness = module.arch.bitness();
     for (start, size) in exec_ranges {
         let Some(bytes) = space.read(*start, usize::try_from(*size).unwrap_or(usize::MAX)) else {
@@ -1748,17 +1772,18 @@ fn immediate_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> BT
                 else {
                     continue;
                 };
-                let aligned = rva % 4 == 0 && (!matches!(module.arch, Arch::X86) || rva % 16 == 0);
+                let aligned = rva.is_multiple_of(4)
+                    && (!matches!(module.arch, Arch::X86) || rva.is_multiple_of(16));
                 if aligned
                     && looks_like_function_start(space, rva)
                     && has_code_boundary_before(space, rva)
                 {
-                    targets.insert(rva);
+                    sites.entry(rva).or_default().insert(buffer.ip());
                 }
             }
         }
     }
-    targets
+    sites
 }
 
 /// 扫描 16 字节对齐、前面有对齐填充的 sub esp, imm 序言。
@@ -2487,7 +2512,7 @@ pub fn vtables_with_rtti(module: &LoadedModule, functions: &[FunctionEntry]) -> 
 }
 
 /// 直接（rel）call 的位置 → 目标，按目标归组（用于判断候选是否被外部函数调用）。
-fn direct_call_sites(
+pub(crate) fn direct_call_sites(
     module: &ViewAdapter<'_>,
     exec_ranges: &[(u64, u64)],
 ) -> BTreeMap<u64, BTreeSet<u64>> {

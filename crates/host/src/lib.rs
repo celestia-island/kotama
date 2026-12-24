@@ -677,35 +677,16 @@ impl TargetProcess {
         })
     }
 
-    /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
-    /// `duration`，返回命中数；到时卸下断点、分离。
-    ///
-    /// 这是侵入式观察：目标被 `PTRACE_ATTACH` 停住、一个字节被
-    /// 换成 `0xCC`、跑、再换回来——目标内存改了一瞬，线程也停了。
-    /// 门是 `Capability::Trace`（2026-12-23 裁决；catalog 已这样声明），不在只读集里。
-    /// registry 的 `trace` 门以 `Trace` 判（#296 接线，M100 钉），面经它到这里。
-    /// **断点只落在可执行段**（下面的 `NotCode` 守卫）。
-    ///
-    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
-    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
-    /// 这里仍会报 `Ok`。所以多线程目标在 attach 之前就按名拒掉，直到这条
-    /// 车道学会跟 clone。守卫只看检查那一刻：检查与 attach 之间、以及 run
-    /// 期间新建的线程不在守卫内。
-    ///
-    /// # Errors
-    /// 地址解不出（同 [`read_module`](Self::read_module)：未知模块 / 越界）；多线程目标
-    /// （`TraceError::Refused`）；rva 不在可执行段（`TraceError::NotCode`）；附加或写断点
-    /// 失败；跑的过程中失败（`TraceError::Run`）；目标停不下来（`TraceError::Stuck`）；
-    /// 分离失败——此时命中随错误带回（`TraceError::Detach`），不丢。
     /// Where one rule pointed at `rva` in a live module: the live twin of
     /// [`kotama_scan::origin`], on the image read now. Table rules answer
-    /// `NotAnswered` on a live image (it has no symbol tables); the reference
-    /// rules - `call`, `pointer`, `immediate` - re-scan the executable sections
-    /// for sites that resolve to `rva`.
+    /// `NotFound` on a live image (it has no symbol tables); the reference
+    /// rules - `call`, `pointer`, `immediate` - are answered from discovery's own
+    /// site maps, read from the image now.
     ///
     /// # Errors
     /// `Resolve` when the module cannot be read; `NotAnswered` for a rule whose
-    /// origin a live image cannot give; `NotFound` when no site points at `rva`.
+    /// origin is a shape or a data directory the view does not carry; `NotFound`
+    /// when the rule has nothing pointing at `rva` here.
     #[cfg(target_os = "linux")]
     pub fn evidence_origin(
         &self,
