@@ -339,7 +339,9 @@ pub const HOOK_PLAN_TRAMPOLINE_OFFSET: u64 = 0x1_0000;
 
 /// A hook plan: the bytes a jump at the entry would overwrite, the jump, and
 /// the trampoline at a hypothetical address near the entry. **Read-only** -
-/// nothing is written; it answers whether a hook could be placed.
+/// nothing is written; it answers whether a hook could be placed. When the
+/// hook is out of rel32 reach the trampoline ends in its absolute address, and
+/// `trampoline` is left empty: the base is not the wire's to know (#258).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct HookPlan {
     /// 32 (x86) or 64 (x86-64).
@@ -350,7 +352,9 @@ pub struct HookPlan {
     pub original: Vec<u8>,
     /// The jump over the entry (`E9 rel32`).
     pub jump: Vec<u8>,
-    /// The trampoline for the hypothetical address `entry + trampoline_offset`.
+    /// The trampoline for the hypothetical address `entry + trampoline_offset`;
+    /// **empty when `via_relay`** (a relay ends in the hook's absolute address,
+    /// which is not the wire's to know).
     pub trampoline: Vec<u8>,
     /// True when the hook is out of rel32 reach and the trampoline carries a
     /// relay (`jmp [rip+0]` + absolute target) the entry jump falls into.
@@ -379,7 +383,7 @@ impl std::fmt::Display for HookPlanError {
         match self {
             Self::Resolve(error) => write!(f, "hook plan: {error}"),
             Self::Unsupported => f.write_str("no decoder for this architecture"),
-            Self::NotCode => f.write_str("the entry is not in executable code"),
+            Self::NotCode => f.write_str("the target is not in executable code"),
             Self::Refused(error) => write!(f, "{error}"),
         }
     }
@@ -749,8 +753,10 @@ impl TargetProcess {
     /// # Errors
     /// `Resolve` when either module cannot be resolved or its bytes read;
     /// `Unsupported` for an architecture with no x86 decoder; `NotCode` when
-    /// the entry is not executable; `Refused` when the entry cannot take the
-    /// jump (offsets in the message are relative).
+    /// the entry or the hook target is not executable (answered as infeasible
+    /// by the registry); `Refused` when the entry cannot take the jump (offsets
+    /// in the message are relative). A relay plan (`via_relay`) carries no
+    /// trampoline bytes.
     #[cfg(target_os = "linux")]
     pub fn plan_hook(
         &self,
@@ -814,21 +820,28 @@ impl TargetProcess {
             .segments()
             .last()
             .map_or(0, |segment| segment.rva + segment.size);
+        // The function the entry sits in - at its start, or partway through
+        // (an entry discovered inside another one): its end bounds the window.
         let function_end = functions
             .iter()
-            .find(|function| function.rva == entry_rva)
-            .map(|function| entry_rva.saturating_add(function.size.max(1)));
+            .find(|function| {
+                function.rva <= entry_rva
+                    && entry_rva < function.rva.saturating_add(function.size.max(1))
+            })
+            .map(|function| function.rva.saturating_add(function.size.max(1)));
         let window = span
             .saturating_sub(entry_rva)
             .min(16)
             .min(function_end.map_or(u64::MAX, |end| end.saturating_sub(entry_rva).max(1)));
-        let len = usize::try_from(window).map_err(|_| HookPlanError::Unsupported)?;
+        // `window` is at most 16, so the conversion cannot fail; the clamp is
+        // here so the bound is stated where the window is cut.
+        let len = usize::try_from(window).unwrap_or(16);
         let code = self
             .read_module(entry_module, entry_rva, len)
             .map_err(HookPlanError::Resolve)?;
         // Other known function entries of that module, relative to this entry.
-        // A function before the entry wraps to a huge offset, which the prefix
-        // check cannot see as stranded - filtered here rather than relied on.
+        // A function before the entry would subtract below zero; the prefix
+        // check only needs the ones after it, so they are left out here.
         let entries: Vec<u64> = functions
             .iter()
             .filter(|function| function.rva > entry_rva)

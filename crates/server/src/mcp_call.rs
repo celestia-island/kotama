@@ -967,7 +967,8 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
 /// body - the overwrite, the jump, and the trampoline the plan assumes near
 /// the entry (`hypothetical` - nothing is allocated or written). An entry that
 /// cannot take the jump is an answer (`feasible: false` + `reason`), not an
-/// error. Read-only; the gate is `ReadMemory`.
+/// error. A relay plan withholds the trampoline bytes (they end in the hook's
+/// absolute address). Read-only; the gate is `ReadMemory`.
 fn hook_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -3731,6 +3732,13 @@ mod tests {
         );
         assert_eq!(plan["trampoline_offset"], json!("0x10000"));
         assert_eq!(plan["via_relay"], json!(false));
+        // A near plan delivers its trampoline (displaced bytes + the jump back),
+        // and says nothing about withholding.
+        let trampoline_hex = plan["trampoline_hex"]
+            .as_str()
+            .expect("a near plan delivers its trampoline");
+        assert_eq!(trampoline_hex.len(), (overwrite as usize + 5) * 2, "{plan}");
+        assert!(plan.get("trampoline_withheld").is_none(), "{plan}");
         assert!(plan.get("base").is_none() && plan.get("address").is_none());
         // A data-page entry is an answer, not a decode of noise.
         let data_uri = format!("kotama://{module_id}/0");
@@ -3846,18 +3854,45 @@ mod tests {
         assert!(plan["trampoline_withheld"]
             .as_str()
             .is_some_and(|w| w.contains("absolute address")));
-        // The whole answer carries no 6-byte little-endian pointer: decode every
-        // hex field and look for the libc base, which the test knows from /proc.
+        // The whole answer carries no pointer to the hook: look for its address
+        // in every 6/7-byte little-endian prefix. The hook's address is the
+        // image base plus its rva; the image base is libc's lowest mapping (rva
+        // 0 is the ELF header), not the executable mapping's start - the two
+        // differ by the executable segment's own rva. Both are worked out and
+        // cross-checked, so the scan looks for the address the plan would use.
         let text = plan.to_string();
-        let base = std::fs::read_to_string("/proc/self/maps")
-            .expect("maps")
-            .lines()
-            .find(|line| line.contains("libc.so") && line.contains("r-xp"))
-            .map(|line| {
-                u64::from_str_radix(line.split('-').next().expect("start"), 16).expect("hex")
+        let maps = std::fs::read_to_string("/proc/self/maps").expect("maps");
+        let libc_start = |perm: &str| {
+            maps.lines()
+                .filter(|line| line.contains("libc.so") && line.contains(perm))
+                .filter_map(|line| line.split('-').next())
+                .filter_map(|start| u64::from_str_radix(start, 16).ok())
+                .min()
+        };
+        let image_base = libc_start("r--p").expect("libc's lowest mapping");
+        let exec_base = libc_start("r-xp").expect("libc's executable mapping");
+        let exec_rva = libc["sections"]
+            .as_array()
+            .expect("sections")
+            .iter()
+            .find(|section| section["executable"] == json!(true))
+            .map(|section| {
+                u64::from_str_radix(
+                    section["rva"]
+                        .as_str()
+                        .expect("hex")
+                        .trim_start_matches("0x"),
+                    16,
+                )
+                .expect("an rva")
             })
-            .expect("libc's executable mapping");
-        let hook = base + code_rva;
+            .expect("libc has an executable section");
+        let hook = image_base + code_rva;
+        let hook_again = exec_base - exec_rva + code_rva;
+        assert_eq!(
+            hook, hook_again,
+            "the image base and the executable mapping disagree: {exec_rva:#x}"
+        );
         for bytes in 6..8 {
             let needle = hook.to_le_bytes()[..bytes]
                 .iter()

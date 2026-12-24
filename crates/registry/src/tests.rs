@@ -1863,10 +1863,10 @@ fn a_relay_plan_withholds_its_trampoline_and_the_hook_rva_is_guarded() {
         .find(|(path, _)| path.contains("kotama_registry"))
         .map(|(_, id)| id.clone())
         .expect("the test binary");
-    let (libc_id, libc) = rows
+    let libc_id = rows
         .iter()
         .find(|(path, _)| path.contains("libc.so"))
-        .map(|(path, id)| (id.clone(), path.clone()))
+        .map(|(_, id)| id.clone())
         .expect("libc is mapped");
     let entry = registry
         .live_image("ro", &exe_id)
@@ -1895,7 +1895,6 @@ fn a_relay_plan_withholds_its_trampoline_and_the_hook_rva_is_guarded() {
         plan.trampoline
     );
     assert_eq!(plan.jump.len(), 5);
-    let _ = libc;
     // The hook's rva is guarded like the entry's: past the image is an answer
     // with a reason (or a refusal), never a panic.
     let span = libc_facts
@@ -1917,4 +1916,76 @@ fn a_relay_plan_withholds_its_trampoline_and_the_hook_rva_is_guarded() {
         .hook_plan("ro", &exe_id, entry, &libc_id, 0)
         .expect("an answer");
     assert!(!data.feasible && data.jump.is_empty(), "{data:?}");
+}
+
+/// mut @e6cfd884 的三条 S2：① 非 relay 的 trampoline **有交付**（原字节 + 跳回）；
+/// ② 读取窗按函数长度封顶——size<5 的函数答 `too short`，不把下一函数当前缀；
+/// ③ 中段入口（entry 在另一函数体内）同样被封顶。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_function_is_too_short_and_a_near_plan_carries_its_trampoline() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    let functions = registry
+        .module_functions("ro", &module_id)
+        .expect("the table");
+    let facts = registry.module_facts("ro", &module_id).expect("facts");
+    let is_code = |rva: u64| {
+        facts.sections.iter().any(|section| {
+            section.executable && rva >= section.rva && rva < section.rva + section.size
+        })
+    };
+    // ② A function shorter than the jump cannot take it - and the plan must not
+    // read past it into the next one to find the bytes.
+    let short = functions
+        .iter()
+        .find(|function| function.size > 0 && function.size < 5 && is_code(function.rva))
+        .expect("the test binary has a function shorter than a jump");
+    let plan = registry
+        .hook_plan("ro", &module_id, short.rva, &module_id, short.rva)
+        .expect("an answer");
+    assert!(!plan.feasible, "{plan:?}");
+    assert!(
+        plan.reason.as_deref().unwrap_or("").contains("too short"),
+        "{plan:?}"
+    );
+    // ③ Partway into a function is bounded by that function's end, not given
+    // the full 16-byte window.
+    let long = functions
+        .iter()
+        .find(|function| function.size > 16 && is_code(function.rva))
+        .expect("a function longer than the window");
+    let inside = registry
+        .hook_plan(
+            "ro",
+            &module_id,
+            long.rva + long.size - 2,
+            &module_id,
+            long.rva,
+        )
+        .expect("an answer");
+    assert!(
+        !inside.feasible && inside.reason.as_deref().unwrap_or("").contains("too short"),
+        "two bytes left in the function: {inside:?}"
+    );
+    // ① A near plan (the function's own start as the hook) carries its
+    // trampoline: the displaced bytes then the jump back - overwrite + 5.
+    let near = registry
+        .hook_plan("ro", &module_id, long.rva, &module_id, long.rva)
+        .expect("a plan");
+    assert!(near.feasible && !near.via_relay, "{near:?}");
+    assert_eq!(
+        near.trampoline.len(),
+        near.overwrite + 5,
+        "the trampoline is delivered for a near hook: {near:?}"
+    );
+    assert!(near.trampoline.starts_with(&near.original));
 }
