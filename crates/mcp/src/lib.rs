@@ -197,7 +197,7 @@ mod catalog;
 pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     let name = tool.name;
-    // The schema" + chr(39) + "s root is an object; anything else is refused before the
+    // The schema's root is an object; anything else is refused before the
     // handler can read it as no arguments at all.
     // mutate: M62 (the root is not checked to be an object)
     let Some(object) = arguments.as_object() else {
