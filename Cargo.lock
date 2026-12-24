@@ -2353,6 +2353,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "kirino-config 0.10.0",
+ "kotama-cfg",
  "kotama-contract",
  "kotama-host",
  "kotama-mcp",

@@ -254,6 +254,32 @@ impl Session {
             "image spans come from the Linux maps view",
         ))
     }
+    /// 一个活体 ELF 映像的快照（见 `TargetProcess::live_image`），经这个 handle——
+    /// 同 `read_module`(Self::read_module) 的门。快照自带字节、不含句柄。
+    ///
+    /// # Errors
+    /// 见 `ReadModuleError`(crate::ReadModuleError)。
+    #[cfg(target_os = "linux")]
+    pub fn live_image(
+        &self,
+        module_id: &str,
+    ) -> Result<crate::live_elf::LiveElf, crate::ReadModuleError> {
+        self.process.live_image(module_id)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 `HostError::Unsupported`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn live_image(
+        &self,
+        _module_id: &str,
+    ) -> Result<crate::live_elf::LiveElf, crate::ReadModuleError> {
+        Err(crate::ReadModuleError::Host(HostError::Unsupported(
+            "live images come from the Linux maps view",
+        )))
+    }
 
     /// 一个活体模块的 ELF 事实，经这个 handle（同 [`read_module`](Self::read_module) 的门）。
     ///

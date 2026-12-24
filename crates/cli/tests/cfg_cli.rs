@@ -58,6 +58,16 @@ fn cfg_output_is_byte_identical_across_runs() {
     assert!(document["incomplete"].is_array());
     assert!(document["page"]["blocks_total"].is_number());
     assert_eq!(document["page"]["complete"], true);
+    // mutate: M75 (the file projection drops its base) - the contract made
+    // `base` optional for the live projection (#258); the file half still
+    // names its link-time base, and this assertion is what catches the drop.
+    assert!(
+        document["module"]["base"]
+            .as_str()
+            .is_some_and(|base| base.starts_with("0x")),
+        "a file projection names its base: {}",
+        document["module"]
+    );
 }
 
 /// 条件分支在 JSON 里必须成对出现（cond-true + cond-false）。

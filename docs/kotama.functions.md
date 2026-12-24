@@ -10,8 +10,8 @@ schema, module, count, functions[]
 ```
 
 - `schema` = `"kotama.functions/1"`（结构不兼容才加一）。
-- `module` 与 `kotama.cfg/1` 的 `module` **同一份形状**（`{id, container, arch, bitness, base}`），
-  两处不各说各话：`id` 是模块内容指纹（64 个 hex 字符，不是地址），`base` 是小写 `0x%x` 地址字符串。
+- `module` 与 `kotama.cfg/1` 的 `module` **同一份形状**（`{id, container, arch, bitness, base?}`），
+  两处不各说各话：`id` 是模块内容指纹（64 个 hex 字符，不是地址），`base` 是小写 `0x%x` 地址字符串、**可选**（活体投影缺省，#258——见 `kotama.cfg/1`）。
 - `count` = `functions.len()`（JSON number）。
 - `functions[]` 按入口 **RVA 升序**（`discover` 的输出已升序）。同一输入两次输出**逐字节相同**。
 

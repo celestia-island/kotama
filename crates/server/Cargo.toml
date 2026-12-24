@@ -15,6 +15,7 @@ kotama-registry.workspace = true
 kotama-mcp.workspace = true
 kotama-proto.workspace = true
 kotama-contract.workspace = true
+kotama-cfg.workspace = true
 plana.workspace = true
 kirino-config.workspace = true
 axum.workspace = true

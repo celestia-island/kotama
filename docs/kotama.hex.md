@@ -10,7 +10,7 @@ schema, module, rva, len, bytes, segment
 ```
 
 - `schema` = `"kotama.hex/1"`（结构不兼容才加一）。
-- `module` 与其它三个契约的 `module` **同一份形状**（`{id, container, arch, bitness, base}`）。
+- `module` 与其它三个契约的 `module` **同一份形状**（`{id, container, arch, bitness, base?}`——`base` 可选，活体投影缺省，#258）。
 - `rva`：窗口起点，小写 `0x%x` **字符串**。
 - `len`：**实际读到**的字节数（JSON number）——不是请求值。少于请求的 `len` 表示窗口越过了已映射段的尾部，被诚实截掉，不补零。
 - `bytes`：小写 hex 字符串，每字节两个字符，长度恒等于 `2 * len`。

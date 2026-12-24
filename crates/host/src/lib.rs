@@ -21,8 +21,9 @@ pub mod exports;
 pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod launch;
-#[cfg(target_os = "linux")]
-#[cfg(target_os = "linux")]
+/// A loaded ELF image's snapshot. The type is platform-independent (plain
+/// data plus the `AddressSpace` it reads from); building one needs the Linux
+/// maps view, and every constructor here is gated on it.
 pub mod live_elf;
 #[cfg(target_os = "windows")]
 pub mod pipe;
@@ -48,7 +49,7 @@ use std::fs::File;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::FileExt;
 
-use kotama::AddressSpace;
+pub use kotama::AddressSpace;
 pub use kotama::FunctionEntry;
 use kotama::ModuleId;
 use kotama::Perms;
@@ -471,7 +472,7 @@ impl TargetProcess {
     /// # Errors
     /// 没有 `module_id` 对应的映像。
     #[cfg(target_os = "linux")]
-    fn live_image(&self, module_id: &str) -> Result<crate::live_elf::LiveElf, ReadModuleError> {
+    pub fn live_image(&self, module_id: &str) -> Result<crate::live_elf::LiveElf, ReadModuleError> {
         let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
         let Some(path) = fingerprints
             .iter()

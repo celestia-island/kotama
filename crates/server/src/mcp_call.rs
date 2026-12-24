@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Twelve tools are wired. `session_open` and `session_status` are the door -
+//! Thirteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other eleven are declared in the catalog,
+//! The other ten are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! eleven is answered with an error that names it, not with a result invented to
+//! ten is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the eleven on purpose: #240 took it
+//! nothing behind it. `session_close` is among the ten on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -82,6 +82,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "live_read" => live_read(registry, &arguments),
         "module_overview" => module_overview(registry, &arguments),
         "func_list" => func_list(registry, &arguments),
+        "func_detail" => func_detail(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
@@ -371,6 +372,92 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     }))
 }
 
+/// `func_detail`: one live function as `kotama.cfg/1` - the first page of its
+/// CFG, its pseudo-C, its evidence and how far its bounds are trusted. The uri
+/// is `kotama://<module_id>/<rva>`: the id is the one `live_modules` and
+/// `func_list` gave, and the image is read as the target maps it now. Same
+/// pipeline as the CLI's `cfg` on a file, with what a loaded image has: no
+/// symbol table (so `symbols` is empty, `name` null) and bounds the discovery
+/// infers ("inferred"), where a file with symbols gives "exact". The page
+/// carries no `module.base` - that is the ASLR address (#258).
+fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("func_detail needs a session_id"))?;
+    let uri = arguments
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("func_detail needs a uri"))?;
+    // mutate: M71 (a malformed uri is answered with the first function)
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("func_detail: uri is kotama://<module_id>/<rva>")
+    })?;
+    let page_size = arguments
+        .get("page_size")
+        .and_then(Value::as_u64)
+        .unwrap_or(64) as usize;
+    // A cursor that is not an rva is refused by name, not taken as "the first
+    // page": the gate checks the type, not the value, and a bad hex string is
+    // still a string. (Same rule as func_list's next.)
+    // mutate: M74 (a malformed cursor is taken as the first page)
+    // The cursor is the hex `page.next` writes (with its 0x) or the bare form -
+    // lowercase hex either way, no sign, like a uri's rva. Not the first page.
+    let cursor = match arguments.get("cursor") {
+        None => None,
+        Some(value) => match value.as_u64().or_else(|| {
+            value.as_str().and_then(|s| {
+                let digits = s.strip_prefix("0x").unwrap_or(s);
+                let plain = !digits.is_empty()
+                    && digits
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                plain
+                    .then(|| u64::from_str_radix(digits, 16).ok())
+                    .flatten()
+            })
+        }) {
+            Some(rva) => Some(rva),
+            None => {
+                return Err(JsonRpcError::invalid_params(
+                    "func_detail: cursor is an rva (lowercase hex, with or without 0x)",
+                ));
+            }
+        },
+    };
+    let image = registry
+        .live_image(session_id, &key.module.to_hex())
+        .map_err(|error| match error {
+            kotama_registry::ReadError::Host(_) => {
+                JsonRpcError::invalid_params("func_detail: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("func_detail: {other}")),
+        })?;
+    let request = kotama_cfg::PageRequest {
+        function: Some(key.rva),
+        page_size,
+        cursor,
+    };
+    let (page, pseudo) = kotama_cfg::live_project(
+        kotama_cfg::LiveImage {
+            module_id: image.module_id(),
+            container: image.container,
+            arch: image.arch,
+            image_base: image.base,
+            entry_rva: image.entry_rva,
+            sections: image.sections(),
+            space: &image,
+        },
+        &request,
+    )
+    .map_err(|error| JsonRpcError::invalid_params(&format!("func_detail: {error}")))?;
+    let mut answer = serde_json::to_value(&page).expect("the page serializes");
+    // The page's module block has no base: a live one is the ASLR address, and
+    // #258 keeps it off the wire - the contract's field is optional for exactly
+    // this, so the absence is the contract's shape and not a key stripped here.
+    answer["pseudo"] = json!(pseudo);
+    Ok(answer)
+}
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -847,6 +934,7 @@ mod tests {
             "live_read",
             "module_overview",
             "func_list",
+            "func_detail",
             "scan_start",
             "scan_next",
             "snapshot_diff",
@@ -860,7 +948,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 11,
+            refused.len() >= 10,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1606,6 +1694,191 @@ mod tests {
         let refused =
             call(json!({ "session_id": "ghost", "module_id": module_id })).expect_err("no session");
         assert!(refused.message.contains("denied"), "{}", refused.message);
+    }
+
+    /// `func_detail` answers one live function as `kotama.cfg/1` plus its
+    /// pseudo-C: the uri is the one `func_list` gave, the page is the first
+    /// page of the CFG with its edges and bounds, and `cursor` pages it. A
+    /// malformed uri, a missing session or a module the target does not map is
+    /// refused by name.
+    ///
+    /// M71 (a malformed uri answered with the first function), M73 (the live
+    /// base on the wire) and M74 (a malformed cursor taken as the first page) are
+    /// anchored at the handler and the projection, M72 (the page built off
+    /// nothing) at the cfg door; this is the test that catches them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn func_detail_answers_one_live_function_as_a_cfg_page() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let row = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped");
+        let module_id = row["module_id"].as_str().expect("an id").to_string();
+        // Pick a function that has more than one block: the lowest-rva entry is
+        // often a one-block PLT stub, which pages trivially.
+        let list = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id, "evidence": "call" } }),
+            )
+            .expect("lists"),
+        );
+        let rows = list["functions"].as_array().expect("rows");
+        let rva = rows[rows.len() / 2]["rva"]
+            .as_str()
+            .expect("hex")
+            .to_string();
+        let uri = format!("kotama://{module_id}/{}", rva.trim_start_matches("0x"));
+        let call = |arguments: Value| {
+            tools_call(
+                &registry,
+                &json!({ "name": "func_detail", "arguments": arguments }),
+            )
+        };
+        let page = tool_json(&call(json!({ "session_id": id, "uri": uri })).expect("answers"));
+        assert_eq!(page["schema"], "kotama.cfg/1");
+        assert_eq!(page["module"]["id"], module_id.as_str());
+        assert!(
+            page["module"].get("base").is_none(),
+            "no base on the wire: {}",
+            page["module"]
+        );
+        assert_eq!(
+            page["function"]["rva"],
+            rva.as_str(),
+            "the function asked for"
+        );
+        assert!(page["function"]["evidence"].is_array());
+        assert!(page["function"]["bounds"]["trust"].is_string());
+        // The body bound is the next discovered function's start - the live
+        // rule; the file path uses section_at for the same "where does this
+        // function end" question.
+        let full = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("lists"),
+        );
+        let rva_num = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
+        let bound = full["functions"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .filter_map(|row| {
+                u64::from_str_radix(row["rva"].as_str()?.trim_start_matches("0x"), 16).ok()
+            })
+            .find(|next| *next > rva_num)
+            .expect("a later function");
+        let limit = u64::from_str_radix(
+            page["function"]["bounds"]["limit"]
+                .as_str()
+                .expect("hex")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("an rva");
+        assert_eq!(
+            limit, bound,
+            "the body bound is the next discovered function"
+        );
+        assert_eq!(
+            page["function"]["covered"].as_u64().expect("a size"),
+            bound - rva_num,
+            "covered = limit - rva"
+        );
+        assert!(
+            page["nodes"].is_array() && !page["nodes"].as_array().unwrap().is_empty(),
+            "a CFG page has blocks: {page}"
+        );
+        assert!(page["page"]["blocks_total"].as_u64().unwrap() >= 1);
+        assert!(
+            page["pseudo"].as_str().is_some_and(|text| !text.is_empty()),
+            "pseudo-C is there"
+        );
+        // Every edge whose source is on this page is on the page.
+        let ids: Vec<&str> = page["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert!(page["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| ids.contains(&e["from"].as_str().unwrap())));
+        // The cursor pages: with page_size 1 the first page holds one block and
+        // hands back a cursor; the next page starts there.
+        let first = tool_json(
+            &call(json!({ "session_id": id, "uri": uri, "page_size": 1 })).expect("answers"),
+        );
+        assert_eq!(first["nodes"].as_array().unwrap().len(), 1);
+        if let Some(next) = first["page"]["next"].as_str() {
+            assert_eq!(first["page"]["complete"], json!(false));
+            let second = tool_json(
+                &call(json!({ "session_id": id, "uri": uri, "page_size": 1, "cursor": next }))
+                    .expect("answers"),
+            );
+            assert_eq!(
+                second["nodes"][0]["id"].as_str().unwrap(),
+                next,
+                "the next page starts at the cursor"
+            );
+        }
+        // Refusals, by name.
+        let refused = call(json!({ "session_id": id, "uri": "kotama://nope/1" }))
+            .expect_err("a malformed uri");
+        assert!(refused.message.contains("kotama://"), "{}", refused.message);
+        let refused = call(json!({ "uri": uri })).expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        let ghost = format!("kotama://{}/1", "0".repeat(64));
+        let refused = call(json!({ "session_id": id, "uri": ghost })).expect_err("no module");
+        assert!(refused.message.contains("no module"), "{}", refused.message);
+        let refused = call(json!({ "session_id": id, "uri": uri, "page_size": 0 }))
+            .expect_err("page_size under the minimum");
+        assert!(
+            refused.message.contains("at least 1"),
+            "{}",
+            refused.message
+        );
+        // A malformed cursor is refused by name, not taken as the first page.
+        // (The shape gate checks the type; a bad hex string is still a string.)
+        for bad in ["zzz", "", "0x", "0X1640", "+10", "1A", " 10"] {
+            let refused = call(json!({ "session_id": id, "uri": uri, "cursor": bad }))
+                .expect_err("a malformed cursor");
+            assert!(
+                refused.message.contains("cursor is an rva"),
+                "{bad:?}: {}",
+                refused.message
+            );
+        }
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的

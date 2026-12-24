@@ -10,7 +10,7 @@ schema, module, function, uri, text
 ```
 
 - `schema` = `"kotama.pseudo/1"`（结构不兼容才加一）。
-- `module` 与 `kotama.cfg/1` / `kotama.functions/1` 的 `module` **同一份形状**（`{id, container, arch, bitness, base}`）。
+- `module` 与 `kotama.cfg/1` / `kotama.functions/1` 的 `module` **同一份形状**（`{id, container, arch, bitness, base?}`——`base` 可选，活体投影缺省，#258）。
 - `function` 是 `kotama.functions/1` 的行（`FunctionRowJson`：`rva` / `name` / `size` / `size_inferred` / `evidence[]`）。
 - `uri`：函数身份（`kotama://<模块 id>/<rva hex>`，无 `0x` 前缀的小写 hex——与 `kotama.cfg/1` 的 `function.uri` 同）。
 - `text`：`emit_text` 的输出原文（**不裁剪**）。**不是每个洞都在文本里留记号**：decode-stop 截断、不可读函数体、`branch outside function` 等会写；`call-target-unresolved`、`jump-table-partial`、块中段 `falls-through-end` 等只在 `kotama.cfg/1` 的 `incomplete[]`（本契约没有结构化洞清单 / `truncated` / `bounds`）。要那些字段请读 `kotama.cfg/1`。

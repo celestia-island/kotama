@@ -10,8 +10,11 @@
 //! 只支持小端 ELF32/ELF64 的 PT_LOAD 布局；其它情形一律返回 [`HostError::Inject`]，
 //! 文案点名模块、pid 与原因。
 
+#[cfg(target_os = "linux")]
 use crate::{HostError, TargetProcess};
-use kotama::{AddressSpace, ModuleId, Perms, Segment};
+#[cfg(target_os = "linux")]
+use kotama::Perms;
+use kotama::{AddressSpace, ModuleId, Segment};
 use kotama_image::{Arch, Container, SectionInfo};
 
 /// 活体 ELF 映像的缓冲上限：超过就不建。
@@ -22,6 +25,7 @@ use kotama_image::{Arch, Container, SectionInfo};
 pub const MAX_LIVE_ELF_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 程序头表读取上限（与指针扫描同一取值）：真实 ELF 的 phdr 表只有几百字节。
+#[cfg(target_os = "linux")]
 const MAX_PHDR_BYTES: u64 = 1024 * 1024;
 
 /// 目标进程里一个活体 ELF 映像的 RVA 寻址视图。
@@ -43,6 +47,7 @@ pub struct LiveElf {
     sections: Vec<SectionInfo>,
     /// 每条 PT_LOAD 的**文件背书**区间 `(rva, filesz)`：覆盖判定只看这些，
     /// `.bss` 尾是匿名页、不在任何带路径的映射里。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     backed: Vec<(u64, u64)>,
     /// RVA 寻址的字节缓冲：文件背书部分读自目标内存，`.bss` 部分保持零。
     image: Vec<u8>,
@@ -71,6 +76,7 @@ impl LiveElf {
     ///
     /// # Errors
     /// 读目标内存失败，或映像头部不可解析。
+    #[cfg(target_os = "linux")]
     pub fn file_image(&self, process: &TargetProcess) -> Result<(Vec<u8>, u64), HostError> {
         let header = process.read_absolute(self.base, 64)?;
         let class = header[4];
@@ -203,6 +209,7 @@ impl AddressSpace for LiveElf {
 
 /// 一条 PT_LOAD 的原始字段。
 #[derive(Clone, Copy)]
+#[cfg(target_os = "linux")]
 struct Load {
     vaddr: u64,
     filesz: u64,
@@ -215,11 +222,13 @@ struct Load {
 /// # Errors
 /// 进程缺该模块、该模块的映射不是可解释的 ELF 布局、程序头表或段读取失败、
 /// 或映像超过 [`MAX_LIVE_ELF_BYTES`]。
+#[cfg(target_os = "linux")]
 pub fn live_elf(process: &TargetProcess, module: &str) -> Result<LiveElf, HostError> {
     live_elf_preferring(process, module, None)
 }
 
 /// 同 [`live_elf`]，但当 `prefer` 给出时优先选路径与它完全相同的分组。
+#[cfg(target_os = "linux")]
 pub(crate) fn live_elf_preferring(
     process: &TargetProcess,
     module: &str,
@@ -300,6 +309,7 @@ pub(crate) fn live_elf_preferring(
 /// 候选的排序键：exe 完整路径优先（`prefer`），其余按基址从高到低。
 ///
 /// 纯函数，因此「同名不同目录、副本地址更高」这类形状可以直接单测。
+#[cfg(target_os = "linux")]
 fn candidate_order(path: &str, start: u64, prefer: Option<&str>) -> (bool, std::cmp::Reverse<u64>) {
     let preferred = prefer.is_some_and(|prefer| prefer == path);
     (!preferred, std::cmp::Reverse(start))
@@ -309,6 +319,7 @@ fn candidate_order(path: &str, start: u64, prefer: Option<&str>) -> (bool, std::
 ///
 /// 不需要处理 ` (deleted)`：`parse_maps` 按空白切分取第二列，带空格的路径后缀在那里
 /// 已经被截断。要剥后缀的是 `/proc/<pid>/exe` 的 readlink 结果（见 `live_main_elf`）。
+#[cfg(target_os = "linux")]
 fn module_name_matches(path: &str, module: &str) -> bool {
     crate::exports::same_module_name(path, module)
 }
@@ -317,6 +328,7 @@ fn module_name_matches(path: &str, module: &str) -> bool {
 ///
 /// 逐段求并集而不是只查起点：一条段可能横跨多个 mapping（代码段被拆着映射，
 /// 或数据段与相邻匿名页相接），只看起点会让「只覆盖了头一页」的副本通过。
+#[cfg(target_os = "linux")]
 fn image_is_covered(
     image: &LiveElf,
     members: &[&crate::MapEntry],
@@ -402,6 +414,7 @@ fn image_is_covered(
 ///
 /// 纯函数，因此「跨两个 mapping 的段」「中间有洞」这两种形状可以直接单测——真实进程
 /// 里造不出一个只覆盖半条段的同名副本。
+#[cfg(target_os = "linux")]
 fn covers(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
     let mut covered_to = start;
     for (member_start, member_end) in ranges {
@@ -420,6 +433,7 @@ fn covers(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
 ///
 /// # Errors
 /// 读不到主映像路径，或与 [`live_elf`] 相同。
+#[cfg(target_os = "linux")]
 pub fn live_main_elf(process: &TargetProcess) -> Result<LiveElf, HostError> {
     let exe = process.exe_path()?;
     let raw = exe.to_string_lossy().into_owned();
@@ -439,6 +453,7 @@ pub fn live_main_elf(process: &TargetProcess) -> Result<LiveElf, HostError> {
 }
 
 /// 从 `base`（该映像最低映射地址）读 ELF 头与程序头表，按 PT_LOAD 建立缓冲。
+#[cfg(target_os = "linux")]
 fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf, HostError> {
     let header = process.read_absolute(base, 64)?;
     if header.get(..4) != Some(b"\x7fELF") {
@@ -589,11 +604,13 @@ fn parse_live(process: &TargetProcess, path: &str, base: u64) -> Result<LiveElf,
 /// 程序头表的总字节数：0 与超过 MAX_PHDR_BYTES 都返回 None。
 ///
 /// 纯函数，因此上限本身可被单测钉住——真实进程里造不出一个畸形表来触发它。
+#[cfg(target_os = "linux")]
 fn phdr_table_len(phentsize: u16, phnum: u16) -> Option<u64> {
     let len = u64::from(phentsize) * u64::from(phnum);
     (len != 0 && len <= MAX_PHDR_BYTES).then_some(len)
 }
 
+#[cfg(target_os = "linux")]
 fn u16_at(bytes: &[u8], offset: usize) -> u16 {
     bytes
         .get(offset..offset + 2)
@@ -601,6 +618,7 @@ fn u16_at(bytes: &[u8], offset: usize) -> u16 {
         .map_or(0, u16::from_le_bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn u32_at(bytes: &[u8], offset: usize) -> u32 {
     bytes
         .get(offset..offset + 4)
@@ -608,6 +626,7 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
         .map_or(0, u32::from_le_bytes)
 }
 
+#[cfg(target_os = "linux")]
 fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     bytes
         .get(offset..offset + 8)
@@ -616,6 +635,7 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 }
 
 /// ELF `e_machine` 到架构：只认 `kotama_image` 已命名的那些，其余归 `Other("unknown")`。
+#[cfg(target_os = "linux")]
 fn arch_from_machine(machine: u16) -> Arch {
     match machine {
         62 => Arch::X86_64,
@@ -628,7 +648,7 @@ fn arch_from_machine(machine: u16) -> Arch {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
 
     /// A module's facts come off its live image: the loads as sections, the
