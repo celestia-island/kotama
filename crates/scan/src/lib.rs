@@ -84,6 +84,7 @@ mod field_xref_tests {
 
 pub mod install;
 pub mod msvc_rtti;
+pub mod origin;
 pub mod patchable;
 
 pub mod a64;
@@ -108,17 +109,17 @@ struct Builder {
 /// 确定性：同一 [`LoadedModule`] 两次调用返回逐字段相同的结果。
 // 适配器：让既有发现主体把「视图 + 地址空间」当模块用（字段同名 + address_space()）。
 // 泛型字段经 Deref 不行（生命周期），所以直接平铺字段。
-struct ViewAdapter<'a> {
-    container: Container,
-    arch: Arch,
-    image_base: u64,
-    entry_rva: Option<u64>,
-    sections: &'a [SectionInfo],
-    symbols: &'a [SymbolInfo],
-    dynamic_symbols: &'a [SymbolInfo],
-    debug_functions: &'a [SymbolInfo],
-    eh_frame_functions: &'a [SymbolInfo],
-    space: &'a dyn AddressSpace,
+pub(crate) struct ViewAdapter<'a> {
+    pub(crate) container: Container,
+    pub(crate) arch: Arch,
+    pub(crate) image_base: u64,
+    pub(crate) entry_rva: Option<u64>,
+    pub(crate) sections: &'a [SectionInfo],
+    pub(crate) symbols: &'a [SymbolInfo],
+    pub(crate) dynamic_symbols: &'a [SymbolInfo],
+    pub(crate) debug_functions: &'a [SymbolInfo],
+    pub(crate) eh_frame_functions: &'a [SymbolInfo],
+    pub(crate) space: &'a dyn AddressSpace,
 }
 impl ViewAdapter<'_> {
     #[must_use]
@@ -1418,7 +1419,7 @@ fn exception_functions_impl(
 }
 
 /// 从 PE 可选头读取映像基址（指针可能是绝对 VA，需要它归一成 RVA）。
-fn pe_image_base(space: &dyn AddressSpace, container: Container) -> Option<u64> {
+pub(crate) fn pe_image_base(space: &dyn AddressSpace, container: Container) -> Option<u64> {
     if !matches!(container, Container::Pe32 | Container::Pe64) {
         return None;
     }
@@ -1444,7 +1445,7 @@ fn pe_image_base(space: &dyn AddressSpace, container: Container) -> Option<u64> 
 }
 
 /// 函数起点前应有代码边界：填充、ret 或跳转；避免从指令中间开始。
-fn has_code_boundary_before(space: &dyn AddressSpace, rva: u64) -> bool {
+pub(crate) fn has_code_boundary_before(space: &dyn AddressSpace, rva: u64) -> bool {
     let Some(bytes) = space.read(rva.saturating_sub(1), 1) else {
         return true;
     };
@@ -1455,7 +1456,7 @@ fn has_code_boundary_before(space: &dyn AddressSpace, rva: u64) -> bool {
 }
 
 /// `mov/lea reg, [ebp+disp]` is a frame-relative access, never a function entry.
-fn is_frame_relative_start(space: &dyn AddressSpace, rva: u64) -> bool {
+pub(crate) fn is_frame_relative_start(space: &dyn AddressSpace, rva: u64) -> bool {
     let Some(bytes) = space.read(rva, 2) else {
         return false;
     };
@@ -1555,7 +1556,7 @@ fn looks_like_function_start_weak(space: &dyn AddressSpace, rva: u64) -> bool {
 }
 
 /// 目标是否像函数起点：前面有对齐填充，或开头是常见 x86 序言。
-fn looks_like_function_start(space: &dyn AddressSpace, rva: u64) -> bool {
+pub(crate) fn looks_like_function_start(space: &dyn AddressSpace, rva: u64) -> bool {
     if is_degenerate_start(space, rva) {
         return false;
     }
@@ -2546,7 +2547,7 @@ fn direct_call_targets(module: &ViewAdapter<'_>, exec_ranges: &[(u64, u64)]) -> 
 }
 
 /// 取直接 rel 转移的目标地址（近转移操作数）；间接转移返回 `None`。
-fn direct_near_target(instruction: &Instruction) -> Option<u64> {
+pub(crate) fn direct_near_target(instruction: &Instruction) -> Option<u64> {
     match instruction.op0_kind() {
         OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
             Some(instruction.near_branch_target())

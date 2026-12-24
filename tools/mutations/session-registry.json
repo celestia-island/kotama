@@ -92,6 +92,12 @@
       "file": "r",
       "find": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(infeasible(\n                \"the target is not in executable code\".to_string(),\n            )),",
       "repl": "            // mutate: M108 (an entry that is not code is answered as feasible)\n            Err(kotama_host::HookPlanError::NotCode) => Ok(HookPlanOutcome {\n                feasible: true,\n                reason: None,\n                bitness: 64,\n                overwrite: 5,\n                original: vec![0x90; 5],\n                jump: vec![0xE9, 0, 0, 0, 0],\n                trampoline: Vec::new(),\n                via_relay: false,\n                trampoline_offset: kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET,\n            }),"
+    },
+    {
+      "name": "M110 evidence_get asks WriteMemory: a read-only session may not check a conclusion",
+      "file": "r",
+      "find": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);",
+      "repl": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::WriteMemory);"
     }
   ]
 }

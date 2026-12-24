@@ -50,6 +50,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 pub use kotama::AddressSpace;
+pub use kotama::Evidence;
 pub use kotama::FunctionEntry;
 use kotama::ModuleId;
 use kotama::Perms;
@@ -391,6 +392,31 @@ impl std::fmt::Display for HookPlanError {
 
 impl std::error::Error for HookPlanError {}
 
+/// Why an evidence origin could not be given.
+#[derive(Debug)]
+pub enum EvidenceOriginError {
+    /// The module cannot be resolved or read.
+    Resolve(ReadModuleError),
+    /// The scan's own answer: unsupported architecture, unknown rule, not
+    /// answered here, or nothing points at the address.
+    Origin(kotama_scan::origin::OriginError),
+}
+
+impl std::fmt::Display for EvidenceOriginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resolve(error) => write!(f, "evidence origin: {error}"),
+            Self::Origin(error) => write!(f, "evidence origin: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EvidenceOriginError {}
+
+/// The evidence-origin types the scan crate defines, reachable through the host
+/// so a face that only links the host can name them.
+pub use kotama_scan::origin::{EvidenceOrigin, OriginError, OriginKind};
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -649,6 +675,80 @@ impl TargetProcess {
             // an import, and on a shared library most GOT slots are its own.
             imports: info.imports,
         })
+    }
+
+    /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑
+    /// `duration`，返回命中数；到时卸下断点、分离。
+    ///
+    /// 这是侵入式观察：目标被 `PTRACE_ATTACH` 停住、一个字节被
+    /// 换成 `0xCC`、跑、再换回来——目标内存改了一瞬，线程也停了。
+    /// 门是 `Capability::Trace`（2026-12-23 裁决；catalog 已这样声明），不在只读集里。
+    /// registry 的 `trace` 门以 `Trace` 判（#296 接线，M100 钉），面经它到这里。
+    /// **断点只落在可执行段**（下面的 `NotCode` 守卫）。
+    ///
+    /// **只附加主线程**：`PTRACE_ATTACH` 不带 `PTRACE_O_TRACECLONE`，别的线程
+    /// 照常跑；worker 线程执行到断点会收到 SIGTRAP 而无人接——目标被杀，
+    /// 这里仍会报 `Ok`。所以多线程目标在 attach 之前就按名拒掉，直到这条
+    /// 车道学会跟 clone。守卫只看检查那一刻：检查与 attach 之间、以及 run
+    /// 期间新建的线程不在守卫内。
+    ///
+    /// # Errors
+    /// 地址解不出（同 [`read_module`](Self::read_module)：未知模块 / 越界）；多线程目标
+    /// （`TraceError::Refused`）；rva 不在可执行段（`TraceError::NotCode`）；附加或写断点
+    /// 失败；跑的过程中失败（`TraceError::Run`）；目标停不下来（`TraceError::Stuck`）；
+    /// 分离失败——此时命中随错误带回（`TraceError::Detach`），不丢。
+    /// Where one rule pointed at `rva` in a live module: the live twin of
+    /// [`kotama_scan::origin`], on the image read now. Table rules answer
+    /// `NotAnswered` on a live image (it has no symbol tables); the reference
+    /// rules - `call`, `pointer`, `immediate` - re-scan the executable sections
+    /// for sites that resolve to `rva`.
+    ///
+    /// # Errors
+    /// `Resolve` when the module cannot be read; `NotAnswered` for a rule whose
+    /// origin a live image cannot give; `NotFound` when no site points at `rva`.
+    #[cfg(target_os = "linux")]
+    pub fn evidence_origin(
+        &self,
+        module_id: &str,
+        rva: u64,
+        rule: Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, EvidenceOriginError> {
+        let image = self
+            .live_image(module_id)
+            .map_err(EvidenceOriginError::Resolve)?;
+        kotama_scan::origin::origin_with(
+            &kotama_scan::ScanView {
+                container: image.container,
+                arch: image.arch,
+                image_base: image.base,
+                entry_rva: image.entry_rva,
+                sections: image.sections(),
+                symbols: &[],
+                dynamic_symbols: &[],
+                debug_functions: &[],
+                eh_frame_functions: &[],
+            },
+            &image,
+            rva,
+            rule,
+        )
+        .map_err(EvidenceOriginError::Origin)
+    }
+
+    /// 非 Linux 平台没有这条读取路径。
+    ///
+    /// # Errors
+    /// 恒 `EvidenceOriginError::Resolve(ReadModuleError::Host(HostError::Unsupported(..)))`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn evidence_origin(
+        &self,
+        _module_id: &str,
+        _rva: u64,
+        _rule: Evidence,
+    ) -> Result<Vec<kotama_scan::origin::EvidenceOrigin>, EvidenceOriginError> {
+        Err(EvidenceOriginError::Resolve(crate::ReadModuleError::Host(
+            HostError::Unsupported("evidence origins come from the Linux maps view"),
+        )))
     }
 
     /// 在 `uri`（`kotama://<module_id>/<rva>`）指的地址下一个 INT3 断点，跑

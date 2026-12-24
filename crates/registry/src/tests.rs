@@ -1989,3 +1989,70 @@ fn a_short_function_is_too_short_and_a_near_plan_carries_its_trampoline() {
     );
     assert!(near.trampoline.starts_with(&near.original));
 }
+
+/// `evidence_get`：只读会话（门 ReadMemory）能问「这条 call 证据从哪来」——答的是
+/// 真实的 call 指令地址（回读是一条 direct call、目标就是它）；不是 discovery 的规则
+/// 名按名拒；prologue 这类本片不答的规则也按名拒（不答空表）。
+#[cfg(target_os = "linux")]
+#[test]
+fn evidence_get_answers_the_call_sites_of_a_call_target() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    let callee = registry
+        .module_functions("ro", &module_id)
+        .expect("the table")
+        .into_iter()
+        .find(|function| {
+            function
+                .evidence
+                .contains(&kotama_host::Evidence::CallTarget)
+        })
+        .expect("a call target");
+    let origins = registry
+        .evidence_get("ro", &module_id, callee.rva, "call")
+        .expect("origins");
+    assert!(!origins.is_empty());
+    for origin in &origins {
+        assert_eq!(origin.kind, kotama_host::OriginKind::Call);
+        // A near call is `E8 disp32`: five bytes, the target five past the site
+        // plus the displacement. Read the site back out of the live image and
+        // decode it by hand - the registry does not link a disassembler.
+        let code = registry
+            .read_memory("ro", &module_id, origin.site, 5)
+            .unwrap_or_else(|_| panic!("the site is in the image: {origin:?}"));
+        assert_eq!(code[0], 0xE8, "{origin:?}: {code:02x?}");
+        let displacement = i32::from_le_bytes([code[1], code[2], code[3], code[4]]);
+        let target = origin
+            .site
+            .wrapping_add(5)
+            .wrapping_add(i64::from(displacement) as u64);
+        assert_eq!(target, callee.rva, "{origin:?}");
+        assert_eq!(origin.length, 5);
+    }
+    // A name no rule uses, and a rule this face does not answer, are refusals
+    // by name - never an empty list.
+    let bad = registry
+        .evidence_get("ro", &module_id, callee.rva, "nope")
+        .expect_err("not a rule");
+    assert!(matches!(bad, ScanError::Refused { .. }), "{bad:?}");
+    let prologue = registry
+        .evidence_get("ro", &module_id, callee.rva, "prologue")
+        .expect_err("not answered");
+    assert!(
+        matches!(&prologue, ScanError::Refused { reason } if reason.contains("no origin")),
+        "{prologue:?}"
+    );
+    // A read-only door: an unknown session is refused and audited.
+    let ghost = registry
+        .evidence_get("ghost", &module_id, callee.rva, "call")
+        .expect_err("ghost");
+    assert!(matches!(ghost, ScanError::Denied(_)), "{ghost:?}");
+}

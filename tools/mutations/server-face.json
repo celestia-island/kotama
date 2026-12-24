@@ -102,6 +102,12 @@
       "file": "c",
       "find": "        // mutate: M109 (hook_plan is on the wired list but not dispatched)\n        \"hook_plan\" => hook_plan(registry, &arguments),\n",
       "repl": ""
+    },
+    {
+      "name": "M111 an evidence_id with no rule is answered as if it asked for call",
+      "file": "c",
+      "find": "    // mutate: M111 (an evidence_id with no rule is answered as if it asked for call)\n    let Some((uri, rule)) = evidence_id.split_once('#') else {\n        return Err(JsonRpcError::invalid_params(\n            \"evidence_get: evidence_id is kotama://<module_id>/<rva>#<rule>\",\n        ));\n    };",
+      "repl": "    // mutate: M111 (an evidence_id with no rule is answered as if it asked for call)\n    let (uri, rule) = evidence_id.split_once('#').unwrap_or((evidence_id, \"call\"));"
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."
