@@ -354,9 +354,9 @@ pub struct LiveImage<'a, S> {
 /// it now. One discovery and one `build_cfg` per discovered function build the
 /// whole call graph - at the same body width `live_project` gives its
 /// function, `live_body_limit`, so the two ports see the same call edges (a
-/// `None` width reads only the inferred size and disagrees on a tenth to half
-/// of the functions). Each `build_cfg` is bounded by the next discovered
-/// function, so the pass costs about four times a discovery on a test binary.
+/// `None` width reads only the inferred size and disagrees on 13-28% of the
+/// functions). Each `build_cfg` is bounded by the next discovered function,
+/// so the pass costs about three times a discovery on a test binary.
 /// The shape is the face's own - `callers` / `callees` of
 /// `{uri, rva, insn, via, external}` - not a contract DTO yet: there is no
 /// consumer besides the wire.
