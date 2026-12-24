@@ -74,6 +74,12 @@
       "file": "r",
       "find": "        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);",
       "repl": "        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)"
+    },
+    {
+      "name": "M106 a write session is granted no WriteMemory",
+      "file": "r",
+      "find": "        self.register(\n            id,\n            session,\n            Grant::read_only().with(Capability::WriteMemory),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session",
+      "repl": "        self.register(\n            id,\n            session,\n            Grant::read_only(),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session"
     }
   ]
 }

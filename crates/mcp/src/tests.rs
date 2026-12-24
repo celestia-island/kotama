@@ -358,10 +358,10 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 23);
     assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 10732, "all 23 tools on the wire");
+    assert_eq!(report.total_bytes, 10932, "all 23 tools on the wire");
     // 18: the fresh session cannot call live_stacks / live_trace (they need Trace).
     assert_eq!(
-        report.default_bytes, 8448,
+        report.default_bytes, 8648,
         "the 18 a fresh session can call"
     );
 }
@@ -827,13 +827,16 @@ fn check_arguments_enforces_each_keyword_it_implements() {
             "s": {"type": "string", "enum": ["a", "b"]},
             "n": {"type": "integer", "minimum": 1, "maximum": 65536},
             "arr": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+            "flag": {"type": "boolean"},
             "opt": {"type": "string"},
         }),
         &["s", "n", "arr"],
         false,
     );
-    let ok = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2] });
+    let ok = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": true });
     assert_eq!(check_arguments(&tool, &ok), None);
+    let ok_false = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": false });
+    assert_eq!(check_arguments(&tool, &ok_false), None);
     // A number above i64::MAX is an integer too (the full u64 range) - both as
     // a bounded property (the maximum must still hold) and as an array item.
     let big = serde_json::json!({ "s": "a", "n": u64::MAX, "arr": [1, u64::MAX] });
@@ -881,6 +884,14 @@ fn check_arguments_enforces_each_keyword_it_implements() {
         (
             serde_json::json!({ "s": 1, "n": 1, "arr": [1, 2] }),
             "s is a string, not a number",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": "yes" }),
+            "flag is a boolean, not a string",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "flag": 1 }),
+            "flag is a boolean, not a number",
         ),
         (serde_json::json!({ "s": "a", "n": 1 }), "needs arr"),
         (

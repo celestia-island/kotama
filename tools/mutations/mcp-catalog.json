@@ -136,6 +136,12 @@
       "file": "c",
       "find": "            Some(Trace),\n            \"Thread stacks;",
       "repl": "            Some(ReadMemory),\n            \"Thread stacks;"
+    },
+    {
+      "name": "M22 a boolean argument is not checked",
+      "file": "l",
+      "find": "            \"boolean\" => value.is_boolean(),",
+      "repl": "            \"boolean\" => true,"
     }
   ]
 }

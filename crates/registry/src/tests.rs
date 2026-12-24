@@ -1771,3 +1771,27 @@ fn every_trace_refusal_is_address_free() {
     )));
     assert!(matches!(folded, ScanError::Host(_)), "{folded:?}");
 }
+
+/// 写会话入口（round 106 裁决）：`open_write` 的授予带 `WriteMemory`，`open_read_only`
+/// 的不带；同一 pid 的两条会话可并存 push。
+#[test]
+fn open_write_grants_write_memory_and_open_read_only_does_not() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let ro = registry.open_read_only("ro", pid).expect("opens read-only");
+    let w = registry.open_write("w", pid).expect("opens for writing");
+    assert_eq!(
+        registry.authorize(&ro.id, Capability::WriteMemory),
+        Verdict::Refused
+    );
+    assert_eq!(
+        registry.authorize(&w.id, Capability::WriteMemory),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize(&w.id, Capability::ReadMemory),
+        Verdict::Allowed
+    );
+    assert!(!ro.grant.has(Capability::WriteMemory));
+    assert!(w.grant.has(Capability::WriteMemory));
+}

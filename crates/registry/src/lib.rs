@@ -638,6 +638,30 @@ impl Registry {
             .map_err(OpenError::Register)
     }
 
+    /// Open a live process by pid **for writing**: [`open_read_only`](Self::open_read_only)
+    /// plus `WriteMemory` in the grant and a writable handle.
+    ///
+    /// This is what the face's `session_open(write: true)` asks for. The grant
+    /// is still built here from a fixed shape - the caller asks for a write
+    /// session, it does not hand in a capability list. `session_id` stays a
+    /// self-reported string like any other: the trust model is the same as the
+    /// read-only door (whoever can reach the face is the local agent).
+    ///
+    /// # Errors
+    /// As [`open_read_only`](Self::open_read_only), plus a host error when the
+    /// writable handle cannot be opened.
+    pub fn open_write(&self, id: impl Into<String>, pid: i32) -> Result<SessionRef, OpenError> {
+        let process = kotama_host::TargetProcess::open(pid).map_err(OpenError::Host)?;
+        let session = crate::Session::with_write(process).map_err(OpenError::Host)?;
+        // mutate: M106 (a write session is granted no WriteMemory)
+        self.register(
+            id,
+            session,
+            Grant::read_only().with(Capability::WriteMemory),
+        )
+        .map_err(OpenError::Register)
+    }
+
     /// Register a live session under `id` with the grant it is given.
     ///
     /// The `SessionRef` it hands back is minted here, from the handle's own
