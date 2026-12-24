@@ -84,13 +84,13 @@ pub fn tools() -> Vec<Tool> {
             "xref_query",
             Group::StaticFacts,
             Some(ReadMemory),
-            "Cross-references. kind: calls (edges) | strings (string refs) | fields (field access) | vtables. Input is a uri or a module; output is edges, not addresses.",
+            "Cross-references off the image the session maps now. kind: calls only today (who calls a function and who it calls; strings / fields / vtables have no live reading and are refused by name). Input is a kotama://<module_id>/<rva> uri; output is callers and callees, no base.",
             json!({
+                "session_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["calls", "strings", "fields", "vtables"]},
-                "uri": {"type": "string"},
-                "module_id": {"type": "string"}
+                "uri": {"type": "string", "description": "kotama://<module_id>/<rva>"}
             }),
-            &["kind"],
+            &["session_id", "kind", "uri"],
             false,
         ),
         Tool::new(

@@ -349,6 +349,108 @@ pub struct LiveImage<'a, S> {
     pub space: S,
 }
 
+/// Who calls a live function and who it calls - the `calls` cross-references
+/// of one `kotama://<module_id>/<rva>`, read off the image as the target maps
+/// it now. One discovery and one `build_cfg` per discovered function build the
+/// whole call graph (a few seconds on a test binary), and both lists are cut
+/// from it. The shape is the face's own - `callers` / `callees` of
+/// `{uri, rva, insn, via, external}` - not a contract DTO yet: there is no
+/// consumer besides the wire.
+///
+/// A `callees` entry whose target is not a discovered function has `uri: null`
+/// and `external: true`: the address is given, the function is not known to
+/// exist. The other kinds the catalogue names (`strings`, `fields`, `vtables`)
+/// have no live reading today.
+///
+/// # Errors
+/// [`CfgError::NoFunction`] when `function` names no discovered function.
+pub fn live_xrefs(
+    LiveImage {
+        module_id,
+        container,
+        arch,
+        image_base,
+        entry_rva,
+        sections,
+        space,
+    }: LiveImage<'_, &dyn kotama::AddressSpace>,
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
+    let functions = kotama_scan::discover_with(
+        kotama_scan::ScanView {
+            container,
+            arch,
+            image_base,
+            entry_rva,
+            sections,
+            symbols: &[],
+            dynamic_symbols: &[],
+            debug_functions: &[],
+            eh_frame_functions: &[],
+        },
+        space,
+    );
+    let Some(entry) = functions.iter().find(|f| f.rva == function) else {
+        return Err(CfgError::NoFunction {
+            requested: Some(function),
+            discovered: functions.len(),
+        });
+    };
+    let uri_of = |rva: u64| FuncKey::new(module_id, rva).to_string();
+    let row = |uri: Option<String>, rva: u64, insn: u64, via: &'static str, external: bool| serde_json::json!({ "uri": uri, "rva": hex(rva), "insn": hex(insn), "via": via, "external": external });
+    let mut callers: Vec<serde_json::Value> = Vec::new();
+    let mut callees: Vec<serde_json::Value> = Vec::new();
+    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)
+    for f in &functions {
+        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, None, &[]) else {
+            continue;
+        };
+        for edge in cfg
+            .edges
+            .iter()
+            .filter(|e| e.kind == kotama_decomp::EdgeKind::Call)
+        {
+            let via = edge.via.short();
+            if f.rva == function {
+                let target = functions.iter().find(|t| t.rva == edge.to);
+                callees.push(row(
+                    target.map(|t| uri_of(t.rva)),
+                    edge.to,
+                    edge.insn,
+                    via,
+                    target.is_none(),
+                ));
+            } else if edge.to == function {
+                callers.push(row(Some(uri_of(f.rva)), edge.insn, edge.insn, via, false));
+            }
+        }
+    }
+    let sort = |list: &mut Vec<serde_json::Value>| {
+        list.sort_by(|a, b| {
+            (
+                &a["rva"].as_str().unwrap_or(""),
+                &a["insn"].as_str().unwrap_or(""),
+            )
+                .cmp(&(
+                    &b["rva"].as_str().unwrap_or(""),
+                    &b["insn"].as_str().unwrap_or(""),
+                ))
+        });
+        list.dedup_by(|a, b| a["rva"] == b["rva"] && a["insn"] == b["insn"]);
+    };
+    sort(&mut callers);
+    sort(&mut callees);
+    Ok(serde_json::json!({
+        "kind": "calls",
+        "module_id": module_id.to_hex(),
+        "uri": uri_of(function),
+        "rva": hex(function),
+        "name": entry.name,
+        "callers": callers,
+        "callees": callees,
+    }))
+}
+
 /// `body_limit` for a live image: the next function's start, or the load's end.
 fn live_body_limit(
     functions: &[FunctionEntry],

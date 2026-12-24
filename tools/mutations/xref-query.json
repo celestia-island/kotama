@@ -1,0 +1,28 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "xref_query_answers_the_live_call_graph_of_one_function"
+  ],
+  "files": {
+    "s": "crates/server/src/mcp_call.rs",
+    "c": "crates/cfg/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M80 a kind with no live reading is answered with empty lists",
+      "file": "s",
+      "find": "    // mutate: M80 (a kind with no live reading is answered with empty lists)\n    if kind != \"calls\" {\n        return Err(JsonRpcError::invalid_params(&format!(\n            \"xref_query: {kind} has no live reading today (calls only)\"\n        )));\n    }",
+      "repl": "    // mutate: M80 (a kind with no live reading is answered with empty lists)\n    let _ = kind;"
+    },
+    {
+      "name": "M81 the xrefs are built off nothing",
+      "file": "c",
+      "find": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in &functions {\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, None, &[]) else {",
+      "repl": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in &functions[..0] {\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, None, &[]) else {"
+    }
+  ]
+}

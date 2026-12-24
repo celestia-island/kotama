@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Thirteen tools are wired. `session_open` and `session_status` are the door -
+//! Fourteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other ten are declared in the catalog,
+//! The other nine are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! ten is answered with an error that names it, not with a result invented to
+//! nine is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the ten on purpose: #240 took it
+//! nothing behind it. `session_close` is among the nine on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -83,6 +83,7 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "module_overview" => module_overview(registry, &arguments),
         "func_list" => func_list(registry, &arguments),
         "func_detail" => func_detail(registry, &arguments),
+        "xref_query" => xref_query(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
@@ -457,6 +458,58 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // this, so the absence is the contract's shape and not a key stripped here.
     answer["pseudo"] = json!(pseudo);
     Ok(answer)
+}
+/// `xref_query`: a live function's call cross-references - who calls it and
+/// who it calls - off the image the session maps now. `kind` is `calls`; the
+/// other kinds the catalogue names (`strings`, `fields`, `vtables`) have no
+/// live reading today and are refused by name rather than answered empty.
+/// The uri is `kotama://<module_id>/<rva>`; a `module_id` alone names no
+/// function and is refused the same way.
+fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("xref_query needs a session_id"))?;
+    let kind = arguments
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("xref_query needs a kind"))?;
+    // mutate: M80 (a kind with no live reading is answered with empty lists)
+    if kind != "calls" {
+        return Err(JsonRpcError::invalid_params(&format!(
+            "xref_query: {kind} has no live reading today (calls only)"
+        )));
+    }
+    let uri = arguments
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            JsonRpcError::invalid_params("xref_query: needs a kotama://<module_id>/<rva> uri")
+        })?;
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("xref_query: uri is kotama://<module_id>/<rva>")
+    })?;
+    let image = registry
+        .live_image(session_id, &key.module.to_hex())
+        .map_err(|error| match error {
+            kotama_registry::ReadError::Host(_) => {
+                JsonRpcError::invalid_params("xref_query: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("xref_query: {other}")),
+        })?;
+    kotama_cfg::live_xrefs(
+        kotama_cfg::LiveImage {
+            module_id: image.module_id(),
+            container: image.container,
+            arch: image.arch,
+            image_base: image.base,
+            entry_rva: image.entry_rva,
+            sections: image.sections(),
+            space: &image,
+        },
+        key.rva,
+    )
+    .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")))
 }
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
@@ -935,6 +988,7 @@ mod tests {
             "module_overview",
             "func_list",
             "func_detail",
+            "xref_query",
             "scan_start",
             "scan_next",
             "snapshot_diff",
@@ -948,7 +1002,7 @@ mod tests {
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
         assert!(
-            refused.len() >= 10,
+            refused.len() >= 9,
             "most of the catalog is not served: {refused:?}"
         );
         for name in refused {
@@ -1879,6 +1933,144 @@ mod tests {
                 refused.message
             );
         }
+    }
+
+    /// `xref_query` answers one live function's call cross-references off the
+    /// image: `callees` agrees with the `call` edges of the same function's
+    /// `func_detail` page, every `callers` entry names a discovered function,
+    /// and a kind with no live reading is refused by name - not answered empty.
+    ///
+    /// M80 (a kind with no live reading is answered with empty lists) and M81
+    /// (the xrefs are built off nothing) are anchored at the handler and the
+    /// cfg door; this is the test that catches them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn xref_query_answers_the_live_call_graph_of_one_function() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let row = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped");
+        let module_id = row["module_id"].as_str().expect("an id").to_string();
+        let list = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id, "evidence": "call" } }),
+            )
+            .expect("lists"),
+        );
+        let rows = list["functions"].as_array().expect("rows");
+        let rva = rows[rows.len() / 2]["rva"]
+            .as_str()
+            .expect("hex")
+            .to_string();
+        let uri = format!("kotama://{module_id}/{}", rva.trim_start_matches("0x"));
+        let call = |arguments: Value| {
+            tools_call(
+                &registry,
+                &json!({ "name": "xref_query", "arguments": arguments }),
+            )
+        };
+        let xrefs = tool_json(
+            &call(json!({ "session_id": id, "kind": "calls", "uri": uri })).expect("answers"),
+        );
+        assert_eq!(xrefs["kind"], "calls");
+        assert_eq!(xrefs["module_id"], module_id.as_str());
+        assert_eq!(xrefs["uri"], uri.as_str());
+        assert!(xrefs["callers"].is_array());
+        assert!(xrefs["callees"].is_array());
+        assert!(xrefs.get("base").is_none(), "no base on the wire");
+        // Every caller names a discovered function of this module and carries
+        // the call instruction; callees that are not functions say so.
+        for caller in xrefs["callers"].as_array().unwrap() {
+            assert!(caller["uri"]
+                .as_str()
+                .is_some_and(|u| u.starts_with(&format!("kotama://{module_id}/"))));
+            assert!(caller["insn"].as_str().is_some_and(|s| s.starts_with("0x")));
+            assert_eq!(caller["external"], json!(false));
+        }
+        for callee in xrefs["callees"].as_array().unwrap() {
+            let external = callee["external"].as_bool().unwrap_or(false);
+            assert_eq!(
+                callee["uri"].is_null(),
+                external,
+                "a uri iff the target is a function: {callee}"
+            );
+        }
+        // The callees are the function's call edges: the same set, by target,
+        // as the func_detail page of the same uri reports.
+        let page = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_detail", "arguments": { "session_id": id, "uri": uri, "page_size": 1024 } }),
+            )
+            .expect("page"),
+        );
+        let mut page_targets: Vec<String> = page["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "call")
+            .map(|e| e["to"].as_str().unwrap().to_string())
+            .collect();
+        page_targets.sort();
+        page_targets.dedup();
+        let mut xref_targets: Vec<String> = xrefs["callees"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["rva"].as_str().unwrap().to_string())
+            .collect();
+        xref_targets.sort();
+        xref_targets.dedup();
+        assert_eq!(
+            xref_targets, page_targets,
+            "callees == the page's call edges by target"
+        );
+        // Kinds with no live reading are refused by name, not answered empty.
+        for kind in ["strings", "fields", "vtables"] {
+            let refused = call(json!({ "session_id": id, "kind": kind, "uri": uri }))
+                .expect_err("no live reading");
+            assert!(
+                refused.message.contains("no live reading"),
+                "{kind}: {}",
+                refused.message
+            );
+        }
+        // A module_id alone names no function.
+        let refused = call(json!({ "session_id": id, "kind": "calls" })).expect_err("no uri");
+        assert!(refused.message.contains("uri"), "{}", refused.message);
+        let refused = call(json!({ "kind": "calls", "uri": uri })).expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        let ghost = format!("kotama://{}/1", "0".repeat(64));
+        let refused = call(json!({ "session_id": id, "kind": "calls", "uri": ghost }))
+            .expect_err("no module");
+        assert!(refused.message.contains("no module"), "{}", refused.message);
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
