@@ -42,7 +42,7 @@
     {
       "name": "M6 close keeps the handle",
       "file": "r",
-      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        state.sessions.remove(id).is_some()",
+      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.plans.retain(|_, plan| plan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        state.sessions.remove(id).is_some()",
       "repl": "        // mutate: M6 (close keeps the handle)\n        let _ = id;\n        false"
     },
     {

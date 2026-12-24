@@ -560,8 +560,9 @@ fn write_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
 /// `write_apply`: apply a plan by id, under the session that made it. Needs
 /// `WriteMemory`, an unexpired plan, and the old bytes still to match; the
 /// write is read back before it is called done, and a plan is used up once it
-/// goes through. The plan id is not a bearer token: another session asking for
-/// it is answered as unknown.
+/// goes through. Another session asking for the plan is answered as unknown -
+/// the plan is bound to the session that made it (not authentication: the
+/// session id is caller-supplied on this face).
 fn write_apply(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -575,7 +576,7 @@ fn write_apply(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
         .write_apply(session_id, plan_id)
         .map_err(|error| match error {
             kotama_registry::PlanError::Host(_) => {
-                JsonRpcError::invalid_params("write_apply: the write failed")
+                JsonRpcError::invalid_params("write_apply: the target could not be read or written")
             }
             other => JsonRpcError::invalid_params(&format!("write_apply: {other}")),
         })?;

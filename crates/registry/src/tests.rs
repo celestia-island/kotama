@@ -1521,7 +1521,6 @@ fn a_write_plan_is_what_write_apply_writes() {
     assert!(!plan.risks.contains(&"unchanged"));
     // Nothing is written by planning: the target still holds the old value.
     assert_eq!(SCRATCH.load(Ordering::SeqCst), 0x1122_3344_5566_7788);
-    // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)
     let applied = registry.write_apply("w1", &plan.plan_id).expect("applies");
     assert_eq!(applied.length, 8);
     assert_eq!(applied.rva, rva);
@@ -1640,6 +1639,13 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
     assert!(matches!(
         registry.write_plan("w2", &module_id, rva, &[]),
         Err(PlanError::Empty)
+    ));
+    // Closing a session drops the plans it made: the plan A that went Stale is
+    // still on the table, and after the close it is gone with the session.
+    assert!(registry.close("w2"));
+    assert!(matches!(
+        registry.write_apply("w2", &plan_a.plan_id),
+        Err(PlanError::UnknownPlan)
     ));
     SCRATCH.store(0x0102_0304_0506_0708, Ordering::SeqCst);
 }

@@ -1174,21 +1174,35 @@ impl Registry {
     /// 写进去之后回读核对——「写了」不是结论，读回来是新字节才算。计划用一次就
     /// 作废（成功的 `write_apply` 会把它从表里删掉）。
     ///
+    /// **The write is not atomic.** `write_all_at` against `/proc/pid/mem` may
+    /// land page by page: a `Host` failure can leave part of the range written,
+    /// and nothing here rolls it back. `VerifyFailed` is the other case - the
+    /// write completed and the read-back is not the new bytes.
+    ///
     /// # Errors
-    /// `PlanError::UnknownPlan` when the plan is gone (or its session is closed);
-    /// `PlanError::Denied` without `WriteMemory`; `PlanError::Expired`;
-    /// `PlanError::Stale` when the bytes changed since the plan; `PlanError::Host`
-    /// when the write itself fails (a read-only handle's `CapabilityDenied` is
-    /// here too); `PlanError::VerifyFailed` when the read-back is not the new bytes.
+    /// `PlanError::UnknownPlan` when the plan is gone, its session is closed, or
+    /// the named session is not the one that made it; `PlanError::Denied` when
+    /// the session is unknown or lacks `WriteMemory`; `PlanError::Expired`;
+    /// `PlanError::UnknownModule` / `OutOfRange` from the reads; `PlanError::Stale`
+    /// when the bytes changed since the plan; `PlanError::Host` when a read or the
+    /// write itself fails (a read-only handle's `CapabilityDenied` is here too,
+    /// and the write may have left a partial range); `PlanError::VerifyFailed`
+    /// when the read-back is not the new bytes.
+    ///
+    /// A plan is deleted only after a successful apply; a plan that went `Stale`
+    /// or `VerifyFailed` stays until it expires or is evicted.
     pub fn write_apply(&self, session_id: &str, plan_id: &str) -> Result<WriteApplied, PlanError> {
         let (session_id, module_id, rva, old, new, created, plan_session) = {
             let state = self.lock();
             let Some(plan) = state.plans.get(plan_id) else {
                 return Err(PlanError::UnknownPlan);
             };
-            // The caller names the session the plan was made under. A plan is
-            // not a bearer token: another session's id - or a guess at the
-            // sequence - is answered as unknown, not as someone else's plan.
+            // The caller names the session the plan was made under, and a plan
+            // asked for under another session is answered as unknown. This is
+            // not authentication - the session id is caller-supplied on this
+            // face - it just keeps a plan from being spent under someone else's
+            // name. (When a write grant can be opened on the wire, the id has to
+            // stop being guessable, or the transport has to bind it.)
             // mutate: M93 (a plan is applied under any session that asks for it)
             if plan.session_id != session_id {
                 return Err(PlanError::UnknownPlan);
@@ -1211,7 +1225,7 @@ impl Registry {
         if !Arc::ptr_eq(&handle, &plan_session) {
             return Err(PlanError::UnknownPlan);
         }
-        if created.elapsed().as_secs() > PLAN_TTL_SECONDS {
+        if created.elapsed().as_secs() >= PLAN_TTL_SECONDS {
             self.lock().plans.remove(plan_id);
             return Err(PlanError::Expired);
         }

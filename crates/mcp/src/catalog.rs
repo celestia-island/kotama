@@ -211,7 +211,7 @@ pub fn tools() -> Vec<Tool> {
             "write_plan",
             Group::Mutation,
             Some(ReadMemory),
-            "Compute a write plan (addresses, old bytes, new bytes, risks) without executing it. A plan is a return value an agent can diff before applying.",
+            "Compute a write plan (the bytes there, the bytes to write, what the range touches, a plan id) without executing it. A plan is a return value an agent can diff before applying; write_apply takes its id.",
             json!({
                 "session_id": {"type": "string"},
                 "uri": {"type": "string", "description": "kotama://<module_id>/<rva>"},
