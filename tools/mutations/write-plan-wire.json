@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "write_plan_answers_a_plan_and_write_apply_needs_the_capability"
+  ],
+  "files": {
+    "s": "crates/server/src/mcp_call.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M92 the plan answers the new bytes as the ones that were there",
+      "file": "s",
+      "find": "        // mutate: M92 (the plan answers the new bytes as the ones that were there)\n        \"old_hex\": hex_bytes(&plan.old),",
+      "repl": "        // mutate: M92 (the plan answers the new bytes as the ones that were there)\n        \"old_hex\": hex_bytes(&plan.new),"
+    }
+  ]
+}

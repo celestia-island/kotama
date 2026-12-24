@@ -22,7 +22,7 @@
 //!
 //! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
 //! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules`, `live_read`, `module_overview`, `func_list`, `func_detail`, `xref_query`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks` and `schema_get` run - each checked against the
-//!   catalogue's schema before it is dispatched; the other nine are refused by name. Results are the protocol's
+//!   catalogue's schema before it is dispatched; the other seven are refused by name. Results are the protocol's
 //!   `CallToolResult` - one text block - not a bare object.
 //!
 //! Both are served by [`http`] under their protocol names; the grant is the

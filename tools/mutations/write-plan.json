@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "--",
+    "plan"
+  ],
+  "files": {
+    "r": "crates/registry/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M90 the plan is made on nothing",
+      "file": "r",
+      "find": "        // mutate: M90 (the plan is made on nothing: the old bytes are read as empty)\n        let old = handle\n            .read_module(module_id, rva, bytes.len())\n            .map_err(plan_read_error)?;",
+      "repl": "        // mutate: M90 (the plan is made on nothing: the old bytes are read as empty)\n        let old: Vec<u8> = Vec::new();"
+    },
+    {
+      "name": "M91 write_apply asks for ReadMemory, not WriteMemory",
+      "file": "r",
+      "find": "        // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)\n        let (verdict, handle) = self.authorize_handle(&session_id, Capability::WriteMemory);",
+      "repl": "        // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)\n        let (verdict, handle) = self.authorize_handle(&session_id, Capability::ReadMemory);"
+    }
+  ]
+}
