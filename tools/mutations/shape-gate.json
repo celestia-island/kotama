@@ -1,0 +1,33 @@
+{
+  "test": [
+    "-p",
+    "kotama-mcp",
+    "--lib",
+    "--",
+    "check_arguments_enforces_each_keyword_it_implements"
+  ],
+  "files": {
+    "m": "crates/mcp/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M60 an integer above i64::MAX is refused",
+      "file": "m",
+      "find": "            \"integer\" => value.as_i64().is_some() || value.as_u64().is_some(),",
+      "repl": "            \"integer\" => value.as_i64().is_some(),"
+    },
+    {
+      "name": "M61 maximum is not enforced",
+      "file": "m",
+      "find": "        if let Some(maximum) = property.get(\"maximum\").and_then(Value::as_i64) {",
+      "repl": "        if let Some(maximum) = property.get(\"maximum\").and_then(Value::as_i64).filter(|_| false) {"
+    },
+    {
+      "name": "M62 the root is not checked to be an object",
+      "file": "m",
+      "find": "    let Some(object) = arguments.as_object() else {\n        return Some(format!(\n            \"{name}: arguments are an object, not {}\",\n            kind(arguments)\n        ));\n    };",
+      "repl": "    let object = arguments.as_object()?;"
+    }
+  ]
+}

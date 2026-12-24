@@ -762,6 +762,17 @@ mod tests {
                 .take(8)
                 .collect::<Vec<_>>()
         );
+        assert!(
+            functions.iter().any(|f| {
+                !f.evidence.contains(&kotama_scan::Evidence::Entry) && !f.evidence.is_empty()
+            }),
+            "the loads give more than the entry point: {:?}",
+            functions
+                .iter()
+                .map(|f| &f.evidence)
+                .take(8)
+                .collect::<Vec<_>>()
+        );
         assert!(matches!(
             process.module_functions(&"0".repeat(64)),
             Err(crate::ReadModuleError::UnknownModule)

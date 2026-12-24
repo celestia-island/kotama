@@ -1419,14 +1419,14 @@ mod tests {
         .expect_err("refused");
         assert!(error.message.contains("denied"), "{error:?}");
     }
-
     /// `func_list` answers the live function table of one module: the rows are
     /// `kotama.functions/1` rows, in rva order, with the evidence the bytes
     /// alone give; the filters narrow, `next` continues, and a missing session
     /// or module is refused by name. Discovery on a test binary takes a few
     /// seconds - it reads every executable load.
     ///
-    /// M50 / M51 are anchored at the handler, M52 at the host, M53 at the registry.
+    /// M51 / M54 / M55 are anchored at the handler and the gate; this is the
+    /// test that catches them.
     #[cfg(target_os = "linux")]
     #[test]
     fn func_list_answers_the_live_function_table_of_one_module() {
@@ -1508,14 +1508,7 @@ mod tests {
             module_id.as_str(),
             "the next page names the module too"
         );
-        let first_rva = u64::from_str_radix(
-            second_rows[0]["rva"]
-                .as_str()
-                .expect("hex")
-                .trim_start_matches("0x"),
-            16,
-        )
-        .expect("an rva");
+        let first_rva = parse(&second_rows[0]);
         assert!(
             first_rva > rvas[rvas.len() - 1],
             "the cursor is exclusive: {first_rva:x} > {:x}",
@@ -1530,26 +1523,42 @@ mod tests {
             "{}",
             refused.message
         );
-        // A wrong-typed optional argument is refused by the schema, not taken as absent.
-        let refused =
-            call(json!({ "session_id": id, "module_id": module_id, "evidence": ["entry"] }))
-                .expect_err("an array where a string belongs");
+        // The shape gate, through the face: a wrong-typed optional argument is
+        // refused, not taken as absent; so are an unknown key, a short range and
+        // a non-integer item in it.
+        let cases: Vec<(Value, &str)> = vec![
+            (
+                json!({ "session_id": id, "module_id": module_id, "evidence": ["entry"] }),
+                "evidence is a string",
+            ),
+            (
+                json!({ "session_id": id, "module_id": module_id, "next": 4096 }),
+                "next is a string",
+            ),
+            (
+                json!({ "session_id": id, "module_id": module_id, "no_such_arg": 1 }),
+                "not an argument",
+            ),
+            (
+                json!({ "session_id": id, "module_id": module_id, "addr_range": [rvas[0]] }),
+                "at least 2 items",
+            ),
+            (
+                json!({ "session_id": id, "module_id": module_id, "addr_range": [1, "x"] }),
+                "is a integer",
+            ),
+        ];
+        for (arguments, expected) in cases {
+            let refused = call(arguments).expect_err("the shape gate refused it");
+            assert!(refused.message.contains(expected), "{}", refused.message);
+        }
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": 0, "len": 0 } }),
+        )
+        .expect_err("len below the minimum");
         assert!(
-            refused.message.contains("evidence is a string"),
-            "{}",
-            refused.message
-        );
-        let refused = call(json!({ "session_id": id, "module_id": module_id, "next": 4096 }))
-            .expect_err("a number where a string belongs");
-        assert!(
-            refused.message.contains("next is a string"),
-            "{}",
-            refused.message
-        );
-        let refused = call(json!({ "session_id": id, "module_id": module_id, "no_such_arg": 1 }))
-            .expect_err("an unknown argument");
-        assert!(
-            refused.message.contains("not an argument"),
+            refused.message.contains("at least 1"),
             "{}",
             refused.message
         );
@@ -1690,7 +1699,7 @@ mod tests {
     )
     .expect_err("over the catalogue ceiling");
         assert!(
-            format!("{too_long:?}").contains("1..=65536"),
+            format!("{too_long:?}").contains("at most 65536"),
             "{too_long:?}"
         );
     }
@@ -2046,7 +2055,7 @@ mod tests {
         } }),
         )
         .expect_err("17 is over the cap");
-        assert!(format!("{over:?}").contains("1..=16"), "{over:?}");
+        assert!(format!("{over:?}").contains("at most 16"), "{over:?}");
         drop(sentinel);
     }
 
@@ -2302,7 +2311,7 @@ mod tests {
         } }),
         )
         .expect_err("depth over the cap");
-        assert!(format!("{deep:?}").contains("1..=7"), "{deep:?}");
+        assert!(format!("{deep:?}").contains("at most 7"), "{deep:?}");
         SLOT.store(0, Ordering::SeqCst);
         drop(target);
     }

@@ -809,3 +809,146 @@ fn additional_properties_is_walked_not_refused() {
         serde_json::json!({"properties": {"additionalProperties": {"type": "string"}}})
     ));
 }
+
+/// The shape gate, leg by leg. Each case is one keyword the catalogue
+/// uses; the guard test below pins that this list stays complete.
+///
+/// mutate: M60 (an integer above i64::MAX is refused) - the u64 case is
+/// what catches it; M61 (maximum is not enforced) - the over-maximum
+/// case; M62 (the root is not checked to be an object).
+#[test]
+fn check_arguments_enforces_each_keyword_it_implements() {
+    let tool = Tool::new(
+        "probe",
+        Group::StaticFacts,
+        Some(kotama_proto::Capability::ReadMemory),
+        "probe",
+        serde_json::json!({
+            "s": {"type": "string", "enum": ["a", "b"]},
+            "n": {"type": "integer", "minimum": 1, "maximum": 65536},
+            "arr": {"type": "array", "items": {"type": "integer"}, "minItems": 2, "maxItems": 2},
+            "opt": {"type": "string"},
+        }),
+        &["s", "n", "arr"],
+        false,
+    );
+    let ok = serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2] });
+    assert_eq!(check_arguments(&tool, &ok), None);
+    // A number above i64::MAX is an integer too (the full u64 range) - both as
+    // a bounded property (the maximum must still hold) and as an array item.
+    let big = serde_json::json!({ "s": "a", "n": u64::MAX, "arr": [1, u64::MAX] });
+    let violation = check_arguments(&tool, &big).expect("u64::MAX is above the maximum of n");
+    assert!(violation.contains("n is at most 65536"), "{violation}");
+    let bounded = serde_json::json!({ "s": "a", "n": 1, "arr": [1, u64::MAX] });
+    assert_eq!(
+        check_arguments(&tool, &bounded),
+        None,
+        "u64::MAX is an integer item"
+    );
+    let cases: Vec<(serde_json::Value, &str)> = vec![
+        (
+            serde_json::json!({ "s": "c", "n": 1, "arr": [1, 2] }),
+            "s is one of",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 0, "arr": [1, 2] }),
+            "n is at least 1",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 65537, "arr": [1, 2] }),
+            "n is at most 65536",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1] }),
+            "arr has at least 2 items",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2, 3] }),
+            "arr has at most 2 items",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, "x"] }),
+            "arr[1] is a integer",
+        ),
+        (
+            serde_json::json!({ "s": "a", "n": "1", "arr": [1, 2] }),
+            "n is a integer, not a string",
+        ),
+        (serde_json::json!({ "s": "a", "n": 1 }), "needs arr"),
+        (
+            serde_json::json!({ "s": "a", "n": 1, "arr": [1, 2], "extra": 1 }),
+            "is not an argument",
+        ),
+    ];
+    for (arguments, expected) in cases {
+        let violation =
+            check_arguments(&tool, &arguments).unwrap_or_else(|| panic!("accepted: {arguments}"));
+        assert!(violation.contains(expected), "{arguments}: {violation}");
+    }
+    // The root must be an object.
+    for root in [
+        serde_json::json!("x"),
+        serde_json::json!([]),
+        serde_json::json!(1),
+        serde_json::json!(null),
+    ] {
+        let violation = check_arguments(&tool, &root).expect("a non-object root is refused");
+        assert!(
+            violation.contains("arguments are an object"),
+            "{root}: {violation}"
+        );
+    }
+}
+
+/// The catalogue uses no keyword the gate does not implement. A new keyword
+/// added to a schema would otherwise be silently unchecked while the gate's
+/// documentation still called itself complete.
+#[test]
+fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
+    const IMPLEMENTED: &[&str] = &[
+        "type", "enum", "minimum", "maximum", "items", "minItems", "maxItems",
+    ];
+    fn walk_schema(value: &serde_json::Value, offender: &mut Option<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    // `properties` maps names to schemas: the names are not
+                    // keywords, the schemas are walked.
+                    if key == "properties" {
+                        if let serde_json::Value::Object(named) = child {
+                            for schema in named.values() {
+                                walk_schema(schema, offender);
+                            }
+                        }
+                        continue;
+                    }
+                    // Structural keywords of the subset: walked into.
+                    if matches!(
+                        key.as_str(),
+                        "required" | "additionalProperties" | "items" | "description" | "type"
+                    ) {
+                        walk_schema(child, offender);
+                        continue;
+                    }
+                    if !IMPLEMENTED.contains(&key.as_str()) && offender.is_none() {
+                        *offender = Some(key.clone());
+                    }
+                    walk_schema(child, offender);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().for_each(|item| walk_schema(item, offender))
+            }
+            _ => {}
+        }
+    }
+    for tool in tools() {
+        let mut offender = None;
+        walk_schema(&tool.schema, &mut offender);
+        assert_eq!(
+            offender, None,
+            "{}: a keyword the gate does not implement",
+            tool.name
+        );
+    }
+}

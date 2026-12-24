@@ -184,9 +184,10 @@ mod catalog;
 /// Check `arguments` against a tool's schema before it reaches the handler.
 ///
 /// The catalogue's schemas are a fixed subset - `type` (string / integer /
-/// array), `enum`, `minimum`, `items`, `minItems` / `maxItems`, `required`,
-/// and `additionalProperties: false` - so this is that subset and nothing
-/// more: no pattern, no reference. A handler that reads an optional argument
+/// array), `enum`, `minimum` / `maximum`, `items`, `minItems` / `maxItems`,
+/// `required`, and `additionalProperties: false` - so this is that subset and nothing more: no
+/// pattern, no reference. A test pins that the catalogue uses no keyword this
+/// does not implement. A handler that reads an optional argument
 /// with `and_then(Value::as_str)` would otherwise take a wrong-typed value
 /// as absent and answer a question nobody asked; the door refuses it by name
 /// instead. Semantics stay with the handler: this checks shape, not meaning.
@@ -195,10 +196,18 @@ mod catalog;
 #[must_use]
 pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
-    let object = arguments.as_object()?;
+    let name = tool.name;
+    // The schema" + chr(39) + "s root is an object; anything else is refused before the
+    // handler can read it as no arguments at all.
+    // mutate: M62 (the root is not checked to be an object)
+    let Some(object) = arguments.as_object() else {
+        return Some(format!(
+            "{name}: arguments are an object, not {}",
+            kind(arguments)
+        ));
+    };
     let schema = &tool.schema;
     let properties = schema.get("properties").and_then(Value::as_object)?;
-    let name = tool.name;
     // A key the schema does not declare: the schema says additionalProperties
     // is false, so this is a refusal and not a silent drop.
     if let Some(unknown) = object.keys().find(|key| !properties.contains_key(*key)) {
@@ -220,6 +229,7 @@ pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<Str
         let expected = property.get("type").and_then(Value::as_str).unwrap_or("");
         let fits = match expected {
             "string" => value.is_string(),
+            // mutate: M60 (an integer above i64::MAX is refused)
             "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
             "array" => value.is_array(),
             _ => true,
@@ -243,6 +253,18 @@ pub fn check_arguments(tool: &Tool, arguments: &serde_json::Value) -> Option<Str
             {
                 if number < i128::from(minimum) {
                     return Some(format!("{name}: {key} is at least {minimum}"));
+                }
+            }
+        }
+        // mutate: M61 (maximum is not enforced)
+        if let Some(maximum) = property.get("maximum").and_then(Value::as_i64) {
+            if let Some(number) = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+            {
+                if number > i128::from(maximum) {
+                    return Some(format!("{name}: {key} is at most {maximum}"));
                 }
             }
         }
