@@ -956,7 +956,10 @@ fn project_json(
             }
         }
     };
-    let take = request.page_size;
+    // A zero page size would hand back an empty page whose cursor is its own
+    // start - the caller asking again would loop forever. One block is the
+    // smallest page that makes progress.
+    let take = request.page_size.max(1);
     // `saturating_add`：`--cursor 0xfffffffffffffff0` + 极大 `--page-size` 曾在这里
     // 让 release 二进制 panic（attempt to add with overflow，EXIT=101）。参数是外部输入，
     // 越界只能退化成「到末尾」，不能崩。

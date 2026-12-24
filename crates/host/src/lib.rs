@@ -472,7 +472,7 @@ impl TargetProcess {
     /// # Errors
     /// 没有 `module_id` 对应的映像。
     #[cfg(target_os = "linux")]
-    fn live_image(&self, module_id: &str) -> Result<crate::live_elf::LiveElf, ReadModuleError> {
+    pub fn live_image(&self, module_id: &str) -> Result<crate::live_elf::LiveElf, ReadModuleError> {
         let fingerprints = self.module_fingerprints().map_err(ReadModuleError::Host)?;
         let Some(path) = fingerprints
             .iter()

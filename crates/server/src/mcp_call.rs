@@ -394,13 +394,25 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
         .get("page_size")
         .and_then(Value::as_u64)
         .unwrap_or(64) as usize;
-    let cursor = arguments.get("cursor").and_then(|value| {
-        value.as_u64().or_else(|| {
+    // A cursor that is not an rva is refused by name, not taken as "the first
+    // page": the gate checks the type, not the value, and a bad hex string is
+    // still a string. (Same rule as func_list's next.)
+    // mutate: M74 (a malformed cursor is taken as the first page)
+    let cursor = match arguments.get("cursor") {
+        None => None,
+        Some(value) => match value.as_u64().or_else(|| {
             value
                 .as_str()
                 .and_then(|s| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-        })
-    });
+        }) {
+            Some(rva) => Some(rva),
+            None => {
+                return Err(JsonRpcError::invalid_params(
+                    "func_detail: cursor is an rva (hex, with or without 0x)",
+                ));
+            }
+        },
+    };
     let image = registry
         .live_image(session_id, &key.module.to_hex())
         .map_err(|error| match error {
@@ -428,6 +440,13 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     )
     .map_err(|error| JsonRpcError::invalid_params(&format!("func_detail: {error}")))?;
     let mut answer = serde_json::to_value(&page).expect("the page serializes");
+    // #258: no base on the wire, ever. The contract's module block carries the
+    // load address because the CLI prints it for a file; a live one is the
+    // ASLR address, and an agent must not hold it. Taken off here, at the door.
+    // mutate: M73 (the live base goes out on the wire)
+    if let Some(module) = answer["module"].as_object_mut() {
+        module.remove("base");
+    }
     answer["pseudo"] = json!(pseudo);
     Ok(answer)
 }
@@ -1732,6 +1751,11 @@ mod tests {
         let page = tool_json(&call(json!({ "session_id": id, "uri": uri })).expect("answers"));
         assert_eq!(page["schema"], "kotama.cfg/1");
         assert_eq!(page["module"]["id"], module_id.as_str());
+        assert!(
+            page["module"].get("base").is_none(),
+            "no base on the wire: {}",
+            page["module"]
+        );
         assert_eq!(
             page["function"]["rva"],
             rva.as_str(),
@@ -1739,6 +1763,43 @@ mod tests {
         );
         assert!(page["function"]["evidence"].is_array());
         assert!(page["function"]["bounds"]["trust"].is_string());
+        // The body bound is the next discovered function's start - the live
+        // rule; the file path uses section_at for the same "where does this
+        // function end" question.
+        let full = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("lists"),
+        );
+        let rva_num = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
+        let bound = full["functions"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .filter_map(|row| {
+                u64::from_str_radix(row["rva"].as_str()?.trim_start_matches("0x"), 16).ok()
+            })
+            .find(|next| *next > rva_num)
+            .expect("a later function");
+        let limit = u64::from_str_radix(
+            page["function"]["bounds"]["limit"]
+                .as_str()
+                .expect("hex")
+                .trim_start_matches("0x"),
+            16,
+        )
+        .expect("an rva");
+        assert_eq!(
+            limit, bound,
+            "the body bound is the next discovered function"
+        );
+        assert_eq!(
+            page["function"]["covered"].as_u64().expect("a size"),
+            bound - rva_num,
+            "covered = limit - rva"
+        );
         assert!(
             page["nodes"].is_array() && !page["nodes"].as_array().unwrap().is_empty(),
             "a CFG page has blocks: {page}"
@@ -1798,6 +1859,17 @@ mod tests {
             "{}",
             refused.message
         );
+        // A malformed cursor is refused by name, not taken as the first page.
+        // (The shape gate checks the type; a bad hex string is still a string.)
+        for bad in ["zzz", "", "0x", "0X1640"] {
+            let refused = call(json!({ "session_id": id, "uri": uri, "cursor": bad }))
+                .expect_err("a malformed cursor");
+            assert!(
+                refused.message.contains("cursor is an rva"),
+                "{bad:?}: {}",
+                refused.message
+            );
+        }
     }
 
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的

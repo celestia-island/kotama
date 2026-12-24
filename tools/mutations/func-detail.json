@@ -16,6 +16,18 @@
       "file": "s",
       "find": "    // mutate: M71 (a malformed uri is answered with the first function)\n    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {\n        JsonRpcError::invalid_params(\"func_detail: uri is kotama://<module_id>/<rva>\")\n    })?;",
       "repl": "    // mutate: M71 (a malformed uri is answered with the first function)\n    let key = kotama_cfg::FuncKey::parse(uri).unwrap_or_else(|| {\n        kotama_cfg::FuncKey::parse(\"kotama://0000000000000000000000000000000000000000000000000000000000000000/0\").expect(\"a well-formed fallback\")\n    });"
+    },
+    {
+      "name": "M73 the live base goes out on the wire",
+      "file": "s",
+      "find": "    // mutate: M73 (the live base goes out on the wire)\n    if let Some(module) = answer[\"module\"].as_object_mut() {\n        module.remove(\"base\");\n    }",
+      "repl": "    // mutate: M73 (the live base goes out on the wire)\n    if let Some(module) = answer[\"module\"].as_object_mut() {\n        let _ = module;\n    }"
+    },
+    {
+      "name": "M74 a malformed cursor is taken as the first page",
+      "file": "s",
+      "find": "    // mutate: M74 (a malformed cursor is taken as the first page)\n    let cursor = match arguments.get(\"cursor\") {\n        None => None,\n        Some(value) => match value.as_u64().or_else(|| {\n            value\n                .as_str()\n                .and_then(|s| u64::from_str_radix(s.trim_start_matches(\"0x\"), 16).ok())\n        }) {\n            Some(rva) => Some(rva),\n            None => {\n                return Err(JsonRpcError::invalid_params(\n                    \"func_detail: cursor is an rva (hex, with or without 0x)\",\n                ));\n            }\n        },\n    };",
+      "repl": "    // mutate: M74 (a malformed cursor is taken as the first page)\n    let cursor = arguments.get(\"cursor\").and_then(|value| {\n        value.as_u64().or_else(|| {\n            value\n                .as_str()\n                .and_then(|s| u64::from_str_radix(s.trim_start_matches(\"0x\"), 16).ok())\n        })\n    });"
     }
   ]
 }
