@@ -1717,8 +1717,8 @@ fn every_trace_refusal_is_address_free() {
         ScanError::Refused { reason } => reason,
         other => panic!("expected Refused, got {other:?}"),
     };
-    // Detach: two reports of one breakpoint add up (2 + 3), and the restored
-    // wording carries no address even though the host's own log line does.
+    // Detach: two reports of one breakpoint add up (2 + 3); the detach shape is
+    // address-free (the host's restore wording is dropped, never on the wire).
     let reason = refused(TraceError::Detach {
         hits: vec![
             HitReport {
@@ -1738,25 +1738,36 @@ fn every_trace_refusal_is_address_free() {
         },
     });
     assert!(reason.contains("after 5 hit(s)"), "{reason}");
-    assert!(!reason.contains("0x"), "{reason}");
     // The other refusals travel by name too.
-    assert!(refused(TraceError::Refused(2)).contains("2 threads"));
-    assert!(refused(TraceError::NotCode).contains("executable code only"));
-    assert!(refused(TraceError::Stuck(
-        "could not put the target into a stop".into()
-    ))
-    .contains("could not put the target into a stop"));
-    assert!(refused(TraceError::Resolve(
-        kotama_host::ReadModuleError::UnknownModule
-    ))
-    .contains("no module"));
-    assert!(refused(TraceError::Resolve(
-        kotama_host::ReadModuleError::OutOfRange
-    ))
-    .contains("leaves the module"));
+    let others = [
+        refused(TraceError::Refused(2)),
+        refused(TraceError::NotCode),
+        refused(TraceError::Stuck(
+            "could not put the target into a stop".into(),
+        )),
+        refused(TraceError::Resolve(
+            kotama_host::ReadModuleError::UnknownModule,
+        )),
+        refused(TraceError::Resolve(
+            kotama_host::ReadModuleError::OutOfRange,
+        )),
+    ];
+    assert!(others[0].contains("2 threads"), "{}", others[0]);
+    assert!(others[1].contains("executable code only"), "{}", others[1]);
+    assert!(
+        others[2].contains("could not put the target into a stop"),
+        "{}",
+        others[2]
+    );
+    assert!(others[3].contains("no module"), "{}", others[3]);
+    assert!(others[4].contains("leaves the module"), "{}", others[4]);
+    // Every refusal that reaches the wire is address-free - not just the detach one.
+    for text in std::iter::once(&reason).chain(others.iter()) {
+        assert!(!text.contains("0x"), "{text}");
+    }
     // Only the OS's own wording, which may carry an address, stays folded.
     let folded = trace_error(TraceError::Run(kotama_host::HostError::Proc(
-        "POKEDATA 0x7f5c2a001234 refused".into(),
+        "POKE 0x7f5c2a001234 refused".into(),
     )));
     assert!(matches!(folded, ScanError::Host(_)), "{folded:?}");
 }

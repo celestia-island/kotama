@@ -344,6 +344,7 @@ pub struct TraceOutcome {
 /// One host trace failure as the registry's answer: every refusal that carries
 /// **no address** is `Refused` (the face passes it through); only the OS's own
 /// wording, which may hold one, is `Host`.
+#[cfg(target_os = "linux")]
 fn trace_error(error: kotama_host::TraceError) -> ScanError {
     match error {
         kotama_host::TraceError::Resolve(kotama_host::ReadModuleError::UnknownModule) => {

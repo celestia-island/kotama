@@ -302,7 +302,7 @@ impl Session {
     /// 非 Linux 平台没有这条 trace 路径。
     ///
     /// # Errors
-    /// 恒 `HostError::Unsupported`。
+    /// 恒 `TraceError::Resolve(ReadModuleError::Host(HostError::Unsupported(..)))`。
     #[cfg(not(target_os = "linux"))]
     pub fn trace_module(
         &self,

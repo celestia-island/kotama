@@ -9,7 +9,7 @@
 //! 安全性：本模块是 kotama 中第一个 `unsafe` 密集区（ptrace 是 C ABI）。约束：
 //! - 只对自己的会话 pid 发 ptrace 请求，参数由 [`TraceSession`] 的状态派生；
 //! - `PTRACE_PEEKDATA` 的 -1/errno 歧义按 man 语义处理（调用前后清 errno 再比对）；
-//! - 一切失败路径都走 [`HostError`]，不 panic 跨 FFI；
+//! - 失败按类型分（`AttachError` / `RunError` / `DetachError`；内部 helper 仍 `HostError`），不 panic 跨 FFI；
 //! - 会话 Drop 保证分离（尽力而为；目标已死时分离失败按静默处理）。
 
 #![allow(unsafe_code)] // ptrace C ABI；安全性论据见模块文档。
@@ -310,7 +310,7 @@ impl TraceSession {
     /// # Errors
     /// 恢复或分离失败（目标存活时的失败才是错误）。
     pub fn detach(mut self) -> Result<(), DetachError> {
-        // The restore wording carries absolute addresses (it is for the log);
+        // The restore wording carries absolute addresses (dropped, never on the wire);
         // what leaves this function is only which half failed and the OS's kind.
         let restore = self.restore_all().err();
         let rc = unsafe { libc::ptrace(libc::PTRACE_DETACH, self.pid, 0, 0) };

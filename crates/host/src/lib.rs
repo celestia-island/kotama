@@ -237,7 +237,7 @@ fn read_whole_at(file: &File) -> std::io::Result<String> {
     String::from_utf8(out).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
-/// 分离失败的形状——**按构造无地址**：恢复断点的文案带绝对地址（只进日志），
+/// 分离失败的形状——**按构造无地址**：恢复断点的文案带绝对地址（随 `HostError` 丢弃，不上线），
 /// 离开 `detach` 的只有「哪一半失败」和 OS 的错误种类。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DetachError {
@@ -298,7 +298,7 @@ pub enum TraceError {
     /// 跑完了但没能把目标停住——断点字节可能仍带 `0xCC`（文案无地址，可上线）。
     Stuck(String),
     /// 跑完了、命中在手，但分离失败。命中随错误带回；`error` 按构造无地址
-    /// （恢复断点的文案带绝对地址，留在 host 的日志里）。
+    /// （恢复断点的文案带绝对地址，随 `HostError` 丢弃、不上线）。
     Detach {
         /// 跑期间收集到的命中。
         hits: Box<[HitReport]>,
@@ -476,8 +476,9 @@ impl TargetProcess {
     }
     /// 把 `module_id` + RVA 解成绝对地址，并核对 rva + len 在映像跨度内。
     ///
-    /// [`read_module`](Self::read_module) 与 [`trace_module`](Self::trace_module) 共用：
-    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。
+    /// [`read_module`](Self::read_module) 与 [`write_module`](Self::write_module) 共用：
+    /// 两条路对「同一个 uri 指哪儿」必须是同一个答案。`trace_module` 用 `live_image` 算同一答案
+    /// （`image.base + rva`、`end > span`）——两处必须同口径。
     ///
     /// # Errors
     /// 同 [`read_module`](Self::read_module)。
@@ -608,9 +609,10 @@ impl TargetProcess {
     /// 期间新建的线程不在守卫内。
     ///
     /// # Errors
-    /// 地址解不出（同 [`read_module`](Self::read_module)）；多线程目标
-    /// （`TraceError::Refused`）；附加或写断点失败；分离失败——此时命中
-    /// 随错误带回（`TraceError::Detach`），不丢。
+    /// 地址解不出（同 [`read_module`](Self::read_module)：未知模块 / 越界）；多线程目标
+    /// （`TraceError::Refused`）；rva 不在可执行段（`TraceError::NotCode`）；附加或写断点
+    /// 失败；跑的过程中失败（`TraceError::Run`）；目标停不下来（`TraceError::Stuck`）；
+    /// 分离失败——此时命中随错误带回（`TraceError::Detach`），不丢。
     #[cfg(target_os = "linux")]
     pub fn trace_module(
         &self,
