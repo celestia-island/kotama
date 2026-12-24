@@ -1795,3 +1795,197 @@ fn open_write_grants_write_memory_and_open_read_only_does_not() {
     assert!(!ro.grant.has(Capability::WriteMemory));
     assert!(w.grant.has(Capability::WriteMemory));
 }
+
+/// `hook_plan` 是只读规划（门 `ReadMemory`，只读会话可用）；不能放是**答案**
+///（`feasible=false` + 相对原因、无字节），未知模块是 `Refused`。
+#[cfg(target_os = "linux")]
+#[test]
+fn hook_plan_reads_a_plan_for_a_read_only_session_and_refuses_unknown_modules() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    let entry = registry
+        .live_image("ro", &module_id)
+        .expect("image")
+        .entry_rva
+        .expect("an entry");
+    let plan = registry
+        .hook_plan("ro", &module_id, entry, &module_id, entry)
+        .expect("a plan");
+    assert!(plan.feasible, "{plan:?}");
+    assert_eq!(plan.jump.len(), 5);
+    assert_eq!(plan.original.len(), plan.overwrite);
+    assert!(plan.overwrite >= 5);
+    assert_eq!(
+        plan.trampoline_offset,
+        kotama_host::HOOK_PLAN_TRAMPOLINE_OFFSET
+    );
+    assert!(!plan.via_relay);
+    // A data-page entry is an answer: feasible false, reason only, no bytes.
+    let data = registry
+        .hook_plan("ro", &module_id, 0, &module_id, 0)
+        .expect("an answer");
+    assert!(!data.feasible, "{data:?}");
+    assert!(
+        data.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("executable code"),
+        "{data:?}"
+    );
+    assert!(data.jump.is_empty() && data.original.is_empty());
+    // An unknown module is refused by name.
+    let unknown = registry
+        .hook_plan("ro", &"0".repeat(64), 0, &module_id, 0)
+        .expect_err("unknown module");
+    assert!(matches!(unknown, ScanError::Refused { .. }), "{unknown:?}");
+}
+
+/// adv @8adb92fa 的两条 S1：relay 的 trampoline 末尾是钩子体的**绝对地址**——
+/// `via_relay` 时字节**不下发**（只答形状）；hook 的 rva 与 entry 同序检查（映像内 +
+/// 可执行段），越界 / 数据页都是答案或拒，不是 panic。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_relay_plan_withholds_its_trampoline_and_the_hook_rva_is_guarded() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let rows = registry.module_fingerprints("ro").expect("fingerprints");
+    let exe_id = rows
+        .iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id.clone())
+        .expect("the test binary");
+    let libc_id = rows
+        .iter()
+        .find(|(path, _)| path.contains("libc.so"))
+        .map(|(_, id)| id.clone())
+        .expect("libc is mapped");
+    let entry = registry
+        .live_image("ro", &exe_id)
+        .expect("exe image")
+        .entry_rva
+        .expect("an entry");
+    let libc_facts = registry.module_facts("ro", &libc_id).expect("libc facts");
+    let code_rva = libc_facts
+        .sections
+        .iter()
+        .find(|section| section.executable)
+        .map(|section| section.rva + 0x10)
+        .expect("libc has an executable section");
+    // The test binary and libc are mapped far apart: the plan goes via a relay.
+    let plan = registry
+        .hook_plan("ro", &exe_id, entry, &libc_id, code_rva)
+        .expect("a plan");
+    assert!(plan.feasible, "{plan:?}");
+    assert!(
+        plan.via_relay,
+        "exe to libc is out of rel32 reach: {plan:?}"
+    );
+    assert!(
+        plan.trampoline.is_empty(),
+        "a relay trampoline carries the hook's absolute address: {:?}",
+        plan.trampoline
+    );
+    assert_eq!(plan.jump.len(), 5);
+    // The hook's rva is guarded like the entry's: past the image is an answer
+    // with a reason (or a refusal), never a panic.
+    let span = libc_facts
+        .sections
+        .last()
+        .map_or(0, |section| section.rva + section.size);
+    // Past the image is a refusal by name (the same as an out-of-range entry),
+    // and u64::MAX is the same refusal and never an add overflow.
+    for rva in [span + 0x1000, u64::MAX] {
+        let Err(ScanError::Refused { reason }) =
+            registry.hook_plan("ro", &exe_id, entry, &libc_id, rva)
+        else {
+            panic!("an rva past the image is refused, rva {rva:#x}");
+        };
+        assert!(reason.contains("leaves the module"), "{reason}");
+    }
+    // Data is not a hook target either.
+    let data = registry
+        .hook_plan("ro", &exe_id, entry, &libc_id, 0)
+        .expect("an answer");
+    assert!(!data.feasible && data.jump.is_empty(), "{data:?}");
+}
+
+/// mut @e6cfd884 的三条 S2：① 非 relay 的 trampoline **有交付**（原字节 + 跳回）；
+/// ② 读取窗按函数长度封顶——size<5 的函数答 `too short`，不把下一函数当前缀；
+/// ③ 中段入口（entry 在另一函数体内）同样被封顶。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_short_function_is_too_short_and_a_near_plan_carries_its_trampoline() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    let module_id = registry
+        .module_fingerprints("ro")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path.contains("kotama_registry"))
+        .map(|(_, id)| id)
+        .expect("the test binary is mapped");
+    let functions = registry
+        .module_functions("ro", &module_id)
+        .expect("the table");
+    let facts = registry.module_facts("ro", &module_id).expect("facts");
+    let is_code = |rva: u64| {
+        facts.sections.iter().any(|section| {
+            section.executable && rva >= section.rva && rva < section.rva + section.size
+        })
+    };
+    // ② A function shorter than the jump cannot take it - and the plan must not
+    // read past it into the next one to find the bytes.
+    let short = functions
+        .iter()
+        .find(|function| function.size > 0 && function.size < 5 && is_code(function.rva))
+        .expect("the test binary has a function shorter than a jump");
+    let plan = registry
+        .hook_plan("ro", &module_id, short.rva, &module_id, short.rva)
+        .expect("an answer");
+    assert!(!plan.feasible, "{plan:?}");
+    assert!(
+        plan.reason.as_deref().unwrap_or("").contains("too short"),
+        "{plan:?}"
+    );
+    // ③ Partway into a function is bounded by that function's end, not given
+    // the full 16-byte window.
+    let long = functions
+        .iter()
+        .find(|function| function.size > 16 && is_code(function.rva))
+        .expect("a function longer than the window");
+    let inside = registry
+        .hook_plan(
+            "ro",
+            &module_id,
+            long.rva + long.size - 2,
+            &module_id,
+            long.rva,
+        )
+        .expect("an answer");
+    assert!(
+        !inside.feasible && inside.reason.as_deref().unwrap_or("").contains("too short"),
+        "two bytes left in the function: {inside:?}"
+    );
+    // ① A near plan (the function's own start as the hook) carries its
+    // trampoline: the displaced bytes then the jump back - overwrite + 5.
+    let near = registry
+        .hook_plan("ro", &module_id, long.rva, &module_id, long.rva)
+        .expect("a plan");
+    assert!(near.feasible && !near.via_relay, "{near:?}");
+    assert_eq!(
+        near.trampoline.len(),
+        near.overwrite + 5,
+        "the trampoline is delivered for a near hook: {near:?}"
+    );
+    assert!(near.trampoline.starts_with(&near.original));
+}

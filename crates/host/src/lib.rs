@@ -333,6 +333,64 @@ impl std::fmt::Display for TraceError {
 
 impl std::error::Error for TraceError {}
 
+/// How far past the entry `hook_plan` assumes its trampoline: within rel32
+/// reach, and nothing is allocated (the position is hypothetical).
+pub const HOOK_PLAN_TRAMPOLINE_OFFSET: u64 = 0x1_0000;
+
+/// A hook plan: the bytes a jump at the entry would overwrite, the jump, and
+/// the trampoline at a hypothetical address near the entry. **Read-only** -
+/// nothing is written; it answers whether a hook could be placed. When the
+/// hook is out of rel32 reach the trampoline ends in its absolute address, and
+/// `trampoline` is left empty: the base is not the wire's to know (#258).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct HookPlan {
+    /// 32 (x86) or 64 (x86-64).
+    pub bitness: u32,
+    /// How many bytes at the entry the jump overwrites.
+    pub overwrite: usize,
+    /// The bytes at the entry the jump would overwrite.
+    pub original: Vec<u8>,
+    /// The jump over the entry (`E9 rel32`).
+    pub jump: Vec<u8>,
+    /// The trampoline for the hypothetical address `entry + trampoline_offset`;
+    /// **empty when `via_relay`** (a relay ends in the hook's absolute address,
+    /// which is not the wire's to know).
+    pub trampoline: Vec<u8>,
+    /// True when the hook is out of rel32 reach and the trampoline carries a
+    /// relay (`jmp [rip+0]` + absolute target) the entry jump falls into.
+    pub via_relay: bool,
+    /// Where the hypothetical trampoline was placed, relative to the entry.
+    pub trampoline_offset: u64,
+}
+
+/// Why a hook could not be planned.
+#[derive(Debug)]
+pub enum HookPlanError {
+    /// The entry or hook module cannot be resolved (unknown module / out of
+    /// range / a host read failure with OS wording).
+    Resolve(ReadModuleError),
+    /// The architecture has no x86 decoder (bitness 0).
+    Unsupported,
+    /// The entry RVA is not inside an executable segment.
+    NotCode,
+    /// The entry cannot take the jump (prefix / stranded entry / RIP-relative /
+    /// out of rel32 reach at 32 bits). All offsets in the message are relative.
+    Refused(kotama_scan::install::InstallError),
+}
+
+impl std::fmt::Display for HookPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Resolve(error) => write!(f, "hook plan: {error}"),
+            Self::Unsupported => f.write_str("no decoder for this architecture"),
+            Self::NotCode => f.write_str("the target is not in executable code"),
+            Self::Refused(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for HookPlanError {}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -679,6 +737,143 @@ impl TargetProcess {
             (Err(crate::trace::RunError::Stuck(reason)), _) => Err(TraceError::Stuck(reason)),
             (Err(crate::trace::RunError::Host(error)), _) => Err(TraceError::Run(error)),
         }
+    }
+
+    /// Plan a hook: a jump from `entry_module`+`entry_rva` to `hook_module`+
+    /// `hook_rva`, with the trampoline assumed at `entry + HOOK_PLAN_TRAMPOLINE_OFFSET`.
+    /// **Read-only** - nothing is written; it answers whether the entry can
+    /// take the jump.
+    ///
+    /// The plan comes from `kotama_scan::install::plan_for` on the bytes at the
+    /// entry and the known function entries of the entry's module; an entry
+    /// inside the overwritten range strands and is refused. At 32 bits a hook
+    /// out of rel32 reach is refused; at 64 the trampoline carries a relay and
+    /// `via_relay` says so.
+    ///
+    /// # Errors
+    /// `Resolve` when either module cannot be resolved or its bytes read;
+    /// `Unsupported` for an architecture with no x86 decoder; `NotCode` when
+    /// the entry or the hook target is not executable (answered as infeasible
+    /// by the registry); `Refused` when the entry cannot take the jump (offsets
+    /// in the message are relative). A relay plan (`via_relay`) carries no
+    /// trampoline bytes.
+    #[cfg(target_os = "linux")]
+    pub fn plan_hook(
+        &self,
+        entry_module: &str,
+        entry_rva: u64,
+        hook_module: &str,
+        hook_rva: u64,
+    ) -> Result<crate::HookPlan, crate::HookPlanError> {
+        use crate::HookPlanError;
+        let entry_image = self
+            .live_image(entry_module)
+            .map_err(HookPlanError::Resolve)?;
+        // The same module for both is the common case (hooking one function
+        // of a module from another of it): one image read, not two.
+        let hook_image_own = if entry_module == hook_module {
+            None
+        } else {
+            Some(
+                self.live_image(hook_module)
+                    .map_err(HookPlanError::Resolve)?,
+            )
+        };
+        let hook_image = hook_image_own.as_ref().unwrap_or(&entry_image);
+        let bitness = entry_image.arch.bitness();
+        if bitness == 0 {
+            return Err(HookPlanError::Unsupported);
+        }
+        // Both addresses are checked the same way, and in the same order: in
+        // the image first, then in executable code. The hook target is code
+        // too - a jump into data is not a hook, and an rva past the image
+        // would otherwise add to an address that is nowhere.
+        let in_code = |image: &crate::live_elf::LiveElf, rva: u64| -> Result<(), HookPlanError> {
+            use kotama::AddressSpace as _;
+            let span = image
+                .segments()
+                .last()
+                .map_or(0, |segment| segment.rva + segment.size);
+            if rva >= span {
+                return Err(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange));
+            }
+            if !image
+                .segments()
+                .iter()
+                .any(|segment| segment.contains(rva, 1) && segment.perms.execute)
+            {
+                return Err(HookPlanError::NotCode);
+            }
+            Ok(())
+        };
+        in_code(&entry_image, entry_rva)?;
+        in_code(hook_image, hook_rva)?;
+        // The functions table is read once: it bounds the window and names
+        // the entries a jump must not strand.
+        let functions = self
+            .module_functions(entry_module)
+            .map_err(HookPlanError::Resolve)?;
+        // Up to 16 bytes from the entry - a 5-byte `E9 rel32` prefix covers at
+        // most a 15-byte instruction ahead of it - and never past the function
+        // when its length is known: the prefix must not read into the next one.
+        let span = entry_image
+            .segments()
+            .last()
+            .map_or(0, |segment| segment.rva + segment.size);
+        // The function the entry sits in - at its start, or partway through
+        // (an entry discovered inside another one): its end bounds the window.
+        let function_end = functions
+            .iter()
+            .find(|function| {
+                function.rva <= entry_rva
+                    && entry_rva < function.rva.saturating_add(function.size.max(1))
+            })
+            .map(|function| function.rva.saturating_add(function.size.max(1)));
+        let window = span
+            .saturating_sub(entry_rva)
+            .min(16)
+            .min(function_end.map_or(u64::MAX, |end| end.saturating_sub(entry_rva).max(1)));
+        // `window` is at most 16, so the conversion cannot fail; the clamp is
+        // here so the bound is stated where the window is cut.
+        let len = usize::try_from(window).unwrap_or(16);
+        let code = self
+            .read_module(entry_module, entry_rva, len)
+            .map_err(HookPlanError::Resolve)?;
+        // Other known function entries of that module, relative to this entry.
+        // A function before the entry would subtract below zero; the prefix
+        // check only needs the ones after it, so they are left out here.
+        let entries: Vec<u64> = functions
+            .iter()
+            .filter(|function| function.rva > entry_rva)
+            .map(|function| function.rva - entry_rva)
+            .collect();
+        let entry = entry_image.base + entry_rva;
+        let hook = hook_image
+            .base
+            .checked_add(hook_rva)
+            .ok_or(HookPlanError::Resolve(crate::ReadModuleError::OutOfRange))?;
+        let trampoline = entry.wrapping_add(crate::HOOK_PLAN_TRAMPOLINE_OFFSET);
+        let install =
+            kotama_scan::install::plan_for(&code, &entries, bitness, entry, hook, trampoline)
+                .map_err(HookPlanError::Refused)?;
+        let via_relay = kotama_scan::install::jump_bytes(entry, hook).is_err();
+        // The relay carries the hook's absolute address (8 bytes after `jmp
+        // [rip+0]`), and the base is not the wire's to know (#258): a relay
+        // plan answers its shape and withholds the trampoline bytes.
+        let trampoline = if via_relay {
+            Vec::new()
+        } else {
+            install.trampoline.bytes
+        };
+        Ok(crate::HookPlan {
+            bitness,
+            overwrite: install.original.len(),
+            original: install.original,
+            jump: install.jump.bytes,
+            trampoline,
+            via_relay,
+            trampoline_offset: crate::HOOK_PLAN_TRAMPOLINE_OFFSET,
+        })
     }
 
     /// 以 `module_id` 定位、以 RVA 读**此刻**的目标内存。

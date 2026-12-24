@@ -314,6 +314,39 @@ impl Session {
             HostError::Unsupported("INT3 tracing comes from the Linux ptrace lane"),
         )))
     }
+    /// Plan a hook (see `TargetProcess::plan_hook`),经这个 handle。Linux 转发；
+    /// 非 Linux 恒 `Unsupported`。
+    ///
+    /// # Errors
+    /// 见 [`HookPlanError`](crate::HookPlanError)。
+    #[cfg(target_os = "linux")]
+    pub fn plan_hook(
+        &self,
+        entry_module: &str,
+        entry_rva: u64,
+        hook_module: &str,
+        hook_rva: u64,
+    ) -> Result<crate::HookPlan, crate::HookPlanError> {
+        self.process
+            .plan_hook(entry_module, entry_rva, hook_module, hook_rva)
+    }
+
+    /// 非 Linux 平台没有这条规划路径。
+    ///
+    /// # Errors
+    /// 恒 `HookPlanError::Resolve(ReadModuleError::Host(HostError::Unsupported(..)))`。
+    #[cfg(not(target_os = "linux"))]
+    pub fn plan_hook(
+        &self,
+        _entry_module: &str,
+        _entry_rva: u64,
+        _hook_module: &str,
+        _hook_rva: u64,
+    ) -> Result<crate::HookPlan, crate::HookPlanError> {
+        Err(crate::HookPlanError::Resolve(crate::ReadModuleError::Host(
+            HostError::Unsupported("hook planning comes from the Linux maps view"),
+        )))
+    }
 
     /// 一个活体模块的 ELF 事实，经这个 handle（同 [`read_module`](Self::read_module) 的门）。
     ///
