@@ -376,7 +376,10 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
 /// CFG, its pseudo-C, its evidence and how far its bounds are trusted. The uri
 /// is `kotama://<module_id>/<rva>`: the id is the one `live_modules` and
 /// `func_list` gave, and the image is read as the target maps it now. Same
-/// pipeline as the CLI's `cfg` on a file, so the page reads the same either way.
+/// pipeline as the CLI's `cfg` on a file, with what a loaded image has: no
+/// symbol table (so `symbols` is empty, `name` null) and bounds the discovery
+/// infers ("inferred"), where a file with symbols gives "exact". The page
+/// carries no `module.base` - that is the ASLR address (#258).
 fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
