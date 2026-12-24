@@ -1189,8 +1189,8 @@ impl Registry {
     /// and the write may have left a partial range); `PlanError::VerifyFailed`
     /// when the read-back is not the new bytes.
     ///
-    /// A plan is deleted only after a successful apply; a plan that went `Stale`
-    /// or `VerifyFailed` stays until it expires or is evicted.
+    /// A plan is deleted when it is applied or when it is found expired; a plan
+    /// that went `Stale` or `VerifyFailed` stays until it expires or is evicted.
     pub fn write_apply(&self, session_id: &str, plan_id: &str) -> Result<WriteApplied, PlanError> {
         let (session_id, module_id, rva, old, new, created, plan_session) = {
             let state = self.lock();

@@ -1609,9 +1609,10 @@ fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
         registry.write_apply("w2", &plan_a.plan_id),
         Err(PlanError::Stale)
     ));
-    // A plan is not a bearer token: another session asking for it by id is
-    // answered as unknown - not applied, not refused-by-grant (which would say
-    // the plan exists).
+    // The plan is bound to the session that made it: another session asking for
+    // it by id is answered as unknown - not applied, not refused-by-grant (which
+    // would say the plan exists). This is not authentication (the session id is
+    // caller-supplied); it only keeps a plan from being spent under another name.
     assert!(matches!(
         registry.write_apply("ro", &plan_a.plan_id),
         Err(PlanError::UnknownPlan)

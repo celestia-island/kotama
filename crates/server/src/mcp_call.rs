@@ -2458,8 +2458,8 @@ mod tests {
         )
         .expect_err("a read-only session cannot apply");
         assert!(refused.message.contains("denied"), "{}", refused.message);
-        // The plan id is not a bearer token: another session asking for it is
-        // answered as unknown, whatever its own grant.
+        // The plan is bound to the session that made it: another session asking
+        // for it is answered as unknown, whatever its own grant.
         let refused = tools_call(
             &registry,
             &json!({ "name": "write_apply", "arguments": { "session_id": "s-other", "plan_id": plan_id } }),
