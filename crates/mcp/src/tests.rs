@@ -13,7 +13,7 @@ use kotama_proto::Grant;
 fn the_catalog_is_within_budget() {
     let report = check().unwrap_or_else(|error| panic!("the catalog broke its budget: {error}"));
     assert!(report.tools <= MAX_TOOLS, "{} tools", report.tools);
-    assert_eq!(report.tools, 23, "the design's 23, in six groups");
+    assert_eq!(report.tools, 22, "22 tools in six groups");
     assert!(
         report.total_bytes < MAX_TOTAL_BYTES,
         "{} bytes",
@@ -48,8 +48,8 @@ fn write_tools_are_not_registered_by_default() {
     }
     let report = check().unwrap();
     assert_eq!(
-        report.registered_by_default, 20,
-        "20 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 18 of them"
+        report.registered_by_default, 19,
+        "19 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 18 of them"
     );
 }
 
@@ -356,13 +356,13 @@ fn a_buried_pattern_is_still_found() {
 #[test]
 fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
-    assert_eq!(report.tools, 23);
-    assert_eq!(report.registered_by_default, 20);
-    assert_eq!(report.total_bytes, 11524, "all 23 tools on the wire");
-    // 18: the fresh session cannot call live_stacks / live_trace (they need Trace).
+    assert_eq!(report.tools, 22);
+    assert_eq!(report.registered_by_default, 19);
+    assert_eq!(report.total_bytes, 11103, "all 22 tools on the wire");
+    // 17: the fresh session cannot call live_stacks / live_trace (they need Trace).
     assert_eq!(
-        report.default_bytes, 9240,
-        "the 18 a fresh session can call"
+        report.default_bytes, 8819,
+        "the 17 a fresh session can call"
     );
 }
 

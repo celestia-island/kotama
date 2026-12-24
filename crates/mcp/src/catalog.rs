@@ -94,20 +94,6 @@ pub fn tools() -> Vec<Tool> {
             &["session_id", "kind", "uri"],
             false,
         ),
-        Tool::new(
-            "data_query",
-            Group::StaticFacts,
-            Some(ReadMemory),
-            "Bytes, strings or a resource inside a section, addressed by an RVA range. kind: bytes | strings | resource.",
-            json!({
-                "kind": {"type": "string", "enum": ["bytes", "strings", "resource"]},
-                "module_id": {"type": "string"},
-                "rva": {"type": "integer"},
-                "len": {"type": "integer", "minimum": 1}
-            }),
-            &["kind", "module_id", "rva", "len"],
-            false,
-        ),
         // 3.3 live read-only
         Tool::new(
             "live_modules",

@@ -36,7 +36,7 @@ pub const MAX_TOOLS: usize = 24;
 /// How many bytes the whole `tools/list` body may take, serialised.
 ///
 /// About eight times under the incident's ~798 KB. It is reachable — a
-/// catalog of 23 tools with 4 KiB schemas and 400-character descriptions
+/// catalog of 22 tools with 4 KiB schemas and 400-character descriptions
 /// weighs ~102 KiB — and the shipped list weighs 8 KiB, so there is room to
 /// grow and still trip it. A catalog that does fails to build instead of
 /// failing a gateway at runtime.

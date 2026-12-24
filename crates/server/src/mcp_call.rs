@@ -5,12 +5,12 @@
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other four are declared in the catalog,
+//! The other three are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! four is answered with an error that names it, not with a result invented to
+//! three is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the four on purpose: #240 took it
+//! nothing behind it. `session_close` is among the three on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -1298,20 +1298,25 @@ mod tests {
             "evidence_get",
             "schema_get",
         ];
-        let refused = kotama_mcp::tools()
+        let mut refused = kotama_mcp::tools()
             .iter()
             .filter(|tool| !wired.contains(&tool.name))
             .map(|tool| tool.name)
             .collect::<Vec<_>>();
+        refused.sort_unstable();
         // The count is exact, not a floor: a name dropped from this list (and
         // so pushed into refused) has to fail here, or a tool can fall out of
         // the wired list unnoticed. (Empty calls never reach the dispatch's
         // "not served" branch - the shape gate refuses missing required
         // arguments first - so the list and the count are what hold it.)
+        // The names are exact, not just the count: `data_query` left the catalog
+        // (its kinds are `live_read` and the resource face), so it is no longer a
+        // declared-but-unserved tool here.
+        let mut expected = ["hook_ctl", "freeze_ctl", "session_close"];
+        expected.sort_unstable();
         assert_eq!(
-            refused.len(),
-            4,
-            "the unwired set is the catalog minus the wired list: {refused:?}"
+            refused, expected,
+            "the unwired set is the catalog minus the wired list"
         );
         for name in refused {
             let error = tools_call(&registry, &json!({ "name": name, "arguments": {} }))
@@ -4127,5 +4132,34 @@ mod tests {
             .expect_err("refused by name");
             assert!(refused.message.contains(word), "{refused:?}");
         }
+    }
+
+    /// `data_query` is gone from the catalog: its three kinds are `live_read`
+    /// and the resource face today. A call for it is an unknown tool - refused
+    /// with the known ones named, not as a declared-but-unserved one.
+    #[test]
+    fn data_query_is_no_longer_a_tool() {
+        let registry = Registry::new();
+        assert!(
+            kotama_mcp::tools()
+                .iter()
+                .all(|tool| tool.name != "data_query"),
+            "data_query is not declared"
+        );
+        let error = tools_call(
+            &registry,
+            &json!({ "name": "data_query", "arguments": { "kind": "bytes", "module_id": "0".repeat(64), "rva": 0, "len": 1 } }),
+        )
+        .expect_err("not a tool");
+        assert_eq!(error.code, -32602, "{error:?}");
+        let message = format!("{error:?}");
+        assert!(
+            !message.contains("declared but not served"),
+            "it is not declared at all: {message}"
+        );
+        assert!(
+            message.contains("unknown tool") && message.contains("data_query"),
+            "refused as unknown, by name: {message}"
+        );
     }
 }
