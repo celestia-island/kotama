@@ -349,6 +349,42 @@ impl Session {
         )))
     }
 
+    /// 写一段模块内内存：按 `module_id` 反查映像、`rva` 从基址起算——基址不上线，
+    /// 调用方只持 `module_id` 与 `rva`。`write_bytes` 要的是绝对地址，那是宿主才解
+    /// 的东西；这是 `write_apply` 那道门。
+    ///
+    /// # Errors
+    /// 未知模块（[`crate::ReadModuleError::UnknownModule`]）、越界
+    /// （[`crate::ReadModuleError::OutOfRange`]）、未授权
+    /// （`HostError::CapabilityDenied`，只读会话没有写描述符）或写入失败。
+    #[cfg(target_os = "linux")]
+    pub fn write_module(
+        &self,
+        module_id: &str,
+        rva: u64,
+        bytes: &[u8],
+    ) -> Result<(), crate::ReadModuleError> {
+        let address = self.process.resolve_module(module_id, rva, bytes.len())?;
+        self.write_bytes(address, bytes)
+            .map_err(crate::ReadModuleError::Host)
+    }
+
+    /// 非 Linux 平台没有这条写入路径。
+    ///
+    /// # Errors
+    /// 恒 [`HostError::Unsupported`]。
+    #[cfg(not(target_os = "linux"))]
+    pub fn write_module(
+        &self,
+        _module_id: &str,
+        _rva: u64,
+        _bytes: &[u8],
+    ) -> Result<(), crate::ReadModuleError> {
+        Err(crate::ReadModuleError::Host(HostError::Unsupported(
+            "module writes come from the Linux maps view",
+        )))
+    }
+
     /// 每个模块的活体内容指纹：`(path, module_id)`。
     ///
     /// 同 [`modules`](Self::modules)：读，经这个 handle，决定权在 registry。

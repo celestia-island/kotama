@@ -211,11 +211,11 @@ pub fn tools() -> Vec<Tool> {
             "write_plan",
             Group::Mutation,
             Some(ReadMemory),
-            "Compute a write plan (addresses, old bytes, new bytes, risks) without executing it. A plan is a return value an agent can diff before applying.",
+            "Compute a write plan (the bytes there, the bytes to write, what the range touches, a plan id) without executing it. A plan is a return value an agent can diff before applying; write_apply takes its id.",
             json!({
                 "session_id": {"type": "string"},
-                "uri": {"type": "string"},
-                "bytes_hex": {"type": "string"}
+                "uri": {"type": "string", "description": "kotama://<module_id>/<rva>"},
+                "bytes_hex": {"type": "string", "description": "hex bytes to write, with or without 0x; even length"}
             }),
             &["session_id", "uri", "bytes_hex"],
             false,
@@ -225,8 +225,11 @@ pub fn tools() -> Vec<Tool> {
             Group::Mutation,
             Some(WriteMemory),
             "Apply a plan: requires write-memory, the plan to be unexpired, and the old bytes still to match. Reads back and verifies.",
-            json!({"plan_id": {"type": "string"}}),
-            &["plan_id"],
+            json!({
+                "session_id": {"type": "string", "description": "the session the plan was made under"},
+                "plan_id": {"type": "string", "description": "the id write_plan returned"}
+            }),
+            &["session_id", "plan_id"],
             true,
         ),
         Tool::new(

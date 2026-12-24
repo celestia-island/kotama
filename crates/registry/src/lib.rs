@@ -351,6 +351,121 @@ pub struct SnapshotDiffOutcome {
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
 pub type ScanValue = kotama_host::scanner::Value;
 
+/// 一份写计划：写什么、写到哪、写之前是什么，以及为什么它可能危险。
+///
+/// 它是 `write_plan` 的**返回值**——计划本身不改目标；`write_apply` 拿着
+/// `plan_id` 回来才落笔。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WritePlan {
+    /// 计划编号，`write_apply` 用它取回这一份。
+    pub plan_id: String,
+    /// 模块内容指纹。
+    pub module_id: String,
+    /// 目标 RVA（agent 只持 RVA；基址不上线）。
+    pub rva: u64,
+    /// 计划覆写的字节数。
+    pub length: usize,
+    /// 计划生成那一刻的旧字节。
+    pub old: Vec<u8>,
+    /// 要写的新字节。
+    pub new: Vec<u8>,
+    /// 风险短名（open enum）：`unchanged` / `executable-load` / `crosses-load`。
+    pub risks: Vec<&'static str>,
+    /// 计划还有多少秒可应用。
+    pub expires_in_seconds: u64,
+}
+
+/// 一次 `write_apply` 的结果：写了多少字节、写在哪。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WriteApplied {
+    /// 被应用的计划的编号。
+    pub plan_id: String,
+    /// 模块内容指纹。
+    pub module_id: String,
+    /// 目标 RVA。
+    pub rva: u64,
+    /// 写入并回读核对的字节数。
+    pub length: usize,
+}
+
+/// 写组两道门答什么。
+#[derive(Debug)]
+pub enum PlanError {
+    /// 会话未知，或它的 grant 没有这个门的能力（`write_plan` 要 `ReadMemory`，
+    /// `write_apply` 要 `WriteMemory`）。
+    Denied(Verdict),
+    /// `module_id` 不是这个目标映射的任何一个。
+    UnknownModule,
+    /// `rva + len` 越过模块边界。
+    OutOfRange,
+    /// 空写入：没有字节可写。
+    Empty,
+    /// 一次写得太多。
+    TooLarge {
+        /// 请求的字节数。
+        len: usize,
+        /// 上限。
+        max: usize,
+    },
+    /// 没有这个 `plan_id`（或它的会话已关闭 / 已用掉）。
+    UnknownPlan,
+    /// 计划过期了：`write_apply` 只认 `PLAN_TTL_SECONDS` 以内的计划。
+    Expired,
+    /// 旧字节与计划生成时的不一致——目标在这中间变了，计划不再是对的那一份。
+    Stale,
+    /// 写进去了但回读不是新字节。
+    VerifyFailed,
+    /// 读或写本身失败（OS 的话；未授权的写也在这里，见 [`HostError::CapabilityDenied`]）。
+    Host(kotama_host::HostError),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(verdict) => write!(f, "denied ({verdict:?})"),
+            Self::UnknownModule => f.write_str("no module has that id"),
+            Self::OutOfRange => f.write_str("rva + len leaves the module"),
+            Self::Empty => f.write_str("the plan has no bytes"),
+            Self::TooLarge { len, max } => {
+                write!(f, "a plan of {len} bytes is over the {max}-byte ceiling")
+            }
+            Self::UnknownPlan => f.write_str("no plan has that id"),
+            Self::Expired => f.write_str("the plan has expired"),
+            Self::Stale => {
+                f.write_str("the bytes at that rva are not the ones the plan was made on")
+            }
+            Self::VerifyFailed => f.write_str("the read-back after the write is not the new bytes"),
+            Self::Host(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Host(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// 写计划 / 应用最多覆盖的字节数。公开：面在解析 `bytes_hex` 时就按它拒，不必把 8192 个
+/// hex 字符先解成字节再被注册表拒掉。
+pub const MAX_PLAN_BYTES: usize = 4096;
+/// 一份计划活多久（秒）。
+const PLAN_TTL_SECONDS: u64 = 600;
+/// 同时活着的计划数上限——像扫描会话一样有界，最旧的被挤掉。
+const MAX_PLANS: usize = 16;
+
+/// host 的读错映射成计划错。
+fn plan_read_error(error: kotama_host::ReadModuleError) -> PlanError {
+    match error {
+        kotama_host::ReadModuleError::UnknownModule => PlanError::UnknownModule,
+        kotama_host::ReadModuleError::OutOfRange => PlanError::OutOfRange,
+        kotama_host::ReadModuleError::Host(error) => PlanError::Host(error),
+    }
+}
+
 /// The registry.
 ///
 /// One lock for sessions and audit together: a decision is made and recorded
@@ -372,6 +487,10 @@ struct State {
     next_scan_id: u64,
     /// 每个会话一份隐式基线：`scan_start` 那一刻的可写区快照；`snapshot_diff` 拿它对现在。
     baselines: HashMap<String, StoredBaseline>,
+    /// 写计划：键是 `plan_id`（`write_apply` 只拿得到它）。
+    plans: HashMap<String, StoredPlan>,
+    /// 下一个 `plan_id` 的号。
+    next_plan_id: u64,
 }
 
 /// 存在注册表里的一个扫描会话，连同它属于哪个 session。
@@ -382,6 +501,24 @@ struct StoredScan {
     /// 版本：并发写回时谁先谁后靠它，读-改-写不会丢更新。
     version: u64,
     session: kotama_host::scanner::ScanSession,
+}
+
+/// 存在注册表里的一份写计划：写到哪、写什么、写之前是什么，以及它属于哪个会话。
+struct StoredPlan {
+    /// 计划属于哪个会话——强引用，所以会话关掉、同 id 重注册后这份计划不再被认。
+    session: Arc<Session>,
+    /// 会话的 id（`write_apply` 按它对 grant 判定与审计）。
+    session_id: String,
+    /// 模块内容指纹。
+    module_id: String,
+    /// 目标 RVA。
+    rva: u64,
+    /// 计划生成那一刻的旧字节（`write_apply` 拿它对一遍：目标变了就拒）。
+    old: Vec<u8>,
+    /// 要写的新字节。
+    new: Vec<u8>,
+    /// 生成时刻（过期从它算）。
+    created: std::time::Instant,
 }
 
 /// 一个会话的隐式基线：`scan_start` 那一刻抓的可写区快照。
@@ -410,6 +547,8 @@ impl Registry {
                 scans: HashMap::new(),
                 next_scan_id: 0,
                 baselines: HashMap::new(),
+                plans: HashMap::new(),
+                next_plan_id: 0,
             }),
         }
     }
@@ -926,6 +1065,194 @@ impl Registry {
         let (changes, capped) = kotama_host::scanner::diff_capped(&baseline, &now);
         Ok(SnapshotDiffOutcome { changes, capped })
     }
+    /// 算一份写计划：读出现有字节、给出新字节与风险，**不写**任何东西。
+    ///
+    /// 门是 `ReadMemory`：计划是一份读数（谁都能读这些字节）。真正落笔的是另一道门
+    /// ——`write_apply` 要 `WriteMemory`，而且要旧字节还和计划里一样、计划没过期。
+    ///
+    /// 计划存在注册表里，按 `plan-<n>` 编号，最多同时 `MAX_PLANS` 份。
+    ///
+    /// # Errors
+    /// `PlanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `PlanError::Empty` when `bytes` is empty; `PlanError::TooLarge` over
+    /// `MAX_PLAN_BYTES`; `PlanError::UnknownModule` / `OutOfRange` / `Host` from
+    /// the read.
+    pub fn write_plan(
+        &self,
+        id: &str,
+        module_id: &str,
+        rva: u64,
+        bytes: &[u8],
+    ) -> Result<WritePlan, PlanError> {
+        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
+        let handle = handle.ok_or(PlanError::Denied(verdict))?;
+        if bytes.is_empty() {
+            return Err(PlanError::Empty);
+        }
+        if bytes.len() > MAX_PLAN_BYTES {
+            return Err(PlanError::TooLarge {
+                len: bytes.len(),
+                max: MAX_PLAN_BYTES,
+            });
+        }
+        // mutate: M90 (the plan is made on nothing: the old bytes are read as empty)
+        let old = handle
+            .read_module(module_id, rva, bytes.len())
+            .map_err(plan_read_error)?;
+        // What the range touches decides the risks: a load that is executable,
+        // or more than one load. The facts come from the same module.
+        let facts = handle.module_facts(module_id).map_err(plan_read_error)?;
+        let end = rva.saturating_add(bytes.len() as u64);
+        let mut loads = 0usize;
+        let mut executable = false;
+        for section in &facts.sections {
+            let section_end = section.rva.saturating_add(section.size);
+            if rva < section_end && end > section.rva {
+                loads += 1;
+                executable |= section.executable;
+            }
+        }
+        let mut risks: Vec<&'static str> = Vec::new();
+        if executable {
+            risks.push("executable-load");
+        }
+        if loads > 1 {
+            risks.push("crosses-load");
+        }
+        if old == bytes {
+            risks.push("unchanged");
+        }
+        let mut state = self.lock();
+        // The grant was checked above; the session must still be registered as
+        // the same handle, or a closed-and-re-registered id would collect a plan
+        // that was made for the old one.
+        match state.sessions.get(id) {
+            Some(registered) if Arc::ptr_eq(&registered.session, &handle) => {}
+            _ => return Err(PlanError::Denied(Verdict::Unknown)),
+        }
+        while state.plans.len() >= MAX_PLANS {
+            let Some(oldest) = state
+                .plans
+                .keys()
+                .min_by_key(|key| {
+                    key.strip_prefix("plan-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .cloned()
+            else {
+                break;
+            };
+            state.plans.remove(&oldest);
+        }
+        let plan_id = format!("plan-{}", state.next_plan_id);
+        state.next_plan_id += 1;
+        state.plans.insert(
+            plan_id.clone(),
+            StoredPlan {
+                session: Arc::clone(&handle),
+                session_id: id.to_string(),
+                module_id: module_id.to_string(),
+                rva,
+                old: old.clone(),
+                new: bytes.to_vec(),
+                created: std::time::Instant::now(),
+            },
+        );
+        Ok(WritePlan {
+            plan_id,
+            module_id: module_id.to_string(),
+            rva,
+            length: bytes.len(),
+            old,
+            new: bytes.to_vec(),
+            risks,
+            expires_in_seconds: PLAN_TTL_SECONDS,
+        })
+    }
+
+    /// 应用一份计划：门是 `WriteMemory`，而且旧字节还和计划里一样、计划没过期。
+    ///
+    /// 写进去之后回读核对——「写了」不是结论，读回来是新字节才算。计划用一次就
+    /// 作废（成功的 `write_apply` 会把它从表里删掉）。
+    ///
+    /// **The write is not atomic.** `write_all_at` against `/proc/pid/mem` may
+    /// land page by page: a `Host` failure can leave part of the range written,
+    /// and nothing here rolls it back. `VerifyFailed` is the other case - the
+    /// write completed and the read-back is not the new bytes.
+    ///
+    /// # Errors
+    /// `PlanError::UnknownPlan` when the plan is gone, its session is closed, or
+    /// the named session is not the one that made it; `PlanError::Denied` when
+    /// the session is unknown or lacks `WriteMemory`; `PlanError::Expired`;
+    /// `PlanError::UnknownModule` / `OutOfRange` from the reads; `PlanError::Stale`
+    /// when the bytes changed since the plan; `PlanError::Host` when a read or the
+    /// write itself fails (a read-only handle's `CapabilityDenied` is here too,
+    /// and the write may have left a partial range); `PlanError::VerifyFailed`
+    /// when the read-back is not the new bytes.
+    ///
+    /// A plan is deleted when it is applied or when it is found expired; a plan
+    /// that went `Stale` or `VerifyFailed` stays until it expires or is evicted.
+    pub fn write_apply(&self, session_id: &str, plan_id: &str) -> Result<WriteApplied, PlanError> {
+        let (session_id, module_id, rva, old, new, created, plan_session) = {
+            let state = self.lock();
+            let Some(plan) = state.plans.get(plan_id) else {
+                return Err(PlanError::UnknownPlan);
+            };
+            // The caller names the session the plan was made under, and a plan
+            // asked for under another session is answered as unknown. This is
+            // not authentication - the session id is caller-supplied on this
+            // face - it just keeps a plan from being spent under someone else's
+            // name. (When a write grant can be opened on the wire, the id has to
+            // stop being guessable, or the transport has to bind it.)
+            // mutate: M93 (a plan is applied under any session that asks for it)
+            if plan.session_id != session_id {
+                return Err(PlanError::UnknownPlan);
+            }
+            (
+                plan.session_id.clone(),
+                plan.module_id.clone(),
+                plan.rva,
+                plan.old.clone(),
+                plan.new.clone(),
+                plan.created,
+                Arc::clone(&plan.session),
+            )
+        };
+        // mutate: M91 (write_apply asks for ReadMemory, not WriteMemory)
+        let (verdict, handle) = self.authorize_handle(&session_id, Capability::WriteMemory);
+        let handle = handle.ok_or(PlanError::Denied(verdict))?;
+        // The plan belongs to the session that made it: a closed-and-re-registered
+        // id has a different handle and does not inherit the plan.
+        if !Arc::ptr_eq(&handle, &plan_session) {
+            return Err(PlanError::UnknownPlan);
+        }
+        if created.elapsed().as_secs() >= PLAN_TTL_SECONDS {
+            self.lock().plans.remove(plan_id);
+            return Err(PlanError::Expired);
+        }
+        let current = handle
+            .read_module(&module_id, rva, old.len())
+            .map_err(plan_read_error)?;
+        if current != old {
+            return Err(PlanError::Stale);
+        }
+        handle
+            .write_module(&module_id, rva, &new)
+            .map_err(plan_read_error)?;
+        let readback = handle
+            .read_module(&module_id, rva, new.len())
+            .map_err(plan_read_error)?;
+        if readback != new {
+            return Err(PlanError::VerifyFailed);
+        }
+        self.lock().plans.remove(plan_id);
+        Ok(WriteApplied {
+            plan_id: plan_id.to_string(),
+            module_id,
+            rva,
+            length: new.len(),
+        })
+    }
     /// The reference for a session, if it is registered.
     #[must_use]
     pub fn reference(&self, id: &str) -> Option<SessionRef> {
@@ -956,6 +1283,7 @@ impl Registry {
         // mutate: M6 (close keeps the handle)
         let mut state = self.lock();
         state.scans.retain(|_, scan| scan.session_id != id);
+        state.plans.retain(|_, plan| plan.session_id != id);
         // mutate: M11 (close keeps the baseline: a whole snapshot leaked)
         state.baselines.remove(id);
         state.sessions.remove(id).is_some()

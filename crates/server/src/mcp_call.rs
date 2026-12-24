@@ -1,16 +1,16 @@
 //! `tools/call` for the face: the session group, and an honest refusal for
 //! everything else.
 //!
-//! Fourteen tools are wired. `session_open` and `session_status` are the door -
+//! Sixteen tools are wired. `session_open` and `session_status` are the door -
 //! every other tool but `schema_get` needs a session id first - and `live_modules`, `live_read`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan` and `live_stacks`
 //! are the first things on the other side of it. `schema_get` is the one exception:
 //! a contract is public data, so it takes no session and touches no registry.
-//! The other nine are declared in the catalog,
+//! The other seven are declared in the catalog,
 //! and a read-only grant is what `tools/list` shows of them - the three that
 //! write are listed only once a grant carries the capability. Calling any of the
-//! nine is answered with an error that names it, not with a result invented to
+//! seven is answered with an error that names it, not with a result invented to
 //! look like success. A tool that answers without doing the work is a claim with
-//! nothing behind it. `session_close` is among the nine on purpose: #240 took it
+//! nothing behind it. `session_close` is among the seven on purpose: #240 took it
 //! off every wire until there is an authentication model, and this route is not
 //! a way around that.
 //!
@@ -84,6 +84,8 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
         "func_list" => func_list(registry, &arguments),
         "func_detail" => func_detail(registry, &arguments),
         "xref_query" => xref_query(registry, &arguments),
+        "write_plan" => write_plan(registry, &arguments),
+        "write_apply" => write_apply(registry, &arguments),
         "scan_start" => scan_start(registry, &arguments),
         "scan_next" => scan_next(registry, &arguments),
         "ptr_scan" => ptr_scan(registry, &arguments),
@@ -512,6 +514,93 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     )
     .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")))
 }
+/// `write_plan`: a write plan for one `kotama://<module_id>/<rva>` - the bytes
+/// that are there, the bytes that would replace them, and what the range
+/// touches. **Nothing is written**; the plan is a return value an agent can
+/// diff before applying, and `write_apply` takes its id back to do the write.
+fn write_plan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_plan needs a session_id"))?;
+    let uri = arguments
+        .get("uri")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_plan needs a uri"))?;
+    let bytes_hex = arguments
+        .get("bytes_hex")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_plan needs bytes_hex"))?;
+    let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
+        JsonRpcError::invalid_params("write_plan: uri is kotama://<module_id>/<rva>")
+    })?;
+    let bytes = parse_hex_bytes(
+        "write_plan",
+        "bytes_hex",
+        kotama_registry::MAX_PLAN_BYTES,
+        bytes_hex,
+    )?;
+    let plan = registry
+        .write_plan(session_id, &key.module.to_hex(), key.rva, &bytes)
+        .map_err(|error| match error {
+            kotama_registry::PlanError::Host(_) => {
+                JsonRpcError::invalid_params("write_plan: the read failed")
+            }
+            other => JsonRpcError::invalid_params(&format!("write_plan: {other}")),
+        })?;
+    Ok(json!({
+        "plan_id": plan.plan_id,
+        "module_id": plan.module_id,
+        "uri": uri,
+        "rva": format!("0x{:x}", plan.rva),
+        "length": plan.length,
+        // mutate: M92 (the plan answers the new bytes as the ones that were there)
+        "old_hex": hex_bytes(&plan.old),
+        "new_hex": hex_bytes(&plan.new),
+        "risks": plan.risks,
+        "expires_in_seconds": plan.expires_in_seconds,
+    }))
+}
+
+/// `write_apply`: apply a plan by id, under the session that made it. Needs
+/// `WriteMemory`, an unexpired plan, and the old bytes still to match; the
+/// write is read back before it is called done, and a plan is used up once it
+/// goes through. Another session asking for the plan is answered as unknown -
+/// the plan is bound to the session that made it (not authentication: the
+/// session id is caller-supplied on this face).
+fn write_apply(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_apply needs a session_id"))?;
+    let plan_id = arguments
+        .get("plan_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| JsonRpcError::invalid_params("write_apply needs a plan_id"))?;
+    let applied = registry
+        .write_apply(session_id, plan_id)
+        .map_err(|error| match error {
+            kotama_registry::PlanError::Host(_) => {
+                JsonRpcError::invalid_params("write_apply: the target could not be read or written")
+            }
+            other => JsonRpcError::invalid_params(&format!("write_apply: {other}")),
+        })?;
+    Ok(json!({
+        "plan_id": applied.plan_id,
+        "module_id": applied.module_id,
+        "rva": format!("0x{:x}", applied.rva),
+        "length": applied.length,
+        // The read-back after the write is the bytes; this says the comparison was made.
+        "verified": true,
+    }))
+}
+
+/// Byte strings on the wire are lower-case hex, no separator - the same spelling
+/// `live_read` uses. Bytes are data, not an address to normalise.
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn live_read(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -624,7 +713,7 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                     .ok_or_else(|| {
                         JsonRpcError::invalid_params("scan_start: bytes value must be a hex string")
                     })
-                    .and_then(parse_hex_bytes)?,
+                    .and_then(|v| parse_hex_bytes("scan_start", "bytes", 64, v))?,
             ),
             other => {
                 return Err(JsonRpcError::invalid_params(&format!(
@@ -655,38 +744,36 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     }))
 }
 
-/// 十六进制字节串（可选 `0x` 前缀，长度须偶数、非空、至多 64 字节、全为 hex 数字）。
-fn parse_hex_bytes(text: &str) -> Result<Vec<u8>, JsonRpcError> {
+/// 十六进制字节串：可选 `0x` 前缀、非空、偶数长、全为 hex 数字、至多 `max_bytes` 字节。
+/// 错误文案带 `tool` 名——`scan_start` 的搜索模式与 `write_plan` 的写入内容共用这一条
+/// 路径；负例按工具各钉一次（两边的参数名不同，文案要对得上）。
+fn parse_hex_bytes(
+    tool: &str,
+    parameter: &str,
+    max_bytes: usize,
+    text: &str,
+) -> Result<Vec<u8>, JsonRpcError> {
     let body = text.strip_prefix("0x").unwrap_or(text);
+    let say = |what: &str| JsonRpcError::invalid_params(&format!("{tool}: {parameter} {what}"));
     if body.is_empty() {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value must not be empty",
-        ));
+        return Err(say("must not be empty"));
     }
     if !body.len().is_multiple_of(2) {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes hex must have an even number of digits",
-        ));
+        return Err(say("hex must have an even number of digits"));
     }
-    // A pattern wider than 64 bytes would make every hit hold that much: the
-    // hit list is capped at 200000, so an unbounded pattern is gigabytes.
-    const MAX_PATTERN: usize = 64 * 2;
-    if body.len() > MAX_PATTERN {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value is at most 64 bytes",
-        ));
+    // A pattern wider than the ceiling would make every hit hold that much (the
+    // hit list is capped at 200000), or - for a plan - ask for one write that
+    // big: both are bounded here, before anything is read or planned.
+    if body.len() > max_bytes * 2 {
+        return Err(say(&format!("is at most {max_bytes} bytes")));
     }
     if !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(JsonRpcError::invalid_params(
-            "scan_start: bytes value must be hex digits",
-        ));
+        return Err(say("must be hex digits"));
     }
     let mut out = Vec::with_capacity(body.len() / 2);
     for pair in body.as_bytes().chunks(2) {
-        let pair = std::str::from_utf8(pair)
-            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex must be ASCII"))?;
-        let byte = u8::from_str_radix(pair, 16)
-            .map_err(|_| JsonRpcError::invalid_params("scan_start: bytes hex has a bad digit"))?;
+        let pair = std::str::from_utf8(pair).map_err(|_| say("must be ASCII"))?;
+        let byte = u8::from_str_radix(pair, 16).map_err(|_| say("has a bad digit"))?;
         out.push(byte);
     }
     Ok(out)
@@ -990,6 +1077,8 @@ mod tests {
             "func_list",
             "func_detail",
             "xref_query",
+            "write_plan",
+            "write_apply",
             "scan_start",
             "scan_next",
             "snapshot_diff",
@@ -1009,7 +1098,7 @@ mod tests {
         // arguments first - so the list and the count are what hold it.)
         assert_eq!(
             refused.len(),
-            9,
+            7,
             "the unwired set is the catalog minus the wired list: {refused:?}"
         );
         for name in refused {
@@ -2240,6 +2329,190 @@ mod tests {
         assert!(refused.message.contains("no module"), "{}", refused.message);
     }
 
+    /// `write_plan` answers a plan (the old bytes, the new bytes, the risks) and
+    /// writes nothing; `write_apply` needs `WriteMemory` - a read-only session
+    /// is refused by name.
+    ///
+    /// M92 (the plan answers the new bytes as the old ones) is anchored at the
+    /// handler; this is the test that catches it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_plan_answers_a_plan_and_write_apply_needs_the_capability() {
+        let registry = Registry::new();
+        let opened = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "session_open", "arguments": { "kind": "pid", "target": self_pid().to_string() } }),
+            )
+            .expect("opens"),
+        );
+        let id = opened["session_id"].as_str().expect("an id").to_string();
+        let table = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_modules", "arguments": { "session_id": id } }),
+            )
+            .expect("table"),
+        );
+        let module_id = table["modules"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|m| {
+                m["path"]
+                    .as_str()
+                    .is_some_and(|p| p.contains("kotama_server"))
+            })
+            .expect("the test binary is mapped")["module_id"]
+            .as_str()
+            .expect("an id")
+            .to_string();
+        let overview = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "module_overview", "arguments": { "session_id": id, "module_id": module_id } }),
+            )
+            .expect("overview"),
+        );
+        let entry = overview["entry_rva"]
+            .as_str()
+            .expect("an entry rva")
+            .to_string();
+        let rva_hex = entry.trim_start_matches("0x");
+        let uri = format!("kotama://{module_id}/{rva_hex}");
+        let read = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": u64::from_str_radix(rva_hex, 16).unwrap(), "len": 4 } }),
+            )
+            .expect("reads"),
+        );
+        let old_hex = read["bytes"].as_str().expect("hex").to_string();
+        // Plan a two-byte NOP at the entry: nothing is written.
+        let plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": "9090" } }),
+            )
+            .expect("plans"),
+        );
+        assert_eq!(plan["module_id"], module_id.as_str());
+        assert_eq!(plan["uri"], uri.as_str());
+        assert_eq!(plan["rva"], entry.as_str());
+        assert_eq!(plan["length"], json!(2));
+        assert_eq!(plan["new_hex"], json!("9090"));
+        assert!(
+            plan["old_hex"]
+                .as_str()
+                .is_some_and(|old| old_hex.starts_with(old)),
+            "the plan reads the bytes that are there: {old_hex} vs {}",
+            plan["old_hex"]
+        );
+        assert!(
+            plan["risks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "executable-load"),
+            "planning over the entry flags the executable load: {plan}"
+        );
+        assert!(plan["plan_id"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("plan-")));
+        assert!(plan.get("base").is_none(), "no base on the wire");
+        // Planning wrote nothing: the bytes at the entry are still the old ones.
+        let again = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "live_read", "arguments": { "session_id": id, "module_id": module_id, "rva": u64::from_str_radix(rva_hex, 16).unwrap(), "len": 4 } }),
+            )
+            .expect("reads"),
+        );
+        assert_eq!(again["bytes"], json!(old_hex), "write_plan does not write");
+        // A read-only session cannot apply its own plan: the door is WriteMemory.
+        let plan_id = plan["plan_id"].as_str().expect("a plan id");
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": id, "plan_id": plan_id } }),
+        )
+        .expect_err("a read-only session cannot apply");
+        assert!(refused.message.contains("denied"), "{}", refused.message);
+        // The plan is bound to the session that made it: another session asking
+        // for it is answered as unknown, whatever its own grant.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": "s-other", "plan_id": plan_id } }),
+        )
+        .expect_err("another session's plan");
+        assert!(
+            refused.message.contains("no plan has that id"),
+            "{}",
+            refused.message
+        );
+        // Both arguments are named when missing.
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "plan_id": plan_id } }),
+        )
+        .expect_err("no session");
+        assert!(
+            refused.message.contains("session_id"),
+            "{}",
+            refused.message
+        );
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_apply", "arguments": { "session_id": id } }),
+        )
+        .expect_err("no plan id");
+        assert!(refused.message.contains("plan_id"), "{}", refused.message);
+        // The hex string is checked by the same parser scan_start uses: an odd
+        // digit count is refused rather than silently read as a shifted byte,
+        // and the ceiling is enforced before a byte is decoded.
+        for bad in ["909", "zz"] {
+            let refused = tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": bad } }),
+            )
+            .expect_err("a malformed hex string");
+            assert!(
+                refused.message.contains("write_plan: bytes_hex"),
+                "{bad:?}: {}",
+                refused.message
+            );
+        }
+        // Exactly at the ceiling is a plan; one byte more is refused by name,
+        // with the number in the message - the boundary is the registry's own.
+        let at_ceiling = "00".repeat(kotama_registry::MAX_PLAN_BYTES);
+        let full_plan = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": at_ceiling } }),
+            )
+            .expect("a plan at the ceiling"),
+        );
+        assert_eq!(full_plan["length"], json!(kotama_registry::MAX_PLAN_BYTES));
+        let huge = "00".repeat(kotama_registry::MAX_PLAN_BYTES + 1);
+        let refused = tools_call(
+            &registry,
+            &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": huge } }),
+        )
+        .expect_err("over the ceiling");
+        assert_eq!(
+            refused.message,
+            format!(
+                "Invalid params: write_plan: bytes_hex is at most {} bytes",
+                kotama_registry::MAX_PLAN_BYTES
+            )
+        );
+        let with_prefix = tool_json(&tools_call(
+            &registry,
+            &json!({ "name": "write_plan", "arguments": { "session_id": id, "uri": uri, "bytes_hex": "0x9090" } }),
+        )
+        .expect("plans"));
+        assert_eq!(with_prefix["new_hex"], json!("9090"));
+    }
+
     /// `live_read` 以 module_id 定位、以 RVA 读；面拿不到 base。ELF 头是现成的
     /// 已知量：任何 ELF 模块的 rva 0..4 都是 `\x7fELF`。
     ///
@@ -2398,7 +2671,8 @@ mod tests {
                 .any(|h| h.as_str() == Some(&format!("0x{blob_address:x}"))),
             "the sentinel blob is a hit: {bytes}"
         );
-        // An odd or empty hex string is refused before any scan runs.
+        // An odd or empty hex string is refused before any scan runs, and so is
+        // one byte over the 64-byte pattern ceiling; exactly 64 is accepted.
         for bad_value in ["abc", "", "zz", "00+a", &"ab".repeat(65)] {
             let bad = tools_call(
                 &registry,
@@ -2409,6 +2683,19 @@ mod tests {
             .expect_err("bad bytes");
             assert!(format!("{bad:?}").contains("scan_start: bytes"), "{bad:?}");
         }
+        let at_ceiling = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "scan_start", "arguments": {
+                "session_id": id, "kind": "bytes", "value": "ab".repeat(64),
+            } }),
+            )
+            .expect("a 64-byte pattern scans"),
+        );
+        assert!(
+            at_ceiling["count"].is_u64(),
+            "answered a scan: {at_ceiling}"
+        );
         // A session that does not exist is refused by the door, not answered.
         let ghost = tools_call(
             &registry,

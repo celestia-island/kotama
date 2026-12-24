@@ -1456,3 +1456,197 @@ fn the_live_image_door_refuses_a_ghost_and_leaves_a_trace() {
         .iter()
         .any(|d| d.session == "ghost" && d.capability == Capability::ReadMemory));
 }
+
+/// 写计划 → 应用：计划只读旧字节、不写目标；`write_apply` 才落笔、回读核对，
+/// 一份计划用一次就作废。
+///
+/// 写到本进程的一个 static 上（我们自己的一块内存：地址减模块基址就是 rva）。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_write_plan_is_what_write_apply_writes() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SCRATCH: AtomicU64 = AtomicU64::new(0x1122_3344_5566_7788);
+    let _guard = self_memory();
+    let registry = Registry::new();
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    let writable = Session::with_write(process).expect("open self writable");
+    registry
+        .register(
+            "w1",
+            writable,
+            Grant::read_only().with(Capability::WriteMemory),
+        )
+        .expect("registers");
+    let address = (&SCRATCH as *const AtomicU64) as u64;
+    // The static is in the data segment, past the executable span ModuleInfo.size
+    // measures - so the module is matched by its path, not by the address.
+    let exe = std::env::current_exe().expect("exe");
+    let exe = exe.to_str().expect("utf8");
+    let modules = registry.module_table("w1").expect("table");
+    let module = modules
+        .iter()
+        .find(|m| m.path == exe)
+        .expect("the test binary is in the module table");
+    let module_id = registry
+        .module_fingerprints("w1")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path == &module.path)
+        .map(|(_, id)| id)
+        .expect("a fingerprint for the module");
+    // ModuleInfo.base is the executable segment's start, not the image bias
+    // `read_module` measures from: the live image's own base is the bias.
+    let image_base = registry.live_image("w1", &module_id).expect("image").base;
+    let rva = address - image_base;
+    let old = registry
+        .read_memory("w1", &module_id, rva, 8)
+        .expect("read old");
+    assert_eq!(old, 0x1122_3344_5566_7788u64.to_le_bytes());
+    let new = 0xdead_beef_cafe_1234u64.to_le_bytes().to_vec();
+    // mutate: M90 (the plan is made on nothing: the old bytes are read as empty)
+    let plan = registry
+        .write_plan("w1", &module_id, rva, &new)
+        .expect("plan");
+    assert_eq!(plan.old, old, "the plan reads the bytes it would replace");
+    assert_eq!(plan.new, new);
+    assert_eq!(plan.length, 8);
+    assert_eq!(plan.rva, rva);
+    assert!(plan.plan_id.starts_with("plan-"));
+    assert!(
+        !plan.risks.contains(&"executable-load"),
+        "a data static is not in an executable load: {:?}",
+        plan.risks
+    );
+    assert!(!plan.risks.contains(&"unchanged"));
+    // Nothing is written by planning: the target still holds the old value.
+    assert_eq!(SCRATCH.load(Ordering::SeqCst), 0x1122_3344_5566_7788);
+    let applied = registry.write_apply("w1", &plan.plan_id).expect("applies");
+    assert_eq!(applied.length, 8);
+    assert_eq!(applied.rva, rva);
+    assert_eq!(SCRATCH.load(Ordering::SeqCst), 0xdead_beef_cafe_1234);
+    let back = registry
+        .read_memory("w1", &module_id, rva, 8)
+        .expect("read back");
+    assert_eq!(back, new);
+    // A plan is used up by applying it.
+    assert!(matches!(
+        registry.write_apply("w1", &plan.plan_id),
+        Err(PlanError::UnknownPlan)
+    ));
+    // A plan naming the current bytes says so - and still does not write.
+    let same = registry
+        .write_plan("w1", &module_id, rva, &new)
+        .expect("plan again");
+    assert!(same.risks.contains(&"unchanged"), "{:?}", same.risks);
+    // And a plan over executable bytes flags that risk (it is never applied here).
+    let facts = registry.module_facts("w1", &module_id).expect("facts");
+    let entry = facts.entry_rva.expect("the test binary has an entry");
+    let code_plan = registry
+        .write_plan("w1", &module_id, entry, &[0x90, 0x90])
+        .expect("a code plan");
+    assert!(
+        code_plan.risks.contains(&"executable-load"),
+        "{:?}",
+        code_plan.risks
+    );
+    // Restore the static for whatever runs next.
+    SCRATCH.store(0x1122_3344_5566_7788, Ordering::SeqCst);
+}
+
+/// 计划在目标变化之后就不对了（`Stale`）；只读会话能算计划、不能应用；未知计划按名拒。
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stale_plan_is_refused_and_a_read_only_session_cannot_apply() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SCRATCH: AtomicU64 = AtomicU64::new(0x0102_0304_0506_0708);
+    let _guard = self_memory();
+    let registry = Registry::new();
+    let process = kotama_host::TargetProcess::open(i32::try_from(std::process::id()).unwrap())
+        .expect("open self");
+    let writable = Session::with_write(process).expect("open self writable");
+    registry
+        .register(
+            "w2",
+            writable,
+            Grant::read_only().with(Capability::WriteMemory),
+        )
+        .expect("registers");
+    let address = (&SCRATCH as *const AtomicU64) as u64;
+    let exe = std::env::current_exe().expect("exe");
+    let exe = exe.to_str().expect("utf8");
+    let modules = registry.module_table("w2").expect("table");
+    let module = modules
+        .iter()
+        .find(|m| m.path == exe)
+        .expect("the test binary is in the module table");
+    let module_id = registry
+        .module_fingerprints("w2")
+        .expect("fingerprints")
+        .into_iter()
+        .find(|(path, _)| path == &module.path)
+        .map(|(_, id)| id)
+        .expect("a fingerprint for the module");
+    // ModuleInfo.base is the executable segment's start, not the image bias
+    // `read_module` measures from: the live image's own base is the bias.
+    let image_base = registry.live_image("w2", &module_id).expect("image").base;
+    let rva = address - image_base;
+    let plan_a = registry
+        .write_plan("w2", &module_id, rva, &[0xaa; 8])
+        .expect("plan A");
+    // Another plan changes the bytes under it.
+    let plan_b = registry
+        .write_plan("w2", &module_id, rva, &[0xbb; 8])
+        .expect("plan B");
+    registry
+        .write_apply("w2", &plan_b.plan_id)
+        .expect("B applies");
+    assert_eq!(
+        SCRATCH.load(Ordering::SeqCst),
+        u64::from_le_bytes([0xbb; 8])
+    );
+    assert!(matches!(
+        registry.write_apply("w2", &plan_a.plan_id),
+        Err(PlanError::Stale)
+    ));
+    // The plan is bound to the session that made it: another session asking for
+    // it by id is answered as unknown - not applied, not refused-by-grant (which
+    // would say the plan exists). This is not authentication (the session id is
+    // caller-supplied); it only keeps a plan from being spent under another name.
+    assert!(matches!(
+        registry.write_apply("ro", &plan_a.plan_id),
+        Err(PlanError::UnknownPlan)
+    ));
+    // A read-only session may plan (ReadMemory) but not apply (WriteMemory).
+    registry
+        .register("ro", live_session(), Grant::read_only())
+        .expect("registers");
+    let plan_ro = registry
+        .write_plan("ro", &module_id, rva, &[0xcc; 8])
+        .expect("a read-only session can plan");
+    assert!(matches!(
+        registry.write_apply("ro", &plan_ro.plan_id),
+        Err(PlanError::Denied(_))
+    ));
+    assert!(matches!(
+        registry.write_apply("w2", "plan-does-not-exist"),
+        Err(PlanError::UnknownPlan)
+    ));
+    assert!(matches!(
+        registry.write_plan("ghost", &module_id, rva, &[0xaa]),
+        Err(PlanError::Denied(Verdict::Unknown))
+    ));
+    // An empty write is refused before anything is read.
+    assert!(matches!(
+        registry.write_plan("w2", &module_id, rva, &[]),
+        Err(PlanError::Empty)
+    ));
+    // Closing a session drops the plans it made: the plan A that went Stale is
+    // still on the table, and after the close it is gone with the session.
+    assert!(registry.close("w2"));
+    assert!(matches!(
+        registry.write_apply("w2", &plan_a.plan_id),
+        Err(PlanError::UnknownPlan)
+    ));
+    SCRATCH.store(0x0102_0304_0506_0708, Ordering::SeqCst);
+}
