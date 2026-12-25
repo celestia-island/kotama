@@ -293,8 +293,8 @@ mod tests {
 
     /// The handshake's two methods are wired here as on the line face: both
     /// answer over a real socket, and each with the other method's shape - the
-    /// wiring, not the function, is what this pins (dropping either route, or
-    /// answering one with the other, went green through every other test).
+    /// wiring, not the function, is what this pins: dropping the ping route, or
+    /// answering ping with initialize's shape, went green through every other test.
     ///
     /// MUT:http-ping-unwired (the ping route answers initialize's shape instead:
     /// this test must redden on the `{}` it expects)

@@ -241,8 +241,8 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
             // mutate: M113 (tools/call on the line face is answered by tools_list)
             crate::mcp_call::TOOLS_CALL => Some(crate::mcp_call::tools_call(registry, &params)),
             // The handshake: `initialize` and `ping` need no session and no
-            // target; `notifications/initialized` is a notification and is
-            // already silenced above.
+            // target; `notifications/initialized` matches none of these arms and
+            // falls through to the notification guard below (M14), as any notice does.
             crate::mcp_face::INITIALIZE => Some(Ok(crate::mcp_face::initialize())),
             crate::mcp_face::PING => Some(Ok(crate::mcp_face::ping())),
             _ => None,

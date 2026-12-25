@@ -252,12 +252,12 @@ fn post_jsonrpc(url: &str, method: &str) -> serde_json::Value {
 }
 
 /// A stock MCP client's opening sequence over stdio: `initialize`, the
-/// `notifications/initialized` notice, `tools/list` with the protocol's bare `{}`
-/// - which must list tools, since the client has no session yet - and `ping`.
+/// `notifications/initialized` notice, `tools/list` with the protocol's bare
+/// `{}` (which must list tools, since the client has no session yet), and `ping`.
 /// (The family's client sends `initialize` then `tools/list`; the notice and the
 /// ping are the protocol's own and are pinned here while the sequence is up.)
-/// Before the handshake, every one of these was method-not-found and the client
-/// could not get past line one.
+/// Before the handshake, the two request methods were method-not-found and the
+/// client could not get past line one; the notice was always silent here.
 #[test]
 fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
     let mut child = kotama()

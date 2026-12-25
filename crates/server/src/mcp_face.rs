@@ -6,7 +6,8 @@
 //! unanswered, and the HTTP face answers it the way plana's router answers any
 //! unregistered notification - `-32601` with `id: null` - which the two faces'
 //! docs say outright rather than paper over. A stock MCP client sends
-//! `initialize` first and gets nothing until it does.
+//! `initialize` before its first `tools/list`; before this handshake was wired,
+//! that first line was answered method-not-found.
 //!
 //! `crates/mcp` declares the tools and owns the gate - [`kotama_mcp::Tool::registered_for`]
 //! answers "does this grant see this tool", and the grant comes from the
