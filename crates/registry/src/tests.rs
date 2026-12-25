@@ -2192,6 +2192,8 @@ fn a_file_session_refuses_what_is_not_a_file_and_taken_ids() {
 #[test]
 fn a_fifo_is_refused_without_blocking() {
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let path = std::env::temp_dir().join(format!(
         "kotama-registry-fifo-{}-{}",
@@ -2212,16 +2214,24 @@ fn a_fifo_is_refused_without_blocking() {
         }
     }
     let _guard = Guard(path.clone());
-    let registry = Registry::new();
-    let started = std::time::Instant::now();
-    let err = registry
-        .open_file("fifo", path.to_str().expect("utf-8"))
-        .expect_err("a FIFO is not a regular file");
-    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
-    assert!(
-        started.elapsed() < std::time::Duration::from_secs(2),
-        "open_file blocked on the FIFO: {:?}",
-        started.elapsed()
-    );
+    // The open runs on its own thread and the answer is awaited with a deadline:
+    // a blocked `open_file` is then a red assertion here, not a hung test binary -
+    // which is what a mutant that drops the stat check would otherwise produce.
+    let registry = Arc::new(Registry::new());
+    let (tx, rx) = mpsc::channel();
+    let opener = Arc::clone(&registry);
+    let open_path = path.to_str().expect("utf-8").to_owned();
+    std::thread::spawn(move || {
+        let answer = opener
+            .open_file("fifo", open_path)
+            .map(|reference| reference.path)
+            .map_err(|error| error.to_string());
+        let _ = tx.send(answer);
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("open_file blocked on the FIFO");
+    let refused = answer.expect_err("a FIFO is not a regular file");
+    assert!(refused.contains("not a regular file"), "{refused}");
     assert_eq!(registry.len(), 0);
 }
