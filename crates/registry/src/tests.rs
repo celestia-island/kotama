@@ -2064,3 +2064,174 @@ fn evidence_get_answers_the_call_sites_of_a_call_target() {
         "{unknown:?}"
     );
 }
+
+/// A file under the temp dir, removed when dropped. No dev-dependency for
+/// it: the name carries the pid and a counter so parallel tests never meet.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(bytes: &[u8]) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kotama-registry-file-{}-{}.bin",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).expect("writes the scratch file");
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().expect("a utf-8 temp path")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A file session is registered by path, holds no handle, is audited like
+/// a live one, closes with the same door, and counts as a session.
+#[test]
+fn a_file_session_is_registered_audited_closed_and_counted() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"not an image, but a file");
+    let reference = registry
+        .open_file("f1", scratch.path())
+        .expect("a readable file registers");
+    assert_eq!(reference.path, scratch.path());
+    assert_eq!(reference.grant, Grant::read_only());
+    assert_eq!(registry.file_reference("f1").as_ref(), Some(&reference));
+    assert_eq!(registry.len(), 1, "a file session is a session");
+    // The id space is shared: a live id is not a file and vice versa.
+    assert!(
+        registry.reference("f1").is_none(),
+        "no live handle behind it"
+    );
+    assert_eq!(
+        registry.authorize_file("f1", Capability::ReadMemory),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize_file("f1", Capability::WriteMemory),
+        Verdict::Refused,
+        "a file session is read-only"
+    );
+    assert_eq!(
+        registry.authorize("f1", Capability::ReadMemory),
+        Verdict::Unknown
+    );
+    assert_eq!(
+        registry.authorize_file("ghost", Capability::ReadMemory),
+        Verdict::Unknown
+    );
+    // And every one of those decisions is in the book, allowed or not. The
+    // live door's refusals are in it too - one audit for both tables.
+    let audit = registry.audit();
+    let mine: Vec<_> = audit.iter().filter(|d| d.session == "f1").collect();
+    assert_eq!(
+        mine.iter().map(|d| d.verdict).collect::<Vec<_>>(),
+        // ReadMemory allowed, WriteMemory refused on the file door; the same id asked
+        // of the live door is Unknown - three decisions, one book.
+        vec![Verdict::Allowed, Verdict::Refused, Verdict::Unknown],
+        "{mine:?}"
+    );
+    assert!(registry.close("f1"));
+    assert!(registry.file_reference("f1").is_none());
+    assert!(!registry.close("f1"), "closing twice says so");
+    assert_eq!(registry.len(), 0);
+}
+
+/// A directory, a missing path and a taken id are refused by name, and the
+/// id is taken across both tables.
+#[test]
+fn a_file_session_refuses_what_is_not_a_file_and_taken_ids() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    let dir = std::env::temp_dir();
+    let err = registry
+        .open_file("d", dir.to_str().expect("utf-8"))
+        .expect_err("a directory");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    let err = registry
+        .open_file("m", "/nonexistent/kotama/file.bin")
+        .expect_err("missing");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    registry.open_file("f", scratch.path()).expect("first");
+    let err = registry
+        .open_file("f", scratch.path())
+        .expect_err("duplicate");
+    assert!(
+        matches!(err, FileOpenError::Register(RegisterError::DuplicateId(_))),
+        "{err}"
+    );
+    // A live session's id is taken too - open one on this very process.
+    let me = i32::try_from(std::process::id()).expect("a small pid");
+    registry.open_read_only("live", me).expect("live");
+    let err = registry
+        .open_file("live", scratch.path())
+        .expect_err("live id");
+    assert!(matches!(err, FileOpenError::Register(_)), "{err}");
+    // And the other way round: a live session may not take a file id.
+    registry.open_file("f2", scratch.path()).expect("file");
+    let me = i32::try_from(std::process::id()).expect("a small pid");
+    let err = registry.open_read_only("f2", me).expect_err("file id");
+    assert!(
+        matches!(err, OpenError::Register(RegisterError::DuplicateId(_))),
+        "{err}"
+    );
+}
+
+/// A FIFO is refused by name without being opened. `File::open` on a FIFO
+/// with no writer blocks, and the face's line loop is single-threaded, so
+/// opening one would hang the whole stdio face; the stat comes first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "kotama-registry-fifo-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // The system's mkfifo(1), not the libc call: this crate allows no
+    // "unsafe", and a FIFO is all the test needs.
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .expect("runs mkfifo(1)");
+    assert!(status.success(), "mkfifo(1) {status}");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(path.clone());
+    // The open runs on its own thread and the answer is awaited with a deadline:
+    // a blocked `open_file` is then a red assertion here, not a hung test binary -
+    // which is what a mutant that drops the stat check would otherwise produce.
+    let registry = Arc::new(Registry::new());
+    let (tx, rx) = mpsc::channel();
+    let opener = Arc::clone(&registry);
+    let open_path = path.to_str().expect("utf-8").to_owned();
+    std::thread::spawn(move || {
+        let answer = opener
+            .open_file("fifo", open_path)
+            .map(|reference| reference.path)
+            .map_err(|error| error.to_string());
+        let _ = tx.send(answer);
+    });
+    let answer = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("open_file blocked on the FIFO");
+    let refused = answer.expect_err("a FIFO is not a regular file");
+    assert!(refused.contains("not a regular file"), "{refused}");
+    assert_eq!(registry.len(), 0);
+}

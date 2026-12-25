@@ -18,20 +18,20 @@
     {
       "name": "M2 audit skips refusals",
       "file": "r",
-      "find": "        state.audit.push(Decision {\n            session: id.to_string(),\n            capability,\n            verdict,\n        });",
-      "repl": "        if verdict == Verdict::Allowed {\n            state.audit.push(Decision {\n                session: id.to_string(),\n                capability,\n                verdict,\n            });\n        }"
+      "find": "        // mutate: M2 (audit skips refusals)\n        state.audit.push(Decision {\n            session: id.to_string(),\n            capability,\n            verdict,\n        });",
+      "repl": "        // mutate: M2 (audit skips refusals)\n        if verdict == Verdict::Allowed {\n            state.audit.push(Decision {\n                session: id.to_string(),\n                capability,\n                verdict,\n            });\n        }"
     },
     {
       "name": "M3 a duplicate id replaces the first session",
       "file": "r",
-      "find": "        if state.sessions.contains_key(&id) {\n            return Err(RegisterError::DuplicateId(id));\n        }",
-      "repl": "        let _ = &id;"
+      "find": "        // mutate: M3 (a duplicate id replaces)\n        // The id space is shared with file sessions: a live session may not take a\n        // file session's id any more than the other way round.\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
+      "repl": "        // mutate: M3 (a duplicate id replaces)\n        // The id space is shared with file sessions: a live session may not take a\n        // file session's id any more than the other way round.\n        if false {"
     },
     {
       "name": "M4 unknown session reported as refused",
       "file": "r",
-      "find": "            None => Verdict::Unknown,",
-      "repl": "            None => Verdict::Refused,"
+      "find": "            // mutate: M4 (unknown session reported as refused)\n            None => Verdict::Unknown,",
+      "repl": "            // mutate: M4 (unknown session reported as refused)\n            None => Verdict::Refused,"
     },
     {
       "name": "M5 reference built from the caller's description",
@@ -42,8 +42,8 @@
     {
       "name": "M6 close keeps the handle",
       "file": "r",
-      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.plans.retain(|_, plan| plan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        state.sessions.remove(id).is_some()",
-      "repl": "        // mutate: M6 (close keeps the handle)\n        let _ = id;\n        false"
+      "find": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.plans.retain(|_, plan| plan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();\n        state.sessions.remove(id).is_some() || file",
+      "repl": "        // mutate: M6 (close keeps the handle)\n        let mut state = self.lock();\n        state.scans.retain(|_, scan| scan.session_id != id);\n        state.plans.retain(|_, plan| plan.session_id != id);\n        // mutate: M11 (close keeps the baseline: a whole snapshot leaked)\n        state.baselines.remove(id);\n        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();\n        file"
     },
     {
       "name": "M7 handle handed out without an allowed decision",
@@ -78,8 +78,8 @@
     {
       "name": "M106 a write session is granted no WriteMemory",
       "file": "r",
-      "find": "        self.register(\n            id,\n            session,\n            Grant::read_only().with(Capability::WriteMemory),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session",
-      "repl": "        self.register(\n            id,\n            session,\n            Grant::read_only(),\n        )\n        .map_err(OpenError::Register)\n    }\n\n    /// Register a live session"
+      "find": "        self.register(\n            id,\n            session,\n            Grant::read_only().with(Capability::WriteMemory),\n        )\n        .map_err(OpenError::Register)\n    }",
+      "repl": "        self.register(\n            id,\n            session,\n            Grant::read_only(),\n        )\n        .map_err(OpenError::Register)\n    }"
     },
     {
       "name": "M107 hook_plan asks WriteMemory: a read-only session may not even plan",
@@ -98,6 +98,30 @@
       "file": "r",
       "find": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);",
       "repl": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::WriteMemory);"
+    },
+    {
+      "name": "M115 (an unreadable path is registered as a file session)",
+      "file": "r",
+      "find": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if !meta.is_file() {",
+      "repl": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if false && !meta.is_file() {"
+    },
+    {
+      "name": "M116 (a file session may take a live session's id)",
+      "file": "r",
+      "find": "        // mutate: M116 (a file session may take a live session's id)\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
+      "repl": "        // mutate: M116 (a file session may take a live session's id)\n        if state.files.contains_key(&id) {"
+    },
+    {
+      "name": "M117 (authorize_file answers from anything but the registered grant)",
+      "file": "r",
+      "find": "        // mutate: M117 (authorize_file answers from anything but the registered grant)\n        let verdict = match state.files.get(id) {\n            Some(file) if file.reference.grant.has(capability) => Verdict::Allowed,",
+      "repl": "        // mutate: M117 (authorize_file answers from anything but the registered grant)\n        let verdict = match state.files.get(id) {\n            Some(_) => Verdict::Allowed,"
+    },
+    {
+      "name": "M118 (close keeps the file session)",
+      "file": "r",
+      "find": "        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();",
+      "repl": "        // mutate: M118 (close keeps the file session)\n        let file = false;"
     }
   ]
 }
