@@ -1,0 +1,245 @@
+//! `kotama serve` 的集成测试：MCP 面经 stdio 的整条链——二进制、传输、分派、注册表。
+//!
+//! 子进程真跑：一行 JSON-RPC 进、一行回复出；EOF 退 0；诊断不进 stdout。
+
+#![cfg(target_os = "linux")]
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+fn kotama() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_kotama"))
+}
+
+fn text_of(reply: &serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .expect("a text block"),
+    )
+    .expect("the text block is JSON")
+}
+
+/// The default transport is stdio: a session opened through the face, the tools
+/// it is granted, a tool called for real - and nothing on stdout but replies.
+#[test]
+fn serve_over_stdio_opens_a_session_lists_its_tools_and_calls_one() {
+    let mut child = kotama()
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut rpc = |id: u64, method: &str, params: serde_json::Value| -> serde_json::Value {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{line}").expect("writes");
+        stdin.flush().expect("flushes");
+        let mut reply = String::new();
+        stdout.read_line(&mut reply).expect("reads a reply");
+        serde_json::from_str(&reply).expect("a JSON-RPC reply")
+    };
+    let opened = rpc(
+        1,
+        "tools/call",
+        serde_json::json!({"name": "session_open", "arguments": {"kind": "pid", "target": std::process::id().to_string()}}),
+    );
+    let session = text_of(&opened)["session_id"]
+        .as_str()
+        .expect("a session id")
+        .to_string();
+    let listed = rpc(2, "tools/list", serde_json::json!({"session": session}));
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("a tool list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert!(names.contains(&"live_modules"), "{names:?}");
+    assert!(
+        !names.contains(&"write_apply") && !names.contains(&"live_stacks"),
+        "a fresh session is read-only and holds no Trace: {names:?}"
+    );
+    let status = text_of(&rpc(
+        3,
+        "tools/call",
+        serde_json::json!({"name": "session_status", "arguments": {"session_id": session}}),
+    ));
+    assert_eq!(status["session_id"], serde_json::json!(session));
+    drop(stdin);
+    let output = child.wait_with_output().expect("waits");
+    assert!(
+        output.status.success(),
+        "EOF ends the run cleanly: {output:?}"
+    );
+}
+
+/// Bad arguments are refused before anything is served, with exit code 2 and
+/// nothing on stdout.
+#[test]
+fn serve_refuses_bad_arguments_by_name() {
+    for (args, word) in [
+        (vec!["--http"], "needs an address"),
+        (vec!["--http", "nope"], "not host:port"),
+        (vec!["--tcp"], "unknown serve argument"),
+    ] {
+        let output = kotama().arg("serve").args(&args).output().expect("runs");
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(
+            output.stdout.is_empty(),
+            "{args:?}: stdout stays for replies"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(word), "{args:?}: {stderr}");
+    }
+}
+
+/// `--help` is the usage line on stdout, exit 0 - the one thing stdout carries
+/// besides replies.
+#[test]
+fn serve_help_is_the_usage() {
+    let output = kotama().args(["serve", "-h"]).output().expect("runs");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--stdio") && stdout.contains("--http"),
+        "{stdout}"
+    );
+}
+
+/// `--http` binds through the policy: a public address is refused before any
+/// bind (exit 1, the reason on stderr); loopback serves - the serving line
+/// names the port, a POST reaches the MCP dispatch, and SIGINT stops it with
+/// exit 0 (sent for real with `kill -INT`, and the exit status asserted).
+///
+/// MUT:http-arm-uncovered (dropping `stdio = false` makes `--http` run stdio
+/// instead, the serving line never comes, and the read reddens on its timeout)
+#[test]
+fn serve_http_refuses_a_public_address_and_serves_loopback() {
+    let public = kotama()
+        .args(["serve", "--http", "203.0.113.5:0"])
+        .output()
+        .expect("runs");
+    assert_eq!(public.status.code(), Some(1), "{public:?}");
+    assert!(public.stdout.is_empty(), "nothing is served: {public:?}");
+    let stderr = String::from_utf8_lossy(&public.stderr);
+    assert!(
+        stderr.contains("refused") && stderr.contains("not a loopback or private address"),
+        "{stderr}"
+    );
+
+    let mut child = kotama()
+        .args(["serve", "--http", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    // The serving line is the readiness signal; stderr is a pipe, so it is read
+    // on its own thread and the test fails rather than hangs if it is absent.
+    let stderr = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("serving MCP on ") {
+                let _ = tx.send(line);
+                break;
+            }
+        }
+    });
+    let serving = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the serving line within 20 s");
+    let url = serving
+        .split("serving MCP on ")
+        .nth(1)
+        .expect("the url follows the phrase")
+        .trim()
+        .to_string();
+    assert!(url.starts_with("http://127.0.0.1:"), "{serving}");
+    // A POST reaches the MCP dispatch: `tools/list` without a session is
+    // refused by name, which is the proof it was routed and not 404'd.
+    let reply = post_jsonrpc(&url);
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("needs a session"));
+    // SIGINT is the graceful path: the listener stops, requests in flight finish,
+    // and the process exits 0. A SIGKILL would prove nothing about it.
+    sigint(&child).expect("interrupts");
+    let output = child.wait_with_output().expect("waits");
+    assert!(
+        output.status.success(),
+        "SIGINT ends the run cleanly: {output:?}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout stays for stdio replies: {output:?}"
+    );
+}
+
+/// Send SIGINT to a child through the system's own `kill` command, so the
+/// test needs no `unsafe` (the CLI crate has none, and the workspace lint
+/// keeps it that way).
+fn sigint(child: &std::process::Child) -> std::io::Result<()> {
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!("kill -INT exited {status}")))
+    }
+}
+
+/// An explicit `--stdio` is the same transport as the default: replies on
+/// stdout, nothing else, exit 0 at EOF.
+#[test]
+fn serve_with_an_explicit_stdio_flag_serves_stdio() {
+    let mut child = kotama()
+        .args(["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+    )
+    .expect("writes");
+    stdin.flush().expect("flushes");
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).expect("a reply");
+    let reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON-RPC");
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    drop(stdin);
+    assert!(child.wait_with_output().expect("waits").status.success());
+}
+
+/// A plain HTTP POST of one JSON-RPC line over a raw TCP stream, so the test
+/// needs no HTTP client crate.
+fn post_jsonrpc(url: &str) -> serde_json::Value {
+    use std::io::Write as _;
+    let host_port = url.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(host_port).expect("connects");
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    write!(
+        stream,
+        "POST / HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .expect("writes");
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut response).expect("reads");
+    let (_, body) = response.split_once("\r\n\r\n").expect("a response");
+    serde_json::from_str(body.trim()).expect("a JSON-RPC reply")
+}

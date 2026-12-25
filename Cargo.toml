@@ -32,6 +32,7 @@ kotama = { path = ".", version = "^0.1" }
 kotama-image = { path = "crates/image", version = "^0.1" }
 kotama-knowledge = { path = "crates/knowledge", version = "^0.1" }
 kotama-registry = { path = "crates/registry", version = "^0.1" }
+kotama-server = { path = "crates/server", version = "^0.1" }
 kotama-mcp = { path = "crates/mcp", version = "^0.1" }
 kotama-cfg = { path = "crates/cfg", version = "^0.1" }
 kotama-contract = { path = "crates/contract", version = "^0.1" }
@@ -65,7 +66,7 @@ rmp-serde = "^1"
 # Already in the lock through plana; declared here because the HTTP face uses
 # them directly (axum for the router, tokio for the listener).
 axum = { version = "^0.8", features = ["ws"] }
-tokio = { version = "^1", features = ["rt", "net", "macros", "sync", "io-util", "time"] }
+tokio = { version = "^1", features = ["rt", "net", "macros", "sync", "io-util", "time", "signal"] }
 plana = { version = "^0.13", default-features = false }
 # The family config facility: one file as the parameter entry point, with the
 # unknown-key guard and the envelope. The bind policy reads through it (#259).

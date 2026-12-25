@@ -46,8 +46,8 @@
     {
       "name": "M7 a connection answers only its first line",
       "file": "f",
-      "find": "    for line in BufReader::new(stream).lines() {",
-      "repl": "    for line in BufReader::new(stream).lines().take(1) {"
+      "find": "    for line in reader.lines() {",
+      "repl": "    for line in reader.lines().take(1) {"
     },
     {
       "name": "M9 the grant is reported under a renamed variant",
@@ -82,8 +82,8 @@
     {
       "name": "M14 an out-of-prefix notification is answered",
       "file": "f",
-      "find": "        if is_notification {\n            return None;\n        }\n        return Some(reply_error(",
-      "repl": "        return Some(reply_error("
+      "find": "        // mutate: M14 (an out-of-prefix notification is answered)\n        if is_notification {\n            return None;\n        }\n        return Some(reply_error(",
+      "repl": "        // mutate: M14 (an out-of-prefix notification is answered)\n        return Some(reply_error("
     },
     {
       "name": "M15 schema_get dropped from the dispatch",
@@ -108,6 +108,18 @@
       "file": "c",
       "find": "    // mutate: M111 (an evidence_id with no rule is answered as if it asked for call)\n    let Some((uri, rule)) = evidence_id.split_once('#') else {\n        return Err(JsonRpcError::invalid_params(\n            \"evidence_get: evidence_id is kotama://<module_id>/<rva>#<rule>\",\n        ));\n    };",
       "repl": "    // mutate: M111 (an evidence_id with no rule is answered as if it asked for call)\n    let (uri, rule) = evidence_id.split_once('#').unwrap_or((evidence_id, \"call\"));"
+    },
+    {
+      "name": "M112 an MCP notification is answered on the line face",
+      "file": "f",
+      "find": "            // mutate: M112 (an MCP notification is answered)\n            if is_notification {\n                return None;\n            }",
+      "repl": "            // mutate: M112 (an MCP notification is answered)\n            if is_notification && false {\n                return None;\n            }"
+    },
+    {
+      "name": "M113 tools/call on the line face is answered by tools_list",
+      "file": "f",
+      "find": "            // mutate: M113 (tools/call on the line face is answered by tools_list)\n            crate::mcp_call::TOOLS_CALL => Some(crate::mcp_call::tools_call(registry, &params)),",
+      "repl": "            // mutate: M113 (tools/call on the line face is answered by tools_list)\n            crate::mcp_call::TOOLS_CALL => Some(crate::mcp_face::tools_list(registry, &params)),"
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."
