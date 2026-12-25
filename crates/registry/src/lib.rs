@@ -54,7 +54,8 @@ pub struct Registered {
 pub struct FileRef {
     /// The session id, minted by the registry.
     pub id: String,
-    /// The path the session was opened on, as given.
+    /// The path the session was opened on, resolved - symlinks followed, dots
+    /// folded. Re-resolved on every read through the read door.
     pub path: String,
     /// Always the read-only set today: a file session cannot be opened for
     /// writing - patching a file on disk is a different act than patching a
@@ -807,6 +808,51 @@ fn under_proc(path: &std::path::Path) -> bool {
         && matches!(components.peek(), Some(std::path::Component::Normal(s)) if s.to_str() == Some("proc"))
 }
 
+/// Resolve a path again and judge it again: a file session holds a path, not a
+/// handle, and between the open and a read anything on disk may stand where the
+/// file stood - a symlink into /proc, a file grown past the bound. Every read
+/// goes through here, so every read sees what the open saw.
+///
+/// # Errors
+/// As [`open_file`](Registry::open_file): a path under /proc, not a regular
+/// file, or over the bound - plus a relative or unresolvable path.
+fn recheck(path: &str) -> Result<std::path::PathBuf, FileOpenError> {
+    let path = std::path::Path::new(path);
+    if path.is_relative() {
+        return Err(FileOpenError::NotFile(std::io::Error::other(
+            "a relative path; give the file's absolute path",
+        )));
+    }
+    // mutate: M120 (/proc is opened as a file session)
+    // Judged as written and again resolved: a /proc entry that does not exist is
+    // still refused as /proc, and dots and symlinks into /proc are caught too.
+    if under_proc(path) {
+        return Err(FileOpenError::Proc);
+    }
+    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;
+    if under_proc(&resolved) {
+        return Err(FileOpenError::Proc);
+    }
+    // mutate: M115 (an unreadable path is registered as a file session)
+    // Stat before opening: `File::open` on a FIFO with no writer blocks, and
+    // this runs on the face's line loop - one such request would hang the
+    // whole stdio face. A FIFO is not a regular file and is refused by name
+    // without ever being opened.
+    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;
+    if !meta.is_file() {
+        return Err(FileOpenError::NotFile(std::io::Error::other(
+            "not a regular file",
+        )));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(FileOpenError::TooLarge {
+            size: meta.len(),
+            max: MAX_FILE_BYTES,
+        });
+    }
+    Ok(resolved)
+}
+
 impl Registry {
     /// An empty registry.
     #[must_use]
@@ -880,8 +926,10 @@ impl Registry {
     /// is a different act than patching a process, and gets its own door).
     ///
     /// # Errors
-    /// [`FileOpenError::NotFile`] when the path is not a readable regular file;
-    /// [`FileOpenError::Register`] when the id is taken.
+    /// [`FileOpenError::Proc`] for a path under /proc, as written or resolved;
+    /// [`FileOpenError::NotFile`] for a relative or unresolvable path, a missing file,
+    /// or anything but a regular file; [`FileOpenError::TooLarge`] over
+    /// [`MAX_FILE_BYTES`]; [`FileOpenError::Register`] when the id is taken.
     pub fn open_file(
         &self,
         id: impl Into<String>,
@@ -889,52 +937,9 @@ impl Registry {
     ) -> Result<FileRef, FileOpenError> {
         let id = id.into();
         let path = path.into();
-        // The path is resolved before anything is judged on it. A literal check
-        // on the first component missed `/tmp/../proc/x`, relative paths and
-        // symlinks into /proc - all of them opened a session on a process's
-        // memory or environment. `canonicalize` follows symlinks and folds `..`;
-        // it fails on a missing path, which is the same refusal as any other
-        // unreadable file. A relative path is refused: the face has no cwd to
-        // resolve it against that a caller could reason about.
-        if std::path::Path::new(&path).is_relative() {
-            return Err(FileOpenError::NotFile(std::io::Error::other(
-                "a relative path; give the file's absolute path",
-            )));
-        }
-        // mutate: M120 (/proc is opened as a file session)
-        // /proc's entries are regular files to stat, and reading a process's
-        // memory or environment is a live session's business - granted, audited -
-        // never the file door's. Judged twice: on the path as written, so a
-        // /proc entry that does not exist is still refused as /proc rather than
-        // as missing, and on the resolved path below, so dots and symlinks into
-        // /proc are caught too.
-        if under_proc(std::path::Path::new(&path)) {
-            return Err(FileOpenError::Proc);
-        }
-        let resolved = std::fs::canonicalize(&path).map_err(FileOpenError::NotFile)?;
-        if under_proc(&resolved) {
-            return Err(FileOpenError::Proc);
-        }
-        // mutate: M115 (an unreadable path is registered as a file session)
-        // Stat before opening: `File::open` on a FIFO with no writer blocks, and
-        // this runs on the face's line loop - one such request would hang the
-        // whole stdio face. A FIFO is not a regular file and is refused by name
-        // without ever being opened.
-        let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;
-        if !meta.is_file() {
-            return Err(FileOpenError::NotFile(std::io::Error::other(
-                "not a regular file",
-            )));
-        }
-        // And bounded: the file is read whole by every tool that answers for the
-        // session, so its size is the size of one request's memory. The bound is
-        // the live door's - the largest image a live session analyses.
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(FileOpenError::TooLarge {
-                size: meta.len(),
-                max: MAX_FILE_BYTES,
-            });
-        }
+        // Judged as written and again resolved - see `recheck`. The checks live there so
+        // that a read re-judges exactly what the open judged.
+        let resolved = recheck(&path)?;
         std::fs::File::open(&resolved).map_err(FileOpenError::NotFile)?;
         // The session holds the resolved path: every later read goes where the
         // checks above went, not where a symlink points tomorrow.
@@ -984,11 +989,31 @@ impl Registry {
         if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
             return Err(FileReadError::Denied(id.to_owned()));
         }
-        self.file_reference(id)
-            .ok_or_else(|| FileReadError::Denied(id.to_owned()))
+        let mut file = self
+            .file_reference(id)
+            .ok_or_else(|| FileReadError::Denied(id.to_owned()))?;
+        // Re-judged on every read: the session holds a path, and what stands
+        // at it now is what gets read. The reference's path follows the
+        // resolution, so a symlink swapped in after the open is not followed.
+        file.path = recheck(&file.path)
+            .map_err(|error| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: file.path.clone(),
+                    error: std::io::Error::other(error.to_string()),
+                })
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: file.path.clone(),
+                    error: std::io::Error::other("not a utf-8 path"),
+                })
+            })?
+            .to_owned();
+        Ok(file)
     }
 
-    /// A file session's function table: through the read door, then ' + chr(96) + 'discover' + chr(96) + ' on the
+    /// A file session's function table: through the read door, then `discover` on the
     /// file - the static twin of [`module_functions`](Self::module_functions).
     ///
     /// # Errors

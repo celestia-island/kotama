@@ -124,7 +124,14 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
         ));
     };
     if kind == "file" {
-        return open_file_session(registry, &file_session_id(target), target, arguments);
+        // Resolved before the id is minted: a symlink, a './' prefix or a folded
+        // '..' is the same file and so the same session.
+        let resolved = std::fs::canonicalize(target)
+            .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
+        let resolved = resolved
+            .to_str()
+            .ok_or_else(|| JsonRpcError::invalid_params("session_open: not a utf-8 path"))?;
+        return open_file_session(registry, &file_session_id(resolved), resolved, arguments);
     }
     // A snapshot is not a file and not a process: it is refused by name until
     // the snapshot format exists.
@@ -299,6 +306,8 @@ fn file_module_overview(path: &str, module_id: &str) -> Result<Value, JsonRpcErr
     }))
 }
 
+/// `module_overview`: a live module's facts from the registry, or a file's from the
+/// file - see [`file_module_overview`]. Both answer the same shape.
 fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -311,18 +320,14 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
     // A file session has one module - the file - and its id is the session's. The
     // facts come from the file on disk, in the same fields the live door answers.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
+        let (file, module) = file_module(registry, session_id).map_err(file_refusal)?;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "module_overview: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
                 file_module_id(&module)
             )));
         }
-        let path = registry
-            .file_reference(session_id)
-            .expect("checked above")
-            .path;
-        return file_module_overview(&path, module_id);
+        return file_module_overview(&file.path, module_id);
     }
     let facts = registry
         .module_facts(session_id, module_id)
@@ -1427,6 +1432,16 @@ fn open_file_session(
             "session_open: a file session is read-only; write is not taken for kind file",
         ));
     }
+    // The path is resolved once here, and the id, the open and the idempotence
+    // check below all use the resolved form - so a symlink to the file, a
+    // './' prefix or a folded '..' is the same session as the file itself.
+    // An unresolvable path is refused by name; the registry would refuse it
+    // the same way.
+    let resolved = std::fs::canonicalize(path)
+        .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
+    let path = resolved
+        .to_str()
+        .ok_or_else(|| JsonRpcError::invalid_params("session_open: not a utf-8 path"))?;
     let reference = match registry.open_file(id, path) {
         Ok(reference) => reference,
         // The id is the path's hash, so the same path asks for the same session:
@@ -1612,7 +1627,10 @@ mod tests {
             "{message}"
         );
         let message = refused(json!({"kind": "file", "target": "/nonexistent/kotama/file.bin"}));
-        assert!(message.contains("open file"), "{message}");
+        assert!(
+            message.contains("open file") || message.contains("No such file"),
+            "{message}"
+        );
         let message = refused(json!({"kind": "snapshot", "target": "whatever"}));
         assert!(message.contains("refused by name"), "{message}");
         assert_eq!(registry.len(), 0, "nothing was registered");
@@ -1721,7 +1739,7 @@ mod tests {
             .find_map(|r| r["name"].as_str())
             .expect("a named row")
             .to_owned();
-        let needle = some_name.chars().take(6).collect::<String>();
+        let needle = some_name.chars().take(3).collect::<String>();
         let named = tool_json_owned(tools_call(
             &registry,
             &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id, "name_contains": needle}}),
@@ -1876,6 +1894,70 @@ mod tests {
         assert_eq!(a["target"]["path"], first.path());
         assert_eq!(b["target"]["path"], second.path());
         assert_eq!(registry.len(), 2);
+    }
+
+    /// The same file reached by a symlink or a './' prefix is the same session:
+    /// the path is resolved before the id is minted, so reopening through
+    /// another spelling answers with the session that is open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_reopened_through_a_symlink_or_dots_is_the_same_session() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"bytes");
+        let path = std::path::PathBuf::from(scratch.path());
+        let first = open_file(&registry, scratch.path());
+        let dir = path.parent().expect("a dir").to_path_buf();
+        let dot = dir.join(".").join(path.file_name().expect("a name"));
+        let again = open_file(&registry, dot.to_str().expect("utf-8"));
+        assert_eq!(again["session_id"], first["session_id"], "through './'");
+        let link = dir.join(format!(
+            "{}-link",
+            path.file_name().expect("a name").to_str().expect("utf-8")
+        ));
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Guard(link.clone());
+        let again = open_file(&registry, link.to_str().expect("utf-8"));
+        assert_eq!(
+            again["session_id"], first["session_id"],
+            "through a symlink"
+        );
+        assert_eq!(registry.len(), 1, "one session, three spellings");
+    }
+
+    /// Every file tool records its read decision: calling one puts an allowed
+    /// ReadMemory entry for the session in the registry's audit. Pinned on the
+    /// server side so a lookup that skips the door reddens it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_tool_records_its_read_decision_in_the_audit() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let before = registry.audit().len();
+        let _ = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": module_id}}),
+            )
+            .expect("answers"),
+        );
+        let audit = registry.audit();
+        assert!(
+            audit[before..]
+                .iter()
+                .any(|d| d.session == id && d.verdict == kotama_registry::Verdict::Allowed),
+            "{audit:?}"
+        );
     }
 
     /// Two paths can be made to share an id - FNV-1a is linear and 64 bits is
