@@ -10,10 +10,10 @@
 //! the family config file names more, #259): loopback and the private ranges
 //! are accepted, anything public is refused before the socket is opened.
 //!
-//! Both transports run the same line loop and the same dispatch
-//! ([`kotama_server::face`]'s `handle`, which routes the MCP names beside the
-//! `kotama.` ones), so what a method answers does not depend on how the request
-//! arrived. What neither face takes today is the MCP handshake's own
+//! The two transports share the answers, not the plumbing: stdio runs the line
+//! loop to `face::handle`, HTTP runs plana's router over `http::method_map`, and
+//! both route `tools/list` / `tools/call` / the `kotama.*` methods to the same
+//! functions. What a method answers does not depend on how the request arrived. What neither face takes today is the MCP handshake's own
 //! methods - `initialize`, `notifications/initialized`, `ping` - which are
 //! answered `-32601` on both; a stock MCP client sends `initialize` first, so
 //! wiring that handshake is the next slice, not a property of either transport.
