@@ -2124,6 +2124,7 @@ dependencies = [
  "kotama-runtime-resolve",
  "kotama-scan",
  "kotama-server",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.3",

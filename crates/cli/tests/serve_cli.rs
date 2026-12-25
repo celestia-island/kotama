@@ -113,9 +113,10 @@ fn serve_help_is_the_usage() {
 /// `--http` binds through the policy: a public address is refused before any
 /// bind (exit 1, the reason on stderr); loopback serves - the serving line
 /// names the port, a POST reaches the MCP dispatch, and SIGINT stops it with
-/// exit 0. Pinned because the HTTP arm had no automated cover: with the
-/// `stdio = false` line dropped, `--http` silently ran stdio instead and the
-/// suite stayed green.
+/// exit 0 (sent for real with `kill -INT`, and the exit status asserted).
+///
+/// MUT:http-arm-uncovered (dropping `stdio = false` makes `--http` run stdio
+/// instead: the serving line is then absent and the read times out red)
 #[test]
 fn serve_http_refuses_a_public_address_and_serves_loopback() {
     let public = kotama()
@@ -138,7 +139,7 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
         .spawn()
         .expect("spawns");
     // The serving line is the readiness signal; stderr is a pipe, so it is read
-    // on its own thread and the test fails rather than hangs if it never comes.
+    // on its own thread and the test fails rather than hangs if it is absent.
     let stderr = child.stderr.take().expect("stderr");
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -162,18 +163,36 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
     assert!(url.starts_with("http://127.0.0.1:"), "{serving}");
     // A POST reaches the MCP dispatch: `tools/list` without a session is
     // refused by name, which is the proof it was routed and not 404'd.
-    let reply = ureq_deprecated_free_post(&url);
+    let reply = post_jsonrpc(&url);
     assert_eq!(reply["error"]["code"], -32602, "{reply}");
     assert!(reply["error"]["message"]
         .as_str()
         .unwrap_or_default()
         .contains("needs a session"));
-    child.kill().expect("stops");
+    // SIGINT is the graceful path: the listener stops, requests in flight finish,
+    // and the process exits 0. A SIGKILL would prove nothing about it.
+    sigint(&child).expect("interrupts");
     let output = child.wait_with_output().expect("waits");
+    assert!(
+        output.status.success(),
+        "SIGINT ends the run cleanly: {output:?}"
+    );
     assert!(
         output.stdout.is_empty(),
         "stdout stays for stdio replies: {output:?}"
     );
+}
+
+/// Send SIGINT to a child on Linux, without a signal-handling crate.
+fn sigint(child: &std::process::Child) -> std::io::Result<()> {
+    // SAFETY: `kill` on a pid we own, with a standard signal number; the only
+    // failure mode is reported through the return value.
+    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// An explicit `--stdio` is the same transport as the default: replies on
@@ -203,8 +222,9 @@ fn serve_with_an_explicit_stdio_flag_serves_stdio() {
     assert!(child.wait_with_output().expect("waits").status.success());
 }
 
-/// A plain HTTP POST of one JSON-RPC line, with no extra client crate.
-fn ureq_deprecated_free_post(url: &str) -> serde_json::Value {
+/// A plain HTTP POST of one JSON-RPC line over a raw TCP stream, so the test
+/// needs no HTTP client crate.
+fn post_jsonrpc(url: &str) -> serde_json::Value {
     use std::io::Write as _;
     let host_port = url.trim_start_matches("http://");
     let mut stream = std::net::TcpStream::connect(host_port).expect("connects");

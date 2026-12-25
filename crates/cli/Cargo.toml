@@ -45,6 +45,7 @@ sha2.workspace = true
 
 [dev-dependencies]
 flate2 = { version = "^1", default-features = false, features = ["rust_backend"] }
+libc.workspace = true
 
 [lints]
 workspace = true

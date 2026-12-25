@@ -10,8 +10,12 @@
 //! the family config file names more, #259): loopback and the private ranges
 //! are accepted, anything public is refused before the socket is opened.
 //!
-//! Both transports run the same dispatch ([`kotama_server::face`]'s `handle`),
-//! so what a method answers does not depend on how the request arrived.
+//! Both transports run the same line loop and the same dispatch
+//! ([`kotama_server::face`]'s `handle`, which routes the MCP names beside the
+//! `kotama.` ones), so what a method answers does not depend on how the request
+//! arrived. What the line face does not take is the MCP handshake's own
+//! methods - `initialize`, `notifications/initialized`, `ping` - and those are
+//! answered `-32601` here; a client that insists on them uses the HTTP face.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
