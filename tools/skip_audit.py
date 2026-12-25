@@ -146,13 +146,13 @@ def selftest() -> int:
         "a FAILED line under a zero status (a wrapper that swallowed it)",
         ok_line + "test result: FAILED. 39 passed; 2 failed; 0 ignored; 0 measured\n" + accounted_skip,
         0,
-        "1 summary(ies) with failures, 0 `error: test failed`, 0 split summaries (2 failed test(s))",
+        "1 summary(ies) with failures, 0 dead lane(s), 0 split summaries (2 failed test(s))",
     )
     refuses(
         "a binary that died before its summary (rc swallowed)",
         ok_line + "error: test failed, to rerun pass `-p foo --lib`\n",
         0,
-        "1 `error: test failed`",
+        "1 dead lane(s)",
     )
     refuses(
         "a summary split mid-line by concurrent output",
@@ -171,6 +171,14 @@ def selftest() -> int:
         "a green run reports ok",
         ok and any("every skip is an accounted exception" in line for line in lines),
     )
+    # A red run must not say ok, and a negative status is as red as a positive
+    # one (a signal-killed binary is `-9`, not `101`).
+    for name, text, returncode in (
+        ("a red run does not print ok", green, 101),
+        ("a negative exit status is red", green, -9),
+    ):
+        lines, ok = audit(text, returncode)
+        check(name, (not ok) and not any("every skip is an accounted exception" in line for line in lines))
 
     # `main()` wires the run into the audit: the status it saw is the status it
     # passes on, and the exit code follows the verdict. A stub stands in for
@@ -274,13 +282,13 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     # status is non-zero for any failure - but the FAILED markers are counted on
     # their own, so a wrapper that reports success cannot pass a red binary through.
     # Two shapes a summary-line count alone would miss: a binary that dies before
-    # printing its summary (cargo prints `error: test failed` for it), and a
+    # printing its summary (cargo prints `error: <lane> failed` for it), and a
     # summary split mid-line by another binary's concurrent output (the bare
     # `FAILED. N passed; N failed` tail still starts a line).
     if returncode != 0 or failed_lines or error_failed or split_summaries:
         lines.append(
             f"\nFAIL the test run is not green: cargo exited {returncode}, "
-            f"{failed_lines} summary(ies) with failures, {error_failed} `error: test failed`, "
+            f"{failed_lines} summary(ies) with failures, {error_failed} dead lane(s), "
             f"{split_summaries} split summar{'y' if split_summaries == 1 else 'ies'} "
             f"({failed + bare_failed} failed test(s))"
         )
