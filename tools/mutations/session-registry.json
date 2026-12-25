@@ -102,8 +102,8 @@
     {
       "name": "M115 (an unreadable path is registered as a file session)",
       "file": "r",
-      "find": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if !meta.is_file() {",
-      "repl": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if false && !meta.is_file() {"
+      "find": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if !meta.is_file() {",
+      "repl": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {"
     },
     {
       "name": "M116 (a file session may take a live session's id)",
@@ -122,6 +122,12 @@
       "file": "r",
       "find": "        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();",
       "repl": "        // mutate: M118 (close keeps the file session)\n        let file = false;"
+    },
+    {
+      "name": "M120 /proc is opened as a file session",
+      "file": "r",
+      "find": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    if under_proc(path) {\n        return Err(FileOpenError::Proc);\n    }\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;\n    if under_proc(&resolved) {\n        return Err(FileOpenError::Proc);\n    }",
+      "repl": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;"
     }
   ]
 }

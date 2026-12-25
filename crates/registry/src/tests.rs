@@ -2235,3 +2235,237 @@ fn a_fifo_is_refused_without_blocking() {
     assert!(refused.contains("not a regular file"), "{refused}");
     assert_eq!(registry.len(), 0);
 }
+
+/// `/proc` is refused before the filesystem is touched: its entries are
+/// regular files to stat, and process memory or environment is a live session's
+/// business. A path that merely starts with the letters is not refused, and the
+/// refusal comes even for a `/proc` path that does not exist - proof that no
+/// stat was attempted.
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_paths_are_refused_before_any_stat() {
+    let registry = Registry::new();
+    for path in [
+        "/proc/self/mem",
+        "/proc/self/environ",
+        "/proc/nonexistent/x",
+    ] {
+        let err = registry.open_file("p", path).expect_err("/proc is refused");
+        assert!(matches!(err, FileOpenError::Proc), "{path}: {err}");
+    }
+    let scratch = Scratch::new(b"x");
+    let _ = std::fs::create_dir_all(std::env::temp_dir().join("procx"));
+    let lookalike = std::env::temp_dir().join("procx").join("f");
+    std::fs::write(&lookalike, b"x").expect("writes");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _g = Guard(lookalike.clone());
+    let _ = scratch;
+    registry
+        .open_file("ok", lookalike.to_str().expect("utf-8"))
+        .expect("a path that merely contains 'proc' is not refused");
+    assert_eq!(registry.len(), 1);
+}
+
+/// The /proc refusal is judged on the resolved path. A literal check on the
+/// first component missed `/tmp/../proc/x`, relative paths and symlinks into
+/// /proc - each of which opened a session on a process's memory or environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_is_refused_through_dots_relative_paths_and_symlinks() {
+    let registry = Registry::new();
+    let refused = |path: &str| {
+        let err = registry.open_file("p", path).expect_err(path);
+        assert!(matches!(err, FileOpenError::Proc), "{path}: {err}");
+    };
+    refused("/tmp/../proc/self/environ");
+    refused("/proc/self/../proc/self/environ");
+    // A symlink in the temp dir pointing into /proc.
+    let link =
+        std::env::temp_dir().join(format!("kotama-registry-proc-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("/proc/self/environ", &link).expect("symlink");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(link.clone());
+    refused(link.to_str().expect("utf-8"));
+    // A relative path is refused as relative even when the file exists: the
+    // face has no cwd a caller could reason about. Cargo.toml is in the crate
+    // root, the cwd cargo runs a unit test under.
+    let err = registry.open_file("r", "Cargo.toml").expect_err("relative");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    assert!(err.to_string().contains("relative"), "{err}");
+    assert_eq!(registry.len(), 0);
+}
+
+/// The bound is a ceiling: exactly at it is allowed, one byte over is not.
+/// The mutant that turns the comparison into ">=" reddens this.
+#[test]
+fn a_file_exactly_at_the_bound_is_allowed() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    file.set_len(MAX_FILE_BYTES).expect("sparsely sizes it");
+    drop(file);
+    registry
+        .open_file("at", scratch.path())
+        .expect("exactly at the bound is allowed");
+    assert_eq!(registry.len(), 1);
+}
+
+/// A nested directory that happens to be called "proc" is not /proc: the check
+/// looks at the root's first component, not at any component named proc, and
+/// not at the string prefix.
+#[test]
+fn a_nested_directory_named_proc_is_not_proc() {
+    let deep =
+        std::env::temp_dir().join(format!("kotama-registry-procdeep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&deep);
+    std::fs::create_dir_all(deep.join("proc")).expect("mkdir");
+    std::fs::write(deep.join("proc").join("f"), b"x").expect("write");
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(deep.clone());
+    let registry = Registry::new();
+    let path = deep.join("proc").join("f");
+    registry
+        .open_file("deep", path.to_str().expect("utf-8"))
+        .expect("a nested proc lookalike is not /proc");
+}
+
+/// The session holds the resolved path: opened through a symlink, the stored
+/// path is the file's, so every later read goes where the open's check went.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_session_opened_through_a_symlink_stores_the_resolved_path() {
+    let scratch = Scratch::new(b"x");
+    let resolved = std::fs::canonicalize(scratch.path()).expect("canonical");
+    let link = std::env::temp_dir().join(format!("kotama-registry-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&resolved, &link).expect("symlink");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(link.clone());
+    let registry = Registry::new();
+    let reference = registry
+        .open_file("s", link.to_str().expect("utf-8"))
+        .expect("opens");
+    assert_eq!(reference.path, resolved.to_str().expect("utf-8"));
+    assert_eq!(
+        registry.file_reference("s").expect("registered").path,
+        resolved.to_str().expect("utf-8")
+    );
+}
+
+/// The file door reads a file whole, so its size is bounded: a sparse file one
+/// byte over the bound is refused by name, and nothing reads it.
+#[test]
+fn a_file_over_the_bound_is_refused_without_being_read() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    file.set_len(MAX_FILE_BYTES + 1).expect("sparsely sizes it");
+    drop(file);
+    let err = registry
+        .open_file("big", scratch.path())
+        .expect_err("over the bound");
+    assert!(
+        matches!(err, FileOpenError::TooLarge { size, max } if size == MAX_FILE_BYTES + 1 && max == MAX_FILE_BYTES),
+        "{err}"
+    );
+    assert_eq!(registry.len(), 0);
+}
+
+/// The read door is a door: an unknown session is refused, and the refusal is
+/// in the audit. The two registry-side file tools go through it first, so with
+/// the session gone each refuses by name instead of reading anything.
+#[test]
+fn the_file_read_door_refuses_without_a_session_and_audits_it() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    registry.open_file("f", scratch.path()).expect("opens");
+    registry.close("f");
+    let before = registry.audit().len();
+    let err = registry.file_read_door("f").expect_err("gone");
+    assert!(matches!(err, FileReadError::Denied(_)), "{err}");
+    let err = registry.file_module_functions("f").expect_err("gone");
+    assert!(matches!(err, FileReadError::Denied(_)), "{err}");
+    let err = registry
+        .file_evidence_get("f", 0, "entry")
+        .expect_err("gone");
+    assert!(
+        matches!(err, FileEvidenceError::Read(FileReadError::Denied(_))),
+        "{err}"
+    );
+    let audit = registry.audit();
+    assert_eq!(audit.len(), before + 3, "each refusal is audited");
+    assert!(
+        audit[before..]
+            .iter()
+            .all(|d| d.session == "f" && d.verdict == Verdict::Unknown),
+        "{audit:?}"
+    );
+}
+
+/// The checks run again on every read. A file session holds a path, and what
+/// stands at it now is what gets read: a symlink into /proc swapped in after
+/// the open, or the file grown past the bound, is refused at the door, not
+/// read. (Local access to the path is needed for this - the remote shape that
+/// opened /proc directly is closed at the open.)
+#[cfg(target_os = "linux")]
+#[test]
+fn the_read_door_re_judges_what_stands_at_the_path_now() {
+    let scratch = Scratch::new(b"x");
+    let path = std::path::PathBuf::from(scratch.path());
+    let registry = Registry::new();
+    registry
+        .open_file("f", path.to_str().expect("utf-8"))
+        .expect("opens");
+    // Swapped for a symlink into /proc.
+    std::fs::remove_file(&path).expect("unlinks");
+    std::os::unix::fs::symlink("/proc/self/pagemap", &path).expect("symlink");
+    let err = registry
+        .file_read_door("f")
+        .expect_err("a symlink into /proc");
+    assert!(
+        matches!(
+            err,
+            FileReadError::Read(kotama_host::FileReadError::Read { .. })
+        ),
+        "{err}"
+    );
+    assert!(err.to_string().contains("/proc"), "{err}");
+    // Swapped back for a file over the bound.
+    std::fs::remove_file(&path).expect("unlinks");
+    let big = std::fs::File::create(&path).expect("creates");
+    big.set_len(MAX_FILE_BYTES + 1).expect("sizes");
+    drop(big);
+    let err = registry.file_read_door("f").expect_err("over the bound");
+    assert!(err.to_string().contains("over the"), "{err}");
+    // And back to a small file: the door opens again.
+    std::fs::write(&path, b"x").expect("restores");
+    let file = registry.file_read_door("f").expect("reads again");
+    assert_eq!(file.path, path.to_str().expect("utf-8"));
+}

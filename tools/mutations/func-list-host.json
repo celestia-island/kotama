@@ -3,7 +3,7 @@
     "-p",
     "kotama-host",
     "--",
-    "a_live_modules_function_table_is_discovered_off_its_loads"
+    "function_table_is_discovered"
   ],
   "files": {
     "h": "crates/host/src/lib.rs"
@@ -15,6 +15,12 @@
       "file": "h",
       "find": "        Ok(kotama_scan::discover_with(\n            kotama_scan::ScanView {\n                container: image.container,\n                arch: image.arch,\n                image_base: image.base,\n                entry_rva: image.entry_rva,\n                sections: image.sections(),\n                symbols: &[],\n                dynamic_symbols: &[],\n                debug_functions: &[],\n                eh_frame_functions: &[],\n            },\n            &image,\n        ))",
       "repl": "        Ok(Vec::new())"
+    },
+    {
+      "name": "M122 a file's function table is discovered without its symbols",
+      "file": "h",
+      "find": "    // mutate: M122 (a file's function table is discovered without its symbols)\n    Ok(kotama_scan::discover(&module))",
+      "repl": "    // mutate: M122 (a file's function table is discovered without its symbols)\n    Ok(kotama_scan::discover(&module)\n        .into_iter()\n        .map(|mut entry| {\n            entry.name = None;\n            entry\n        })\n        .collect())"
     }
   ]
 }

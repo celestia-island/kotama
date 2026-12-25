@@ -417,6 +417,114 @@ impl std::error::Error for EvidenceOriginError {}
 /// so a face that only links the host can name them.
 pub use kotama_scan::origin::{EvidenceOrigin, OriginError, OriginKind};
 
+/// A file's function table: `discover` on the parsed file - the static twin of
+/// [`TargetProcess::module_functions`], which runs `discover_with` on a live
+/// image. Same pipeline, same evidence rules; the file has a symbol table and
+/// the live image does not, so rows here can carry names. No process involved,
+/// so this runs on every platform.
+///
+/// # Errors
+/// The file cannot be read, or is not an image this crate parses.
+pub fn file_functions(path: &str) -> Result<Vec<FunctionEntry>, FileReadError> {
+    let bytes = std::fs::read(path).map_err(|error| FileReadError::Read {
+        path: path.to_owned(),
+        error,
+    })?;
+    let module =
+        kotama_image::LoadedModule::parse(&bytes).map_err(|error| FileReadError::Parse {
+            path: path.to_owned(),
+            error,
+        })?;
+    // mutate: M122 (a file's function table is discovered without its symbols)
+    Ok(kotama_scan::discover(&module))
+}
+
+/// Why a file's function table could not be produced.
+#[derive(Debug)]
+pub enum FileReadError {
+    /// The file could not be read.
+    Read {
+        /// The path that was being read.
+        path: String,
+        /// What the OS said.
+        error: std::io::Error,
+    },
+    /// The file is not an image this crate parses.
+    Parse {
+        /// The path that was being parsed.
+        path: String,
+        /// What the parser said.
+        error: kotama_image::ImageError,
+    },
+}
+
+impl std::fmt::Display for FileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read { path, error } => write!(f, "read {path}: {error}"),
+            Self::Parse { path, error } => write!(f, "parse {path}: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FileReadError {}
+
+/// static twin of [`TargetProcess::evidence_origin`]. The file has its symbol
+/// and unwind tables where the live image has none, so the table rules answer
+/// here where they say `NotFound` for a live image.
+///
+/// A file's evidence for one rule at one rva: `origin` on the parsed file, the
+/// static twin of [`TargetProcess::evidence_origin`]. The file has its symbol
+/// and unwind tables where the live image has none, so the table rules answer
+/// here where they say `NotFound` for a live image.
+///
+/// # Errors
+/// The file cannot be read or parsed; the rule is not one discovery uses; the
+/// target is not a place the rule can speak about.
+pub fn file_evidence(
+    path: &str,
+    rva: u64,
+    rule: Evidence,
+) -> Result<Vec<EvidenceOrigin>, FileEvidenceError> {
+    let bytes = std::fs::read(path).map_err(|error| FileReadError::Read {
+        path: path.to_owned(),
+        error,
+    })?;
+    let module =
+        kotama_image::LoadedModule::parse(&bytes).map_err(|error| FileReadError::Parse {
+            path: path.to_owned(),
+            error,
+        })?;
+    kotama_scan::origin::origin(&module, rva, rule).map_err(FileEvidenceError::Origin)
+}
+
+/// Why a file's evidence could not be produced.
+#[derive(Debug)]
+pub enum FileEvidenceError {
+    /// The file could not be read or parsed.
+    Read(FileReadError),
+    /// The rule or the target is not answerable: not a rule discovery uses, or
+    /// a shape that is not a place.
+    Origin(kotama_scan::origin::OriginError),
+}
+
+impl std::fmt::Display for FileEvidenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(error) => write!(f, "{error}"),
+            Self::Origin(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl From<FileReadError> for FileEvidenceError {
+    fn from(error: FileReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl std::error::Error for FileEvidenceError {}
+
 impl TargetProcess {
     /// 打开目标进程的内存读取通道。
     ///
@@ -2655,5 +2763,19 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
     #[cfg(target_os = "linux")]
     fn control_freeze_value() -> scanner::Value {
         scanner::Value::U32(0x7f7f_7f7f)
+    }
+    /// A file's function table carries the file's symbol names: `discover` on the
+    /// parsed file, not `discover_with` with the tables blanked. The test
+    /// binary is an ELF with a symbol table on Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_files_function_table_is_discovered_with_its_symbols() {
+        let exe = std::env::current_exe().expect("this binary");
+        let path = exe.to_str().expect("utf-8");
+        let functions = super::file_functions(path).expect("the binary parses");
+        assert!(
+            functions.iter().any(|entry| entry.name.is_some()),
+            "the file has names"
+        );
     }
 }

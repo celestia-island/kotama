@@ -54,7 +54,8 @@ pub struct Registered {
 pub struct FileRef {
     /// The session id, minted by the registry.
     pub id: String,
-    /// The path the session was opened on, as given.
+    /// The path the session was opened on, resolved - symlinks followed, dots
+    /// folded. Re-resolved on every read through the read door.
     pub path: String,
     /// Always the read-only set today: a file session cannot be opened for
     /// writing - patching a file on disk is a different act than patching a
@@ -67,11 +68,79 @@ struct FileRegistered {
     reference: FileRef,
 }
 
+/// Why a file session's evidence could not be produced.
+#[derive(Debug)]
+pub enum FileEvidenceError {
+    /// The session is unknown or its grant does not name `ReadMemory`.
+    Denied(String),
+    /// The file could not be read or parsed.
+    /// The file could not be read or parsed.
+    Read(FileReadError),
+    /// The rule is not one discovery uses, or the target is not a place it
+    /// can speak about - refused by name, never an empty table.
+    Refused {
+        /// Why, in the rule's own words - never an address.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for FileEvidenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(id) => write!(f, "denied ({id})"),
+            Self::Read(error) => write!(f, "{error}"),
+            Self::Refused { reason } => write!(f, "refused: {reason}"),
+        }
+    }
+}
+
+impl From<FileReadError> for FileEvidenceError {
+    fn from(error: FileReadError) -> Self {
+        Self::Read(error)
+    }
+}
+
+impl std::error::Error for FileEvidenceError {}
+
+/// Why a file session's function table could not be produced.
+#[derive(Debug)]
+pub enum FileReadError {
+    /// The session is unknown or its grant does not name `ReadMemory`.
+    Denied(String),
+    /// The file could not be read or is not an image.
+    Read(kotama_host::FileReadError),
+    /// The file could be read but is not an image the parser takes.
+    Unparsable(String),
+}
+
+impl std::fmt::Display for FileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(id) => write!(f, "denied ({id})"),
+            Self::Read(error) => write!(f, "the read failed: {error}"),
+            Self::Unparsable(reason) => write!(f, "not an image: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for FileReadError {}
+
 /// Why a file session could not be opened.
 #[derive(Debug)]
 pub enum FileOpenError {
     /// The path is not a regular file that can be read.
     NotFile(std::io::Error),
+    /// The path is under `/proc`: process memory and environment are regular
+    /// files there, and reading them belongs to a live session with a grant and
+    /// an audit trail, not to the file door.
+    Proc,
+    /// The file is larger than the bound the file door reads under.
+    TooLarge {
+        /// How big the file is.
+        size: u64,
+        /// How big it may be.
+        max: u64,
+    },
     /// The id is already registered - as a live session or a file one.
     Register(RegisterError),
 }
@@ -80,6 +149,16 @@ impl std::fmt::Display for FileOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFile(error) => write!(f, "open file: {error}"),
+            Self::Proc => write!(
+                f,
+                "open file: /proc is served by pid sessions, not file sessions"
+            ),
+            Self::TooLarge { size, max } => {
+                write!(
+                    f,
+                    "open file: {size} bytes is over the {max} this door reads"
+                )
+            }
             Self::Register(error) => write!(f, "register: {error}"),
         }
     }
@@ -277,6 +356,7 @@ pub struct ScanOutcome {
 
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
+pub use kotama_host::EvidenceOrigin;
 
 /// 把「模块路径 + rva」变成 `kotama://` uri 所需的两份表。
 ///
@@ -625,6 +705,12 @@ impl std::error::Error for PlanError {
     }
 }
 
+/// The largest file a file session reads, 256 MiB. The whole file is read into
+/// memory by every tool that answers for the session, so this is the ceiling
+/// on one request's memory. Four times the live door's bound: a test binary
+/// or a large library on disk is a legitimate target, an unbounded stream is not.
+pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// 写计划 / 应用最多覆盖的字节数。公开：面在解析 `bytes_hex` 时就按它拒，不必把 8192 个
 /// hex 字符先解成字节再被注册表拒掉。
 pub const MAX_PLAN_BYTES: usize = 4096;
@@ -714,6 +800,59 @@ impl Default for Registry {
     }
 }
 
+/// Is this path under `/proc`, by its components as written? The root followed
+/// by a `proc` normal component - nothing more.
+fn under_proc(path: &std::path::Path) -> bool {
+    let mut components = path.components().peekable();
+    matches!(components.next(), Some(std::path::Component::RootDir))
+        && matches!(components.peek(), Some(std::path::Component::Normal(s)) if s.to_str() == Some("proc"))
+}
+
+/// Resolve a path again and judge it again: a file session holds a path, not a
+/// handle, and between the open and a read anything on disk may stand where the
+/// file stood - a symlink into /proc, a file grown past the bound. Every read
+/// goes through here, so every read sees what the open saw.
+///
+/// # Errors
+/// As [`open_file`](Registry::open_file): a path under /proc, not a regular
+/// file, or over the bound - plus a relative or unresolvable path.
+fn recheck(path: &str) -> Result<std::path::PathBuf, FileOpenError> {
+    let path = std::path::Path::new(path);
+    if path.is_relative() {
+        return Err(FileOpenError::NotFile(std::io::Error::other(
+            "a relative path; give the file's absolute path",
+        )));
+    }
+    // mutate: M120 (/proc is opened as a file session)
+    // Judged as written and again resolved: a /proc entry that does not exist is
+    // still refused as /proc, and dots and symlinks into /proc are caught too.
+    if under_proc(path) {
+        return Err(FileOpenError::Proc);
+    }
+    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;
+    if under_proc(&resolved) {
+        return Err(FileOpenError::Proc);
+    }
+    // mutate: M115 (an unreadable path is registered as a file session)
+    // Stat before opening: `File::open` on a FIFO with no writer blocks, and
+    // this runs on the face's line loop - one such request would hang the
+    // whole stdio face. A FIFO is not a regular file and is refused by name
+    // without ever being opened.
+    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;
+    if !meta.is_file() {
+        return Err(FileOpenError::NotFile(std::io::Error::other(
+            "not a regular file",
+        )));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(FileOpenError::TooLarge {
+            size: meta.len(),
+            max: MAX_FILE_BYTES,
+        });
+    }
+    Ok(resolved)
+}
+
 impl Registry {
     /// An empty registry.
     #[must_use]
@@ -787,8 +926,10 @@ impl Registry {
     /// is a different act than patching a process, and gets its own door).
     ///
     /// # Errors
-    /// [`FileOpenError::NotFile`] when the path is not a readable regular file;
-    /// [`FileOpenError::Register`] when the id is taken.
+    /// [`FileOpenError::Proc`] for a path under /proc, as written or resolved;
+    /// [`FileOpenError::NotFile`] for a relative or unresolvable path, a missing file,
+    /// or anything but a regular file; [`FileOpenError::TooLarge`] over
+    /// [`MAX_FILE_BYTES`]; [`FileOpenError::Register`] when the id is taken.
     pub fn open_file(
         &self,
         id: impl Into<String>,
@@ -796,21 +937,18 @@ impl Registry {
     ) -> Result<FileRef, FileOpenError> {
         let id = id.into();
         let path = path.into();
-        // mutate: M115 (an unreadable path is registered as a file session)
-        // Stat before opening: `File::open` on a FIFO with no writer blocks, and
-        // this runs on the face's line loop - one such request would hang the
-        // whole stdio face. A FIFO is not a regular file and is refused by name
-        // without ever being opened.
-        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;
-        if !meta.is_file() {
-            return Err(FileOpenError::NotFile(std::io::Error::other(
-                "not a regular file",
-            )));
-        }
-        std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;
+        // Judged as written and again resolved - see `recheck`. The checks live there so
+        // that a read re-judges exactly what the open judged.
+        let resolved = recheck(&path)?;
+        std::fs::File::open(&resolved).map_err(FileOpenError::NotFile)?;
+        // The session holds the resolved path: every later read goes where the
+        // checks above went, not where a symlink points tomorrow.
         let reference = FileRef {
             id: id.clone(),
-            path,
+            path: resolved
+                .to_str()
+                .ok_or_else(|| FileOpenError::NotFile(std::io::Error::other("not a utf-8 path")))?
+                .to_owned(),
             grant: Grant::read_only(),
         };
         let mut state = self.lock();
@@ -831,6 +969,88 @@ impl Registry {
     #[must_use]
     pub fn file_reference(&self, id: &str) -> Option<FileRef> {
         self.lock().files.get(id).map(|file| file.reference.clone())
+    }
+
+    /// A file session's function table: `discover` on the file, the static twin
+    /// of [`module_functions`](Self::module_functions). The gate is `ReadMemory`,
+    /// decided on the file table's own door and audited there.
+    ///
+    /// # Errors
+    /// `Unknown` session; `Denied` when its grant lacks `ReadMemory`; `Read` when
+    /// the file cannot be read or is not an image.
+    /// The file session's read door: the `ReadMemory` verdict on the file table,
+    /// audited, and - only with an allowed one - the reference to read through.
+    /// Every file-side tool goes through here, so every file read is a recorded
+    /// decision, as every live read is through [`authorize_handle`](Self::authorize_handle).
+    ///
+    /// # Errors
+    /// `Denied` when the session is unknown or its grant lacks `ReadMemory`.
+    pub fn file_read_door(&self, id: &str) -> Result<FileRef, FileReadError> {
+        if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
+            return Err(FileReadError::Denied(id.to_owned()));
+        }
+        let mut file = self
+            .file_reference(id)
+            .ok_or_else(|| FileReadError::Denied(id.to_owned()))?;
+        // Re-judged on every read: the session holds a path, and what stands
+        // at it now is what gets read. The reference's path follows the
+        // resolution, so a symlink swapped in after the open is not followed.
+        file.path = recheck(&file.path)
+            .map_err(|error| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: file.path.clone(),
+                    error: std::io::Error::other(error.to_string()),
+                })
+            })?
+            .to_str()
+            .ok_or_else(|| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: file.path.clone(),
+                    error: std::io::Error::other("not a utf-8 path"),
+                })
+            })?
+            .to_owned();
+        Ok(file)
+    }
+
+    /// A file session's function table: through the read door, then `discover` on the
+    /// file - the static twin of [`module_functions`](Self::module_functions).
+    ///
+    /// # Errors
+    /// `Denied` for an unknown session or a grant without `ReadMemory`;
+    /// `Read` when the file cannot be read or is not an image.
+    pub fn file_module_functions(
+        &self,
+        id: &str,
+    ) -> Result<Vec<kotama_host::FunctionEntry>, FileReadError> {
+        let file = self.file_read_door(id)?;
+        kotama_host::file_functions(&file.path).map_err(FileReadError::Read)
+    }
+
+    /// A file session's evidence for one rule at one rva: the file-side twin of
+    /// [`evidence_get`](Self::evidence_get). Gate `ReadMemory` on the file door;
+    /// the rule is named the same way, and an unanswerable one is `Refused`.
+    pub fn file_evidence_get(
+        &self,
+        id: &str,
+        rva: u64,
+        rule: &str,
+    ) -> Result<Vec<kotama_host::EvidenceOrigin>, FileEvidenceError> {
+        let file = self.file_read_door(id).map_err(FileEvidenceError::Read)?;
+        let Some(rule) = kotama_host::Evidence::from_short(rule) else {
+            return Err(FileEvidenceError::Refused {
+                reason: "not a rule discovery uses".to_owned(),
+            });
+        };
+        match kotama_host::file_evidence(&file.path, rva, rule) {
+            Ok(origins) => Ok(origins),
+            Err(kotama_host::FileEvidenceError::Read(error)) => Err(FileEvidenceError::Refused {
+                reason: error.to_string(),
+            }),
+            Err(kotama_host::FileEvidenceError::Origin(error)) => Err(FileEvidenceError::Refused {
+                reason: error.to_string(),
+            }),
+        }
     }
 
     /// Is this file session allowed that capability? Audited like every
