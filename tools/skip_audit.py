@@ -247,7 +247,8 @@ def selftest() -> int:
     # Six lanes, in no order on purpose: `dead_lanes` is a set, and a set's
     # iteration order over strings changes with the process hash seed, so a
     # sort dropped in front of it passes a two-lane fixture about half the
-    # time. Six distinct lanes leave the sort about one chance in 720.
+    # time. Six distinct lanes leave the sort about one chance in 720, and one
+    # of them is reported twice so a dropped dedup shows too.
     lines, _ = audit(
         ok_line
         + "error: test failed, to rerun pass `-p zeta --lib`\n"
@@ -255,7 +256,9 @@ def selftest() -> int:
         + "error: test failed, to rerun pass `-p mu --lib`\n"
         + "error: bench failed, to rerun pass `--bench theta`\n"
         + "error: doctest failed, to rerun pass `-p epsilon --doc`\n"
-        + "error: test failed, to rerun pass `-p beta --lib`\n",
+        + "error: test failed, to rerun pass `-p beta --lib`\n"
+        # one lane reported twice is one rerun
+        + "error: test failed, to rerun pass `-p zeta --lib`\n",
         0,
     )
     check(
