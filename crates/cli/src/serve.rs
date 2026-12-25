@@ -29,7 +29,6 @@ pub const USAGE: &str = concat!(
 
 /// Run `serve`. The stdio transport returns when stdin ends; the HTTP one serves
 /// until Ctrl-C and then shuts down gracefully, returning only on a failed start.
-#[allow(clippy::needless_pass_by_value)]
 pub fn run(args: &[String]) -> ExitCode {
     let mut stdio = true;
     let mut http: Option<SocketAddr> = None;

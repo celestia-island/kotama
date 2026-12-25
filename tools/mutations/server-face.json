@@ -82,8 +82,8 @@
     {
       "name": "M14 an out-of-prefix notification is answered",
       "file": "f",
-      "find": "        if is_notification {\n            return None;\n        }\n        return Some(reply_error(",
-      "repl": "        return Some(reply_error("
+      "find": "        // mutate: M14 (an out-of-prefix notification is answered)\n        if is_notification {\n            return None;\n        }\n        return Some(reply_error(",
+      "repl": "        // mutate: M14 (an out-of-prefix notification is answered)\n        return Some(reply_error("
     },
     {
       "name": "M15 schema_get dropped from the dispatch",

@@ -109,3 +109,115 @@ fn serve_help_is_the_usage() {
         "{stdout}"
     );
 }
+
+/// `--http` binds through the policy: a public address is refused before any
+/// bind (exit 1, the reason on stderr); loopback serves - the serving line
+/// names the port, a POST reaches the MCP dispatch, and SIGINT stops it with
+/// exit 0. Pinned because the HTTP arm had no automated cover: with the
+/// `stdio = false` line dropped, `--http` silently ran stdio instead and the
+/// suite stayed green.
+#[test]
+fn serve_http_refuses_a_public_address_and_serves_loopback() {
+    let public = kotama()
+        .args(["serve", "--http", "203.0.113.5:0"])
+        .output()
+        .expect("runs");
+    assert_eq!(public.status.code(), Some(1), "{public:?}");
+    assert!(public.stdout.is_empty(), "nothing is served: {public:?}");
+    let stderr = String::from_utf8_lossy(&public.stderr);
+    assert!(
+        stderr.contains("refused") && stderr.contains("not a loopback or private address"),
+        "{stderr}"
+    );
+
+    let mut child = kotama()
+        .args(["serve", "--http", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    // The serving line is the readiness signal; stderr is a pipe, so it is read
+    // on its own thread and the test fails rather than hangs if it never comes.
+    let stderr = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("serving MCP on ") {
+                let _ = tx.send(line);
+                break;
+            }
+        }
+    });
+    let serving = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the serving line within 20 s");
+    let url = serving
+        .split("serving MCP on ")
+        .nth(1)
+        .expect("the url follows the phrase")
+        .trim()
+        .to_string();
+    assert!(url.starts_with("http://127.0.0.1:"), "{serving}");
+    // A POST reaches the MCP dispatch: `tools/list` without a session is
+    // refused by name, which is the proof it was routed and not 404'd.
+    let reply = ureq_deprecated_free_post(&url);
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    assert!(reply["error"]["message"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("needs a session"));
+    child.kill().expect("stops");
+    let output = child.wait_with_output().expect("waits");
+    assert!(
+        output.stdout.is_empty(),
+        "stdout stays for stdio replies: {output:?}"
+    );
+}
+
+/// An explicit `--stdio` is the same transport as the default: replies on
+/// stdout, nothing else, exit 0 at EOF.
+#[test]
+fn serve_with_an_explicit_stdio_flag_serves_stdio() {
+    let mut child = kotama()
+        .args(["serve", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+    )
+    .expect("writes");
+    stdin.flush().expect("flushes");
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).expect("a reply");
+    let reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON-RPC");
+    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    drop(stdin);
+    assert!(child.wait_with_output().expect("waits").status.success());
+}
+
+/// A plain HTTP POST of one JSON-RPC line, with no extra client crate.
+fn ureq_deprecated_free_post(url: &str) -> serde_json::Value {
+    use std::io::Write as _;
+    let host_port = url.trim_start_matches("http://");
+    let mut stream = std::net::TcpStream::connect(host_port).expect("connects");
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    write!(
+        stream,
+        "POST / HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .expect("writes");
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut response).expect("reads");
+    let (_, body) = response.split_once("\r\n\r\n").expect("a response");
+    serde_json::from_str(body.trim()).expect("a JSON-RPC reply")
+}

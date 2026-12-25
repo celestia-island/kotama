@@ -234,7 +234,6 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
         // two functions the HTTP face registers, so what they answer does not
         // depend on the transport. Any other name is unknown: nothing to act on,
         // so no audit entry - and for a notification, no reply.
-        // mutate: M14 (an out-of-prefix notification is answered)
         let params = request.params.clone().unwrap_or(Value::Null);
         let params = if params.is_null() { json!({}) } else { params };
         let mcp = match request.method.as_str() {
@@ -253,6 +252,7 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
                 Err(error) => reply_error(id, error),
             });
         }
+        // mutate: M14 (an out-of-prefix notification is answered)
         if is_notification {
             return None;
         }
@@ -922,6 +922,9 @@ mod tests {
         for (index, line) in lines.iter().enumerate() {
             let reply: JsonRpcResponse = serde_json::from_str(line).expect("a JSON-RPC reply");
             assert_eq!(reply.id, Id::Number((index as i64) + 1), "{line}");
+            // `tools/list` without a session is refused by name; the code says the
+            // request reached the MCP dispatch and not a generic error.
+            assert_eq!(reply.error.expect("refused").code, -32602, "{line}");
         }
     }
 
