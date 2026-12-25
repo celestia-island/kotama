@@ -2,8 +2,11 @@
 //!
 //! The handshake - `initialize` and `ping` - needs no session and no target: it
 //! names the protocol revision, the one capability this face has (tools), and the
-//! server. `notifications/initialized` is a notification and is never answered.
-//! A stock MCP client sends `initialize` first and gets nothing until it does.
+//! server. `notifications/initialized` is a notification: the line face leaves it
+//! unanswered, and the HTTP face answers it the way plana's router answers any
+//! unregistered notification - `-32601` with `id: null` - which the two faces'
+//! docs say outright rather than paper over. A stock MCP client sends
+//! `initialize` first and gets nothing until it does.
 //!
 //! `crates/mcp` declares the tools and owns the gate - [`kotama_mcp::Tool::registered_for`]
 //! answers "does this grant see this tool", and the grant comes from the
@@ -231,7 +234,10 @@ mod tests {
     #[test]
     fn the_handshake_names_the_protocol_and_the_capability() {
         let init = initialize();
-        assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+        // The literal, not the constant: a constant compared with itself says
+        // nothing. This is the revision the family's client and the bridge speak.
+        assert_eq!(init["protocolVersion"], "2025-03-26");
+        assert_eq!(PROTOCOL_VERSION, "2025-03-26");
         assert_eq!(init["capabilities"], json!({ "tools": {} }));
         assert_eq!(init["serverInfo"]["name"], SERVER_NAME);
         assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
