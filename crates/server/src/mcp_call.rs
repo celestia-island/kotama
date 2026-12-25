@@ -244,6 +244,53 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
 /// The host checks the id when it locates the image (the fingerprint is the
 /// image's), so a module replaced under the session is refused there, by name,
 /// before any fact is read.
+/// A file session's module: the file on disk, parsed. The `module_id` the
+/// catalog's uris carry is the file's content fingerprint - the same id
+/// `kotama cfg` reports - so `kotama://<module_id>/<rva>` and every answer agree.
+fn file_module(registry: &Registry, session_id: &str) -> Option<kotama_image::LoadedModule> {
+    let file = registry.file_reference(session_id)?;
+    kotama_cfg::load_module(&file.path)
+        .ok()
+        .map(|(module, _)| module)
+}
+
+/// The module id a file session answers under: the parsed file's fingerprint.
+fn file_module_id(module: &kotama_image::LoadedModule) -> String {
+    module.module_id().to_hex()
+}
+
+/// `module_overview` for a file session: the module facts read from the file on
+/// disk, in the shape the live door answers - container, arch, bitness, entry,
+/// sections, needed, imports. The symbol-level imports are the dynsym entries
+/// the GOT relocations name, read through the program headers as for a live
+/// image; `needed` comes from the same PT_DYNAMIC.
+fn file_module_overview(path: &str, module_id: &str) -> Result<Value, JsonRpcError> {
+    let (module, _diagnostics) = kotama_cfg::load_module(path)
+        .map_err(|error| JsonRpcError::invalid_params(&format!("module_overview: {error}")))?;
+    let bytes = std::fs::read(path)
+        .map_err(|error| JsonRpcError::invalid_params(&format!("module_overview: {error}")))?;
+    // mutate: M121 (a file session's overview answers without the dynamic facts)
+    let needed = kotama_image::dynamic_info(&bytes, 0)
+        .map(|info| info.needed)
+        .unwrap_or_default();
+    let hex = |value: u64| format!("0x{value:x}");
+    Ok(json!({
+        "module_id": module_id,
+        "container": module.container.short(),
+        "arch": module.arch.short(),
+        "bitness": module.arch.bitness(),
+        "entry_rva": module.entry_rva.map(hex),
+        "sections": module.sections.iter().map(|section| json!({
+            "name": section.name,
+            "rva": hex(section.rva),
+            "size": section.size,
+            "executable": section.executable,
+        })).collect::<Vec<_>>(),
+        "needed": needed,
+        "imports": module.imports.iter().map(|import| import.name.clone()).collect::<Vec<_>>(),
+    }))
+}
+
 fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -253,6 +300,26 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
         .get("module_id")
         .and_then(Value::as_str)
         .ok_or_else(|| JsonRpcError::invalid_params("module_overview needs a module_id"))?;
+    // A file session has one module - the file - and its id is the session's. The
+    // facts come from the file on disk, in the same fields the live door answers.
+    if registry.file_reference(session_id).is_some() {
+        let module = file_module(registry, session_id).ok_or_else(|| {
+            JsonRpcError::invalid_params(
+                "module_overview: the file is not an image this face parses",
+            )
+        })?;
+        if module_id != file_module_id(&module) {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "module_overview: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
+                file_module_id(&module)
+            )));
+        }
+        let path = registry
+            .file_reference(session_id)
+            .expect("checked above")
+            .path;
+        return file_module_overview(&path, module_id);
+    }
     let facts = registry
         .module_facts(session_id, module_id)
         .map_err(|error| match error {
@@ -307,7 +374,7 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     // is null: a name filter would answer "count: 0" for any name at all, which
     // reads as "no such function". Refused by name; names come from the file.
     // mutate: M55 (name_contains on a live image answers an empty table instead of refusing)
-    if arguments.get("name_contains").is_some() {
+    if arguments.get("name_contains").is_some() && registry.file_reference(session_id).is_none() {
         return Err(JsonRpcError::invalid_params(
             "func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)",
         ));
@@ -345,7 +412,28 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         ),
         None => None,
     };
-    let functions =
+    // A file session has one module - the file - and its id is the session's; its
+    // table comes from the file through the registry's file door. Everything after
+    // this point - the cursor, the filters, the page - is the same for both doors.
+    let functions = if registry.file_reference(session_id).is_some() {
+        let module = file_module(registry, session_id).ok_or_else(|| {
+            JsonRpcError::invalid_params("func_list: the file is not an image this face parses")
+        })?;
+        if module_id != file_module_id(&module) {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "func_list: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
+                file_module_id(&module)
+            )));
+        }
+        registry
+            .file_module_functions(session_id)
+            .map_err(|error| match error {
+                kotama_registry::FileReadError::Read(_) => {
+                    JsonRpcError::invalid_params("func_list: the read failed")
+                }
+                other => JsonRpcError::invalid_params(&format!("func_list: {other}")),
+            })?
+    } else {
         registry
             .module_functions(session_id, module_id)
             .map_err(|error| match error {
@@ -353,7 +441,8 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
                     JsonRpcError::invalid_params("func_list: the read failed")
                 }
                 other => JsonRpcError::invalid_params(&format!("func_list: {other}")),
-            })?;
+            })?
+    };
     const PAGE: usize = 256;
     let hex = |value: u64| format!("0x{value:x}");
     let mut rows: Vec<Value> = Vec::new();
@@ -452,6 +541,30 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
             }
         },
     };
+    // A file session: the page and the pseudo-C from the file, with its symbol
+    // table - the live page is built without one, and this is the fuller read.
+    if registry.file_reference(session_id).is_some() {
+        let module = file_module(registry, session_id).ok_or_else(|| {
+            JsonRpcError::invalid_params("func_detail: the file is not an image this face parses")
+        })?;
+        if key.module.to_hex() != file_module_id(&module) {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "func_detail: a file session has one module; the uri names {key:?}"
+            )));
+        }
+        let request = kotama_cfg::PageRequest {
+            function: Some(key.rva),
+            page_size,
+            cursor,
+        };
+        let page = kotama_cfg::project(&module, &request)
+            .map_err(|error| JsonRpcError::invalid_params(&format!("func_detail: {error}")))?;
+        let pseudo = kotama_cfg::pseudo(&module, Some(key.rva))
+            .map_err(|error| JsonRpcError::invalid_params(&format!("func_detail: {error}")))?;
+        let mut answer = serde_json::to_value(&page).expect("the page serializes");
+        answer["pseudo"] = json!(pseudo.text);
+        return Ok(answer);
+    }
     let image = registry
         .live_image(session_id, &key.module.to_hex())
         .map_err(|error| match error {
@@ -516,6 +629,33 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     let key = kotama_cfg::FuncKey::parse(uri).ok_or_else(|| {
         JsonRpcError::invalid_params("xref_query: uri is kotama://<module_id>/<rva>")
     })?;
+    // A file session: the same cross-reference walk on the file's address space -
+    // `live_xrefs` takes any `AddressSpace`, and the file's base is its link-time
+    // one, not an ASLR address.
+    if registry.file_reference(session_id).is_some() {
+        let module = file_module(registry, session_id).ok_or_else(|| {
+            JsonRpcError::invalid_params("xref_query: the file is not an image this face parses")
+        })?;
+        if key.module.to_hex() != file_module_id(&module) {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "xref_query: a file session has one module; the uri names {key:?}"
+            )));
+        }
+        let space = module.address_space();
+        return kotama_cfg::live_xrefs(
+            kotama_cfg::LiveImage {
+                module_id: module.module_id(),
+                container: module.container,
+                arch: module.arch,
+                image_base: module.image_base,
+                entry_rva: module.entry_rva,
+                sections: &module.sections,
+                space: &space,
+            },
+            key.rva,
+        )
+        .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")));
+    }
     let image = registry
         .live_image(session_id, &key.module.to_hex())
         .map_err(|error| match error {
@@ -974,6 +1114,31 @@ fn schema_get(arguments: &Value) -> Result<Value, JsonRpcError> {
 /// or a candidate discovery merged inside its body). A rule with no origin
 /// here, or nothing pointing at the address, is a refusal by name, not an
 /// empty list.
+/// The answer shape of `evidence_get`, shared by both doors: one site per
+/// origin, rvas as lowercase hex, no base. The sites arrive already mapped.
+fn evidence_sites(evidence_id: &str, rule: &str, sites: Vec<Value>) -> Value {
+    json!({
+        "evidence_id": evidence_id,
+        "rule": rule,
+        "count": sites.len(),
+        "sites": sites,
+    })
+}
+
+/// One origin as a site: kind, rva, what it points at, length, and a name when
+/// the table has one.
+fn origin_site(origin: &kotama_registry::EvidenceOrigin) -> Value {
+    let mut site = json!({
+        "kind": origin.kind.short(),
+        "site": format!("0x{:x}", origin.site),
+        "points_at": format!("0x{:x}", origin.points_at),
+        "length": origin.length,
+    });
+    if let Some(name) = &origin.name {
+        site["name"] = json!(name);
+    }
+    site
+}
 fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let session_id = arguments
         .get("session_id")
@@ -994,6 +1159,28 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
             "evidence_get: evidence_id is kotama://<module_id>/<rva>#<rule>",
         )
     })?;
+    // A file session: the same rules answered on the file - its symbol and unwind
+    // tables are there where a live image has none.
+    if registry.file_reference(session_id).is_some() {
+        let module = file_module(registry, session_id).ok_or_else(|| {
+            JsonRpcError::invalid_params("evidence_get: the file is not an image this face parses")
+        })?;
+        if key.module.to_hex() != file_module_id(&module) {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "evidence_get: a file session has one module; the evidence_id names {key:?}"
+            )));
+        }
+        let origins = registry
+            .file_evidence_get(session_id, key.rva, rule)
+            .map_err(|error| match error {
+                kotama_registry::FileEvidenceError::Read(_) => {
+                    JsonRpcError::invalid_params("evidence_get: cannot read the file")
+                }
+                other => JsonRpcError::invalid_params(&format!("evidence_get: {other}")),
+            })?;
+        let sites = origins.iter().map(origin_site).collect();
+        return Ok(evidence_sites(evidence_id, rule, sites));
+    }
     let origins = registry
         .evidence_get(session_id, &key.module.to_hex(), key.rva, rule)
         .map_err(|error| match error {
@@ -1002,27 +1189,8 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
             }
             other => JsonRpcError::invalid_params(&format!("evidence_get: {other}")),
         })?;
-    let sites: Vec<Value> = origins
-        .iter()
-        .map(|origin| {
-            let mut site = json!({
-                "kind": origin.kind.short(),
-                "site": format!("0x{:x}", origin.site),
-                "points_at": format!("0x{:x}", origin.points_at),
-                "length": origin.length,
-            });
-            if let Some(name) = &origin.name {
-                site["name"] = json!(name);
-            }
-            site
-        })
-        .collect();
-    Ok(json!({
-        "evidence_id": evidence_id,
-        "rule": rule,
-        "count": sites.len(),
-        "sites": sites,
-    }))
+    let sites = origins.iter().map(origin_site).collect();
+    Ok(evidence_sites(evidence_id, rule, sites))
 }
 
 /// `hook_plan`: whether a hook can be placed at an entry, jumping to a hook
@@ -1442,6 +1610,230 @@ mod tests {
         assert_eq!(registry.len(), 0, "nothing was registered");
     }
 
+    /// A file session's `module_overview` answers from the file on disk, in the
+    /// same shape the live door answers. The file is this test binary itself: a
+    /// real ELF with a real dynamic section. The wrong module id is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_overview_reads_the_file_in_the_live_shape() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let overview = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("answers"));
+        assert_eq!(overview["module_id"], module_id);
+        assert_eq!(overview["container"], module.container.short());
+        assert_eq!(overview["arch"], module.arch.short());
+        assert_eq!(overview["bitness"], module.arch.bitness());
+        let sections = overview["sections"].as_array().expect("sections");
+        assert!(
+            sections.iter().any(|s| s["executable"] == true),
+            "{sections:?}"
+        );
+        let needed = overview["needed"].as_array().expect("needed");
+        assert!(
+            needed
+                .iter()
+                .any(|n| n.as_str().unwrap_or("").starts_with("libc.so")),
+            "{needed:?}"
+        );
+        assert!(overview["imports"]
+            .as_array()
+            .is_some_and(|i| !i.is_empty()));
+        // The same facts as the file-side projection, by the file-side path.
+        assert_eq!(
+            overview["entry_rva"],
+            module
+                .entry_rva
+                .map(|e| format!("0x{e:x}"))
+                .map(Value::from)
+                .unwrap_or(Value::Null)
+        );
+        let error = tools_call(
+            &registry,
+            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": "not-it"}}),
+        )
+        .expect_err("one module only");
+        assert_eq!(error.code, -32602);
+    }
+
+    /// A file session's `func_list` answers from the file: rows with names (the
+    /// file has a symbol table; the live image does not, which is why the live
+    /// door refuses `name_contains` and this one honours it), the cursor works,
+    /// and a wrong module id is refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_func_list_reads_the_file_with_names() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let page = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(page["count"], 256, "a full first page");
+        assert!(page["next"].is_string(), "there is more: {}", page["next"]);
+        let rows = page["functions"].as_array().expect("rows");
+        assert!(
+            rows.iter().any(|r| !r["name"].is_null()),
+            "the file has names: {rows:?}"
+        );
+        // The cursor is exclusive: the next page starts past where this one ended.
+        let next = page["next"].as_str().expect("cursor").to_owned();
+        let second = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id, "next": next}}),
+        )
+        .expect("second page"));
+        assert!(second["count"].as_u64().unwrap() > 0);
+        // name_contains is honoured on a file (refused on a live image).
+        let some_name = rows
+            .iter()
+            .find_map(|r| r["name"].as_str())
+            .expect("a named row")
+            .to_owned();
+        let needle = some_name.chars().take(6).collect::<String>();
+        let named = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id, "name_contains": needle}}),
+        )
+        .expect("by name"));
+        assert!(named["count"].as_u64().unwrap() >= 1, "{named}");
+        let error = tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": "not-it"}}),
+        )
+        .expect_err("one module only");
+        assert_eq!(error.code, -32602);
+    }
+
+    /// A file session's `func_detail` answers the page and the pseudo-C from the
+    /// file, under the file's fingerprint as the uri's module id. The page is
+    /// built with the file's symbol table; the pseudo text is not empty.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_func_detail_answers_from_the_file() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        // A uri carries bare lowercase hex; the table writes `0x`-prefixed rvAs.
+        let rva = page["functions"][0]["rva"]
+            .as_str()
+            .expect("an rva")
+            .trim_start_matches("0x");
+        let uri = format!("kotama://{module_id}/{rva}");
+        let detail = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "func_detail", "arguments": {"session_id": id, "uri": uri}}),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(detail["module"]["id"], module_id, "{detail}");
+        assert!(
+            detail["pseudo"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty()),
+            "the pseudo-C text is present"
+        );
+        let error = tools_call(
+            &registry,
+            &json!({"name": "func_detail", "arguments": {"session_id": id, "uri": "kotama://0000000000000000/0"}}),
+        )
+        .expect_err("another module");
+        assert_eq!(error.code, -32602);
+    }
+
+    /// A file session's `xref_query` walks the file's address space: callers of
+    /// a function the file's symbol table names, answered in the live shape.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_xref_query_walks_the_file() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        let rva = page["functions"][0]["rva"]
+            .as_str()
+            .expect("an rva")
+            .trim_start_matches("0x");
+        let xrefs = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": format!("kotama://{module_id}/{rva}"), "kind": "calls"}}),
+        )
+        .expect("answers"));
+        assert!(
+            xrefs.get("callers").is_some() && xrefs.get("callees").is_some(),
+            "{xrefs}"
+        );
+        let error = tools_call(
+            &registry,
+            &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": "kotama://0000000000000000000000000000000000000000000000000000000000000000/0"}}),
+        )
+        .expect_err("another module");
+        assert_eq!(error.code, -32602);
+    }
+
+    /// A file session's `evidence_get` answers the table rules the file has - a
+    /// live image has no symbol table and says `NotFound` for `sym`; the file
+    /// names its functions. A rule discovery does not use is refused by name.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_evidence_get_reads_the_tables() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let entry = module.entry_rva.expect("an entry");
+        let evidence_id = format!("kotama://{module_id}/{entry:x}#entry");
+        let answer = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": evidence_id}}),
+        )
+        .expect("answers"));
+        assert_eq!(answer["rule"], "entry");
+        assert!(answer["count"].as_u64().unwrap() >= 1, "{answer}");
+        let error = tools_call(
+            &registry,
+            &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": format!("kotama://{module_id}/{entry:x}#nota")}}),
+        )
+        .expect_err("not a rule");
+        assert_eq!(error.code, -32602);
+    }
     /// Two different files opened through the face get two different ids. The
     /// id is the path's hash; a constant id would make the second file collide
     /// with the first and be refused as "taken by another path" - and nothing

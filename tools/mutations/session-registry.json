@@ -122,6 +122,12 @@
       "file": "r",
       "find": "        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();",
       "repl": "        // mutate: M118 (close keeps the file session)\n        let file = false;"
+    },
+    {
+      "name": "M120 /proc is opened as a file session",
+      "file": "r",
+      "find": "        // mutate: M120 (/proc is opened as a file session)\n        // Before touching the filesystem at all: /proc's entries are regular files\n        // to stat, and reading a process's memory or environment is a live session's\n        // business - granted, audited - never the file door's.\n        let mut components = std::path::Path::new(&path).components().peekable();\n        if matches!(components.next(), Some(std::path::Component::RootDir))\n            && matches!(components.peek(), Some(std::path::Component::Normal(s)) if s.to_str() == Some(\"proc\"))\n        {\n            return Err(FileOpenError::Proc);\n        }",
+      "repl": "        // mutate: M120 (/proc is opened as a file session)\n        // Before touching the filesystem at all: /proc's entries are regular files\n        // to stat, and reading a process's memory or environment is a live session's\n        // business - granted, audited - never the file door's.\n        let mut components = std::path::Path::new(&path).components().peekable();\n        if matches!(components.next(), Some(std::path::Component::RootDir))\n            && matches!(components.peek(), Some(std::path::Component::Normal(s)) if s.to_str() == Some(\"proc\"))\n        {\n            let _ = FileOpenError::Proc;\n        }"
     }
   ]
 }

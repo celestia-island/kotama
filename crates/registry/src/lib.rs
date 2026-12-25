@@ -67,11 +67,62 @@ struct FileRegistered {
     reference: FileRef,
 }
 
+/// Why a file session's evidence could not be produced.
+#[derive(Debug)]
+pub enum FileEvidenceError {
+    /// The session is unknown or its grant does not name `ReadMemory`.
+    Denied(String),
+    /// The file could not be read or parsed.
+    Read(String),
+    /// The rule is not one discovery uses, or the target is not a place it
+    /// can speak about - refused by name, never an empty table.
+    Refused {
+        /// Why, in the rule's own words - never an address.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for FileEvidenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(id) => write!(f, "denied ({id})"),
+            Self::Read(error) => write!(f, "the read failed: {error}"),
+            Self::Refused { reason } => write!(f, "refused: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for FileEvidenceError {}
+
+/// Why a file session's function table could not be produced.
+#[derive(Debug)]
+pub enum FileReadError {
+    /// The session is unknown or its grant does not name `ReadMemory`.
+    Denied(String),
+    /// The file could not be read or is not an image.
+    Read(kotama_host::FileReadError),
+}
+
+impl std::fmt::Display for FileReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(id) => write!(f, "denied ({id})"),
+            Self::Read(error) => write!(f, "the read failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FileReadError {}
+
 /// Why a file session could not be opened.
 #[derive(Debug)]
 pub enum FileOpenError {
     /// The path is not a regular file that can be read.
     NotFile(std::io::Error),
+    /// The path is under `/proc`: process memory and environment are regular
+    /// files there, and reading them belongs to a live session with a grant and
+    /// an audit trail, not to the file door.
+    Proc,
     /// The id is already registered - as a live session or a file one.
     Register(RegisterError),
 }
@@ -80,6 +131,10 @@ impl std::fmt::Display for FileOpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NotFile(error) => write!(f, "open file: {error}"),
+            Self::Proc => write!(
+                f,
+                "open file: /proc is served by pid sessions, not file sessions"
+            ),
             Self::Register(error) => write!(f, "register: {error}"),
         }
     }
@@ -277,6 +332,7 @@ pub struct ScanOutcome {
 
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
+pub use kotama_host::EvidenceOrigin;
 
 /// 把「模块路径 + rva」变成 `kotama://` uri 所需的两份表。
 ///
@@ -801,6 +857,16 @@ impl Registry {
         // this runs on the face's line loop - one such request would hang the
         // whole stdio face. A FIFO is not a regular file and is refused by name
         // without ever being opened.
+        // mutate: M120 (/proc is opened as a file session)
+        // Before touching the filesystem at all: /proc's entries are regular files
+        // to stat, and reading a process's memory or environment is a live session's
+        // business - granted, audited - never the file door's.
+        let mut components = std::path::Path::new(&path).components().peekable();
+        if matches!(components.next(), Some(std::path::Component::RootDir))
+            && matches!(components.peek(), Some(std::path::Component::Normal(s)) if s.to_str() == Some("proc"))
+        {
+            return Err(FileOpenError::Proc);
+        }
         let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;
         if !meta.is_file() {
             return Err(FileOpenError::NotFile(std::io::Error::other(
@@ -831,6 +897,57 @@ impl Registry {
     #[must_use]
     pub fn file_reference(&self, id: &str) -> Option<FileRef> {
         self.lock().files.get(id).map(|file| file.reference.clone())
+    }
+
+    /// A file session's function table: `discover` on the file, the static twin
+    /// of [`module_functions`](Self::module_functions). The gate is `ReadMemory`,
+    /// decided on the file table's own door and audited there.
+    ///
+    /// # Errors
+    /// `Unknown` session; `Denied` when its grant lacks `ReadMemory`; `Read` when
+    /// the file cannot be read or is not an image.
+    pub fn file_module_functions(
+        &self,
+        id: &str,
+    ) -> Result<Vec<kotama_host::FunctionEntry>, FileReadError> {
+        if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
+            return Err(FileReadError::Denied(id.to_owned()));
+        }
+        let Some(file) = self.file_reference(id) else {
+            return Err(FileReadError::Denied(id.to_owned()));
+        };
+        kotama_host::file_functions(&file.path).map_err(FileReadError::Read)
+    }
+
+    /// A file session's evidence for one rule at one rva: the file-side twin of
+    /// [`evidence_get`](Self::evidence_get). Gate `ReadMemory` on the file door;
+    /// the rule is named the same way, and an unanswerable one is `Refused`.
+    pub fn file_evidence_get(
+        &self,
+        id: &str,
+        rva: u64,
+        rule: &str,
+    ) -> Result<Vec<kotama_host::EvidenceOrigin>, FileEvidenceError> {
+        if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
+            return Err(FileEvidenceError::Denied(id.to_owned()));
+        }
+        let Some(file) = self.file_reference(id) else {
+            return Err(FileEvidenceError::Denied(id.to_owned()));
+        };
+        let Some(rule) = kotama_host::Evidence::from_short(rule) else {
+            return Err(FileEvidenceError::Refused {
+                reason: "not a rule discovery uses".to_owned(),
+            });
+        };
+        match kotama_host::file_evidence(&file.path, rva, rule) {
+            Ok(origins) => Ok(origins),
+            Err(kotama_host::FileEvidenceError::Read(error)) => {
+                Err(FileEvidenceError::Read(error.to_string()))
+            }
+            Err(kotama_host::FileEvidenceError::Origin(error)) => Err(FileEvidenceError::Refused {
+                reason: error.to_string(),
+            }),
+        }
     }
 
     /// Is this file session allowed that capability? Audited like every

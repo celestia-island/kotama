@@ -2235,3 +2235,38 @@ fn a_fifo_is_refused_without_blocking() {
     assert!(refused.contains("not a regular file"), "{refused}");
     assert_eq!(registry.len(), 0);
 }
+
+/// `/proc` is refused before the filesystem is touched: its entries are
+/// regular files to stat, and process memory or environment is a live session's
+/// business. A path that merely starts with the letters is not refused, and the
+/// refusal comes even for a `/proc` path that does not exist - proof that no
+/// stat was attempted.
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_paths_are_refused_before_any_stat() {
+    let registry = Registry::new();
+    for path in [
+        "/proc/self/mem",
+        "/proc/self/environ",
+        "/proc/nonexistent/x",
+    ] {
+        let err = registry.open_file("p", path).expect_err("/proc is refused");
+        assert!(matches!(err, FileOpenError::Proc), "{path}: {err}");
+    }
+    let scratch = Scratch::new(b"x");
+    let _ = std::fs::create_dir_all(std::env::temp_dir().join("procx"));
+    let lookalike = std::env::temp_dir().join("procx").join("f");
+    std::fs::write(&lookalike, b"x").expect("writes");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _g = Guard(lookalike.clone());
+    let _ = scratch;
+    registry
+        .open_file("ok", lookalike.to_str().expect("utf-8"))
+        .expect("a path that merely contains 'proc' is not refused");
+    assert_eq!(registry.len(), 1);
+}
