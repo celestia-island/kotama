@@ -173,20 +173,30 @@ def selftest() -> int:
     # cargo, so the gate's own selftest covers the wiring it runs.
     real_run = subprocess.run
 
-    def stubbed(stdout: str, returncode: int):
+    def stubbed(stdout: str, stderr: str, returncode: int):
         def run(*_args, **_kwargs):
-            return SimpleNamespace(stdout=stdout, stderr="", returncode=returncode)
+            return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
 
         return run
 
     try:
-        for name, stdout, returncode, expected in (
-            ("main passes a red status through", green, 101, 1),
-            ("main passes a FAILED line through", ok_line + "test result: FAILED. 39 passed; 2 failed\n", 0, 1),
-            ("main exits 0 on a green run", green, 0, 0),
-            ("main refuses a run with no tests", accounted_skip, 0, 1),
+        for name, stdout, stderr, returncode, expected in (
+            ("main passes a red status through", green, "", 101, 1),
+            ("main passes a FAILED line through", ok_line + "test result: FAILED. 39 passed; 2 failed\n", "", 0, 1),
+            ("main exits 0 on a green run", green, "", 0, 0),
+            ("main refuses a run with no tests", accounted_skip, "", 0, 1),
+            # cargo prints `error: test failed` on stderr: a binary that died
+            # before its summary is visible there and nowhere else, so the
+            # stderr half of the wiring is what this guard stands on.
+            (
+                "main reads cargo's stderr, where a dead binary says so",
+                ok_line,
+                "error: test failed, to rerun pass `-p foo --lib`\n",
+                0,
+                1,
+            ),
         ):
-            subprocess.run = stubbed(stdout, returncode)
+            subprocess.run = stubbed(stdout, stderr, returncode)
             # `main()` prints its report; keep it out of the selftest's own output.
             with contextlib.redirect_stdout(io.StringIO()):
                 verdict = main()
@@ -194,24 +204,26 @@ def selftest() -> int:
     finally:
         subprocess.run = real_run
     return failures
-    return failures
 
 
 def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     """Judge one test run's output: the report lines, and whether the run is green.
 
     Three things make a run red, and only the first is about skips: a skip reason
-    outside the allow-list; a test binary that failed (the run's exit status, and
-    any `test result: FAILED` line - the status alone is what a wrapper that
-    swallowed a failure would hide); and a run that executed no tests at all,
-    which is what a broken shim or an empty workspace looks like from here.
+    outside the allow-list; a test binary that failed (the run's exit status; any
+    `test result: FAILED` summary - the status alone is what a wrapper that
+    swallowed a failure would hide; `error: test failed`, which is how cargo
+    reports a binary that died before its summary; and a `FAILED.` summary whose
+    prefix another binary's concurrent output ate); and a run that executed no
+    tests at all, which is what a broken shim or an empty workspace looks like.
     """
     reasons = collections.Counter(m.group(1).strip() for m in SKIP_LINE.finditer(text))
     passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
     failed = sum(int(m.group(2)) for m in re.finditer(r"test result: FAILED\. (\d+) passed; (\d+) failed", text))
     failed_lines = len(re.findall(r"^test result: FAILED", text, re.M))
     error_failed = len(re.findall(r"^error: test failed", text, re.M))
-    bare_failed = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
+    split_summaries = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
+    bare_failed = sum(int(m.group(1)) for m in re.finditer(r"^FAILED\. \d+ passed; (\d+) failed", text, re.M))
     lines = [f"skips under gate env: {sum(reasons.values())} across {passed} passing tests"]
     unaccounted = {}
     for reason, count in reasons.most_common():
@@ -231,11 +243,12 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     # printing its summary (cargo prints `error: test failed` for it), and a
     # summary split mid-line by another binary's concurrent output (the bare
     # `FAILED. N passed; N failed` tail still starts a line).
-    if returncode != 0 or failed_lines or error_failed or bare_failed:
+    if returncode != 0 or failed_lines or error_failed or split_summaries:
         lines.append(
             f"\nFAIL the test run is not green: cargo exited {returncode}, "
             f"{failed_lines} summary(ies) with failures, {error_failed} `error: test failed`, "
-            f"{bare_failed} split summar{'y' if bare_failed == 1 else 'ies'} ({failed} failed test(s))"
+            f"{split_summaries} split summar{'y' if split_summaries == 1 else 'ies'} "
+            f"({failed + bare_failed} failed test(s))"
         )
         ok = False
     if passed == 0:
