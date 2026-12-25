@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 
 use kotama_registry::Registry;
 
-use crate::face::{dispatch, handle, METHOD_PREFIX};
+use crate::face::{dispatch, METHOD_PREFIX};
 use crate::policy::BindPolicy;
 
 /// Build the method table the HTTP face serves.
@@ -206,6 +206,7 @@ impl std::error::Error for ServeError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::face::handle;
     use crate::policy::BindPolicy;
 
     /// One raw HTTP POST, returning the parsed JSON body of the reply.
