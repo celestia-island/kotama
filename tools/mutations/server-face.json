@@ -9,7 +9,8 @@
   "files": {
     "f": "crates/server/src/face.rs",
     "p": "crates/proto/src/lib.rs",
-    "c": "crates/server/src/mcp_call.rs"
+    "c": "crates/server/src/mcp_call.rs",
+    "m": "crates/server/src/mcp_face.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -120,6 +121,12 @@
       "file": "f",
       "find": "            // mutate: M113 (tools/call on the line face is answered by tools_list)\n            crate::mcp_call::TOOLS_CALL => Some(crate::mcp_call::tools_call(registry, &params)),",
       "repl": "            // mutate: M113 (tools/call on the line face is answered by tools_list)\n            crate::mcp_call::TOOLS_CALL => Some(crate::mcp_face::tools_list(registry, &params)),"
+    },
+    {
+      "name": "M114 tools/list without a session is refused: a stock client sees no tools",
+      "file": "m",
+      "find": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        None => kotama_proto::Grant::read_only(),",
+      "repl": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        None => return Err(JsonRpcError::invalid_params(\"tools/list needs a session\")),"
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."

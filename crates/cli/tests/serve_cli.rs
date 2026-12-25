@@ -161,14 +161,10 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
         .trim()
         .to_string();
     assert!(url.starts_with("http://127.0.0.1:"), "{serving}");
-    // A POST reaches the MCP dispatch: `tools/list` without a session is
-    // refused by name, which is the proof it was routed and not 404'd.
-    let reply = post_jsonrpc(&url);
-    assert_eq!(reply["error"]["code"], -32602, "{reply}");
-    assert!(reply["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("needs a session"));
+    // A POST reaches the MCP dispatch: `initialize` is answered with the
+    // protocol's own shape, which is the proof it was routed and not 404'd.
+    let reply = post_jsonrpc(&url, "initialize");
+    assert_eq!(reply["result"]["protocolVersion"], "2025-03-26", "{reply}");
     // SIGINT is the graceful path: the listener stops, requests in flight finish,
     // and the process exits 0. A SIGKILL would prove nothing about it.
     sigint(&child).expect("interrupts");
@@ -219,18 +215,29 @@ fn serve_with_an_explicit_stdio_flag_serves_stdio() {
     let mut reply = String::new();
     stdout.read_line(&mut reply).expect("a reply");
     let reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON-RPC");
-    assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    let names: Vec<&str> = reply["result"]["tools"]
+        .as_array()
+        .expect("a tool list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert!(names.contains(&"session_open"), "{names:?}");
     drop(stdin);
     assert!(child.wait_with_output().expect("waits").status.success());
 }
 
 /// A plain HTTP POST of one JSON-RPC line over a raw TCP stream, so the test
 /// needs no HTTP client crate.
-fn post_jsonrpc(url: &str) -> serde_json::Value {
+fn post_jsonrpc(url: &str, method: &str) -> serde_json::Value {
     use std::io::Write as _;
     let host_port = url.trim_start_matches("http://");
     let mut stream = std::net::TcpStream::connect(host_port).expect("connects");
-    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+    let body = match method {
+        "initialize" => {
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#
+        }
+        _ => r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+    };
     write!(
         stream,
         "POST / HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -242,4 +249,82 @@ fn post_jsonrpc(url: &str) -> serde_json::Value {
     std::io::Read::read_to_string(&mut stream, &mut response).expect("reads");
     let (_, body) = response.split_once("\r\n\r\n").expect("a response");
     serde_json::from_str(body.trim()).expect("a JSON-RPC reply")
+}
+
+/// A stock MCP client's opening sequence over stdio, the way evernight sends
+/// it: `initialize`, the `notifications/initialized` notice (no reply), then
+/// `tools/list` with the protocol's bare `{}` - which must list tools, since the
+/// client has no session yet - and `ping`. Before the handshake, every one of
+/// these was method-not-found and the client could not get past line one.
+#[test]
+fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
+    let mut child = kotama()
+        .arg("serve")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    fn rpc(
+        stdin: &mut std::process::ChildStdin,
+        stdout: &mut impl BufRead,
+        id: u64,
+        method: &str,
+        params: serde_json::Value,
+    ) -> serde_json::Value {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        writeln!(stdin, "{line}").expect("writes");
+        stdin.flush().expect("flushes");
+        let mut reply = String::new();
+        stdout.read_line(&mut reply).expect("reads a reply");
+        serde_json::from_str(&reply).expect("a JSON-RPC reply")
+    }
+    let init = rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "initialize",
+        serde_json::json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test-client", "version": "0"}}),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26", "{init}");
+    assert_eq!(
+        init["result"]["capabilities"],
+        serde_json::json!({"tools": {}})
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "kotama");
+    // The notice: no reply. Prove it by sending a ping right after and checking
+    // that the one line which comes back is the ping's.
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )
+    .expect("writes");
+    stdin.flush().expect("flushes");
+    let pong = rpc(&mut stdin, &mut stdout, 2, "ping", serde_json::json!({}));
+    assert_eq!(pong["id"], 2, "the notice was not answered: {pong}");
+    assert_eq!(pong["result"], serde_json::json!({}));
+    let listed = rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "tools/list",
+        serde_json::json!({}),
+    );
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .expect("a tool list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert!(names.contains(&"session_open"), "{names:?}");
+    assert!(
+        !names.contains(&"write_apply") && !names.contains(&"live_stacks"),
+        "the bare list is the read-only one: {names:?}"
+    );
+    drop(stdin);
+    let output = child.wait_with_output().expect("waits");
+    assert!(output.status.success(), "{output:?}");
 }

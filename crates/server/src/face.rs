@@ -240,6 +240,11 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
             crate::mcp_face::TOOLS_LIST => Some(crate::mcp_face::tools_list(registry, &params)),
             // mutate: M113 (tools/call on the line face is answered by tools_list)
             crate::mcp_call::TOOLS_CALL => Some(crate::mcp_call::tools_call(registry, &params)),
+            // The handshake: `initialize` and `ping` need no session and no
+            // target; `notifications/initialized` is a notification and is
+            // already silenced above.
+            crate::mcp_face::INITIALIZE => Some(Ok(crate::mcp_face::initialize())),
+            crate::mcp_face::PING => Some(Ok(crate::mcp_face::ping())),
             _ => None,
         };
         if let Some(answer) = mcp {
@@ -922,9 +927,15 @@ mod tests {
         for (index, line) in lines.iter().enumerate() {
             let reply: JsonRpcResponse = serde_json::from_str(line).expect("a JSON-RPC reply");
             assert_eq!(reply.id, Id::Number((index as i64) + 1), "{line}");
-            // `tools/list` without a session is refused by name; the code says the
-            // request reached the MCP dispatch and not a generic error.
-            assert_eq!(reply.error.expect("refused").code, -32602, "{line}");
+            // `tools/list` with the bare `{}` lists the read-only tools; the
+            // result says the request reached the MCP dispatch, not a generic
+            // error, and the id above says which reply it was.
+            let result = reply.result.expect("lists");
+            let tools = result["tools"].as_array().expect("a list");
+            assert!(
+                tools.iter().any(|tool| tool["name"] == "session_open"),
+                "{line}"
+            );
         }
     }
 
@@ -936,12 +947,17 @@ mod tests {
     #[test]
     fn the_mcp_methods_answer_on_the_line_face_by_name() {
         let registry = Registry::new();
-        // `tools/list` without a session is refused by name - which proves the
-        // request reached `tools_list` and not the method-not-found branch.
+        // `tools/list` with the protocol's bare `{}` lists the read-only tools -
+        // which proves the request reached `tools_list` and not the
+        // method-not-found branch, and that a stock client's opening sequence
+        // gets an answer before it has a session.
         let reply = parse(&registry, &call("r", "tools/list", json!({})));
-        let error = reply.error.expect("refused");
-        assert_eq!(error.code, -32602, "{error:?}");
-        assert!(error.message.contains("needs a session"), "{error:?}");
+        let result = reply.result.expect("lists");
+        let tools = result["tools"].as_array().expect("a list");
+        assert!(
+            tools.iter().any(|tool| tool["name"] == "session_open"),
+            "{tools:?}"
+        );
         // `tools/call` for an unknown tool is refused by name too.
         let reply = parse(
             &registry,
@@ -957,6 +973,29 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","method":"tools/list","params":{}}"#;
         assert!(
             handle(&registry, line).is_none(),
+            "a notification gets no reply"
+        );
+    }
+
+    /// The handshake comes through on the line face too: `initialize` and
+    /// `ping` answer, `notifications/initialized` is a notification and stays
+    /// silent - which is what a stock MCP client sends first over stdio.
+    #[test]
+    fn the_handshake_answers_on_the_line_face() {
+        let registry = Registry::new();
+        let reply = parse(
+            &registry,
+            &call("r", "initialize", json!({"protocolVersion": "2025-03-26"})),
+        );
+        assert_eq!(
+            reply.result.expect("answers")["protocolVersion"],
+            "2025-03-26"
+        );
+        let reply = parse(&registry, &call("r", "ping", Value::Null));
+        assert_eq!(reply.result.expect("answers"), json!({}));
+        let notice = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(
+            handle(&registry, notice).is_none(),
             "a notification gets no reply"
         );
     }

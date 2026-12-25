@@ -1,4 +1,9 @@
-//! The MCP listing, behind the HTTP face.
+//! The MCP handshake and listing, behind both faces.
+//!
+//! The handshake - `initialize` and `ping` - needs no session and no target: it
+//! names the protocol revision, the one capability this face has (tools), and the
+//! server. `notifications/initialized` is a notification and is never answered.
+//! A stock MCP client sends `initialize` first and gets nothing until it does.
 //!
 //! `crates/mcp` declares the tools and owns the gate - [`kotama_mcp::Tool::registered_for`]
 //! answers "does this grant see this tool", and the grant comes from the
@@ -11,13 +16,13 @@
 //!
 //! **One parameter is kotama's own, not the protocol's**: `session`. MCP carries
 //! no session on `tools/list` - the 2026-07 revision moved sessions off the
-//! endpoint and made them ordinary tool arguments - and this crate has no
-//! transport-level session header yet. So a stock client that sends the protocol's
-//! `{}` (or `cursor`, or `_meta`) gets `-32602` here, not a list. That is a known
-//! gap, not a mistake: the fix is a session header on the route, which arrives
-//! with the transport that owns one. Until then the parameter is the only way to
-//! say whose tools are being asked for, and the protocol's own fields are
-//! tolerated beside it rather than rejected.
+//! endpoint and made them ordinary tool arguments - so a stock client sends the
+//! protocol's `{}`. That is answered with the **read-only grant's** list: the
+//! static set bound to no target, so the client sees what it can open a session
+//! for (`session_open` is in it) without the question widening anyone's grant. A
+//! `session` narrows the list to that session's grant; an unknown one is
+//! `-32602`, not an empty list. The protocol's own fields (`cursor`, `_meta`)
+//! are tolerated beside it rather than rejected.
 
 use plana::jsonrpc::JsonRpcError;
 use serde_json::{json, Value};
@@ -26,6 +31,34 @@ use kotama_registry::Registry;
 
 /// The MCP protocol method this face serves.
 pub const TOOLS_LIST: &str = "tools/list";
+/// The handshake's first method: a client sends it before anything else.
+pub const INITIALIZE: &str = "initialize";
+/// The handshake's liveness check; a stock client sends it between calls.
+pub const PING: &str = "ping";
+/// The protocol revision this face implements. The family's client and the
+/// kotama bridge both speak this one; a client asking for another revision is
+/// answered with it, which is the protocol's own fallback rule.
+pub const PROTOCOL_VERSION: &str = "2025-03-26";
+/// What this server calls itself in the handshake's `serverInfo`.
+pub const SERVER_NAME: &str = "kotama";
+
+/// `initialize`: the protocol revision, the one capability this face has
+/// (tools), and the server's name and version. No session is involved - the
+/// handshake is the transport's, not a target's.
+#[must_use]
+pub fn initialize() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
+/// `ping`: the protocol's liveness check, answered with an empty object.
+#[must_use]
+pub fn ping() -> Value {
+    json!({})
+}
 
 /// `tools/list` for one session.
 ///
@@ -34,15 +67,22 @@ pub const TOOLS_LIST: &str = "tools/list";
 /// grant to consult, and answering with an empty list would look like a session
 /// with no tools rather than a session that does not exist.
 pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
-    // `_meta` and `cursor` are the protocol's and are ignored; `session` is
-    // kotama's and is required (see the module doc).
-    let Some(session) = params.get("session").and_then(Value::as_str) else {
-        return Err(JsonRpcError::invalid_params("tools/list needs a session"));
-    };
-    let Some(reference) = registry.reference(session) else {
-        return Err(JsonRpcError::invalid_params(&format!(
-            "tools/list: unknown session {session}"
-        )));
+    // `_meta` and `cursor` are the protocol's and are ignored. `session` is
+    // kotama's own: a stock client sends `{}` and has no session yet (it opens
+    // one through `tools/call session_open`), so the protocol's shape is
+    // answered with the read-only grant's tools - the static list, bound to no
+    // target - and a session narrows it to that session's grant.
+    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)
+    let grant = match params.get("session").and_then(Value::as_str) {
+        None => kotama_proto::Grant::read_only(),
+        Some(session) => {
+            let Some(reference) = registry.reference(session) else {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "tools/list: unknown session {session}"
+                )));
+            };
+            reference.grant.clone()
+        }
     };
     // The gate is `registered_for`, and the grant it is given is the registry's
     // record for this session. A caller cannot widen it: nothing here reads a
@@ -52,7 +92,7 @@ pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcE
     // source that could drift from the catalog's own shape.
     let tools: Vec<Value> = kotama_mcp::tools()
         .iter()
-        .filter(|tool| tool.registered_for(&reference.grant))
+        .filter(|tool| tool.registered_for(&grant))
         .map(|tool| serde_json::to_value(tool.to_wire()).expect("ToolSpec serialises"))
         .collect();
     Ok(json!({ "tools": tools }))
@@ -158,15 +198,44 @@ mod tests {
         assert!(has(&rw, write_tool), "the grant naming it must");
     }
 
-    /// No session is `-32602`, and so is a session the registry does not know:
-    /// an empty list would be indistinguishable from a session with no tools.
+    /// A session the registry does not know is `-32602`: an empty list would be
+    /// indistinguishable from a session with no tools. No session at all is the
+    /// protocol's own shape - a stock client sends `{}` before it has opened one
+    /// - and is answered with the read-only grant's list, which names no target.
     #[test]
-    fn a_missing_or_unknown_session_is_invalid_params() {
+    fn an_unknown_session_is_refused_and_no_session_is_the_read_only_list() {
         let registry = registry_with(&[("ro", Grant::read_only())]);
-        for params in [json!({}), json!({ "session": "ghost" })] {
-            let error = tools_list(&registry, &params).expect_err("refused");
-            assert_eq!(error.code, -32602, "{params}");
-        }
+        let error = tools_list(&registry, &json!({ "session": "ghost" })).expect_err("refused");
+        assert_eq!(error.code, -32602);
+        let listed = tools_list(&registry, &json!({})).expect("the read-only list");
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name"))
+            .collect();
+        assert!(names.contains(&"session_open"), "{names:?}");
+        assert!(names.contains(&"live_modules"), "{names:?}");
+        assert!(
+            !names.contains(&"write_apply") && !names.contains(&"live_stacks"),
+            "no grant was widened by the question: {names:?}"
+        );
+        // The protocol's own fields beside the absent session change nothing.
+        let with_meta = tools_list(&registry, &json!({ "cursor": null, "_meta": {} }))
+            .expect("still the read-only list");
+        assert_eq!(with_meta, listed);
+    }
+
+    /// The handshake answers what a stock client needs before `tools/list`: the
+    /// protocol revision, the one capability this face has, the server's name.
+    #[test]
+    fn the_handshake_names_the_protocol_and_the_capability() {
+        let init = initialize();
+        assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(init["capabilities"], json!({ "tools": {} }));
+        assert_eq!(init["serverInfo"]["name"], SERVER_NAME);
+        assert_eq!(init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ping(), json!({}));
     }
 
     /// The wire shape is the catalog's own: name, description and schema, with

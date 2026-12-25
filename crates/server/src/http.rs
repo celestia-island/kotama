@@ -4,12 +4,13 @@
 //! The TCP face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
 //! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
-//! here, the MCP methods - `tools/list` from [`crate::mcp_face`], `tools/call`
-//! from [`crate::mcp_call`] - are registered under their protocol names beside the
-//! `kotama.` ones; the line face (`face`, which both the socket and stdio run)
-//! routes the same two names to the same two functions. No router is written here. The bind policy is the TCP
-//! face's, unchanged: loopback and private ranges by default, a public address
-//! only when named.
+//! here, the MCP methods - the `initialize` / `ping` handshake and `tools/list`
+//! from [`crate::mcp_face`], `tools/call` from [`crate::mcp_call`] - are
+//! registered under their protocol names beside the `kotama.` ones; the line face
+//! (`face`, which both the socket and stdio run) routes the same names to the
+//! same functions. No router is written here. The bind policy is the TCP face's,
+//! unchanged: loopback and private ranges by default, a public address only when
+//! named.
 //!
 //! What differs from the TCP face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
@@ -45,6 +46,14 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
     map = map.method(crate::mcp_call::TOOLS_CALL, move |params| {
         let mcp = Arc::clone(&mcp);
         blocking(move || crate::mcp_call::tools_call(&mcp, &params))
+    });
+    // The handshake's two request methods; `notifications/initialized` is a
+    // notification and plana's router already leaves it unanswered.
+    map = map.method(crate::mcp_face::INITIALIZE, |_params| async {
+        Ok(crate::mcp_face::initialize())
+    });
+    map = map.method(crate::mcp_face::PING, |_params| async {
+        Ok(crate::mcp_face::ping())
     });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
