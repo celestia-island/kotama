@@ -39,19 +39,19 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
     let mcp = Arc::clone(&registry);
     map = map.method(crate::mcp_face::TOOLS_LIST, move |params| {
         let mcp = Arc::clone(&mcp);
-        async move { crate::mcp_face::tools_list(&mcp, &params) }
+        blocking(move || crate::mcp_face::tools_list(&mcp, &params))
     });
     let mcp = Arc::clone(&registry);
     map = map.method(crate::mcp_call::TOOLS_CALL, move |params| {
         let mcp = Arc::clone(&mcp);
-        async move { crate::mcp_call::tools_call(&mcp, &params) }
+        blocking(move || crate::mcp_call::tools_call(&mcp, &params))
     });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
         let registry = Arc::clone(&registry);
         map = map.method(&name, move |params| {
             let registry = Arc::clone(&registry);
-            async move {
+            blocking(move || {
                 let params = match params {
                     Value::Null => json!({}),
                     other => other,
@@ -61,10 +61,32 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
                     (_, Some(error)) => Err(error),
                     (None, None) => Err(JsonRpcError::internal_error("no answer")),
                 }
-            }
+            })
         });
     }
     map
+}
+
+/// Run one synchronous handler on the blocking pool and await its answer.
+///
+/// axum's `serve` awaits each connection's handling in turn rather than
+/// spawning it, so a handler that does its work inline - and every handler
+/// here does, some of it for eighty seconds on a large image - would hold up
+/// every connection behind it, the plain 404s included. Off the runtime, the
+/// task yields at the first poll and the next connection is served meanwhile.
+/// A panicking or cancelled handler surfaces as an internal error, not as a
+/// hung request.
+async fn blocking<T, F>(work: F) -> Result<T, JsonRpcError>
+where
+    F: FnOnce() -> Result<T, JsonRpcError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| {
+            let message = format!("handler did not finish: {error}");
+            Err(JsonRpcError::internal_error(message.as_str()))
+        })
 }
 
 /// The axum router: plana's, over [`method_map`].
@@ -676,6 +698,88 @@ mod tests {
             "{refused_close}"
         );
         assert!(registry.reference(&id).is_some(), "refused, so not closed");
+        server.shutdown().await;
+    }
+
+    /// A handler's work runs on the blocking pool, not on the runtime: while one
+    /// handler sleeps, another on the same server answers at once. Pinned because
+    /// axum's `serve` awaits each connection in turn - a handler that worked
+    /// inline held up every connection behind it (measured: an 8 s `func_list`
+    /// made a `kotama.health` on another connection wait 7.6 s).
+    ///
+    /// MUT:inline-handler (the handler run inline on the runtime instead of
+    /// through `spawn_blocking`: the fast one waits for the slow one to reddens)
+    #[tokio::test]
+    async fn a_slow_handler_does_not_hold_up_another_connection() {
+        let slow = tokio::spawn(async {
+            blocking(move || {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                Ok::<_, JsonRpcError>(())
+            })
+            .await
+        });
+        // Give the slow one time to start blocking its thread before the fast
+        // one is polled, so the fast one is provably the one that comes second.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok::<_, JsonRpcError>(())
+        })
+        .await
+        .expect("the fast one finishes");
+        // The fast one only sleeps 50 ms; it must not have queued behind the slow.
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "the fast handler waited for the slow one: {:?}",
+            started.elapsed()
+        );
+        slow.await.expect("the slow one finishes").expect("ok");
+    }
+
+    /// The same over a real socket: a method that takes a while on one
+    /// connection does not delay `kotama.health` on another.
+    #[tokio::test]
+    async fn health_on_a_second_connection_does_not_wait_for_a_slow_method() {
+        let registry = Arc::new(Registry::new());
+        let server = serve_http(
+            Arc::clone(&registry),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let addr = server.local_addr();
+        let slow_addr = addr;
+        let slow = tokio::spawn(async move {
+            // `kotama.authorize` on an unknown session is refused fast; nothing
+            // registered is slow by itself, so the slowness is the client's: a
+            // body that arrives in two halves with a pause between them holds the
+            // connection - and only that connection - for a while.
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(slow_addr)
+                .await
+                .expect("connect");
+            let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 40\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.expect("head");
+            tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            stream
+                .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"kotama.health\"  ")
+                .await
+                .expect("body");
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.expect("read");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let json = post(addr, r#"{"jsonrpc":"2.0","id":1,"method":"kotama.health"}"#).await;
+        let waited = started.elapsed();
+        assert_eq!(json["result"]["sessions"], 0, "{json}");
+        assert!(
+            waited < std::time::Duration::from_millis(400),
+            "health waited for the other connection's body: {waited:?}"
+        );
+        slow.await.expect("the slow connection finishes");
         server.shutdown().await;
     }
 }

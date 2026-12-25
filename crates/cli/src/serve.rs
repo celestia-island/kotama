@@ -88,7 +88,13 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_current_thread()
+    // A multi-thread runtime: the handlers run their work inline on the
+    // runtime (the face does not yet push the heavy ones onto
+    // `spawn_blocking`), so on a current-thread runtime one slow call - an
+    // `xref_query` over a large image is 80 s - would stall every other
+    // connection and the accept loop with it. With workers, it stalls only
+    // the worker it landed on.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
