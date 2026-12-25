@@ -123,11 +123,14 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
             "session_open needs kind and target",
         ));
     };
-    // Only a live process by pid is opened here. A file or a snapshot needs the
-    // static pipeline behind it, and that is a different tool's work.
+    if kind == "file" {
+        return open_file_session(registry, target, arguments);
+    }
+    // A snapshot is not a file and not a process: it is refused by name until
+    // the snapshot format exists.
     if kind != "pid" {
         return Err(JsonRpcError::invalid_params(&format!(
-            "session_open serves kind pid today; {kind:?} is refused by name"
+            "session_open serves kind pid and file today; {kind:?} is refused by name"
         )));
     }
     let Ok(pid) = target.parse::<i32>() else {
@@ -169,16 +172,15 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     })?;
     Ok(json!({
         "session_id": reference.id,
-        "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
-        "grant": grant_of(&reference),
+        "target": { "kind": "pid", "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
+        "grant": grant_of(&reference.grant),
     }))
 }
 
 /// The grant as the wire names it: what the registry holds for this session,
 /// read from the record - not what this face would have granted.
-fn grant_of(reference: &kotama_proto::SessionRef) -> Value {
-    json!(reference
-        .grant
+fn grant_of(grant: &kotama_proto::Grant) -> Value {
+    json!(grant
         .capabilities()
         .iter()
         .map(|capability| capability.as_str())
@@ -1214,14 +1216,73 @@ fn parse_address(text: &str) -> Result<u64, JsonRpcError> {
     })
 }
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
+    if let Some(file) = registry.file_reference(session_id) {
+        return Ok(json!({
+            "session_id": file.id,
+            "target": { "kind": "file", "path": file.path },
+            "grant": grant_of(&file.grant),
+        }));
+    }
     let Some(reference) = registry.reference(session_id) else {
         return Err(unknown_session(session_id));
     };
     Ok(json!({
         "session_id": reference.id,
-        "target": { "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
-        "grant": grant_of(&reference),
+        "target": { "kind": "pid", "pid": reference.target.pid(), "boot_token": reference.target.boot_token() },
+        "grant": grant_of(&reference.grant),
     }))
+}
+
+/// `session_open kind: file`: a path on disk, opened read-only, no process
+/// handle. The id is minted from the path so the same file opened twice is the
+/// same session - a file has no boot token to tell two openings apart, and
+/// there is nothing in it that can change between them that an id should track.
+/// `write` is refused by name: patching a file on disk is a different act than
+/// patching a process, and has no door yet.
+fn open_file_session(
+    registry: &Registry,
+    path: &str,
+    arguments: &Value,
+) -> Result<Value, JsonRpcError> {
+    // mutate: M119 (a file session is opened for writing when asked)
+    if arguments.get("write").and_then(Value::as_bool) == Some(true) {
+        return Err(JsonRpcError::invalid_params(
+            "session_open: a file session is read-only; write is not taken for kind file",
+        ));
+    }
+    let id = file_session_id(path);
+    let reference = match registry.open_file(&id, path) {
+        Ok(reference) => reference,
+        // The id is the path's, so opening the same file twice asks for the same
+        // session: hand back the one that is open rather than refuse it.
+        Err(kotama_registry::FileOpenError::Register(_))
+            if registry.file_reference(&id).is_some() =>
+        {
+            registry.file_reference(&id).expect("checked above")
+        }
+        Err(error) => {
+            return Err(JsonRpcError::invalid_params(&format!(
+                "session_open: {error}"
+            )));
+        }
+    };
+    Ok(json!({
+        "session_id": reference.id,
+        "target": { "kind": "file", "path": reference.path },
+        "grant": grant_of(&reference.grant),
+    }))
+}
+
+/// The session id for a file: `f` and the path's FNV-1a in hex, 16 wide. Stable
+/// across runs and across machines for the same path; the path itself is not
+/// put in the id because an id travels in logs.
+fn file_session_id(path: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("f{hash:016x}")
 }
 
 fn unknown_session(session_id: &str) -> JsonRpcError {
@@ -1253,8 +1314,146 @@ mod tests {
         serde_json::from_str(text).expect("the block holds the tool JSON")
     }
 
+    fn tool_json_owned(result: Value) -> Value {
+        tool_json(&result)
+    }
+
     fn self_pid() -> i32 {
         i32::try_from(std::process::id()).expect("pid fits")
+    }
+
+    /// A file under the temp dir, removed when dropped (the registry's tests
+    /// use the same shape; no dev-dependency for it).
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn new(bytes: &[u8]) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "kotama-server-file-{}-{}.bin",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, bytes).expect("writes the scratch file");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("a utf-8 temp path")
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn open_file(registry: &Registry, path: &str) -> Value {
+        tool_json_owned(
+            tools_call(
+                registry,
+                &json!({"name": "session_open", "arguments": {"kind": "file", "target": path}}),
+            )
+            .expect("opens"),
+        )
+    }
+
+    /// `session_open kind: file` opens a file session: the id is minted from
+    /// the path, the target names the file, the grant is the read-only set,
+    /// and `session_status` reads it back. The same path is the same session.
+    #[test]
+    fn a_file_session_opens_by_path_and_is_listed_read_only() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"bytes on disk");
+        let opened = open_file(&registry, scratch.path());
+        let id = opened["session_id"].as_str().expect("an id");
+        assert!(id.starts_with('f') && id.len() == 17, "{id}");
+        assert_eq!(
+            opened["target"],
+            json!({"kind": "file", "path": scratch.path()})
+        );
+        assert_eq!(opened["grant"], json!(["list-modules", "read-memory"]));
+        // The same path again is the same session, not a duplicate error.
+        let again = open_file(&registry, scratch.path());
+        assert_eq!(again["session_id"], opened["session_id"]);
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status"),
+        );
+        assert_eq!(
+            status["target"],
+            json!({"kind": "file", "path": scratch.path()})
+        );
+        let listed =
+            crate::mcp_face::tools_list(&registry, &json!({ "session": id })).expect("lists");
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("a name"))
+            .collect();
+        assert!(names.contains(&"module_overview"), "{names:?}");
+        assert!(
+            !names.contains(&"write_apply") && !names.contains(&"live_stacks"),
+            "the file session's grant is the read-only set: {names:?}"
+        );
+    }
+
+    /// `write` is refused for a file session, a directory and a missing path
+    /// are refused by name, and `kind: snapshot` is still not a thing.
+    #[test]
+    fn a_file_session_refuses_write_directories_missing_paths_and_snapshots() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"x");
+        let refused = |arguments: Value| {
+            let error = tools_call(
+                &registry,
+                &json!({"name": "session_open", "arguments": arguments}),
+            )
+            .expect_err("refused");
+            assert_eq!(error.code, -32602, "{error:?}");
+            error.message
+        };
+        let message = refused(json!({"kind": "file", "target": scratch.path(), "write": true}));
+        assert!(message.contains("read-only"), "{message}");
+        let dir = std::env::temp_dir();
+        let message = refused(json!({"kind": "file", "target": dir.to_str().expect("utf-8")}));
+        assert!(
+            message.contains("not a regular file") || message.contains("open file"),
+            "{message}"
+        );
+        let message = refused(json!({"kind": "file", "target": "/nonexistent/kotama/file.bin"}));
+        assert!(message.contains("open file"), "{message}");
+        let message = refused(json!({"kind": "snapshot", "target": "whatever"}));
+        assert!(message.contains("refused by name"), "{message}");
+        assert_eq!(registry.len(), 0, "nothing was registered");
+    }
+
+    /// A live session's status says its kind too, so the two read alike.
+    #[test]
+    fn a_live_session_status_names_its_kind() {
+        let registry = Registry::new();
+        let status = tools_call(
+            &registry,
+            &json!({"name": "session_status", "arguments": {"session_id": format!("s{}", self_pid())}}),
+        )
+        .expect_err("not opened yet");
+        assert_eq!(status.code, -32602);
+        tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "session_open", "arguments": {"kind": "pid", "target": self_pid().to_string()}}),
+        ).expect("opens"));
+        let status = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "session_status", "arguments": {"session_id": format!("s{}", self_pid())}}),
+        ).expect("status"));
+        assert_eq!(status["target"]["kind"], "pid");
+        assert!(status["target"]["pid"].is_u64());
     }
 
     #[test]
@@ -1403,17 +1602,6 @@ mod tests {
         assert!(registry.is_empty(), "no session was opened");
     }
 
-    #[test]
-    fn a_file_target_is_refused_by_name() {
-        let registry = Registry::new();
-        let error = tools_call(
-            &registry,
-            &json!({ "name": "session_open", "arguments": { "kind": "file", "target": "/bin/true" } }),
-        )
-        .expect_err("not served");
-        assert_eq!(error.code, -32602);
-        assert!(error.message.contains("file"), "{error:?}");
-    }
     /// The grant reported is the one the registry holds, not a constant. A
     /// session registered through the public API with a write capability - the
     /// same shape `session_open(write: true)` builds - must be reported as holding it.

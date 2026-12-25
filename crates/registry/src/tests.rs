@@ -2064,3 +2064,104 @@ fn evidence_get_answers_the_call_sites_of_a_call_target() {
         "{unknown:?}"
     );
 }
+
+/// A file under the temp dir, removed when dropped. No dev-dependency for
+/// it: the name carries the pid and a counter so parallel tests never meet.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(bytes: &[u8]) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kotama-registry-file-{}-{}.bin",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, bytes).expect("writes the scratch file");
+        Self(path)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().expect("a utf-8 temp path")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A file session is registered by path, holds no handle, is audited like
+/// a live one, closes with the same door, and counts as a session.
+#[test]
+fn a_file_session_is_registered_audited_closed_and_counted() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"not an image, but a file");
+    let reference = registry
+        .open_file("f1", scratch.path())
+        .expect("a readable file registers");
+    assert_eq!(reference.path, scratch.path());
+    assert_eq!(reference.grant, Grant::read_only());
+    assert_eq!(registry.file_reference("f1").as_ref(), Some(&reference));
+    assert_eq!(registry.len(), 1, "a file session is a session");
+    // The id space is shared: a live id is not a file and vice versa.
+    assert!(
+        registry.reference("f1").is_none(),
+        "no live handle behind it"
+    );
+    assert_eq!(
+        registry.authorize_file("f1", Capability::ReadMemory),
+        Verdict::Allowed
+    );
+    assert_eq!(
+        registry.authorize_file("f1", Capability::WriteMemory),
+        Verdict::Refused,
+        "a file session is read-only"
+    );
+    assert_eq!(
+        registry.authorize("f1", Capability::ReadMemory),
+        Verdict::Unknown
+    );
+    assert_eq!(
+        registry.authorize_file("ghost", Capability::ReadMemory),
+        Verdict::Unknown
+    );
+    assert!(registry.close("f1"));
+    assert!(registry.file_reference("f1").is_none());
+    assert!(!registry.close("f1"), "closing twice says so");
+    assert_eq!(registry.len(), 0);
+}
+
+/// A directory, a missing path and a taken id are refused by name, and the
+/// id is taken across both tables.
+#[test]
+fn a_file_session_refuses_what_is_not_a_file_and_taken_ids() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    let dir = std::env::temp_dir();
+    let err = registry
+        .open_file("d", dir.to_str().expect("utf-8"))
+        .expect_err("a directory");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    let err = registry
+        .open_file("m", "/nonexistent/kotama/file.bin")
+        .expect_err("missing");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    registry.open_file("f", scratch.path()).expect("first");
+    let err = registry
+        .open_file("f", scratch.path())
+        .expect_err("duplicate");
+    assert!(
+        matches!(err, FileOpenError::Register(RegisterError::DuplicateId(_))),
+        "{err}"
+    );
+    // A live session's id is taken too - open one on this very process.
+    let me = i32::try_from(std::process::id()).expect("a small pid");
+    registry.open_read_only("live", me).expect("live");
+    let err = registry
+        .open_file("live", scratch.path())
+        .expect_err("live id");
+    assert!(matches!(err, FileOpenError::Register(_)), "{err}");
+}

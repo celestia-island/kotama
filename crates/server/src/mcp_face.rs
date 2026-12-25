@@ -80,12 +80,17 @@ pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcE
     let grant = match params.get("session").and_then(Value::as_str) {
         None => kotama_proto::Grant::read_only(),
         Some(session) => {
-            let Some(reference) = registry.reference(session) else {
-                return Err(JsonRpcError::invalid_params(&format!(
-                    "tools/list: unknown session {session}"
-                )));
-            };
-            reference.grant.clone()
+            // A file session is listed by its own grant, from its own table.
+            if let Some(file) = registry.file_reference(session) {
+                file.grant
+            } else {
+                let Some(reference) = registry.reference(session) else {
+                    return Err(JsonRpcError::invalid_params(&format!(
+                        "tools/list: unknown session {session}"
+                    )));
+                };
+                reference.grant
+            }
         }
     };
     // The gate is `registered_for`, and the grant it is given is the registry's

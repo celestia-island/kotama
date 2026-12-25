@@ -45,6 +45,48 @@ pub struct Registered {
     pub reference: SessionRef,
 }
 
+/// A file session's serialisable reference: an id, the path, the grant.
+///
+/// A file has no pid and no boot token, so it is not a [`SessionRef`] - that
+/// one is minted from a live handle. This is what the face and a client hold
+/// for a file: where it is and what may be done with it. No handle anywhere.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub struct FileRef {
+    /// The session id, minted by the registry.
+    pub id: String,
+    /// The path the session was opened on, as given.
+    pub path: String,
+    /// Always the read-only set today: a file session cannot be opened for
+    /// writing - patching a file on disk is a different act than patching a
+    /// process, and gets its own door.
+    pub grant: Grant,
+}
+
+/// One file session in the registry's `files` table.
+struct FileRegistered {
+    reference: FileRef,
+}
+
+/// Why a file session could not be opened.
+#[derive(Debug)]
+pub enum FileOpenError {
+    /// The path is not a regular file that can be read.
+    NotFile(std::io::Error),
+    /// The id is already registered - as a live session or a file one.
+    Register(RegisterError),
+}
+
+impl std::fmt::Display for FileOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFile(error) => write!(f, "open file: {error}"),
+            Self::Register(error) => write!(f, "register: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for FileOpenError {}
+
 /// What a decision was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Verdict {
@@ -614,6 +656,9 @@ pub struct Registry {
 
 struct State {
     sessions: HashMap<String, Registered>,
+    /// 文件会话：键是会话 id。与 `sessions` 分表——`Registered` 绑活体句柄，
+    /// 文件没有句柄；两本账共用同一把锁和同一本审计。
+    files: HashMap<String, FileRegistered>,
     audit: Vec<Decision>,
     /// 扫描会话：键是 `scan_id`（`scan_next` 只拿得到它）。
     scans: HashMap<String, StoredScan>,
@@ -677,6 +722,7 @@ impl Registry {
             scan_guard: Mutex::new(()),
             state: Mutex::new(State {
                 sessions: HashMap::new(),
+                files: HashMap::new(),
                 audit: Vec::new(),
                 scans: HashMap::new(),
                 next_scan_id: 0,
@@ -728,6 +774,81 @@ impl Registry {
             Grant::read_only().with(Capability::WriteMemory),
         )
         .map_err(OpenError::Register)
+    }
+
+    /// Open a **file** session: `path` on disk, read-only, no process handle.
+    ///
+    /// The catalog's `session_open kind: file` lands here. The path must be a
+    /// regular file that can be opened for reading - checked now, so a path
+    /// that is a directory, missing or unreadable is refused by name rather
+    /// than at the first tool call. The id must be free in **both** tables: a
+    /// live session and a file one never share an id. The grant is the
+    /// read-only set; the `write` flag is refused here (patching a file on disk
+    /// is a different act than patching a process, and gets its own door).
+    ///
+    /// # Errors
+    /// [`FileOpenError::NotFile`] when the path is not a readable regular file;
+    /// [`FileOpenError::Register`] when the id is taken.
+    pub fn open_file(
+        &self,
+        id: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Result<FileRef, FileOpenError> {
+        let id = id.into();
+        let path = path.into();
+        // mutate: M115 (an unreadable path is registered as a file session)
+        let file = std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;
+        let meta = file.metadata().map_err(FileOpenError::NotFile)?;
+        if !meta.is_file() {
+            return Err(FileOpenError::NotFile(std::io::Error::other(
+                "not a regular file",
+            )));
+        }
+        let reference = FileRef {
+            id: id.clone(),
+            path,
+            grant: Grant::read_only(),
+        };
+        let mut state = self.lock();
+        // mutate: M116 (a file session may take a live session's id)
+        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        state.files.insert(
+            id,
+            FileRegistered {
+                reference: reference.clone(),
+            },
+        );
+        Ok(reference)
+    }
+
+    /// The file session's reference, if `id` is one.
+    #[must_use]
+    pub fn file_reference(&self, id: &str) -> Option<FileRef> {
+        self.lock().files.get(id).map(|file| file.reference.clone())
+    }
+
+    /// Is this file session allowed that capability? Audited like every
+    /// decision, in the same critical section, in the same book.
+    ///
+    /// The id space is shared with live sessions, so a live id asked here is
+    /// `Unknown` to this door - and a file id asked of [`authorize`](Self::authorize)
+    /// is `Unknown` there. Each door only knows its own table.
+    pub fn authorize_file(&self, id: &str, capability: Capability) -> Verdict {
+        let mut state = self.lock();
+        // mutate: M117 (authorize_file answers from anything but the registered grant)
+        let verdict = match state.files.get(id) {
+            Some(file) if file.reference.grant.has(capability) => Verdict::Allowed,
+            Some(_) => Verdict::Refused,
+            None => Verdict::Unknown,
+        };
+        state.audit.push(Decision {
+            session: id.to_string(),
+            capability,
+            verdict,
+        });
+        verdict
     }
 
     /// Register a live session under `id` with the grant it is given.
@@ -1571,10 +1692,11 @@ impl Registry {
         self.lock().sessions.get(id).map(|r| r.reference.clone())
     }
 
-    /// How many sessions are registered.
+    /// How many sessions are registered, live and file alike.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.lock().sessions.len()
+        let state = self.lock();
+        state.sessions.len() + state.files.len()
     }
 
     /// True when nothing is registered.
@@ -1598,7 +1720,9 @@ impl Registry {
         state.plans.retain(|_, plan| plan.session_id != id);
         // mutate: M11 (close keeps the baseline: a whole snapshot leaked)
         state.baselines.remove(id);
-        state.sessions.remove(id).is_some()
+        // mutate: M118 (close keeps the file session)
+        let file = state.files.remove(id).is_some();
+        state.sessions.remove(id).is_some() || file
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
