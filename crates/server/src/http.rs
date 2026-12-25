@@ -4,12 +4,13 @@
 //! The TCP face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
 //! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
-//! here, the MCP methods - `tools/list` from [`crate::mcp_face`], `tools/call`
-//! from [`crate::mcp_call`] - are registered under their protocol names beside the
-//! `kotama.` ones; the line face (`face`, which both the socket and stdio run)
-//! routes the same two names to the same two functions. No router is written here. The bind policy is the TCP
-//! face's, unchanged: loopback and private ranges by default, a public address
-//! only when named.
+//! here, the MCP methods - the `initialize` / `ping` handshake and `tools/list`
+//! from [`crate::mcp_face`], `tools/call` from [`crate::mcp_call`] - are
+//! registered under their protocol names beside the `kotama.` ones; the line face
+//! (`face`, which both the socket and stdio run) routes the same names to the
+//! same functions. No router is written here. The bind policy is the TCP face's,
+//! unchanged: loopback and private ranges by default, a public address only when
+//! named.
 //!
 //! What differs from the TCP face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
@@ -45,6 +46,15 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
     map = map.method(crate::mcp_call::TOOLS_CALL, move |params| {
         let mcp = Arc::clone(&mcp);
         blocking(move || crate::mcp_call::tools_call(&mcp, &params))
+    });
+    // The handshake's two request methods. `notifications/initialized` is a
+    // notification: plana's router answers it with `id: null` and -32601, where
+    // the line face stays silent - see the test below.
+    map = map.method(crate::mcp_face::INITIALIZE, |_params| async {
+        Ok(crate::mcp_face::initialize())
+    });
+    map = map.method(crate::mcp_face::PING, |_params| async {
+        Ok(crate::mcp_face::ping())
     });
     for method in crate::face::METHODS {
         let name = format!("{METHOD_PREFIX}{method}");
@@ -196,6 +206,7 @@ impl std::error::Error for ServeError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::face::handle;
     use crate::policy::BindPolicy;
 
     /// One raw HTTP POST, returning the parsed JSON body of the reply.
@@ -277,6 +288,70 @@ mod tests {
             assert!(status.contains("400"), "{body:?}: {status} {text}");
             assert!(text.contains(want), "{body:?}: expected {want} in {text}");
         }
+        server.shutdown().await;
+    }
+
+    /// The handshake's two methods are wired here as on the line face: both
+    /// answer over a real socket, and each with the other method's shape - the
+    /// wiring, not the function, is what this pins: dropping the ping route, or
+    /// answering ping with initialize's shape, went green through every other test.
+    ///
+    /// MUT:http-ping-unwired (the ping route answers initialize's shape instead:
+    /// this test must redden on the `{}` it expects)
+    #[tokio::test]
+    async fn the_handshake_is_wired_on_the_http_face() {
+        let server = serve_http(
+            Arc::new(Registry::new()),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let addr = server.local_addr();
+        let init = post(
+            addr,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+        )
+        .await;
+        assert_eq!(
+            init["result"]["protocolVersion"],
+            crate::mcp_face::PROTOCOL_VERSION
+        );
+        assert!(
+            init["result"]["capabilities"].get("tools").is_some(),
+            "{init}"
+        );
+        let pong = post(addr, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#).await;
+        assert_eq!(pong["result"], Value::Object(Default::default()), "{pong}");
+        assert!(pong["result"].get("protocolVersion").is_none(), "{pong}");
+        server.shutdown().await;
+    }
+
+    /// `notifications/initialized` on this face is what plana's router makes of
+    /// any unregistered notification: a `-32601` envelope with `id: null`, not
+    /// the line face's silence. The handshake does not change that, and the
+    /// two faces are documented as differing here.
+    #[tokio::test]
+    async fn the_initialized_notice_is_a_null_id_error_on_this_face() {
+        let server = serve_http(
+            Arc::new(Registry::new()),
+            "127.0.0.1:0".parse().expect("loopback"),
+            &BindPolicy::lan_only(),
+        )
+        .await
+        .expect("binds");
+        let reply = post(
+            server.local_addr(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .await;
+        assert_eq!(reply["id"], Value::Null, "{reply}");
+        assert_eq!(reply["error"]["code"], -32601, "{reply}");
+        assert!(handle(
+            &Registry::new(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+        )
+        .is_none());
         server.shutdown().await;
     }
 
