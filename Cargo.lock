@@ -2118,13 +2118,16 @@ dependencies = [
  "kotama-pack",
  "kotama-proto",
  "kotama-proxy",
+ "kotama-registry",
  "kotama-resource",
  "kotama-runtime-mount",
  "kotama-runtime-resolve",
  "kotama-scan",
+ "kotama-server",
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "tokio",
 ]
 
 [[package]]

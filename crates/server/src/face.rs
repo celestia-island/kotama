@@ -128,8 +128,19 @@ pub fn serve(
 /// Answer every line on one connection until the peer closes it.
 fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
-    let mut writer = stream.try_clone()?;
-    for line in BufReader::new(stream).lines() {
+    let writer = stream.try_clone()?;
+    serve_lines(registry, BufReader::new(stream), writer)
+}
+
+/// Answer every line a reader yields until it ends, writing each reply as one
+/// line - the one loop both transports run: a socket ([`serve`]) and a pair of
+/// pipes ([`serve_stdio`]). Blank lines are skipped; a notification gets no reply.
+fn serve_lines(
+    registry: &Registry,
+    reader: impl BufRead,
+    mut writer: impl Write,
+) -> std::io::Result<()> {
+    for line in reader.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
@@ -140,6 +151,23 @@ fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Serve the face over the standard streams: one JSON-RPC request per line on
+/// stdin, one reply per line on stdout, until stdin ends. This is the MCP
+/// `stdio` transport's shape, and it binds no address, so no policy is asked.
+///
+/// Diagnostics never go to stdout - a line there would be read as a reply - so
+/// the caller keeps stderr for itself.
+///
+/// # Errors
+/// A read or write failure on either stream; EOF is `Ok`.
+pub fn serve_stdio(registry: &Registry) -> std::io::Result<()> {
+    serve_lines(
+        registry,
+        BufReader::new(std::io::stdin().lock()),
+        std::io::stdout().lock(),
+    )
 }
 
 /// One request line to zero or one JSON-RPC response, as text.
@@ -201,9 +229,30 @@ fn answer(registry: &Registry, request: JsonRpcRequest) -> Option<String> {
     let is_notification = request.id.is_none();
     let id = request.id.unwrap_or(Id::Null);
     let Some(method) = request.method.strip_prefix(METHOD_PREFIX) else {
-        // Unknown or out of prefix: nothing to act on, so no audit entry — and
-        // for a notification, no reply.
+        // The MCP methods live beside the prefix under their protocol names - an
+        // MCP client says `tools/list`, not `kotama.tools/list`. They run the same
+        // two functions the HTTP face registers, so what they answer does not
+        // depend on the transport. Any other name is unknown: nothing to act on,
+        // so no audit entry - and for a notification, no reply.
         // mutate: M14 (an out-of-prefix notification is answered)
+        let params = request.params.clone().unwrap_or(Value::Null);
+        let params = if params.is_null() { json!({}) } else { params };
+        let mcp = match request.method.as_str() {
+            crate::mcp_face::TOOLS_LIST => Some(crate::mcp_face::tools_list(registry, &params)),
+            // mutate: M113 (tools/call on the line face is answered by tools_list)
+            crate::mcp_call::TOOLS_CALL => Some(crate::mcp_call::tools_call(registry, &params)),
+            _ => None,
+        };
+        if let Some(answer) = mcp {
+            // mutate: M112 (an MCP notification is answered)
+            if is_notification {
+                return None;
+            }
+            return Some(match answer {
+                Ok(result) => reply(id, result),
+                Err(error) => reply_error(id, error),
+            });
+        }
         if is_notification {
             return None;
         }
@@ -840,5 +889,72 @@ mod tests {
             .iter()
             .all(|n| parse_capability(n.as_str().unwrap()).is_some()));
         assert_eq!(result["target"]["pid"], json!(std::process::id() as i64));
+    }
+
+    /// The stdio transport is the same loop as the socket one, over a pair of
+    /// pipes: every request line gets one reply line, a notification gets none,
+    /// a blank line is skipped, and EOF ends the run cleanly. Nothing is bound.
+    #[test]
+    fn serve_lines_answers_each_request_and_skips_the_rest() {
+        let registry = Registry::new();
+        let first = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+        let notice = r#"{"jsonrpc":"2.0","method":"kotama.health"}"#;
+        let second = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        let input = format!("\n{first}\n{notice}\n{second}\n");
+        let mut output: Vec<u8> = Vec::new();
+        serve_lines(
+            &registry,
+            std::io::Cursor::new(input.as_bytes()),
+            &mut output,
+        )
+        .expect("EOF is not an error");
+        let lines: Vec<&str> = output
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(std::str::from_utf8)
+            .map(|l| l.expect("utf-8"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "two requests, one notification, one blank: {output:?}"
+        );
+        for (index, line) in lines.iter().enumerate() {
+            let reply: JsonRpcResponse = serde_json::from_str(line).expect("a JSON-RPC reply");
+            assert_eq!(reply.id, Id::Number((index as i64) + 1), "{line}");
+        }
+    }
+
+    /// The MCP methods answer on the line face (stdio and the socket run the
+    /// same loop) under their protocol names - the same two functions the HTTP
+    /// face registers, so the transport does not decide what they say. An
+    /// unknown name is still method-not-found, and an MCP notification, like
+    /// every notification, gets no reply.
+    #[test]
+    fn the_mcp_methods_answer_on_the_line_face_by_name() {
+        let registry = Registry::new();
+        // `tools/list` without a session is refused by name - which proves the
+        // request reached `tools_list` and not the method-not-found branch.
+        let reply = parse(&registry, &call("r", "tools/list", json!({})));
+        let error = reply.error.expect("refused");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("needs a session"), "{error:?}");
+        // `tools/call` for an unknown tool is refused by name too.
+        let reply = parse(
+            &registry,
+            &call("r", "tools/call", json!({"name": "frobnicate"})),
+        );
+        let error = reply.error.expect("refused");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("frobnicate"), "{error:?}");
+        // A name that is neither a kotama method nor an MCP one is not found.
+        let reply = parse(&registry, &call("r", "launch_missiles", Value::Null));
+        assert_eq!(reply.error.expect("not found").code, -32601);
+        // An MCP notification is acted on but not answered.
+        let line = r#"{"jsonrpc":"2.0","method":"tools/list","params":{}}"#;
+        assert!(
+            handle(&registry, line).is_none(),
+            "a notification gets no reply"
+        );
     }
 }

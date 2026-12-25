@@ -50,8 +50,10 @@ pub mod mcp_call;
 pub mod mcp_face;
 pub mod policy;
 
-pub use face::{serve, ServeError, Server};
+pub use face::{serve, serve_stdio, ServeError, Server};
 pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
 pub use mcp_call::{tools_call, TOOLS_CALL};
 pub use mcp_face::{tools_list, TOOLS_LIST};
-pub use policy::{BindPolicy, BindRefusal};
+pub use policy::{
+    from_config as bind_policy_from_config, BindPolicy, BindRefusal, PolicyConfigError,
+};

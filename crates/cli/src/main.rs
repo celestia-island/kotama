@@ -1,7 +1,7 @@
 //! kotama 命令行入口。
 //!
 //! 已实现：`analyze <path> [--decompile] [--limit N]`（静态管线 P0）。
-//! 分期接线中：`live` / `pack` / `serve`（设计案 `_reports/reveng-toolkit-20261123/PLAN.md`）。
+//! `serve` 起 MCP 面（stdio / HTTP）；设计案 `_reports/reveng-toolkit-20261123/PLAN.md`。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -26,6 +26,7 @@ mod hook;
 mod proxy;
 mod resource;
 mod runtime;
+mod serve;
 
 const USAGE: &str = "\
 kotama — static dissection and live instrumentation for binaries
@@ -87,7 +88,8 @@ Commands:
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
                            Extract verbatim bytes or decoded text (feature-gated)
-  serve                    Start the service surface (web UI + MCP)       (not wired yet)
+  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP);
+                           default --stdio, one JSON-RPC request per line until stdin ends;
 
 Options:
   -h, --help              Print this help
@@ -120,6 +122,7 @@ fn main() -> ExitCode {
         Some("proxy") => proxy::run(&args.collect::<Vec<_>>()),
         Some("runtime") => runtime::run(&args.collect::<Vec<_>>()),
         Some("resource") => resource::run(&args.collect::<Vec<_>>()),
+        Some("serve") => serve::run(&args.collect::<Vec<_>>()),
         Some(command) => {
             eprintln!("kotama: unknown command `{command}`\n\n{USAGE}");
             ExitCode::from(2)
