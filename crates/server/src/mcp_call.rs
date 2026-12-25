@@ -115,6 +115,26 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
     }
 }
 
+/// A file target is resolved before anything else: refused when relative (the
+/// face has no cwd a caller could reason about - the registry refuses the same
+/// way), then canonicalized so a symlink, a './' prefix or a folded '..' is the
+/// same file and so the same session. The minted id, the open and the
+/// idempotence check all use the resolved form.
+fn resolve_file_target(target: &str) -> Result<String, JsonRpcError> {
+    if std::path::Path::new(target).is_relative() {
+        return Err(JsonRpcError::invalid_params(
+            "session_open: a relative path; give the file's absolute path",
+        ));
+    }
+    let resolved = std::fs::canonicalize(target).map_err(|error| {
+        JsonRpcError::invalid_params(&format!("session_open: open file: {error}"))
+    })?;
+    resolved
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| JsonRpcError::invalid_params("session_open: not a utf-8 path"))
+}
+
 fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
     let kind = arguments.get("kind").and_then(Value::as_str);
     let target = arguments.get("target").and_then(Value::as_str);
@@ -124,14 +144,8 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
         ));
     };
     if kind == "file" {
-        // Resolved before the id is minted: a symlink, a './' prefix or a folded
-        // '..' is the same file and so the same session.
-        let resolved = std::fs::canonicalize(target)
-            .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
-        let resolved = resolved
-            .to_str()
-            .ok_or_else(|| JsonRpcError::invalid_params("session_open: not a utf-8 path"))?;
-        return open_file_session(registry, &file_session_id(resolved), resolved, arguments);
+        let resolved = resolve_file_target(target)?;
+        return open_file_session(registry, &file_session_id(&resolved), &resolved, arguments);
     }
     // A snapshot is not a file and not a process: it is refused by name until
     // the snapshot format exists.
@@ -1432,16 +1446,8 @@ fn open_file_session(
             "session_open: a file session is read-only; write is not taken for kind file",
         ));
     }
-    // The path is resolved once here, and the id, the open and the idempotence
-    // check below all use the resolved form - so a symlink to the file, a
-    // './' prefix or a folded '..' is the same session as the file itself.
-    // An unresolvable path is refused by name; the registry would refuse it
-    // the same way.
-    let resolved = std::fs::canonicalize(path)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("session_open: {error}")))?;
-    let path = resolved
-        .to_str()
-        .ok_or_else(|| JsonRpcError::invalid_params("session_open: not a utf-8 path"))?;
+    let path = resolve_file_target(path)?;
+    let path = path.as_str();
     let reference = match registry.open_file(id, path) {
         Ok(reference) => reference,
         // The id is the path's hash, so the same path asks for the same session:
@@ -1627,10 +1633,7 @@ mod tests {
             "{message}"
         );
         let message = refused(json!({"kind": "file", "target": "/nonexistent/kotama/file.bin"}));
-        assert!(
-            message.contains("open file") || message.contains("No such file"),
-            "{message}"
-        );
+        assert!(message.contains("open file"), "{message}");
         let message = refused(json!({"kind": "snapshot", "target": "whatever"}));
         assert!(message.contains("refused by name"), "{message}");
         assert_eq!(registry.len(), 0, "nothing was registered");
@@ -1958,6 +1961,21 @@ mod tests {
                 .any(|d| d.session == id && d.verdict == kotama_registry::Verdict::Allowed),
             "{audit:?}"
         );
+    }
+
+    /// The face refuses a relative file target the same way the registry does:
+    /// the face has no cwd a caller could reason about.
+    #[test]
+    fn session_open_refuses_a_relative_file_target() {
+        let registry = Registry::new();
+        let error = tools_call(
+            &registry,
+            &json!({"name": "session_open", "arguments": {"kind": "file", "target": "Cargo.toml"}}),
+        )
+        .expect_err("relative");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("relative"), "{}", error.message);
+        assert_eq!(registry.len(), 0);
     }
 
     /// Two paths can be made to share an id - FNV-1a is linear and 64 bits is
