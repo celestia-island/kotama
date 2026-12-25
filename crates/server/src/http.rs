@@ -69,11 +69,13 @@ pub fn method_map(registry: Arc<Registry>) -> RpcMethodMap {
 
 /// Run one synchronous handler on the blocking pool and await its answer.
 ///
-/// axum's `serve` awaits each connection's handling in turn rather than
-/// spawning it, so a handler that does its work inline - and every handler
-/// here does, some of it for eighty seconds on a large image - would hold up
-/// every connection behind it, the plain 404s included. Off the runtime, the
-/// task yields at the first poll and the next connection is served meanwhile.
+/// The handlers here are synchronous and some run for eighty seconds on a
+/// large image. Run inline on the runtime, such a handler holds its worker for
+/// the whole run: on a current-thread runtime that is the only worker, and
+/// every other connection - the plain 404s included - waits behind it (measured:
+/// an 8 s `func_list` delayed a `kotama.health` on another connection by 7.6 s).
+/// The connections are concurrent either way; axum spawns each one. Off the
+/// runtime, the task yields at the first poll and the worker is free meanwhile.
 /// A panicking or cancelled handler surfaces as an internal error, not as a
 /// hung request.
 async fn blocking<T, F>(work: F) -> Result<T, JsonRpcError>
@@ -702,15 +704,23 @@ mod tests {
     }
 
     /// A handler's work runs on the blocking pool, not on the runtime: while one
-    /// handler sleeps, another on the same server answers at once. Pinned because
-    /// axum's `serve` awaits each connection in turn - a handler that worked
-    /// inline held up every connection behind it (measured: an 8 s `func_list`
-    /// made a `kotama.health` on another connection wait 7.6 s).
+    /// handler sleeps, another answers at once. Pinned because a handler that
+    /// worked inline held the runtime's only worker (on the CLI's then
+    /// current-thread runtime) for its whole run - measured: an 8 s `func_list`
+    /// made a `kotama.health` on another connection wait 7.6 s. The connections
+    /// themselves were always concurrent (axum spawns each one); the worker was
+    /// the bottleneck.
     ///
     /// MUT:inline-handler (the handler run inline on the runtime instead of
     /// through `spawn_blocking`: the fast one waits for the slow one to reddens)
     #[tokio::test]
     async fn a_slow_handler_does_not_hold_up_another_connection() {
+        // The clock starts before the slow one is even spawned: on this
+        // test's current-thread runtime, a handler that ran its work inline
+        // would hold the one worker for its whole sleep the moment the slow
+        // task is first polled, and the fast one's wait would include it. The
+        // 50 ms pause is what hands the runtime to the slow task first.
+        let started = std::time::Instant::now();
         let slow = tokio::spawn(async {
             blocking(move || {
                 std::thread::sleep(std::time::Duration::from_millis(600));
@@ -718,10 +728,7 @@ mod tests {
             })
             .await
         });
-        // Give the slow one time to start blocking its thread before the fast
-        // one is polled, so the fast one is provably the one that comes second.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        let started = std::time::Instant::now();
         blocking(move || {
             std::thread::sleep(std::time::Duration::from_millis(50));
             Ok::<_, JsonRpcError>(())
@@ -737,8 +744,10 @@ mod tests {
         slow.await.expect("the slow one finishes").expect("ok");
     }
 
-    /// The same over a real socket: a method that takes a while on one
-    /// connection does not delay `kotama.health` on another.
+    /// The transport serves connections concurrently: a request whose body
+    /// arrives late on one connection - hyper is waiting for bytes, no handler
+    /// is running - does not delay `kotama.health` on another. This pins the
+    /// transport, not the handler offload (the test above does that).
     #[tokio::test]
     async fn health_on_a_second_connection_does_not_wait_for_a_slow_method() {
         let registry = Arc::new(Registry::new());

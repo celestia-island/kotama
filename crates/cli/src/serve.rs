@@ -88,12 +88,11 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // A multi-thread runtime: the handlers run their work inline on the
-    // runtime (the face does not yet push the heavy ones onto
-    // `spawn_blocking`), so on a current-thread runtime one slow call - an
-    // `xref_query` over a large image is 80 s - would stall every other
-    // connection and the accept loop with it. With workers, it stalls only
-    // the worker it landed on.
+    // A multi-thread runtime, belt and braces with the face's own offload: the
+    // handlers run on the blocking pool (`http.rs`'s `blocking`), so a slow
+    // call - an `xref_query` over a large image is 80 s - never holds a runtime
+    // worker; should one ever run inline again, the workers keep the stall to
+    // one of them instead of the whole runtime, as a current-thread one would.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
