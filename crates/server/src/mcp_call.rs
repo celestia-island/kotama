@@ -236,24 +236,32 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     Ok(json!({ "modules": modules }))
 }
 
-/// `module_overview`: one module's container, architecture, entry, loads and
-/// libraries, read off the image **as the target maps it now** - through the
-/// program headers and the dynamic section, since the process never maps the
-/// section table the file has. The facts are the live view's own.
-///
-/// The host checks the id when it locates the image (the fingerprint is the
-/// image's), so a module replaced under the session is refused there, by name,
-/// before any fact is read.
-/// A file session's module: the file on disk, parsed. The `module_id` the
-/// catalog's uris carry is the file's content fingerprint - the same id
-/// `kotama cfg` reports - so `kotama://<module_id>/<rva>` and every answer agree.
-fn file_module(registry: &Registry, session_id: &str) -> Option<kotama_image::LoadedModule> {
-    let file = registry.file_reference(session_id)?;
+/// A file session's module: through the registry's read door - the
+/// "ReadMemory" verdict on the file table, audited - then the file on disk,
+/// parsed. Every file-side tool goes through here, so every file read is a
+/// recorded decision.
+fn file_module(
+    registry: &Registry,
+    session_id: &str,
+) -> Result<(kotama_registry::FileRef, kotama_image::LoadedModule), kotama_registry::FileReadError>
+{
+    let file = registry.file_read_door(session_id)?;
     kotama_cfg::load_module(&file.path)
-        .ok()
-        .map(|(module, _)| module)
+        .map(|(module, _)| (file, module))
+        .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
+/// A refused or failed file read, in the face's words: a denial carries the
+/// registry's own message; a failed read is folded so the OS's words do not
+/// say which paths exist.
+fn file_refusal(error: kotama_registry::FileReadError) -> JsonRpcError {
+    match error {
+        kotama_registry::FileReadError::Denied(_) => {
+            JsonRpcError::invalid_params(&error.to_string())
+        }
+        _ => JsonRpcError::invalid_params("the file could not be read"),
+    }
+}
 /// The module id a file session answers under: the parsed file's fingerprint.
 fn file_module_id(module: &kotama_image::LoadedModule) -> String {
     module.module_id().to_hex()
@@ -303,11 +311,7 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
     // A file session has one module - the file - and its id is the session's. The
     // facts come from the file on disk, in the same fields the live door answers.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).ok_or_else(|| {
-            JsonRpcError::invalid_params(
-                "module_overview: the file is not an image this face parses",
-            )
-        })?;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "module_overview: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
@@ -379,6 +383,9 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
             "func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)",
         ));
     }
+    // On a file the name is honoured: the file has a symbol table. A live
+    // image has no names, so the refusal above stands for it.
+    let name_contains = arguments.get("name_contains").and_then(Value::as_str);
     let evidence = arguments.get("evidence").and_then(Value::as_str);
     let addr_range = match arguments.get("addr_range") {
         Some(Value::Array(range)) if range.len() == 2 => {
@@ -416,9 +423,7 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     // table comes from the file through the registry's file door. Everything after
     // this point - the cursor, the filters, the page - is the same for both doors.
     let functions = if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).ok_or_else(|| {
-            JsonRpcError::invalid_params("func_list: the file is not an image this face parses")
-        })?;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_list: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
@@ -455,6 +460,15 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         }
         if let Some(wanted) = evidence {
             if !entry.evidence.iter().any(|e| e.short() == wanted) {
+                continue;
+            }
+        }
+        if let Some(needle) = name_contains {
+            if !entry
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains(needle))
+            {
                 continue;
             }
         }
@@ -544,9 +558,7 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // A file session: the page and the pseudo-C from the file, with its symbol
     // table - the live page is built without one, and this is the fuller read.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).ok_or_else(|| {
-            JsonRpcError::invalid_params("func_detail: the file is not an image this face parses")
-        })?;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_detail: a file session has one module; the uri names {key:?}"
@@ -633,9 +645,7 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     // `live_xrefs` takes any `AddressSpace`, and the file's base is its link-time
     // one, not an ASLR address.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).ok_or_else(|| {
-            JsonRpcError::invalid_params("xref_query: the file is not an image this face parses")
-        })?;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "xref_query: a file session has one module; the uri names {key:?}"
@@ -1162,9 +1172,7 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     // A file session: the same rules answered on the file - its symbol and unwind
     // tables are there where a live image has none.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).ok_or_else(|| {
-            JsonRpcError::invalid_params("evidence_get: the file is not an image this face parses")
-        })?;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "evidence_get: a file session has one module; the evidence_id names {key:?}"
@@ -1700,7 +1708,14 @@ mod tests {
         )
         .expect("second page"));
         assert!(second["count"].as_u64().unwrap() > 0);
-        // name_contains is honoured on a file (refused on a live image).
+        // The filter is a filter: a needle that matches nothing answers zero,
+        // and a needle taken from a row's own name answers at least that row.
+        let miss = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id, "name_contains": "zzz-no-such-name"}}),
+        )
+        .expect("no match"));
+        assert_eq!(miss["count"], 0, "{miss}");
         let some_name = rows
             .iter()
             .find_map(|r| r["name"].as_str())
@@ -1712,7 +1727,16 @@ mod tests {
             &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id, "name_contains": needle}}),
         )
         .expect("by name"));
-        assert!(named["count"].as_u64().unwrap() >= 1, "{named}");
+        let hits = named["count"].as_u64().unwrap();
+        assert!(hits >= 1, "{named}");
+        assert!(
+            named["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["name"].as_str().is_some_and(|n| n.contains(&needle))),
+            "{named}"
+        );
         let error = tools_call(
             &registry,
             &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": "not-it"}}),

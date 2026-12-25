@@ -26,7 +26,7 @@
     {
       "name": "M55 name_contains on a live image answers an empty table instead of refusing",
       "file": "s",
-      "find": "    if arguments.get(\"name_contains\").is_some() {\n        return Err(JsonRpcError::invalid_params(\n            \"func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)\",\n        ));\n    }",
+      "find": "    if arguments.get(\"name_contains\").is_some() && registry.file_reference(session_id).is_none() {\n        return Err(JsonRpcError::invalid_params(\n            \"func_list: a live image has no symbol names; name_contains matches nothing here (read the file for names)\",\n        ));\n    }",
       "repl": ""
     }
   ]

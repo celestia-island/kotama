@@ -2270,3 +2270,91 @@ fn proc_paths_are_refused_before_any_stat() {
         .expect("a path that merely contains 'proc' is not refused");
     assert_eq!(registry.len(), 1);
 }
+
+/// The /proc refusal is judged on the resolved path. A literal check on the
+/// first component missed `/tmp/../proc/x`, relative paths and symlinks into
+/// /proc - each of which opened a session on a process's memory or environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_is_refused_through_dots_relative_paths_and_symlinks() {
+    let registry = Registry::new();
+    let refused = |path: &str| {
+        let err = registry.open_file("p", path).expect_err(path);
+        assert!(matches!(err, FileOpenError::Proc), "{path}: {err}");
+    };
+    refused("/tmp/../proc/self/environ");
+    refused("/proc/self/../proc/self/environ");
+    // A symlink in the temp dir pointing into /proc.
+    let link =
+        std::env::temp_dir().join(format!("kotama-registry-proc-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("/proc/self/environ", &link).expect("symlink");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(link.clone());
+    refused(link.to_str().expect("utf-8"));
+    // A relative path is refused before it is resolved: the face has no cwd a
+    // caller could reason about.
+    let err = registry
+        .open_file("r", "proc/self/environ")
+        .expect_err("relative");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    assert_eq!(registry.len(), 0);
+}
+
+/// The file door reads a file whole, so its size is bounded: a sparse file one
+/// byte over the bound is refused by name, and nothing reads it.
+#[test]
+fn a_file_over_the_bound_is_refused_without_being_read() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    file.set_len(MAX_FILE_BYTES + 1).expect("sparsely sizes it");
+    drop(file);
+    let err = registry
+        .open_file("big", scratch.path())
+        .expect_err("over the bound");
+    assert!(
+        matches!(err, FileOpenError::TooLarge { size, max } if size == MAX_FILE_BYTES + 1 && max == MAX_FILE_BYTES),
+        "{err}"
+    );
+    assert_eq!(registry.len(), 0);
+}
+
+/// The read door is a door: an unknown session is refused, and the refusal is
+/// in the audit. The two registry-side file tools go through it first, so with
+/// the session gone each refuses by name instead of reading anything.
+#[test]
+fn the_file_read_door_refuses_without_a_session_and_audits_it() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    registry.open_file("f", scratch.path()).expect("opens");
+    registry.close("f");
+    let before = registry.audit().len();
+    let err = registry.file_read_door("f").expect_err("gone");
+    assert!(matches!(err, FileReadError::Denied(_)), "{err}");
+    let err = registry.file_module_functions("f").expect_err("gone");
+    assert!(matches!(err, FileReadError::Denied(_)), "{err}");
+    let err = registry
+        .file_evidence_get("f", 0, "entry")
+        .expect_err("gone");
+    assert!(
+        matches!(err, FileEvidenceError::Read(FileReadError::Denied(_))),
+        "{err}"
+    );
+    let audit = registry.audit();
+    assert_eq!(audit.len(), before + 3, "each refusal is audited");
+    assert!(
+        audit[before..]
+            .iter()
+            .all(|d| d.session == "f" && d.verdict == Verdict::Unknown),
+        "{audit:?}"
+    );
+}
