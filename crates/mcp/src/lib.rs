@@ -36,7 +36,7 @@ pub const MAX_TOOLS: usize = 24;
 /// How many bytes the whole `tools/list` body may take, serialised.
 ///
 /// About eight times under the incident's ~798 KB. It is reachable — a
-/// catalog of 23 tools with 4 KiB schemas and 400-character descriptions
+/// catalog of 22 tools with 4 KiB schemas and 400-character descriptions
 /// weighs ~102 KiB — and the shipped list weighs 8 KiB, so there is room to
 /// grow and still trip it. A catalog that does fails to build instead of
 /// failing a gateway at runtime.
@@ -46,7 +46,7 @@ pub const MAX_TOTAL_BYTES: usize = 96 * 1024;
 pub const MAX_SCHEMA_BYTES: usize = 4 * 1024;
 
 /// How many characters one tool's description may run. Long enough to list the
-/// `kind` values an agent needs; short enough that 23 of them fit the ceiling.
+/// `kind` values an agent needs; short enough that 22 of them fit the ceiling.
 pub const MAX_DESCRIPTION_CHARS: usize = 400;
 
 /// Which group a tool belongs to — the only grouping the face has.
