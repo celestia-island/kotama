@@ -49,7 +49,7 @@ fn write_tools_are_not_registered_by_default() {
     let report = check().unwrap();
     assert_eq!(
         report.registered_by_default, 19,
-        "19 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 18 of them"
+        "19 carry the static no-change label: every read-only tool plus the two plan precursors; the three that execute a change are not; a fresh session is shown 17 of them"
     );
 }
 

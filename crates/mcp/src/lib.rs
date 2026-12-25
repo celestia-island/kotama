@@ -46,7 +46,7 @@ pub const MAX_TOTAL_BYTES: usize = 96 * 1024;
 pub const MAX_SCHEMA_BYTES: usize = 4 * 1024;
 
 /// How many characters one tool's description may run. Long enough to list the
-/// `kind` values an agent needs; short enough that 23 of them fit the ceiling.
+/// `kind` values an agent needs; short enough that 22 of them fit the ceiling.
 pub const MAX_DESCRIPTION_CHARS: usize = 400;
 
 /// Which group a tool belongs to — the only grouping the face has.
