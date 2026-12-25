@@ -11,6 +11,11 @@ Run by `just skip-audit` after `just gate`. It reads the test output with
 `--nocapture` so the `skip:` lines are visible, groups them by reason, and
 fails if any reason is outside the allow-list. The allow-list is the contract:
 adding a line to it is a decision that the skip is intended, not a fix for red.
+
+The run itself is judged too (2026-12-25): a non-zero exit status, any
+`test result: FAILED` line, or a run that executed no tests is a red audit,
+whatever the skips say. The audit used to read only the skip lines, so a red
+binary whose skips were all allowed - or a shim that ran nothing - came out ok.
 """
 
 from __future__ import annotations
@@ -107,7 +112,72 @@ def selftest() -> int:
         "no llvm-strip binary on this machine",
     ):
         check(f"refused: {reason}", accounted(reason) is None)
+
+    # The run itself is judged too (2026-12-25): the audit used to read only the
+    # skip lines, so a red binary whose skips were all allowed - or a shim that
+    # ran no tests at all - came out `ok`. Each line below is one such run.
+    green = (
+        "running 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured\n"
+        "skip: set KOTAMA_LIVE_E2E=1 to run the live e2e\n"
+    )
+    _, ok = audit(green, 0)
+    check("green run with an accounted skip: ok", ok)
+    _, ok = audit(green, 101)
+    check("red exit status: refused", not ok)
+    _, ok = audit(
+        green[0] + "test result: FAILED. 39 passed; 2 failed; 0 ignored\n" + green[1],
+        0,
+    )
+    check("a FAILED line under a zero status (a wrapper that swallowed it): refused", not ok)
+    _, ok = audit("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e\n", 0)
+    check("a run that executed no tests: refused", not ok)
+    _, ok = audit(green[0] + "skip: fixtures not built\n", 0)
+    check("green run with an unaccounted skip: refused", not ok)
+    lines, ok = audit(green, 0)
+    check("a green run reports ok", ok and any("every skip is an accounted exception" in line for line in lines))
     return failures
+
+
+def audit(text: str, returncode: int) -> tuple[list[str], bool]:
+    """Judge one test run's output: the report lines, and whether the run is green.
+
+    Three things make a run red, and only the first is about skips: a skip reason
+    outside the allow-list; a test binary that failed (the run's exit status, and
+    any `test result: FAILED` line - the status alone is what a wrapper that
+    swallowed a failure would hide); and a run that executed no tests at all,
+    which is what a broken shim or an empty workspace looks like from here.
+    """
+    reasons = collections.Counter(m.group(1).strip() for m in SKIP_LINE.finditer(text))
+    passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
+    failed = sum(int(m.group(1)) for m in re.finditer(r"test result: FAILED\. (\d+) passed", text))
+    failed_lines = len(re.findall(r"^test result: FAILED", text, re.M))
+    lines = [f"skips under gate env: {sum(reasons.values())} across {passed} passing tests"]
+    unaccounted = {}
+    for reason, count in reasons.most_common():
+        allowed = accounted(reason)
+        mark = f"allowed ({allowed})" if allowed else "UNACCOUNTED"
+        lines.append(f"  {count:3}x [{mark}] {reason}")
+        if not allowed:
+            unaccounted[reason] = count
+    ok = True
+    if unaccounted:
+        lines.append(f"\nFAIL {len(unaccounted)} skip reason(s) outside the allow-list")
+        ok = False
+    # The run itself. `--no-fail-fast` keeps going past a failing binary, so the
+    # status is non-zero for any failure - but a FAILED line is counted on its own,
+    # so a wrapper that reports success cannot pass a red binary through.
+    if returncode != 0 or failed_lines:
+        lines.append(
+            f"\nFAIL the test run is not green: cargo exited {returncode}, "
+            f"{failed_lines} binary(ies) with failures ({failed} failed test(s))"
+        )
+        ok = False
+    if passed == 0:
+        lines.append("\nFAIL no test passed: the run executed nothing that counts")
+        ok = False
+    if ok:
+        lines.append("\nok   every skip is an accounted exception")
+    return lines, ok
 
 
 def main() -> int:
@@ -116,22 +186,9 @@ def main() -> int:
         ["cargo", "test", "--workspace", "--all-features", "--no-fail-fast", "--", "--nocapture"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
     )
-    text = proc.stdout + proc.stderr
-    reasons = collections.Counter(m.group(1).strip() for m in SKIP_LINE.finditer(text))
-    passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
-    print(f"skips under gate env: {sum(reasons.values())} across {passed} passing tests")
-    unaccounted = {}
-    for reason, count in reasons.most_common():
-        allowed = accounted(reason)
-        mark = f"allowed ({allowed})" if allowed else "UNACCOUNTED"
-        print(f"  {count:3d}x [{mark}] {reason}")
-        if not allowed:
-            unaccounted[reason] = count
-    if unaccounted:
-        print(f"\nFAIL {len(unaccounted)} skip reason(s) outside the allow-list")
-        return 1
-    print("\nok   every skip is an accounted exception")
-    return 0
+    lines, ok = audit(proc.stdout + proc.stderr, proc.returncode)
+    print("\n".join(lines))
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
