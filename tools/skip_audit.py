@@ -261,8 +261,10 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
     failed = sum(int(m.group(2)) for m in re.finditer(r"test result: FAILED\. (\d+) passed; (\d+) failed", text))
     failed_lines = len(re.findall(r"^test result: FAILED", text, re.M))
-    # cargo names the lane that died: `test failed` for the lib/bins, `doctest
-    # failed` for the doc-tests (run by default), `bench failed` for benches.
+    # cargo names the lane that died: `test failed` for the lib/bins (and for
+    # bench targets under `cargo test`), `doctest failed` for the doc-tests (run
+    # by default); `bench failed` is the name `cargo bench` uses, taken here so
+    # the pattern is a safe superset rather than a guess about the lane.
     error_failed = len(re.findall(r"^error: (?:test|doctest|bench) failed", text, re.M))
     split_summaries = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
     bare_failed = sum(int(m.group(1)) for m in re.finditer(r"^FAILED\. \d+ passed; (\d+) failed", text, re.M))
