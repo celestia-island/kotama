@@ -1442,6 +1442,26 @@ mod tests {
         assert_eq!(registry.len(), 0, "nothing was registered");
     }
 
+    /// Two different files opened through the face get two different ids. The
+    /// id is the path's hash; a constant id would make the second file collide
+    /// with the first and be refused as "taken by another path" - and nothing
+    /// else in the suite would see it, since the collision test hands in its id.
+    #[test]
+    fn two_different_files_open_under_two_different_ids() {
+        let registry = Registry::new();
+        let first = Scratch::new(b"one");
+        let second = Scratch::new(b"two");
+        let a = open_file(&registry, first.path());
+        let b = open_file(&registry, second.path());
+        assert_ne!(
+            a["session_id"], b["session_id"],
+            "the id must depend on the path"
+        );
+        assert_eq!(a["target"]["path"], first.path());
+        assert_eq!(b["target"]["path"], second.path());
+        assert_eq!(registry.len(), 2);
+    }
+
     /// Two paths can be made to share an id - FNV-1a is linear and 64 bits is
     /// small. Opening the second must then refuse by name, never answer with the
     /// first file's reference: the next slice reads the file, and a wrong
