@@ -244,16 +244,28 @@ def selftest() -> int:
     finally:
         subprocess.run = real_run
     # A dead lane is named in the report, so the reader knows what to rerun.
+    # Six lanes, in no order on purpose: `dead_lanes` is a set, and a set's
+    # iteration order over strings changes with the process hash seed, so a
+    # sort dropped in front of it passes a two-lane fixture about half the
+    # time. Six distinct lanes leave the sort about one chance in 720.
     lines, _ = audit(
         ok_line
-        + "error: doctest failed, to rerun pass `-p foo --doc`\n"
-        + "error: test failed, to rerun pass `-p bar --lib`\n",
+        + "error: test failed, to rerun pass `-p zeta --lib`\n"
+        + "error: doctest failed, to rerun pass `-p alpha --doc`\n"
+        + "error: test failed, to rerun pass `-p mu --lib`\n"
+        + "error: bench failed, to rerun pass `--bench theta`\n"
+        + "error: doctest failed, to rerun pass `-p epsilon --doc`\n"
+        + "error: test failed, to rerun pass `-p beta --lib`\n",
         0,
     )
     check(
-        "a red audit names the lanes to rerun",
+        "a red audit names the lanes to rerun, sorted",
         any(
-            line == "  rerun: cargo test -p bar --lib, cargo test -p foo --doc"
+            line == (
+                "  rerun: cargo test --bench theta, cargo test -p alpha --doc, "
+                "cargo test -p beta --lib, cargo test -p epsilon --doc, "
+                "cargo test -p mu --lib, cargo test -p zeta --lib"
+            )
             for line in lines
         ),
     )

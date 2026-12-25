@@ -38,7 +38,7 @@
 `just gate` = `cargo fmt --check` → `cargo clippy --workspace --all-targets -- -D warnings`
 （外加 `kotama-resource` / `kotama-cli` / `kotama-engine-formats` 三个 `--all-features` 腿）→
 `just genericity`（作品名扫描 + 自测）→ `hook-body-lint` → `fixture-selftest` →
-`skip-audit-selftest` → `bench-selftest` → `cargo test --workspace` → `cargo deny check licenses bans sources`。`just skip-audit`（gate 后跑）不只审 skip 白名单，**也判运行绿**：非零退出、任何 `test result: FAILED` 行、`error: test failed`（没打 summary 就死的二进制）、行首裸 `FAILED.`（summary 前缀被并发输出吃掉）、或零测试通过都是红审计（2026-12-25 前只读 skip 行——红二进制 / 空 shim 只要 skip 都在白名单就答 ok）。
+`skip-audit-selftest` → `bench-selftest` → `cargo test --workspace` → `cargo deny check licenses bans sources`。`just skip-audit`（gate 后跑）不只审 skip 白名单，**也判运行绿**：非零退出、任何 `test result: FAILED` 行、`error: <lane> failed`（test / doctest / bench——没打 summary 就死的二进制；红报告点名要重跑的 lane）、行首裸 `FAILED.`（summary 前缀被并发输出吃掉）、或零测试通过都是红审计（2026-12-25 前只读 skip 行——红二进制 / 空 shim 只要 skip 都在白名单就答 ok）。
 
 - **一台台架绿不等于另一台绿**（2026-11-29 实踩）：`#[cfg]` 出来的平台专属代码只在本平台编译——
   #192 的 `kotama-host` 在 Windows 全绿、在 Linux 编不过（`alloc_remote` 只有 `cfg(windows)` 函数体；
