@@ -2128,6 +2128,17 @@ fn a_file_session_is_registered_audited_closed_and_counted() {
         registry.authorize_file("ghost", Capability::ReadMemory),
         Verdict::Unknown
     );
+    // And every one of those decisions is in the book, allowed or not. The
+    // live door's refusals are in it too - one audit for both tables.
+    let audit = registry.audit();
+    let mine: Vec<_> = audit.iter().filter(|d| d.session == "f1").collect();
+    assert_eq!(
+        mine.iter().map(|d| d.verdict).collect::<Vec<_>>(),
+        // ReadMemory allowed, WriteMemory refused on the file door; the same id asked
+        // of the live door is Unknown - three decisions, one book.
+        vec![Verdict::Allowed, Verdict::Refused, Verdict::Unknown],
+        "{mine:?}"
+    );
     assert!(registry.close("f1"));
     assert!(registry.file_reference("f1").is_none());
     assert!(!registry.close("f1"), "closing twice says so");
@@ -2164,4 +2175,53 @@ fn a_file_session_refuses_what_is_not_a_file_and_taken_ids() {
         .open_file("live", scratch.path())
         .expect_err("live id");
     assert!(matches!(err, FileOpenError::Register(_)), "{err}");
+    // And the other way round: a live session may not take a file id.
+    registry.open_file("f2", scratch.path()).expect("file");
+    let me = i32::try_from(std::process::id()).expect("a small pid");
+    let err = registry.open_read_only("f2", me).expect_err("file id");
+    assert!(
+        matches!(err, OpenError::Register(RegisterError::DuplicateId(_))),
+        "{err}"
+    );
+}
+
+/// A FIFO is refused by name without being opened. `File::open` on a FIFO
+/// with no writer blocks, and the face's line loop is single-threaded, so
+/// opening one would hang the whole stdio face; the stat comes first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_fifo_is_refused_without_blocking() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "kotama-registry-fifo-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    // The system's mkfifo(1), not the libc call: this crate allows no
+    // "unsafe", and a FIFO is all the test needs.
+    let status = std::process::Command::new("mkfifo")
+        .arg(&path)
+        .status()
+        .expect("runs mkfifo(1)");
+    assert!(status.success(), "mkfifo(1) {status}");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(path.clone());
+    let registry = Registry::new();
+    let started = std::time::Instant::now();
+    let err = registry
+        .open_file("fifo", path.to_str().expect("utf-8"))
+        .expect_err("a FIFO is not a regular file");
+    assert!(matches!(err, FileOpenError::NotFile(_)), "{err}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "open_file blocked on the FIFO: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(registry.len(), 0);
 }

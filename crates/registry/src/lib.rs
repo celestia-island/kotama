@@ -783,7 +783,7 @@ impl Registry {
     /// that is a directory, missing or unreadable is refused by name rather
     /// than at the first tool call. The id must be free in **both** tables: a
     /// live session and a file one never share an id. The grant is the
-    /// read-only set; the `write` flag is refused here (patching a file on disk
+    /// read-only set; the `write` flag is refused at the face that asks (patching a file on disk
     /// is a different act than patching a process, and gets its own door).
     ///
     /// # Errors
@@ -797,13 +797,17 @@ impl Registry {
         let id = id.into();
         let path = path.into();
         // mutate: M115 (an unreadable path is registered as a file session)
-        let file = std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;
-        let meta = file.metadata().map_err(FileOpenError::NotFile)?;
+        // Stat before opening: `File::open` on a FIFO with no writer blocks, and
+        // this runs on the face's line loop - one such request would hang the
+        // whole stdio face. A FIFO is not a regular file and is refused by name
+        // without ever being opened.
+        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;
         if !meta.is_file() {
             return Err(FileOpenError::NotFile(std::io::Error::other(
                 "not a regular file",
             )));
         }
+        std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;
         let reference = FileRef {
             id: id.clone(),
             path,
@@ -879,7 +883,9 @@ impl Registry {
         };
         let mut state = self.lock();
         // mutate: M3 (a duplicate id replaces)
-        if state.sessions.contains_key(&id) {
+        // The id space is shared with file sessions: a live session may not take a
+        // file session's id any more than the other way round.
+        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {
             return Err(RegisterError::DuplicateId(id));
         }
         state.sessions.insert(

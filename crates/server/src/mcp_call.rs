@@ -124,7 +124,7 @@ fn session_open(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
         ));
     };
     if kind == "file" {
-        return open_file_session(registry, target, arguments);
+        return open_file_session(registry, &file_session_id(target), target, arguments);
     }
     // A snapshot is not a file and not a process: it is refused by name until
     // the snapshot format exists.
@@ -1241,6 +1241,7 @@ fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRp
 /// patching a process, and has no door yet.
 fn open_file_session(
     registry: &Registry,
+    id: &str,
     path: &str,
     arguments: &Value,
 ) -> Result<Value, JsonRpcError> {
@@ -1250,16 +1251,23 @@ fn open_file_session(
             "session_open: a file session is read-only; write is not taken for kind file",
         ));
     }
-    let id = file_session_id(path);
-    let reference = match registry.open_file(&id, path) {
+    let reference = match registry.open_file(id, path) {
         Ok(reference) => reference,
-        // The id is the path's, so opening the same file twice asks for the same
-        // session: hand back the one that is open rather than refuse it.
-        Err(kotama_registry::FileOpenError::Register(_))
-            if registry.file_reference(&id).is_some() =>
-        {
-            registry.file_reference(&id).expect("checked above")
-        }
+        // The id is the path's hash, so the same path asks for the same session:
+        // hand back the one that is open. The hash is 64 bits and FNV-1a is
+        // linear, so two different paths can be made to share an id - a taken id
+        // whose open session is another path is a collision, refused by name rather
+        // than answered with the other file's reference.
+        Err(kotama_registry::FileOpenError::Register(_)) => match registry.file_reference(id) {
+            Some(open) if open.path == path => open,
+            Some(open) => {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "session_open: the id this path hashes to is taken by another path ({})",
+                    open.path
+                )));
+            }
+            None => return Err(JsonRpcError::invalid_params("session_open: id taken")),
+        },
         Err(error) => {
             return Err(JsonRpcError::invalid_params(&format!(
                 "session_open: {error}"
@@ -1434,7 +1442,45 @@ mod tests {
         assert_eq!(registry.len(), 0, "nothing was registered");
     }
 
+    /// Two paths can be made to share an id - FNV-1a is linear and 64 bits is
+    /// small. Opening the second must then refuse by name, never answer with the
+    /// first file's reference: the next slice reads the file, and a wrong
+    /// reference is a silent analysis of the wrong file. The id is handed in
+    /// here rather than searched for, so the branch is pinned without a hunt.
+    #[test]
+    fn a_colliding_path_is_refused_not_answered_with_the_other_file() {
+        let registry = Registry::new();
+        let first = Scratch::new(b"first");
+        let second = Scratch::new(b"second");
+        let id = "fcollide";
+        let opened = open_file_session(&registry, id, first.path(), &json!({})).expect("opens");
+        assert_eq!(opened["target"]["path"], first.path());
+        let error = open_file_session(&registry, id, second.path(), &json!({}))
+            .expect_err("a colliding path is refused");
+        assert_eq!(error.code, -32602, "{error:?}");
+        assert!(error.message.contains("taken by another path"), "{error:?}");
+        // The same path is still idempotent, and the first session is untouched.
+        let again = open_file_session(&registry, id, first.path(), &json!({})).expect("reopens");
+        assert_eq!(again["session_id"], opened["session_id"]);
+        assert_eq!(registry.len(), 1);
+    }
+
+    /// An id a live session already holds is refused by name too: the two
+    /// tables share the id space, and a file never takes a live session's id.
+    #[test]
+    fn an_id_a_live_session_holds_is_refused() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"x");
+        let me = self_pid();
+        registry.open_read_only("taken", me).expect("live");
+        let error =
+            open_file_session(&registry, "taken", scratch.path(), &json!({})).expect_err("refused");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("id taken"), "{error:?}");
+    }
+
     /// A live session's status says its kind too, so the two read alike.
+
     #[test]
     fn a_live_session_status_names_its_kind() {
         let registry = Registry::new();

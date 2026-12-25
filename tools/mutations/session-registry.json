@@ -24,8 +24,8 @@
     {
       "name": "M3 a duplicate id replaces the first session",
       "file": "r",
-      "find": "        if state.sessions.contains_key(&id) {\n            return Err(RegisterError::DuplicateId(id));\n        }",
-      "repl": "        let _ = &id;"
+      "find": "        // mutate: M3 (a duplicate id replaces)\n        // The id space is shared with file sessions: a live session may not take a\n        // file session's id any more than the other way round.\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
+      "repl": "        // mutate: M3 (a duplicate id replaces)\n        // The id space is shared with file sessions: a live session may not take a\n        // file session's id any more than the other way round.\n        if false {"
     },
     {
       "name": "M4 unknown session reported as refused",
@@ -100,25 +100,25 @@
       "repl": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::WriteMemory);"
     },
     {
-      "name": "MM115 (an unreadable path is registered as a file session)",
+      "name": "M115 (an unreadable path is registered as a file session)",
       "file": "r",
-      "find": "        // mutate: M115 (an unreadable path is registered as a file session)\n        let file = std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;\n        let meta = file.metadata().map_err(FileOpenError::NotFile)?;\n        if !meta.is_file() {",
-      "repl": "        // mutate: M115 (an unreadable path is registered as a file session)\n        let file = std::fs::File::open(&path).map_err(FileOpenError::NotFile)?;\n        let meta = file.metadata().map_err(FileOpenError::NotFile)?;\n        if false && !meta.is_file() {"
+      "find": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if !meta.is_file() {",
+      "repl": "        // mutate: M115 (an unreadable path is registered as a file session)\n        // Stat before opening: `File::open` on a FIFO with no writer blocks, and\n        // this runs on the face's line loop - one such request would hang the\n        // whole stdio face. A FIFO is not a regular file and is refused by name\n        // without ever being opened.\n        let meta = std::fs::metadata(&path).map_err(FileOpenError::NotFile)?;\n        if false && !meta.is_file() {"
     },
     {
-      "name": "MM116 (a file session may take a live session's id)",
+      "name": "M116 (a file session may take a live session's id)",
       "file": "r",
       "find": "        // mutate: M116 (a file session may take a live session's id)\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
       "repl": "        // mutate: M116 (a file session may take a live session's id)\n        if state.files.contains_key(&id) {"
     },
     {
-      "name": "MM117 (authorize_file answers from anything but the registered grant)",
+      "name": "M117 (authorize_file answers from anything but the registered grant)",
       "file": "r",
       "find": "        // mutate: M117 (authorize_file answers from anything but the registered grant)\n        let verdict = match state.files.get(id) {\n            Some(file) if file.reference.grant.has(capability) => Verdict::Allowed,",
-      "repl": "        // mutate: M117 (authorize_file answers from anything but the registered grant)\n        let verdict = match state.files.get(id) {\n            Some(file) if file.reference.grant.has(capability) || capability == Capability::ReadMemory => Verdict::Allowed,"
+      "repl": "        // mutate: M117 (authorize_file answers from anything but the registered grant)\n        let verdict = match state.files.get(id) {\n            Some(_) => Verdict::Allowed,"
     },
     {
-      "name": "MM118 (close keeps the file session)",
+      "name": "M118 (close keeps the file session)",
       "file": "r",
       "find": "        // mutate: M118 (close keeps the file session)\n        let file = state.files.remove(id).is_some();",
       "repl": "        // mutate: M118 (close keeps the file session)\n        let file = false;"
