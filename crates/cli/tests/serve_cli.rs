@@ -116,7 +116,7 @@ fn serve_help_is_the_usage() {
 /// exit 0 (sent for real with `kill -INT`, and the exit status asserted).
 ///
 /// MUT:http-arm-uncovered (dropping `stdio = false` makes `--http` run stdio
-/// instead: the serving line is then absent and the read times out red)
+/// instead, the serving line never comes, and the read reddens on its timeout)
 #[test]
 fn serve_http_refuses_a_public_address_and_serves_loopback() {
     let public = kotama()
@@ -183,15 +183,17 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
     );
 }
 
-/// Send SIGINT to a child on Linux, without a signal-handling crate.
+/// Send SIGINT to a child through the system's own `kill` command, so the
+/// test needs no `unsafe` (the CLI crate has none, and the workspace lint
+/// keeps it that way).
 fn sigint(child: &std::process::Child) -> std::io::Result<()> {
-    // SAFETY: `kill` on a pid we own, with a standard signal number; the only
-    // failure mode is reported through the return value.
-    let rc = unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
-    if rc == 0 {
+    let status = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()?;
+    if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(std::io::Error::other(format!("kill -INT exited {status}")))
     }
 }
 

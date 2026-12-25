@@ -13,9 +13,10 @@
 //! Both transports run the same line loop and the same dispatch
 //! ([`kotama_server::face`]'s `handle`, which routes the MCP names beside the
 //! `kotama.` ones), so what a method answers does not depend on how the request
-//! arrived. What the line face does not take is the MCP handshake's own
-//! methods - `initialize`, `notifications/initialized`, `ping` - and those are
-//! answered `-32601` here; a client that insists on them uses the HTTP face.
+//! arrived. What neither face takes today is the MCP handshake's own
+//! methods - `initialize`, `notifications/initialized`, `ping` - which are
+//! answered `-32601` on both; a stock MCP client sends `initialize` first, so
+//! wiring that handshake is the next slice, not a property of either transport.
 
 use std::net::SocketAddr;
 use std::process::ExitCode;
