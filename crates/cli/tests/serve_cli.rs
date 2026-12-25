@@ -251,11 +251,13 @@ fn post_jsonrpc(url: &str, method: &str) -> serde_json::Value {
     serde_json::from_str(body.trim()).expect("a JSON-RPC reply")
 }
 
-/// A stock MCP client's opening sequence over stdio, the way evernight sends
-/// it: `initialize`, the `notifications/initialized` notice (no reply), then
-/// `tools/list` with the protocol's bare `{}` - which must list tools, since the
-/// client has no session yet - and `ping`. Before the handshake, every one of
-/// these was method-not-found and the client could not get past line one.
+/// A stock MCP client's opening sequence over stdio: `initialize`, the
+/// `notifications/initialized` notice, `tools/list` with the protocol's bare `{}`
+/// - which must list tools, since the client has no session yet - and `ping`.
+/// (The family's client sends `initialize` then `tools/list`; the notice and the
+/// ping are the protocol's own and are pinned here while the sequence is up.)
+/// Before the handshake, every one of these was method-not-found and the client
+/// could not get past line one.
 #[test]
 fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
     let mut child = kotama()
@@ -295,8 +297,10 @@ fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
         serde_json::json!({"tools": {}})
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "kotama");
-    // The notice: no reply. Prove it by sending a ping right after and checking
-    // that the one line which comes back is the ping's.
+    // The notice does not get a reply on the line face: prove it by sending a
+    // ping right after and checking that the one line which comes back is the
+    // ping's (MUT:M14 in face.rs - the guard that silences an out-of-prefix notice
+    // reddens this when dropped).
     writeln!(
         stdin,
         r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
