@@ -20,10 +20,13 @@ binary whose skips were all allowed - or a shim that ran nothing - came out ok.
 
 from __future__ import annotations
 import collections
+import contextlib
+import io
 import os
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 # A skip whose whole reason is "a named Windows system library is not on this machine":
 # `kernel32.dll not on this machine`, `none of ["ws2_32.dll"] on this machine`. Those
@@ -75,10 +78,14 @@ def accounted(reason: str) -> str | None:
 
 
 def selftest() -> int:
-    """The allow-list admits the skips it names and refuses everything near them.
+    """The allow-list admits the skips it names, refuses everything near them, and
+    the run itself is judged.
 
     `--selftest`; `just skip-audit-selftest` runs it in the gate. Every line in the
     second group would have passed under an earlier, broader entry ("on this machine").
+    The third group feeds `audit()` runs that are red in each of the ways it must
+    catch - and checks that the guard named in the check is the one that refused,
+    so a fixture that parses to nothing cannot pass for the wrong reason.
     """
     failures = 0
 
@@ -115,26 +122,78 @@ def selftest() -> int:
 
     # The run itself is judged too (2026-12-25): the audit used to read only the
     # skip lines, so a red binary whose skips were all allowed - or a shim that
-    # ran no tests at all - came out `ok`. Each line below is one such run.
-    green = (
-        "running 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored; 0 measured\n"
-        "skip: set KOTAMA_LIVE_E2E=1 to run the live e2e\n"
-    )
+    # ran no tests at all - came out `ok`. Each run below is one such case, and
+    # each check names the guard that must refuse it - not just `not ok`, which
+    # the zero-tests guard would satisfy for any fixture that parsed to nothing.
+    # (The first version of these fixtures indexed a string as if it were a list
+    # of lines, so every one of them parsed to nothing and that is exactly what
+    # happened.)
+    ok_line = "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+    accounted_skip = "skip: set KOTAMA_LIVE_E2E=1 to run the live e2e\n"
+    green = ok_line + accounted_skip
+
+    def refuses(name: str, text: str, returncode: int, guard: str) -> None:
+        lines, ok = audit(text, returncode)
+        report = "\n".join(lines)
+        check(f"{name}: refused by `{guard}`", (not ok) and (guard in report))
+
     _, ok = audit(green, 0)
     check("green run with an accounted skip: ok", ok)
-    _, ok = audit(green, 101)
-    check("red exit status: refused", not ok)
-    _, ok = audit(
-        green[0] + "test result: FAILED. 39 passed; 2 failed; 0 ignored\n" + green[1],
+    refuses("red exit status", green, 101, "cargo exited 101")
+    refuses(
+        "a FAILED line under a zero status (a wrapper that swallowed it)",
+        ok_line + "test result: FAILED. 39 passed; 2 failed; 0 ignored; 0 measured\n" + accounted_skip,
         0,
+        "1 summary(ies) with failures, 0 `error: test failed`, 0 split summaries (2 failed test(s))",
     )
-    check("a FAILED line under a zero status (a wrapper that swallowed it): refused", not ok)
-    _, ok = audit("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e\n", 0)
-    check("a run that executed no tests: refused", not ok)
-    _, ok = audit(green[0] + "skip: fixtures not built\n", 0)
-    check("green run with an unaccounted skip: refused", not ok)
+    refuses(
+        "a binary that died before its summary (rc swallowed)",
+        ok_line + "error: test failed, to rerun pass `-p foo --lib`\n",
+        0,
+        "1 `error: test failed`",
+    )
+    refuses(
+        "a summary split mid-line by concurrent output",
+        # The summary's `test result: ` prefix was eaten by another binary's
+        # line; the `FAILED.` tail still starts a line of its own.
+        green + "FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n",
+        0,
+        "1 split summary",
+    )
+    refuses("a run that executed no tests", accounted_skip, 0, "no test passed")
+    refuses("green run with an unaccounted skip", ok_line + "skip: fixtures not built\n", 0, "outside the allow-list")
     lines, ok = audit(green, 0)
-    check("a green run reports ok", ok and any("every skip is an accounted exception" in line for line in lines))
+    check(
+        "a green run reports ok",
+        ok and any("every skip is an accounted exception" in line for line in lines),
+    )
+
+    # `main()` wires the run into the audit: the status it saw is the status it
+    # passes on, and the exit code follows the verdict. A stub stands in for
+    # cargo, so the gate's own selftest covers the wiring it runs.
+    real_run = subprocess.run
+
+    def stubbed(stdout: str, returncode: int):
+        def run(*_args, **_kwargs):
+            return SimpleNamespace(stdout=stdout, stderr="", returncode=returncode)
+
+        return run
+
+    try:
+        for name, stdout, returncode, expected in (
+            ("main passes a red status through", green, 101, 1),
+            ("main passes a FAILED line through", ok_line + "test result: FAILED. 39 passed; 2 failed\n", 0, 1),
+            ("main exits 0 on a green run", green, 0, 0),
+            ("main refuses a run with no tests", accounted_skip, 0, 1),
+        ):
+            subprocess.run = stubbed(stdout, returncode)
+            # `main()` prints its report; keep it out of the selftest's own output.
+            with contextlib.redirect_stdout(io.StringIO()):
+                verdict = main()
+            check(name, verdict == expected)
+    finally:
+        subprocess.run = real_run
+    return failures
     return failures
 
 
@@ -149,8 +208,10 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     """
     reasons = collections.Counter(m.group(1).strip() for m in SKIP_LINE.finditer(text))
     passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
-    failed = sum(int(m.group(1)) for m in re.finditer(r"test result: FAILED\. (\d+) passed", text))
+    failed = sum(int(m.group(2)) for m in re.finditer(r"test result: FAILED\. (\d+) passed; (\d+) failed", text))
     failed_lines = len(re.findall(r"^test result: FAILED", text, re.M))
+    error_failed = len(re.findall(r"^error: test failed", text, re.M))
+    bare_failed = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
     lines = [f"skips under gate env: {sum(reasons.values())} across {passed} passing tests"]
     unaccounted = {}
     for reason, count in reasons.most_common():
@@ -164,12 +225,17 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
         lines.append(f"\nFAIL {len(unaccounted)} skip reason(s) outside the allow-list")
         ok = False
     # The run itself. `--no-fail-fast` keeps going past a failing binary, so the
-    # status is non-zero for any failure - but a FAILED line is counted on its own,
-    # so a wrapper that reports success cannot pass a red binary through.
-    if returncode != 0 or failed_lines:
+    # status is non-zero for any failure - but the FAILED markers are counted on
+    # their own, so a wrapper that reports success cannot pass a red binary through.
+    # Two shapes a summary-line count alone would miss: a binary that dies before
+    # printing its summary (cargo prints `error: test failed` for it), and a
+    # summary split mid-line by another binary's concurrent output (the bare
+    # `FAILED. N passed; N failed` tail still starts a line).
+    if returncode != 0 or failed_lines or error_failed or bare_failed:
         lines.append(
             f"\nFAIL the test run is not green: cargo exited {returncode}, "
-            f"{failed_lines} binary(ies) with failures ({failed} failed test(s))"
+            f"{failed_lines} summary(ies) with failures, {error_failed} `error: test failed`, "
+            f"{bare_failed} split summar{'y' if bare_failed == 1 else 'ies'} ({failed} failed test(s))"
         )
         ok = False
     if passed == 0:
