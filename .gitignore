@@ -13,3 +13,7 @@ crates/mcp/snapshots/tools-list.fresh.json
 # tauri-build writes capability schemas here on every build
 crates/desktop/gen/
 crates/desktop/ui-dist/
+
+# celestia-devtools: staged-on-demand shared justfile recipes (celestia-devtools init / just fetch)
+/.just/
+/celestia-devtools.just
