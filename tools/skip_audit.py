@@ -243,6 +243,20 @@ def selftest() -> int:
         check("main asks for fixtures to be required", env.get("KOTAMA_REQUIRE_FIXTURES") == "1")
     finally:
         subprocess.run = real_run
+    # A dead lane is named in the report, so the reader knows what to rerun.
+    lines, _ = audit(
+        ok_line
+        + "error: doctest failed, to rerun pass `-p foo --doc`\n"
+        + "error: test failed, to rerun pass `-p bar --lib`\n",
+        0,
+    )
+    check(
+        "a red audit names the lanes to rerun",
+        any(
+            line == "  rerun: cargo test -p bar --lib, cargo test -p foo --doc"
+            for line in lines
+        ),
+    )
     return failures
 
 
@@ -266,6 +280,9 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     # by default); `bench failed` is the name `cargo bench` uses, taken here so
     # the pattern is a safe superset rather than a guess about the lane.
     error_failed = len(re.findall(r"^error: (?:test|doctest|bench) failed", text, re.M))
+    # cargo names the lane to rerun on the same line; keep the names so a red
+    # audit says which crate to look at, not just how many.
+    dead_lanes = sorted(set(re.findall(r"^error: (?:test|doctest|bench) failed, to rerun pass `([^`]+)`", text, re.M)))
     split_summaries = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
     bare_failed = sum(int(m.group(1)) for m in re.finditer(r"^FAILED\. \d+ passed; (\d+) failed", text, re.M))
     lines = [f"skips under gate env: {sum(reasons.values())} across {passed} passing tests"]
@@ -294,6 +311,8 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
             f"{split_summaries} split summar{'y' if split_summaries == 1 else 'ies'} "
             f"({failed + bare_failed} failed test(s))"
         )
+        if dead_lanes:
+            lines.append("  rerun: " + ", ".join(f"cargo test {lane}" for lane in dead_lanes))
         ok = False
     if passed == 0:
         lines.append("\nFAIL no test passed: the run executed nothing that counts")
