@@ -12,9 +12,11 @@ Run by `just skip-audit` after `just gate`. It reads the test output with
 fails if any reason is outside the allow-list. The allow-list is the contract:
 adding a line to it is a decision that the skip is intended, not a fix for red.
 
-The run itself is judged too (2026-12-25): a non-zero exit status, any
-`test result: FAILED` line, or a run that executed no tests is a red audit,
-whatever the skips say. The audit used to read only the skip lines, so a red
+The run itself is judged too (2026-12-25): a non-zero exit status; a
+`test result: FAILED` summary; `error: <lane> failed` (test / doctest / bench),
+which is how cargo reports a binary that died before its summary; a `FAILED.`
+summary whose prefix another binary's concurrent output ate; or a run that
+executed no tests - any of these is a red audit, whatever the skips say. The audit used to read only the skip lines, so a red
 binary whose skips were all allowed - or a shim that ran nothing - came out ok.
 """
 
@@ -156,9 +158,11 @@ def selftest() -> int:
         "a summary split mid-line by concurrent output",
         # The summary's `test result: ` prefix was eaten by another binary's
         # line; the `FAILED.` tail still starts a line of its own.
-        green + "FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\n",
+        # Two split summaries with passed and failed deliberately unequal, so a
+        # count that reads the wrong field, or drops the split ones, shows.
+        green + "FAILED. 2 passed; 1 failed; 0 ignored; 0 measured\nFAILED. 0 passed; 3 failed\n",
         0,
-        "1 split summary",
+        "2 split summaries (4 failed test(s))",
     )
     refuses("a run that executed no tests", accounted_skip, 0, "no test passed")
     refuses("green run with an unaccounted skip", ok_line + "skip: fixtures not built\n", 0, "outside the allow-list")
@@ -173,8 +177,11 @@ def selftest() -> int:
     # cargo, so the gate's own selftest covers the wiring it runs.
     real_run = subprocess.run
 
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
     def stubbed(stdout: str, stderr: str, returncode: int):
-        def run(*_args, **_kwargs):
+        def run(args, **kwargs):
+            calls.append((list(args), dict(kwargs.get("env") or {})))
             return SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
 
         return run
@@ -185,7 +192,7 @@ def selftest() -> int:
             ("main passes a FAILED line through", ok_line + "test result: FAILED. 39 passed; 2 failed\n", "", 0, 1),
             ("main exits 0 on a green run", green, "", 0, 0),
             ("main refuses a run with no tests", accounted_skip, "", 0, 1),
-            # cargo prints `error: test failed` on stderr: a binary that died
+            # cargo prints `error: <lane> failed` on stderr: a binary that died
             # before its summary is visible there and nowhere else, so the
             # stderr half of the wiring is what this guard stands on.
             (
@@ -195,12 +202,37 @@ def selftest() -> int:
                 0,
                 1,
             ),
+            # The doc-tests are a lane of their own and run by default; a dead
+            # one is reported as `doctest failed`, not `test failed`.
+            (
+                "main reads a dead doc-test lane off stderr",
+                ok_line,
+                "error: doctest failed, to rerun pass `-p foo --doc`\n",
+                0,
+                1,
+            ),
         ):
+            calls.clear()
             subprocess.run = stubbed(stdout, stderr, returncode)
             # `main()` prints its report; keep it out of the selftest's own output.
             with contextlib.redirect_stdout(io.StringIO()):
                 verdict = main()
             check(name, verdict == expected)
+        # What `main()` asks cargo for is half of what makes the audit honest:
+        # `--nocapture` is why the `skip:` lines are visible at all (without it
+        # libtest swallows the output of passing tests, the audit sees no skips
+        # and is vacuously green), and `KOTAMA_REQUIRE_FIXTURES=1` is what turns
+        # a missing fixture into a failure instead of a skip.
+        argv, env = calls[-1]
+        check(
+            "main runs cargo with --nocapture and --no-fail-fast over the workspace",
+            argv[:2] == ["cargo", "test"]
+            and "--workspace" in argv
+            and "--all-features" in argv
+            and "--no-fail-fast" in argv
+            and "--nocapture" in argv,
+        )
+        check("main asks for fixtures to be required", env.get("KOTAMA_REQUIRE_FIXTURES") == "1")
     finally:
         subprocess.run = real_run
     return failures
@@ -212,8 +244,8 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     Three things make a run red, and only the first is about skips: a skip reason
     outside the allow-list; a test binary that failed (the run's exit status; any
     `test result: FAILED` summary - the status alone is what a wrapper that
-    swallowed a failure would hide; `error: test failed`, which is how cargo
-    reports a binary that died before its summary; and a `FAILED.` summary whose
+    swallowed a failure would hide; `error: <lane> failed` (test / doctest / bench), which is how
+    cargo reports a binary that died before its summary; and a `FAILED.` summary whose
     prefix another binary's concurrent output ate); and a run that executed no
     tests at all, which is what a broken shim or an empty workspace looks like.
     """
@@ -221,7 +253,9 @@ def audit(text: str, returncode: int) -> tuple[list[str], bool]:
     passed = sum(int(m.group(1)) for m in re.finditer(r"test result: ok\. (\d+) passed", text))
     failed = sum(int(m.group(2)) for m in re.finditer(r"test result: FAILED\. (\d+) passed; (\d+) failed", text))
     failed_lines = len(re.findall(r"^test result: FAILED", text, re.M))
-    error_failed = len(re.findall(r"^error: test failed", text, re.M))
+    # cargo names the lane that died: `test failed` for the lib/bins, `doctest
+    # failed` for the doc-tests (run by default), `bench failed` for benches.
+    error_failed = len(re.findall(r"^error: (?:test|doctest|bench) failed", text, re.M))
     split_summaries = len(re.findall(r"^FAILED\. \d+ passed; \d+ failed", text, re.M))
     bare_failed = sum(int(m.group(1)) for m in re.finditer(r"^FAILED\. \d+ passed; (\d+) failed", text, re.M))
     lines = [f"skips under gate env: {sum(reasons.values())} across {passed} passing tests"]

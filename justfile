@@ -83,7 +83,8 @@ skip-audit:
 # Skip-audit self-test: the allow-list must admit the skips it names and refuse
 # everything near them — a fixture or a toolchain "not on this machine" is not a
 # Windows system library — and the audit must refuse a run that is not green:
-# a red exit status, a `FAILED` line under a zero status, or no test at all.
+# a red exit status, a `FAILED` summary under a zero status, a dead lane's
+# `error: <lane> failed`, a split summary, or no test at all.
 # In gate; the audit itself runs after it.
 skip-audit-selftest:
     python tools/skip_audit.py --selftest
