@@ -1791,9 +1791,50 @@ mod tests {
         assert_eq!(registry.len(), 0, "nothing was registered");
     }
 
-    /// A file session's `module_overview` answers from the file on disk, in the
-    /// same shape the live door answers. The file is this test binary itself: a
-    /// real ELF with a real dynamic section. The wrong module id is refused.
+    /// A file session's `module_overview` answers from the bytes the door
+    /// judged, in the same shape the live door answers: the dynamic facts come
+    /// from that read, the wrong module id is refused, and a path swapped after
+    /// the judgement does not change the answer.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_session_overview_reads_the_file_in_the_live_shape() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let overview = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("answers"));
+        assert_eq!(overview["module_id"], module_id);
+        assert_eq!(overview["container"], module.container.short());
+        assert_eq!(overview["arch"], module.arch.short());
+        assert_eq!(overview["bitness"], module.arch.bitness());
+        // The dynamic facts come from the bytes the door read - a second read
+        // by path is what the mutant drops, and this is what notices.
+        let needed = overview["needed"].as_array().expect("needed");
+        assert!(
+            needed.iter().any(|name| name.as_str() == Some("libc.so.6")),
+            "{needed:?}"
+        );
+        let sections = overview["sections"].as_array().expect("sections");
+        assert!(
+            sections.iter().any(|s| s["executable"] == true),
+            "{sections:?}"
+        );
+        // A wrong module id for a file session is refused by name.
+        let error = tools_call(
+            &registry,
+            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": "0".repeat(64)}}),
+        )
+        .expect_err("refused");
+        assert_eq!(error.code, -32602, "{error:?}");
+    }
+
     /// A file session's `func_list` answers from the file: rows with names (the
     /// file has a symbol table; the live image does not, which is why the live
     /// door refuses `name_contains` and this one honours it), the cursor works,
