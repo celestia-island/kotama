@@ -2539,8 +2539,34 @@ fn the_file_module_id_is_cached_by_the_files_size() {
     // Same size again: the cached id - the file is not read (its size is what
     // the cache keys on; a same-length rewrite would still answer this id,
     // which is the trade the cache makes and the doc says so).
+    // The cached answer is not read: with the file made unreadable, the hit
+    // still answers - the door only stats, and the cache is consulted before
+    // any read. (A cache that read would fail here.)
+    let before = registry.audit().len();
     let again = registry.file_module_id("f").ok().flatten().expect("cached");
     assert_eq!(again, first);
+    assert_eq!(
+        registry.audit().len(),
+        before + 1,
+        "each question is one audit entry"
+    );
+    let mut perms = std::fs::metadata(scratch.path())
+        .expect("stat")
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(scratch.path(), perms).expect("chmod");
+    let unread = registry
+        .file_module_id("f")
+        .ok()
+        .flatten()
+        .expect("still cached");
+    assert_eq!(unread, first, "answered from the cache, not from the file");
+    let mut perms = std::fs::metadata(scratch.path())
+        .expect("stat")
+        .permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(scratch.path(), perms).expect("chmod back");
     // The fingerprint is the image's - its sections - not the whole file's: a byte
     // appended past the image, or one flipped in the file header, leaves the
     // id alone. But a file whose image changed and whose size moved is read
