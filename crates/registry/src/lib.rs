@@ -1027,9 +1027,6 @@ impl Registry {
         kotama_host::file_functions(&file.path).map_err(FileReadError::Read)
     }
 
-    /// A file session's evidence for one rule at one rva: the file-side twin of
-    /// [`evidence_get`](Self::evidence_get). Gate `ReadMemory` on the file door;
-    /// the rule is named the same way, and an unanswerable one is `Refused`.
     /// A file session's evidence for one rule at one rva, answered on a
     /// module the caller loaded - the same module `func_list` read, companion PDB
     /// included, so a row the table marks `pdb` has a `pdb` site here. The
@@ -1063,6 +1060,15 @@ impl Registry {
         }
     }
 
+    /// A file session's evidence for one rule at one rva: the file-side twin of
+    /// [`evidence_get`](Self::evidence_get). Gate `ReadMemory` on the file door;
+    /// the rule is named the same way, and an unanswerable one is `Refused`.
+    /// Reads the file off disk without its companion PDB; [`file_evidence_of`](Self::file_evidence_of)
+    /// takes the module the table was read from.
+    ///
+    /// # Errors
+    /// `Read` when the door refuses; `Refused` for a rule discovery does not
+    /// use, or a target no site of the rule points at.
     pub fn file_evidence_get(
         &self,
         id: &str,

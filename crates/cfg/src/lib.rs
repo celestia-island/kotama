@@ -1480,11 +1480,12 @@ mod tests {
     }
 
     /// A synthetic address space: one executable segment at 0x1000, which also
-    /// remembers the highest address anyone read - the width a walk used.
+    /// records, per read start, the furthest end anyone read - the width a
+    /// walk used for that address.
     struct TextSpace {
         segment: kotama::Segment,
         bytes: Vec<u8>,
-        max_read: std::cell::Cell<u64>,
+        max_end: std::cell::RefCell<std::collections::BTreeMap<u64, u64>>,
     }
 
     impl kotama::AddressSpace for TextSpace {
@@ -1493,7 +1494,11 @@ mod tests {
         }
 
         fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
-            self.max_read.set(self.max_read.get().max(rva + len as u64));
+            let end = rva + len as u64;
+            let mut max_end = self.max_end.borrow_mut();
+            let slot = max_end.entry(rva).or_insert(0);
+            *slot = (*slot).max(end);
+            drop(max_end);
             if !self.segment.contains(rva, len) {
                 return None;
             }
@@ -1502,21 +1507,17 @@ mod tests {
         }
     }
 
-    /// The walk reads each function to the next entry, not to its inferred size:
-    /// for a function whose inferred size stops short of the next one, the walk
-    /// reads past the size, up to the next entry. With a `None` width it would
-    /// stop at the size, and the call edges of the two ports would disagree.
+    /// The walk reads each function to the next entry, not to its inferred size.
+    /// Query A (0x1000, inferred size 4) so the pre-check reads only A; the loop
+    /// then reads B (0x1020, inferred size 8) - to the section's end (0x1100) at
+    /// the next-entry width, but only around 0x1030 at a `None` width. The
+    /// reads are chunked, so B's size has to be far enough from the section's
+    /// end for the two to differ: that is what pins the loop's width.
     #[test]
     fn xrefs_with_reads_a_function_to_the_next_entry_not_its_size() {
-        // 0x1000: b8 00 00 00 00     mov eax, 0
-        // 0x1005: e8 fb 0f 00 00     call 0x100a + 0xffb = 0x2005
-        // 0x100a: c3                 ret
-        // 0x1010: c3                 ret (function B)
         let mut bytes = vec![0u8; 0x100];
-        bytes[0x000..0x005].copy_from_slice(&[0xb8, 0, 0, 0, 0]);
-        bytes[0x005..0x00a].copy_from_slice(&[0xe8, 0xfb, 0x0f, 0x00, 0x00]);
-        bytes[0x00a] = 0xc3;
-        bytes[0x010] = 0xc3;
+        bytes[0x000] = 0xc3;
+        bytes[0x020] = 0xc3;
         let text = TextSpace {
             segment: kotama::Segment {
                 rva: 0x1000,
@@ -1528,7 +1529,7 @@ mod tests {
                 },
             },
             bytes,
-            max_read: std::cell::Cell::new(0),
+            max_end: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         };
         let space: &dyn kotama::AddressSpace = &text;
         let entry = |rva: u64, size: u64| kotama::FunctionEntry {
@@ -1538,8 +1539,7 @@ mod tests {
             name: None,
             evidence: std::collections::BTreeSet::new(),
         };
-        // A's inferred size stops at 0x1008; B starts at 0x1010.
-        let functions = vec![entry(0x1000, 8), entry(0x1010, 0x10)];
+        let functions = vec![entry(0x1000, 4), entry(0x1020, 8)];
         let sections = vec![SectionInfo {
             name: ".text".to_owned(),
             rva: 0x1000,
@@ -1557,39 +1557,12 @@ mod tests {
             space,
         };
         xrefs_with(image, &functions, 0x1000).expect("the walk answers");
-        // A was read past its inferred size (0x1008), up to B's start.
-        let high = text.max_read.get();
-        assert!(
-            high >= 0x1010,
-            "A read only to 0x{high:x}; the width was the size, not the next entry"
-        );
-        // The same walk with a None width stops at the size: this is the
-        // mutant the pin exists for, run by hand so the claim is checked.
-        text.max_read.set(0);
-        let functions_narrow = vec![entry(0x1000, 8)];
-        let sections_narrow = vec![SectionInfo {
-            name: ".text".to_owned(),
-            rva: 0x1000,
-            size: 0x8,
-            executable: true,
-        }];
-        xrefs_with(
-            LiveImage {
-                module_id,
-                container: Container::Elf64,
-                arch: Arch::X86_64,
-                image_base: 0,
-                entry_rva: Some(0x1000),
-                sections: &sections_narrow,
-                space,
-            },
-            &functions_narrow,
-            0x1000,
-        )
-        .expect("answers");
-        assert!(
-            text.max_read.get() <= 0x1008,
-            "a size-bounded read went past the size"
+        let max_end = text.max_end.borrow();
+        let b_high = max_end.get(&0x1020).copied();
+        assert_eq!(
+            b_high,
+            Some(0x1100),
+            "the read that starts at B ended at {b_high:?}; the loop should read B to the section's end (0x1100), not to its inferred size"
         );
     }
 }

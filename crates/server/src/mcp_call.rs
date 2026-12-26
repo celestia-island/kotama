@@ -1529,6 +1529,22 @@ mod tests {
     use super::*;
     use kotama_proto::Grant;
 
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run tools/build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
+
     /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
     /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
     /// 两者并行时 pointer scan 会看见重复指针而漏链——串行跑。
@@ -5134,5 +5150,47 @@ mod tests {
             message.contains("unknown tool") && message.contains("data_query"),
             "refused as unknown, by name: {message}"
         );
+    }
+
+    /// A row the function table marks `pdb` has a `pdb` site in `evidence_get`:
+    /// the answer is on the module the table read (companion PDB included), not
+    /// on the PDB-less parse. Needs the MSVC fixture (PE + companion PDB); skips
+    /// when the fixtures are not built.
+    #[test]
+    fn a_file_sessions_pdb_row_answers_pdb_evidence() {
+        let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let dir = path.parent().expect("a dir");
+        let fixture = fixture("x86_64-windows-msvc/-O0/loops.pdb");
+        if fixture.is_none() {
+            eprintln!("skip: no companion pdb");
+            return;
+        }
+        let _ = dir;
+        let path_str = path.to_str().expect("utf-8");
+        let registry = Registry::new();
+        let opened = open_file(&registry, path_str);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path_str).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let functions = kotama_scan::discover(&module);
+        let Some(pdb_entry) = functions
+            .iter()
+            .find(|f| f.evidence.iter().any(|e| e.short() == "pdb"))
+        else {
+            eprintln!("skip: no pdb evidence in this fixture");
+            return;
+        };
+        let answer = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": format!("kotama://{module_id}/{:x}#pdb", pdb_entry.rva)}}),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(answer["rule"], "pdb");
+        assert!(answer["count"].as_u64().unwrap() >= 1, "{answer}");
     }
 }

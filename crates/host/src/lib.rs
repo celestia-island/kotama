@@ -470,18 +470,14 @@ impl std::fmt::Display for FileReadError {
 
 impl std::error::Error for FileReadError {}
 
-/// static twin of [`TargetProcess::evidence_origin`]. The file has its symbol
-/// and unwind tables where the live image has none, so the table rules answer
-/// here where they say `NotFound` for a live image.
-///
-/// A file's evidence for one rule at one rva: `origin` on the parsed file, the
-/// static twin of [`TargetProcess::evidence_origin`]. The file has its symbol
-/// and unwind tables where the live image has none, so the table rules answer
-/// here where they say `NotFound` for a live image.
+/// A file's evidence for one rule at one rva, on a module the caller parsed:
+/// `origin` on that module, the static twin of [`TargetProcess::evidence_origin`].
+/// The caller's module carries whatever tables it loaded - the companion PDB
+/// included - so a row `discover` marks `pdb` has a `pdb` site here.
 ///
 /// # Errors
-/// The file cannot be read or parsed; the rule is not one discovery uses; the
-/// target is not a place the rule can speak about.
+/// The rule is not one discovery uses; the target is not a place the rule can
+/// speak about.
 pub fn file_evidence_of(
     module: &kotama_image::LoadedModule,
     rva: u64,
