@@ -67,10 +67,29 @@ pub enum Group {
     Contract,
 }
 
+/// Which kind of session a tool can be called on. The capability account
+/// says what a session may do to its target; this says whether there is a
+/// target of the kind the tool needs at all - a file session has no process
+/// to read memory from or scan, however its grant reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// Either kind: the session tools, the contracts, and the static facts,
+    /// which read a file or a live image alike.
+    Any,
+    /// A live process: memory, stacks, scans, hooks, writes.
+    Process,
+    /// A file on disk: a session that has no process. No tool is bound to
+    /// this kind alone today; it names the kind a file session is, so the
+    /// tools bound to a process are not shown to it.
+    File,
+}
+
 /// One declared tool — the catalog's own record. Not what goes on the wire:
 /// see [`Tool::to_wire`].
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Tool {
+    /// The kind of session this tool serves; `Target::Any` unless set otherwise.
+    pub target: Target,
     /// The name an agent calls. Stable; snake_case.
     pub name: &'static str,
     /// Which group it belongs to.
@@ -114,11 +133,20 @@ impl Tool {
         Self {
             name,
             group,
+            target: Target::Any,
             capability,
             description,
             changes_target,
             schema,
         }
+    }
+
+    /// This tool, bound to one kind of session - the tools that need a process
+    /// say so; everything else serves either kind.
+    #[must_use]
+    pub fn on_target(mut self, target: Target) -> Self {
+        self.target = target;
+        self
     }
 
     /// The MCP tool object as a client reads it from `tools/list`: `name`,
@@ -147,6 +175,18 @@ impl Tool {
         // mutate: M13 (registered_for ignores the grant)
         self.capability
             .is_none_or(|capability| grant.has(capability))
+    }
+
+    /// Does this tool serve a session whose target is this kind? The list and
+    /// the call both ask, so a tool is never listed for a session that cannot
+    /// call it: a file session is not shown the process tools, and a process
+    /// session is not shown a file-only tool. `Target::Any` as
+    /// the kind asks the weaker question - is this tool bound to no kind - and
+    /// is what a list without a session uses.
+    #[must_use]
+    pub fn serves_target(&self, kind: Target) -> bool {
+        // mutate: M123 (a file session is listed the process tools)
+        self.target == Target::Any || self.target == kind
     }
 
     /// Does this tool execute no change on the target? A static label, used

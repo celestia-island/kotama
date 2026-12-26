@@ -125,8 +125,8 @@
     {
       "name": "M114 tools/list without a session is refused: a stock client sees no tools",
       "file": "m",
-      "find": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        None => kotama_proto::Grant::read_only(),",
-      "repl": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        None => return Err(JsonRpcError::invalid_params(\"tools/list needs a session\")),"
+      "find": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    // The kind narrows a session's list to the tools that serve it; with no\n    // session there is no kind, and the list is the catalogue of what a\n    // read-only session could be shown - either kind included.\n    let mut target: Option<kotama_mcp::Target> = Some(kotama_mcp::Target::Process);\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        // No session: the static list, bound to no target of either kind.\n        None => {\n            target = None;\n            kotama_proto::Grant::read_only()\n        }",
+      "repl": "    // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)\n    // The kind narrows a session's list to the tools that serve it; with no\n    // session there is no kind, and the list is the catalogue of what a\n    // read-only session could be shown - either kind included.\n    let mut target: Option<kotama_mcp::Target> = Some(kotama_mcp::Target::Process);\n    let grant = match params.get(\"session\").and_then(Value::as_str) {\n        // No session: the static list, bound to no target of either kind.\n        None => return Err(JsonRpcError::invalid_params(\"tools/list needs a session\")),"
     },
     {
       "name": "M119 a file session is opened for writing when asked",
@@ -139,6 +139,12 @@
       "file": "c",
       "find": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed = kotama_image::dynamic_info(&bytes, 0)\n        .map(|info| info.needed)\n        .unwrap_or_default();",
       "repl": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed: Vec<String> = Vec::new();"
+    },
+    {
+      "name": "M123 a file session is served a process tool",
+      "file": "c",
+      "find": "    // mutate: M123 (a file session is served a process tool)\n    if let Some(tool) = kotama_mcp::tools().iter().find(|tool| tool.name == name) {\n        if let Some(session) = arguments.get(\"session_id\").and_then(Value::as_str) {\n            if registry.file_reference(session).is_some()\n                && !tool.serves_target(kotama_mcp::Target::File)\n            {\n                return Err(JsonRpcError::invalid_params(&format!(\n                    \"{name} needs a process; this session is a file\"\n                )));\n            }\n        }\n    }",
+      "repl": "    // mutate: M123 (a file session is served a process tool)\n    if let Some(tool) = kotama_mcp::tools().iter().find(|tool| tool.name == name) {\n        if let Some(session) = arguments.get(\"session_id\").and_then(Value::as_str) {\n            if registry.file_reference(session).is_some() {\n                return Err(JsonRpcError::invalid_params(&format!(\n                    \"{name} needs a process; this session is a file\"\n                )));\n            }\n        }\n    }"
     }
   ],
   "note": "Not in this spec: serving connections inline in the accept loop (the serial shape). It blocks the accept thread on a client, so `two_connections_are_answered_independently` goes red but `a_connection_answers_every_line` hangs on shutdown instead of failing; the mutation driver has no per-mutant timeout, so it is recorded here rather than in the list. The serial shape is still pinned by that first test."

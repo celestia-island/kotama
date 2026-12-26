@@ -335,6 +335,7 @@ fn a_buried_pattern_is_still_found() {
         buried.pop();
         buried.push(Tool {
             name,
+            target: Target::Any,
             group: Group::Contract,
             capability: None,
             description: "A tool whose regex is buried in a combinator.",
@@ -496,6 +497,7 @@ fn the_gate_knows_schema_from_data() {
         let mut catalog = tools();
         catalog.pop();
         catalog.push(Tool {
+            target: Target::Any,
             name: "probe",
             group: Group::Contract,
             capability: None,
@@ -545,6 +547,7 @@ fn the_byte_ceilings_bite_on_their_own() {
     // One schema over the per-tool ceiling: a description-length string is
     // cheap to build and weighs exactly what it says.
     let fat = Tool {
+        target: Target::Any,
         name: "fat",
         group: Group::Contract,
         capability: None,
@@ -579,6 +582,7 @@ fn the_byte_ceilings_bite_on_their_own() {
         .expect("some blob lands exactly on the ceiling");
     for i in 0..(MAX_TOOLS - 1) {
         let candidate = Tool {
+            target: Target::Any,
             name: Box::leak(format!("heavy_{i}").into_boxed_str()),
             group: Group::Contract,
             capability: None,
@@ -632,6 +636,7 @@ fn a_name_that_spells_a_keyword_is_still_a_name() {
         let mut catalog = tools();
         catalog.pop();
         catalog.push(Tool {
+            target: Target::Any,
             name,
             group: Group::Contract,
             capability: None,
@@ -658,6 +663,7 @@ fn additional_properties_is_not_a_refusal() {
         let mut catalog = tools();
         catalog.pop();
         catalog.push(Tool {
+            target: Target::Any,
             name: "probe",
             group: Group::Contract,
             capability: None,
@@ -699,6 +705,7 @@ fn a_refusal_among_siblings_is_still_a_refusal() {
     let mut catalog = tools();
     catalog.pop();
     catalog.push(Tool {
+        target: Target::Any,
         name: "siblings",
         group: Group::Contract,
         capability: None,
@@ -734,6 +741,7 @@ fn every_map_keyword_is_a_map_in_both_directions() {
         let mut catalog = tools();
         catalog.pop();
         catalog.push(Tool {
+            target: Target::Any,
             name: "probe",
             group: Group::Contract,
             capability: None,
@@ -793,6 +801,7 @@ fn additional_properties_is_walked_not_refused() {
         let mut catalog = tools();
         catalog.pop();
         catalog.push(Tool {
+            target: Target::Any,
             name: "probe",
             group: Group::Contract,
             capability: None,
@@ -1031,5 +1040,36 @@ fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
                 }
             }
         }
+    }
+}
+
+/// A tool bound to a process serves a process and not a file; a tool of
+/// either kind serves both. The catalog's own tools carry the binding: the
+/// thirteen that need a process say so, and the rest serve either.
+#[test]
+fn a_process_tool_serves_a_process_and_not_a_file() {
+    let read_only = kotama_proto::Grant::read_only();
+    let process_tools: Vec<&str> = crate::tools()
+        .iter()
+        .filter(|tool| tool.target == Target::Process)
+        .map(|tool| tool.name)
+        .collect();
+    assert_eq!(process_tools.len(), 13, "{process_tools:?}");
+    for tool in crate::tools() {
+        match tool.target {
+            Target::Process => {
+                assert!(tool.serves_target(Target::Process), "{}", tool.name);
+                assert!(!tool.serves_target(Target::File), "{}", tool.name);
+                assert!(!tool.serves_target(Target::Any), "{}", tool.name);
+            }
+            Target::Any => {
+                assert!(tool.serves_target(Target::Process), "{}", tool.name);
+                assert!(tool.serves_target(Target::File), "{}", tool.name);
+                assert!(tool.serves_target(Target::Any), "{}", tool.name);
+            }
+            Target::File => unreachable!("no tool is bound to the file kind alone"),
+        }
+        // The binding is the catalog's own; the grant still gates the same way.
+        let _ = tool.registered_for(&read_only);
     }
 }
