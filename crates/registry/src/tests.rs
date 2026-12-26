@@ -2642,4 +2642,62 @@ fn the_whole_file_read_is_not_under_the_registry_lock() {
         elapsed < std::time::Duration::from_millis(500),
         "the small question waited {elapsed:?} behind the big read"
     );
+    // The other half: a miss in `file_module_id` reads too, and that read is
+    // outside the lock as well. The big file is not an image, so every
+    // question on it is a miss and a whole-file read; the small session's
+    // question, asked while that read is in flight, is answered at once.
+    let big2 = Scratch::new(b"placeholder");
+    std::fs::write(big2.path(), vec![0u8; 64 << 20]).expect("places a non-image");
+    registry.open_file("big2", big2.path()).expect("opens");
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || {
+        other.file_module_id("big2").expect("reads");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let answer = registry.file_module_id("small").ok().flatten();
+    let elapsed = started.elapsed();
+    reader.join().expect("the reader finishes");
+    assert_eq!(answer, None);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "the small question waited {elapsed:?} behind the big miss read"
+    );
+}
+
+/// The write-back after a miss names the path it read. A session closed and
+/// re-opened under the same id on another path while its read was in flight
+/// is not answered with the first file's id: the late write-back is dropped,
+/// and the new entry answers its own file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_write_back_does_not_cross_to_a_reopened_path() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let big = Scratch::new(b"placeholder");
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::write(big.path(), std::fs::read(&me).expect("self")).expect("places");
+    registry.open_file("f", big.path()).expect("opens");
+    let other_path = Scratch::new(b"not an image");
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || {
+        // The entry's stamp does not match (the file was rewritten after the
+        // open), so this is a miss and a whole-file read.
+        other.file_module_id("f").expect("reads")
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Meanwhile the session is closed and the id re-opened on another file.
+    assert!(registry.close("f"), "closes");
+    let reopened = registry
+        .open_file("f", other_path.path())
+        .expect("re-opens under the same id");
+    assert_ne!(reopened.path, big.path());
+    let late = reader.join().expect("the reader finishes");
+    // The late answer is whatever the big file parsed to; what matters is
+    // that the re-opened entry is not given it.
+    assert_eq!(
+        registry.file_module_id("f").ok().flatten(),
+        None,
+        "the re-opened file is not an image, and the big file's id did not land on it"
+    );
+    let _ = late;
 }

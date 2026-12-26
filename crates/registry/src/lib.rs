@@ -66,19 +66,39 @@ pub struct FileRef {
 /// One file session in the registry's `files` table.
 struct FileRegistered {
     reference: FileRef,
-    /// The module id the file had when last read, keyed by the file's size at
-    /// that moment. The fingerprint is of the executable sections, read from
-    /// the whole file: a different size is read again (and may still answer the
-    /// same id - a byte outside them is not in it); the same size is answered
-    /// from here without reading, which is right unless those sections changed
-    /// in place to the same length - the trade this cache makes, said here.
+    /// What the file's module id was when last read, keyed by the file's size
+    /// and mtime at that moment - both from the one stat the question costs.
+    /// The fingerprint is of the executable sections, read from the whole
+    /// file: a file whose size or mtime moved is read again; one whose neither
+    /// did is answered from here without reading. `None` is cached too - a
+    /// file that did not parse is not parsed again until it changes. The
+    /// trade: a file rewritten in place within the stat's resolution keeps its
+    /// old answer; the tools that read the image refuse the stale id by name,
+    /// so nothing answers old content - only the status label lags.
     module_id: Option<FileModuleId>,
 }
 
-/// A file's module id as last computed, with the size it was computed at.
+/// A file's module id as last computed, with what it was computed at.
 struct FileModuleId {
     len: u64,
-    id: String,
+    mtime: Option<std::time::SystemTime>,
+    id: Option<String>,
+}
+
+/// What a question keys the cache on, from one stat of the path.
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &str) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
 }
 
 /// Why a file session's evidence could not be produced.
@@ -969,12 +989,25 @@ impl Registry {
         // every status call. Read before the lock is taken: a whole-file read
         // under the registry's lock would hold every other session's question
         // for as long as the read takes.
-        let len = std::fs::metadata(&reference.path).map_or(0, |meta| meta.len());
-        let module_id =
-            kotama_host::file_module_id(&reference.path).map(|id| FileModuleId { len, id });
+        let module_id = FileStamp::of(&reference.path)
+            .ok()
+            .map(|stamp| FileModuleId {
+                len: stamp.len,
+                mtime: stamp.mtime,
+                id: kotama_host::file_module_id(&reference.path),
+            });
         let mut state = self.lock();
         // mutate: M116 (a file session may take a live session's id)
-        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {
+        if let Some(entry) = state.files.get_mut(&id) {
+            // The same path opened again: the face answers the existing
+            // reference, and the read just made is not wasted - it refreshes
+            // the entry, unless the id was taken by a different path.
+            if entry.reference.path == reference.path {
+                entry.module_id = module_id;
+            }
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        if state.sessions.contains_key(&id) {
             return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
         }
         state.files.insert(
@@ -989,9 +1022,9 @@ impl Registry {
 
     /// The module id a file session answers under - the fingerprint of its
     /// executable sections, read from the whole file - through the read door,
-    /// and from the cache when the file has not changed size since the id was
-    /// computed. The file is read whole once per size, outside the lock; a
-    /// status call on an unchanged file costs a stat, not a read.
+    /// and from the cache while the file's size and mtime hold. The file is
+    /// read whole once per stamp, outside the lock; a status call on an
+    /// unchanged file costs a stat, not a read.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door): `Denied` for an unknown session or a
@@ -1001,35 +1034,40 @@ impl Registry {
     pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
         // mutate: M125 (the module id is read without the door)
         let file = self.file_read_door(id)?;
-        let len = std::fs::metadata(&file.path)
-            .map_err(|error| {
-                FileReadError::Read(kotama_host::FileReadError::Read {
-                    path: file.path.clone(),
-                    error,
-                })
-            })?
-            .len();
+        let stamp = FileStamp::of(&file.path).map_err(|error| {
+            FileReadError::Read(kotama_host::FileReadError::Read {
+                path: file.path.clone(),
+                error,
+            })
+        })?;
         let state = self.lock();
         let cached = state
             .files
             .get(id)
             .and_then(|entry| entry.module_id.as_ref())
             // mutate: M126 (the module id cache ignores the file size)
-            .filter(|cached| cached.len == len)
+            .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)
             .map(|cached| cached.id.clone());
         if let Some(cached) = cached {
-            return Ok(Some(cached));
+            return Ok(cached);
         }
         drop(state);
         // The read is outside the lock, for the same reason as in `open_file`;
-        // the lock is taken again only to write the answer back.
+        // the lock is taken again only to write the answer back - and only if
+        // the entry still names the path that was read.
         let fresh = kotama_host::file_module_id(&file.path);
-        if let Some(fresh) = &fresh {
-            if let Some(entry) = self.lock().files.get_mut(id) {
-                entry.module_id = Some(FileModuleId {
-                    len,
-                    id: fresh.clone(),
-                });
+        {
+            // The lock is held only for the write-back, in its own scope: the
+            // guard cannot be forgotten here, and the read above is outside it.
+            let mut state = self.lock();
+            if let Some(entry) = state.files.get_mut(id) {
+                if entry.reference.path == file.path {
+                    entry.module_id = Some(FileModuleId {
+                        len: stamp.len,
+                        mtime: stamp.mtime,
+                        id: fresh.clone(),
+                    });
+                }
             }
         }
         Ok(fresh)

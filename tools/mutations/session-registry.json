@@ -108,8 +108,8 @@
     {
       "name": "M116 (a file session may take a live session's id)",
       "file": "r",
-      "find": "        // mutate: M116 (a file session may take a live session's id)\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
-      "repl": "        // mutate: M116 (a file session may take a live session's id)\n        if state.files.contains_key(&id) {"
+      "find": "        if state.sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }",
+      "repl": ""
     },
     {
       "name": "M117 (authorize_file answers from anything but the registered grant)",
@@ -132,14 +132,14 @@
     {
       "name": "M125 the module id is read without the door",
       "file": "r",
-      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        let len = std::fs::metadata(&file.path)",
-      "repl": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_reference(id).ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let len = std::fs::metadata(&file.path)"
+      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        let stamp = FileStamp::of(&file.path)",
+      "repl": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_reference(id).ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let stamp = FileStamp::of(&file.path)"
     },
     {
       "name": "M126 the module id cache ignores the file size",
       "file": "r",
-      "find": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| cached.len == len)",
-      "repl": "            // mutate: M126 (the module id cache ignores the file size)"
+      "find": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)",
+      "repl": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| true)"
     }
   ]
 }
