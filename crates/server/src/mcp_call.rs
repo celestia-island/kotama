@@ -272,10 +272,14 @@ fn file_module(
         .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
-/// The module id of the file at ' + chr(96) + 'path' + chr(96) + ', when it parses: the fingerprint
-/// ' + chr(96) + 'file_module_id' + chr(96) + ' gives a loaded module, read from disk alone.
-fn file_module_id_of(path: &str) -> Option<String> {
-    kotama_cfg::load_module(path)
+/// The module id of a file session's file, when it parses: the fingerprint
+/// [`file_module_id`] gives a loaded module. Read **through the read door** - the
+/// same gate every file tool passes (audited, the path re-judged), so a file
+/// swapped for a FIFO or a symlink into /proc after the open is refused here as
+/// well, not read. `None` when the door refuses or the file does not parse.
+fn file_module_id_of(registry: &Registry, session_id: &str) -> Option<String> {
+    let file = registry.file_read_door(session_id).ok()?;
+    kotama_cfg::load_module(&file.path)
         .ok()
         .map(|(module, _)| module.module_id().to_hex())
 }
@@ -457,14 +461,12 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
                 file_module_id(&module)
             )));
         }
-        registry
-            .file_module_functions(session_id)
-            .map_err(|error| match error {
-                kotama_registry::FileReadError::Read(_) => {
-                    JsonRpcError::invalid_params("func_list: the read failed")
-                }
-                other => JsonRpcError::invalid_params(&format!("func_list: {other}")),
-            })?
+        // The same table the other four file tools read: `discover` on the
+        // parsed file, with the symbol table - and, where there is one, the
+        // companion PDB the loader picks up. (The host's `file_functions` parses
+        // without the PDB; on a PE with one it listed one function fewer and
+        // left the PDB-only names null where xref_query named them.)
+        kotama_scan::discover(&module)
     } else {
         registry
             .module_functions(session_id, module_id)
@@ -1429,7 +1431,7 @@ fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRp
         // The file's module id - its content fingerprint - is the one id every
         // static tool wants; without it here an agent could only learn it from
         // a wrong-id error. None when the file no longer parses.
-        let module_id = file_module_id_of(&file.path);
+        let module_id = file_module_id_of(registry, session_id);
         let mut target = json!({ "kind": "file", "path": file.path });
         if let Some(id) = &module_id {
             target["module_id"] = json!(id);
@@ -1494,7 +1496,7 @@ fn open_file_session(
         }
     };
     let mut target = json!({ "kind": "file", "path": reference.path });
-    if let Some(id) = file_module_id_of(&reference.path) {
+    if let Some(id) = file_module_id_of(registry, &reference.id) {
         target["module_id"] = json!(id);
     }
     Ok(json!({
@@ -1876,10 +1878,10 @@ mod tests {
         assert_eq!(error.code, -32602);
     }
 
-    /// ' + chr(96) + 'xref_query' + chr(96) + ' on a file agrees with ' + chr(96) + 'func_list' + chr(96) + ' and ' + chr(96) + 'func_detail' + chr(96) + ' on the
-    /// same file: every function the table lists is a function the walk knows
+    /// `xref_query` on a file agrees with `func_list` and `func_detail` on the
+    /// same file: the first rows the table lists are functions the walk knows
     /// (the live walk, discovering with empty tables, answered "no function"
-    /// for most of a file's rows), and the callees of a function are the call
+    /// for most of a file's rows), and the callees of one of them are the call
     /// edges its own page carries.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1891,6 +1893,25 @@ mod tests {
         let id = opened["session_id"].as_str().expect("an id").to_owned();
         let (module, _) = kotama_cfg::load_module(path).expect("loads");
         let module_id = module.module_id().to_hex();
+        // The open and the status both name the module: the one id every static
+        // tool wants, learned without a wrong-id error.
+        assert_eq!(
+            opened["target"]["module_id"],
+            module_id.as_str(),
+            "{opened}"
+        );
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status"),
+        );
+        assert_eq!(
+            status["target"]["module_id"],
+            module_id.as_str(),
+            "{status}"
+        );
         let page = tool_json_owned(tools_call(
             &registry,
             &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
@@ -1930,6 +1951,15 @@ mod tests {
         }
         // The callees of one function are its page's call edges, target for target,
         // read through every page of the function as the live test does.
+        // A function the walk does not know is refused by name, not answered as
+        // an empty graph: the module is right, the rva is not a function.
+        let error = tools_call(
+            &registry,
+            &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": format!("kotama://{module_id}/1"), "kind": "calls"}}),
+        )
+        .expect_err("rva 1 is not a function");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no function"), "{}", error.message);
         let (rva, callees) = with_callees.expect("some function on the page calls something");
         let mut page_targets: Vec<String> = Vec::new();
         let mut cursor: Option<String> = None;
@@ -1975,6 +2005,50 @@ mod tests {
             xref_targets, page_targets,
             "callees vs the page's call edges"
         );
+    }
+
+    /// `session_status` reads the module id through the read door, like every
+    /// file tool: with the session's file swapped for a FIFO it answers at once
+    /// (no module id) instead of blocking the face, and swapped for a symlink
+    /// into /proc it does not read it. The reference itself stays answerable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_status_reads_the_module_id_through_the_door() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"not an image, but a file");
+        let path = std::path::PathBuf::from(scratch.path());
+        let opened = open_file(&registry, path.to_str().expect("utf-8"));
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        // Not an image: the open answers without a module id, by name.
+        assert!(opened["target"].get("module_id").is_none(), "{opened}");
+        std::fs::remove_file(&path).expect("unlinks");
+        // mkfifo(1) rather than libc: this crate does not take unsafe.
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(ok.success());
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Guard(path.clone());
+        let started = std::time::Instant::now();
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status answers without blocking"),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "blocked on the FIFO"
+        );
+        assert!(status["target"].get("module_id").is_none(), "{status}");
+        assert_eq!(status["session_id"], id.as_str());
     }
 
     /// A file session's `evidence_get` answers the table rules the file has - a

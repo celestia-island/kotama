@@ -21,8 +21,8 @@
     {
       "name": "M81 the xrefs are built off nothing",
       "file": "c",
-      "find": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in &functions {\n        // The same width live_project gives its function: the next discovered\n        // function (or the load's end) bounds the body. A narrower or wider\n        // window reads a different set of call edges.\n        let limit = live_body_limit(&functions, sections, f);\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {",
-      "repl": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in &functions[..0] {\n        // The same width live_project gives its function: the next discovered\n        // function (or the load's end) bounds the body. A narrower or wider\n        // window reads a different set of call edges.\n        let limit = live_body_limit(&functions, sections, f);\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {"
+      "find": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in functions {\n        // The same width live_project gives its function: the next discovered\n        // function (or the load's end) bounds the body. A narrower or wider\n        // window reads a different set of call edges.\n        let limit = live_body_limit(functions, sections, f);\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {",
+      "repl": "    // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)\n    for f in functions.iter().take(0) {\n        // The same width live_project gives its function: the next discovered\n        // function (or the load's end) bounds the body. A narrower or wider\n        // window reads a different set of call edges.\n        let limit = live_body_limit(&functions, sections, f);\n        let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {"
     }
   ]
 }

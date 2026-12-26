@@ -1438,4 +1438,44 @@ mod tests {
         assert_eq!(hex(0x1040), "0x1040");
         assert_eq!(hex(0), "0x0");
     }
+
+    /// The live body width is the next function's start, or the section's end
+    /// for the last one, and nothing for a function not in the table. A `None`
+    /// here would read only the inferred size - and the two ports (xrefs and
+    /// the page) would disagree on 13-28% of the call edges.
+    #[test]
+    fn live_body_limit_is_the_next_function_or_the_section_end() {
+        let function = |rva: u64| kotama::FunctionEntry {
+            rva,
+            size: 16,
+            size_inferred: false,
+            name: None,
+            evidence: std::collections::BTreeSet::new(),
+        };
+        let functions = vec![function(0x1000), function(0x2000), function(0x3000)];
+        let sections = vec![SectionInfo {
+            name: ".text".to_owned(),
+            rva: 0x1000,
+            size: 0x4000,
+            executable: true,
+        }];
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[0]),
+            Some(0x2000)
+        );
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[1]),
+            Some(0x3000)
+        );
+        // The last function runs to the end of its section.
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[2]),
+            Some(0x5000)
+        );
+        // Not in the table: no width at all.
+        assert_eq!(
+            live_body_limit(&functions, &sections, &function(0x1800)),
+            None
+        );
+    }
 }
