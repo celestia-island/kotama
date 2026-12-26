@@ -421,8 +421,14 @@ pub use kotama_image::LoadedModule;
 /// when the file does not parse as an image. Reads the file whole; the registry
 /// keeps the answer keyed by the file's size so a repeated question costs a stat.
 pub fn file_module_id(path: &str) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    kotama_image::LoadedModule::parse(&bytes)
+    module_id_of(&std::fs::read(path).ok()?)
+}
+
+/// A file's module id from its bytes - the kernel of `file_module_id` for a
+/// caller that holds the file open already, so nothing is read by path twice.
+#[must_use]
+pub fn module_id_of(bytes: &[u8]) -> Option<String> {
+    kotama_image::LoadedModule::parse(bytes)
         .ok()
         .map(|module| module.module_id().to_hex())
 }
@@ -441,9 +447,19 @@ pub fn file_functions(path: &str) -> Result<Vec<FunctionEntry>, FileReadError> {
         path: path.to_owned(),
         error,
     })?;
+    functions_of(&bytes)
+}
+
+/// A file's function table from its bytes - the kernel of `file_functions`
+/// for a caller that holds the file open already. No process involved, so
+/// this runs on every platform.
+///
+/// # Errors
+/// The bytes are not an image this crate parses.
+pub fn functions_of(bytes: &[u8]) -> Result<Vec<FunctionEntry>, FileReadError> {
     let module =
-        kotama_image::LoadedModule::parse(&bytes).map_err(|error| FileReadError::Parse {
-            path: path.to_owned(),
+        kotama_image::LoadedModule::parse(bytes).map_err(|error| FileReadError::Parse {
+            path: String::new(),
             error,
         })?;
     // mutate: M122 (a file's function table is discovered without its symbols)
@@ -513,9 +529,23 @@ pub fn file_evidence(
         path: path.to_owned(),
         error,
     })?;
+    evidence_of(&bytes, rva, rule)
+}
+
+/// A file's evidence for one rule at one rva, from its bytes - the kernel of
+/// `file_evidence` for a caller that holds the file open already.
+///
+/// # Errors
+/// The bytes are not an image this crate parses; the rule is not one discovery
+/// uses; the target is not a place the rule can speak about.
+pub fn evidence_of(
+    bytes: &[u8],
+    rva: u64,
+    rule: Evidence,
+) -> Result<Vec<EvidenceOrigin>, FileEvidenceError> {
     let module =
-        kotama_image::LoadedModule::parse(&bytes).map_err(|error| FileReadError::Parse {
-            path: path.to_owned(),
+        kotama_image::LoadedModule::parse(bytes).map_err(|error| FileReadError::Parse {
+            path: String::new(),
             error,
         })?;
     kotama_scan::origin::origin(&module, rva, rule).map_err(FileEvidenceError::Origin)
