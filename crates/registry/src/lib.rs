@@ -157,14 +157,6 @@ struct FileStamp {
 }
 
 impl FileStamp {
-    fn of(path: &str) -> std::io::Result<Self> {
-        let meta = std::fs::metadata(path)?;
-        Ok(Self {
-            len: meta.len(),
-            mtime: meta.modified().ok(),
-        })
-    }
-
     fn of_handle(reader: &FileReader) -> std::io::Result<Self> {
         let meta = reader.file.metadata()?;
         Ok(Self {
@@ -965,7 +957,10 @@ fn recheck(path: &str) -> Result<(std::path::PathBuf, std::fs::File), FileOpenEr
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK` as well: a FIFO swapped in between the stat and this
+        // open must not block it - the handle's own metadata refuses the FIFO
+        // a line later, and the face's line loop stays alive.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(&resolved).map_err(FileOpenError::NotFile)?;
     let meta = file.metadata().map_err(FileOpenError::NotFile)?;
@@ -1069,9 +1064,14 @@ impl Registry {
         let path = path.into();
         // Judged as written and again resolved - see `recheck`. The checks live there so
         // that a read re-judges exactly what the open judged.
-        // The open is judged by `recheck`, which opens the file itself; the
-        // handle is dropped here and the session keeps only the path.
-        let (resolved, _judged) = recheck(&path)?;
+        // The open is judged by `recheck`, which opens the file itself: the
+        // handle is kept, and the fingerprint is read from it, so the file the
+        // session's id was computed from is the file the door judged.
+        let (resolved, judged) = recheck(&path)?;
+        let reader = FileReader {
+            file: judged,
+            path: String::new(),
+        };
         // The session holds the resolved path: every later read goes where the
         // checks above went, not where a symlink points tomorrow.
         let reference = FileRef {
@@ -1091,7 +1091,7 @@ impl Registry {
         // answered as the duplicate it is, without reading it again. Only a
         // stamp that moved - or an entry that has no cached answer yet - is
         // read, and the read is before the lock for the reason above.
-        let stamp = FileStamp::of(&reference.path).ok();
+        let stamp = FileStamp::of_handle(&reader).ok();
         let unchanged = stamp.as_ref().is_some_and(|stamp| {
             self.lock().files.get(&id).is_some_and(|entry| {
                 entry.reference.path == reference.path
@@ -1109,10 +1109,15 @@ impl Registry {
         if self.lock().sessions.contains_key(&id) {
             return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
         }
-        let module_id = stamp.map(|stamp| FileModuleId {
-            len: stamp.len,
-            mtime: stamp.mtime,
-            id: kotama_host::file_module_id(&reference.path),
+        // Read once, from the handle: the same bytes the door judged, whatever
+        // the path holds by now.
+        let module_id = stamp.map(|stamp| {
+            let bytes = reader.read().ok();
+            FileModuleId {
+                len: stamp.len,
+                mtime: stamp.mtime,
+                id: bytes.as_deref().and_then(kotama_host::module_id_of),
+            }
         });
         let mut state = self.lock();
         // mutate: M116 (a file session may take a live session's id)

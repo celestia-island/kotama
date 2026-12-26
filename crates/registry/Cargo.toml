@@ -12,8 +12,12 @@ publish.workspace = true
 [dependencies]
 kotama-host.workspace = true
 kotama-proto.workspace = true
-libc.workspace = true
 serde.workspace = true
+
+# The read door opens without following a final symlink, which takes a flag
+# only the Linux build sets; every other platform compiles without the crate.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true
