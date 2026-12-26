@@ -375,17 +375,21 @@ pub struct LiveImage<'a, S> {
 /// architecture but x86 / x86_64) - refused by name, not answered as an empty
 /// graph.
 pub fn live_xrefs(
-    LiveImage {
-        module_id,
+    image: LiveImage<'_, &dyn kotama::AddressSpace>,
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
+    let LiveImage {
         container,
         arch,
         image_base,
         entry_rva,
         sections,
         space,
-    }: LiveImage<'_, &dyn kotama::AddressSpace>,
-    function: u64,
-) -> Result<serde_json::Value, CfgError> {
+        ..
+    } = image;
+    // The live image has no symbol table: the function set is what the
+    // structural rules discover, the same set the live door's function table
+    // answers.
     let functions = kotama_scan::discover_with(
         kotama_scan::ScanView {
             container,
@@ -400,6 +404,31 @@ pub fn live_xrefs(
         },
         space,
     );
+    xrefs_with(image, &functions, function)
+}
+
+/// The cross-reference walk over a **given** function table: the same graph
+/// [`live_xrefs`] builds, for an image whose functions were
+/// discovered elsewhere. The file door uses this with `discover` on the parsed
+/// file - which reads the symbol and unwind tables the live image lacks - so
+/// `xref_query` and `func_list` on one file agree on which
+/// functions exist. The body width and the CFG are `live_xrefs`'s, so the call
+/// edges of a function read the same here as on the live door.
+///
+/// # Errors
+/// As [`live_xrefs`]: [`CfgError::NoFunction`] when `function` is not in `functions`;
+/// [`CfgError::NoGraph`] when the lifter cannot read the architecture.
+pub fn xrefs_with(
+    LiveImage {
+        module_id,
+        arch,
+        sections,
+        space,
+        ..
+    }: LiveImage<'_, &dyn kotama::AddressSpace>,
+    functions: &[kotama::FunctionEntry],
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
     let Some(entry) = functions.iter().find(|f| f.rva == function) else {
         return Err(CfgError::NoFunction {
             requested: Some(function),
@@ -419,7 +448,7 @@ pub fn live_xrefs(
         module_id,
         arch,
         entry,
-        live_body_limit(&functions, sections, entry),
+        live_body_limit(functions, sections, entry),
         &[],
     )
     .is_none()
@@ -431,11 +460,11 @@ pub fn live_xrefs(
     let mut callers: Vec<serde_json::Value> = Vec::new();
     let mut callees: Vec<serde_json::Value> = Vec::new();
     // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)
-    for f in &functions {
+    for f in functions {
         // The same width live_project gives its function: the next discovered
         // function (or the load's end) bounds the body. A narrower or wider
         // window reads a different set of call edges.
-        let limit = live_body_limit(&functions, sections, f);
+        let limit = live_body_limit(functions, sections, f);
         let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {
             continue;
         };
@@ -1408,5 +1437,132 @@ mod tests {
     fn hex_is_lowercase_with_prefix() {
         assert_eq!(hex(0x1040), "0x1040");
         assert_eq!(hex(0), "0x0");
+    }
+
+    /// The live body width is the next function's start, or the section's end
+    /// for the last one, and nothing for a function not in the table. A `None`
+    /// here would read only the inferred size - and the two ports (xrefs and
+    /// the page) would disagree on 13-28% of the call edges.
+    #[test]
+    fn live_body_limit_is_the_next_function_or_the_section_end() {
+        let function = |rva: u64| kotama::FunctionEntry {
+            rva,
+            size: 16,
+            size_inferred: false,
+            name: None,
+            evidence: std::collections::BTreeSet::new(),
+        };
+        let functions = vec![function(0x1000), function(0x2000), function(0x3000)];
+        let sections = vec![SectionInfo {
+            name: ".text".to_owned(),
+            rva: 0x1000,
+            size: 0x4000,
+            executable: true,
+        }];
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[0]),
+            Some(0x2000)
+        );
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[1]),
+            Some(0x3000)
+        );
+        // The last function runs to the end of its section.
+        assert_eq!(
+            live_body_limit(&functions, &sections, &functions[2]),
+            Some(0x5000)
+        );
+        // Not in the table: no width at all.
+        assert_eq!(
+            live_body_limit(&functions, &sections, &function(0x1800)),
+            None
+        );
+    }
+
+    /// A synthetic address space: one executable segment at 0x1000, which also
+    /// records, per read start, the furthest end anyone read - the width a
+    /// walk used for that address.
+    struct TextSpace {
+        segment: kotama::Segment,
+        bytes: Vec<u8>,
+        max_end: std::cell::RefCell<std::collections::BTreeMap<u64, u64>>,
+    }
+
+    impl kotama::AddressSpace for TextSpace {
+        fn segments(&self) -> &[kotama::Segment] {
+            std::slice::from_ref(&self.segment)
+        }
+
+        fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+            let end = rva + len as u64;
+            let mut max_end = self.max_end.borrow_mut();
+            let slot = max_end.entry(rva).or_insert(0);
+            *slot = (*slot).max(end);
+            drop(max_end);
+            if !self.segment.contains(rva, len) {
+                return None;
+            }
+            let offset = usize::try_from(rva.checked_sub(self.segment.rva)?).ok()?;
+            self.bytes.get(offset..offset.checked_add(len)?)
+        }
+    }
+
+    /// The walk reads each function to the next entry, not to its inferred size.
+    /// Query A (0x1000, inferred size 4) so the pre-check reads only A; the loop
+    /// then reads B (0x1020, inferred size 8) - to the section's end (0x1100) at
+    /// the next-entry width, but only around 0x1030 at a `None` width. The
+    /// reads are chunked, so B's size has to be far enough from the section's
+    /// end for the two to differ: that is what pins the loop's width.
+    #[test]
+    fn xrefs_with_reads_a_function_to_the_next_entry_not_its_size() {
+        let mut bytes = vec![0u8; 0x100];
+        bytes[0x000] = 0xc3;
+        bytes[0x020] = 0xc3;
+        let text = TextSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: 0x100,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+            max_end: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        };
+        let space: &dyn kotama::AddressSpace = &text;
+        let entry = |rva: u64, size: u64| kotama::FunctionEntry {
+            rva,
+            size,
+            size_inferred: true,
+            name: None,
+            evidence: std::collections::BTreeSet::new(),
+        };
+        let functions = vec![entry(0x1000, 4), entry(0x1020, 8)];
+        let sections = vec![SectionInfo {
+            name: ".text".to_owned(),
+            rva: 0x1000,
+            size: 0x100,
+            executable: true,
+        }];
+        let module_id = kotama::ModuleId::from_bytes([7; 32]);
+        let image = LiveImage {
+            module_id,
+            container: Container::Elf64,
+            arch: Arch::X86_64,
+            image_base: 0,
+            entry_rva: Some(0x1000),
+            sections: &sections,
+            space,
+        };
+        xrefs_with(image, &functions, 0x1000).expect("the walk answers");
+        let max_end = text.max_end.borrow();
+        let b_high = max_end.get(&0x1020).copied();
+        assert_eq!(
+            b_high,
+            Some(0x1100),
+            "the read that starts at B ended at {b_high:?}; the loop should read B to the section's end (0x1100), not to its inferred size"
+        );
     }
 }

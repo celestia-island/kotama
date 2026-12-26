@@ -2363,6 +2363,7 @@ dependencies = [
  "kotama-mcp",
  "kotama-proto",
  "kotama-registry",
+ "kotama-scan",
  "plana",
  "serde_json",
  "sha2 0.11.3",

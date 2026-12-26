@@ -2469,3 +2469,45 @@ fn the_read_door_re_judges_what_stands_at_the_path_now() {
     let file = registry.file_read_door("f").expect("reads again");
     assert_eq!(file.path, path.to_str().expect("utf-8"));
 }
+
+/// The module-side evidence door is a door: an unknown session is refused (and
+/// audited), a rule discovery does not use is refused by name, and a valid rule
+/// on a caller-loaded module answers. The server comes here with the module the
+/// function table read, so a row the table marks `pdb` has a `pdb` site.
+#[cfg(target_os = "linux")]
+#[test]
+fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    registry.open_file("f", scratch.path()).expect("opens");
+    let bytes = std::fs::read(std::env::current_exe().expect("this binary")).expect("reads");
+    let module = kotama_host::LoadedModule::parse(&bytes).expect("parses");
+    let before = registry.audit().len();
+    let err = registry
+        .file_evidence_of("ghost", &module, 0, "entry")
+        .expect_err("unknown");
+    assert!(
+        matches!(err, FileEvidenceError::Read(FileReadError::Denied(_))),
+        "{err}"
+    );
+    assert_eq!(registry.audit().len(), before + 1);
+    let err = registry
+        .file_evidence_of("f", &module, 0, "not-a-rule")
+        .expect_err("bad rule");
+    assert!(matches!(err, FileEvidenceError::Refused { .. }), "{err}");
+    assert!(err.to_string().contains("not a rule"), "{err}");
+    let entry = module.entry_rva.expect("an entry");
+    let origins = registry
+        .file_evidence_of("f", &module, entry, "entry")
+        .expect("answers");
+    assert!(!origins.is_empty(), "the entry rule answers on 0x{entry:x}");
+    // The path-reading twin's door is the same: after close it refuses too.
+    registry.close("f");
+    let err = registry
+        .file_evidence_get("f", entry, "entry")
+        .expect_err("gone");
+    assert!(
+        matches!(err, FileEvidenceError::Read(FileReadError::Denied(_))),
+        "{err}"
+    );
+}

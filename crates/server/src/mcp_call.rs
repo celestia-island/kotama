@@ -272,6 +272,18 @@ fn file_module(
         .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
+/// The module id of a file session's file, when it parses: the fingerprint
+/// [`file_module_id`] gives a loaded module. Read **through the read door** - the
+/// same gate every file tool passes (audited, the path re-judged), so a file
+/// swapped for a FIFO or a symlink into /proc after the open is refused here as
+/// well, not read. `None` when the door refuses or the file does not parse.
+fn file_module_id_of(registry: &Registry, session_id: &str) -> Option<String> {
+    let file = registry.file_read_door(session_id).ok()?;
+    kotama_cfg::load_module(&file.path)
+        .ok()
+        .map(|(module, _)| module.module_id().to_hex())
+}
+
 /// A refused or failed file read, in the face's words: a denial carries the
 /// registry's own message; a failed read is folded so the OS's words do not
 /// say which paths exist.
@@ -449,14 +461,12 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
                 file_module_id(&module)
             )));
         }
-        registry
-            .file_module_functions(session_id)
-            .map_err(|error| match error {
-                kotama_registry::FileReadError::Read(_) => {
-                    JsonRpcError::invalid_params("func_list: the read failed")
-                }
-                other => JsonRpcError::invalid_params(&format!("func_list: {other}")),
-            })?
+        // The same table the other four file tools read: `discover` on the
+        // parsed file, with the symbol table - and, where there is one, the
+        // companion PDB the loader picks up. (The host's `file_functions` parses
+        // without the PDB; on a PE with one it listed one function fewer and
+        // left the PDB-only names null where xref_query named them.)
+        kotama_scan::discover(&module)
     } else {
         registry
             .module_functions(session_id, module_id)
@@ -671,7 +681,12 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
             )));
         }
         let space = module.address_space();
-        return kotama_cfg::live_xrefs(
+        // Over the function table the file's own discovery answers - the one
+        // `func_list` reads, symbols and unwind tables included. (The live walk
+        // discovers with empty tables; run on a file it answered "no function"
+        // for most of what `func_list` listed.)
+        let functions = kotama_scan::discover(&module);
+        return kotama_cfg::xrefs_with(
             kotama_cfg::LiveImage {
                 module_id: module.module_id(),
                 container: module.container,
@@ -681,6 +696,7 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                 sections: &module.sections,
                 space: &space,
             },
+            &functions,
             key.rva,
         )
         .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")));
@@ -1197,8 +1213,10 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
                 "evidence_get: a file session has one module; the evidence_id names {key:?}"
             )));
         }
+        // On the module the table read, companion PDB included: a row marked
+        // `pdb` by `func_list` has a `pdb` site here, not a refusal.
         let origins = registry
-            .file_evidence_get(session_id, key.rva, rule)
+            .file_evidence_of(session_id, &module, key.rva, rule)
             .map_err(|error| match error {
                 kotama_registry::FileEvidenceError::Read(_) => {
                     JsonRpcError::invalid_params("evidence_get: cannot read the file")
@@ -1412,9 +1430,17 @@ fn parse_address(text: &str) -> Result<u64, JsonRpcError> {
 }
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     if let Some(file) = registry.file_reference(session_id) {
+        // The file's module id - its content fingerprint - is the one id every
+        // static tool wants; without it here an agent could only learn it from
+        // a wrong-id error. None when the file no longer parses.
+        let module_id = file_module_id_of(registry, session_id);
+        let mut target = json!({ "kind": "file", "path": file.path });
+        if let Some(id) = &module_id {
+            target["module_id"] = json!(id);
+        }
         return Ok(json!({
             "session_id": file.id,
-            "target": { "kind": "file", "path": file.path },
+            "target": target,
             "grant": grant_of(&file.grant),
         }));
     }
@@ -1471,9 +1497,13 @@ fn open_file_session(
             )));
         }
     };
+    let mut target = json!({ "kind": "file", "path": reference.path });
+    if let Some(id) = file_module_id_of(registry, &reference.id) {
+        target["module_id"] = json!(id);
+    }
     Ok(json!({
         "session_id": reference.id,
-        "target": { "kind": "file", "path": reference.path },
+        "target": target,
         "grant": grant_of(&reference.grant),
     }))
 }
@@ -1498,6 +1528,22 @@ fn unknown_session(session_id: &str) -> JsonRpcError {
 mod tests {
     use super::*;
     use kotama_proto::Grant;
+
+    fn fixture(rel: &str) -> Option<std::path::PathBuf> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/generated")
+            .join(rel);
+        if path.exists() {
+            Some(path)
+        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+            panic!(
+                "required fixture missing: {}; run tools/build_fixtures.py",
+                path.display()
+            );
+        } else {
+            None
+        }
+    }
 
     /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
     /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
@@ -1848,6 +1894,179 @@ mod tests {
         )
         .expect_err("another module");
         assert_eq!(error.code, -32602);
+    }
+
+    /// `xref_query` on a file agrees with `func_list` and `func_detail` on the
+    /// same file: the first rows the table lists are functions the walk knows
+    /// (the live walk, discovering with empty tables, answered "no function"
+    /// for most of a file's rows), and the callees of one of them are the call
+    /// edges its own page carries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_sessions_xrefs_agree_with_its_function_table_and_pages() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        // The open and the status both name the module: the one id every static
+        // tool wants, learned without a wrong-id error.
+        assert_eq!(
+            opened["target"]["module_id"],
+            module_id.as_str(),
+            "{opened}"
+        );
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status"),
+        );
+        assert_eq!(
+            status["target"]["module_id"],
+            module_id.as_str(),
+            "{status}"
+        );
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        // Each walk builds the whole graph (about ten seconds on a test binary),
+        // so the sample is small: six rows show agreement, and one of them has
+        // callees to compare against its page.
+        let rows: Vec<Value> = page["functions"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .take(6)
+            .cloned()
+            .collect();
+        assert!(
+            rows.len() >= 4,
+            "a test binary has more functions than this"
+        );
+        // Every listed function is known to the walk: none answers "no function".
+        let mut with_callees = None;
+        for row in &rows {
+            let rva = row["rva"]
+                .as_str()
+                .expect("an rva")
+                .trim_start_matches("0x");
+            let xrefs = tool_json_owned(tools_call(
+                &registry,
+                &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": format!("kotama://{module_id}/{rva}"), "kind": "calls"}}),
+            )
+            .expect("every listed function is a function to the walk"));
+            assert_eq!(xrefs["rva"], row["rva"], "{xrefs}");
+            let callees = xrefs["callees"].as_array().expect("callees");
+            if with_callees.is_none() && !callees.is_empty() {
+                with_callees = Some((rva.to_owned(), callees.clone()));
+            }
+        }
+        // The callees of one function are its page's call edges, target for target,
+        // read through every page of the function as the live test does.
+        // A function the walk does not know is refused by name, not answered as
+        // an empty graph: the module is right, the rva is not a function.
+        let error = tools_call(
+            &registry,
+            &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": format!("kotama://{module_id}/1"), "kind": "calls"}}),
+        )
+        .expect_err("rva 1 is not a function");
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("no function"), "{}", error.message);
+        let (rva, callees) = with_callees.expect("some function on the page calls something");
+        let mut page_targets: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments =
+                json!({"session_id": id, "uri": format!("kotama://{module_id}/{rva}")});
+            if let Some(next) = &cursor {
+                arguments["cursor"] = json!(next);
+            }
+            let page = tool_json_owned(
+                tools_call(
+                    &registry,
+                    &json!({"name": "func_detail", "arguments": arguments}),
+                )
+                .expect("the page"),
+            );
+            page_targets.extend(
+                page["edges"]
+                    .as_array()
+                    .expect("edges")
+                    .iter()
+                    .filter(|e| e["kind"] == "call")
+                    .map(|e| e["to"].as_str().expect("a target").to_string()),
+            );
+            match page["page"]["next"].as_str() {
+                Some(next) if page["page"]["complete"] == json!(false) => {
+                    cursor = Some(next.to_string())
+                }
+                _ => break,
+            }
+        }
+        page_targets.sort();
+        page_targets.dedup();
+        let mut xref_targets: Vec<String> = callees
+            .iter()
+            .filter_map(|c| c["rva"].as_str())
+            .map(str::to_owned)
+            .collect();
+        xref_targets.sort();
+        xref_targets.dedup();
+        assert!(!page_targets.is_empty(), "{page_targets:?}");
+        assert_eq!(
+            xref_targets, page_targets,
+            "callees vs the page's call edges"
+        );
+    }
+
+    /// `session_status` reads the module id through the read door, like every
+    /// file tool: with the session's file swapped for a FIFO it answers at once
+    /// (no module id) instead of blocking the face, and swapped for a symlink
+    /// into /proc it does not read it. The reference itself stays answerable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_status_reads_the_module_id_through_the_door() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"not an image, but a file");
+        let path = std::path::PathBuf::from(scratch.path());
+        let opened = open_file(&registry, path.to_str().expect("utf-8"));
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        // Not an image: the open answers without a module id, by name.
+        assert!(opened["target"].get("module_id").is_none(), "{opened}");
+        std::fs::remove_file(&path).expect("unlinks");
+        // mkfifo(1) rather than libc: this crate does not take unsafe.
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("mkfifo");
+        assert!(ok.success());
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _guard = Guard(path.clone());
+        let started = std::time::Instant::now();
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status answers without blocking"),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "blocked on the FIFO"
+        );
+        assert!(status["target"].get("module_id").is_none(), "{status}");
+        assert_eq!(status["session_id"], id.as_str());
     }
 
     /// A file session's `evidence_get` answers the table rules the file has - a
@@ -4931,5 +5150,61 @@ mod tests {
             message.contains("unknown tool") && message.contains("data_query"),
             "refused as unknown, by name: {message}"
         );
+    }
+
+    /// On a PE with a companion PDB, `func_list` itself carries the PDB rows -
+    /// the face reads the module the loader parsed, not the host's PDB-less twin -
+    /// and a row it marks `pdb` has a `pdb` site in `evidence_get`. Both halves
+    /// are pinned here: the row is taken from `func_list`'s own answer, so a
+    /// `func_list` that dropped the PDB fails, and the site is asked on it. Needs
+    /// the MSVC fixture (PE + companion PDB); skips when the fixtures are not
+    /// built.
+    #[test]
+    fn a_file_sessions_pdb_row_answers_pdb_evidence() {
+        let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        if fixture("x86_64-windows-msvc/-O0/loops.pdb").is_none() {
+            eprintln!("skip: no companion pdb");
+            return;
+        }
+        let path_str = path.to_str().expect("utf-8");
+        let registry = Registry::new();
+        let opened = open_file(&registry, path_str);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        // The row comes from `func_list` on the face, not from a table computed
+        // here: the claim is that the face's own table carries the PDB.
+        let module_id = opened["target"]["module_id"]
+            .as_str()
+            .expect("the open names the module");
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        let rows = page["functions"].as_array().expect("rows");
+        let Some(pdb_row) = rows.iter().find(|r| {
+            r["evidence"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|x| x == "pdb"))
+        }) else {
+            // The fixture is there and carries no pdb row: that is the test's
+            // premise failing, not an environment absence.
+            panic!("the MSVC fixture has no pdb evidence in func_list; the companion PDB was not picked up");
+        };
+        let rva = pdb_row["rva"]
+            .as_str()
+            .expect("an rva")
+            .trim_start_matches("0x");
+        let answer = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": format!("kotama://{module_id}/{rva}#pdb")}}),
+            )
+            .expect("answers"),
+        );
+        assert_eq!(answer["rule"], "pdb");
+        assert!(answer["count"].as_u64().unwrap() >= 1, "{answer}");
     }
 }
