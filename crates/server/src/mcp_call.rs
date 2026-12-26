@@ -294,10 +294,7 @@ fn file_module(
 /// swapped for a FIFO or a symlink into /proc after the open is refused here as
 /// well, not read. `None` when the door refuses or the file does not parse.
 fn file_module_id_of(registry: &Registry, session_id: &str) -> Option<String> {
-    let file = registry.file_read_door(session_id).ok()?;
-    kotama_cfg::load_module(&file.path)
-        .ok()
-        .map(|(module, _)| module.module_id().to_hex())
+    registry.file_module_id(session_id).ok().flatten()
 }
 
 /// A refused or failed file read, in the face's words: a denial carries the

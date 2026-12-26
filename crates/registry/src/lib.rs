@@ -66,6 +66,19 @@ pub struct FileRef {
 /// One file session in the registry's `files` table.
 struct FileRegistered {
     reference: FileRef,
+    /// The module id the file had when last read, keyed by the file's size at
+    /// that moment. The fingerprint is the image's, read from the whole file:
+    /// a different size is read again (and may still answer the same id - a
+    /// byte past the image is not in it); the same size is answered from here
+    /// without reading, which is right unless the image changed in place to
+    /// the same length - the trade this cache makes, said in the doc.
+    module_id: Option<FileModuleId>,
+}
+
+/// A file's module id as last computed, with the size it was computed at.
+struct FileModuleId {
+    len: u64,
+    id: String,
 }
 
 /// Why a file session's evidence could not be produced.
@@ -956,13 +969,65 @@ impl Registry {
         if state.sessions.contains_key(&id) || state.files.contains_key(&id) {
             return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
         }
+        // The fingerprint is read once here, while the file is open and its
+        // size known, so the face's `module_id` does not read the file again on every
+        // status call.
+        let len = std::fs::metadata(&reference.path).map_or(0, |meta| meta.len());
+        let module_id =
+            kotama_host::file_module_id(&reference.path).map(|id| FileModuleId { len, id });
         state.files.insert(
             id,
             FileRegistered {
                 reference: reference.clone(),
+                module_id,
             },
         );
         Ok(reference)
+    }
+
+    /// The module id a file session answers under - its image's fingerprint -
+    /// through the read door, and from the cache when the file has not changed
+    /// size since the id was computed. The fingerprint is read from the whole
+    /// file, so the file is read whole once per size; a status call on an
+    /// unchanged file costs a stat, not a read.
+    ///
+    /// # Errors
+    /// As [`file_read_door`](Self::file_read_door): `Denied` for an unknown session or a
+    /// grant without `ReadMemory`, `Read` when the door's re-judge refuses (a
+    /// FIFO, a symlink into /proc, a file grown past the bound). `None` when
+    /// the file does not parse as an image.
+    pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
+        // mutate: M125 (the module id is read without the door)
+        let file = self.file_read_door(id)?;
+        let len = std::fs::metadata(&file.path)
+            .map_err(|error| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: file.path.clone(),
+                    error,
+                })
+            })?
+            .len();
+        let mut state = self.lock();
+        let cached = state
+            .files
+            .get(id)
+            .and_then(|entry| entry.module_id.as_ref())
+            // mutate: M126 (the module id cache ignores the file size)
+            .filter(|cached| cached.len == len)
+            .map(|cached| cached.id.clone());
+        if let Some(cached) = cached {
+            return Ok(Some(cached));
+        }
+        let fresh = kotama_host::file_module_id(&file.path);
+        if let Some(fresh) = &fresh {
+            if let Some(entry) = state.files.get_mut(id) {
+                entry.module_id = Some(FileModuleId {
+                    len,
+                    id: fresh.clone(),
+                });
+            }
+        }
+        Ok(fresh)
     }
 
     /// The file session's reference, if `id` is one.

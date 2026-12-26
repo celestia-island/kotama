@@ -128,6 +128,18 @@
       "file": "r",
       "find": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    if under_proc(path) {\n        return Err(FileOpenError::Proc);\n    }\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;\n    if under_proc(&resolved) {\n        return Err(FileOpenError::Proc);\n    }",
       "repl": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;"
+    },
+    {
+      "name": "M125 the module id is read without the door",
+      "file": "r",
+      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        let len = std::fs::metadata(&file.path)",
+      "repl": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_reference(id).ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let len = std::fs::metadata(&file.path)"
+    },
+    {
+      "name": "M126 the module id cache ignores the file size",
+      "file": "r",
+      "find": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| cached.len == len)",
+      "repl": "            // mutate: M126 (the module id cache ignores the file size)"
     }
   ]
 }

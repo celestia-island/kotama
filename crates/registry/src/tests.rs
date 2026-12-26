@@ -2511,3 +2511,78 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
         "{err}"
     );
 }
+
+/// The module id is cached by the file's size: a second question on an
+/// unchanged file is answered from the cache (the file is not read again), a
+/// file rewritten to the same length still answers the cached id - the cache
+/// keys on size, and the fingerprint is only recomputed when the size moves -
+/// and a file that changed size is read again and answers its new id.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_file_module_id_is_cached_by_the_files_size() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"not an image yet");
+    registry.open_file("f", scratch.path()).expect("opens");
+    // Not an image: no id, and none is cached.
+    assert_eq!(registry.file_module_id("f").ok().flatten(), None);
+    // A real image (the test binary), same path, different size: read again.
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::write(scratch.path(), std::fs::read(&me).expect("reads self")).expect("swaps");
+    let first = registry
+        .file_module_id("f")
+        .ok()
+        .flatten()
+        .expect("an id now");
+    let module =
+        kotama_host::LoadedModule::parse(&std::fs::read(&me).expect("self")).expect("parses");
+    assert_eq!(first, module.module_id().to_hex());
+    // Same size again: the cached id - the file is not read (its size is what
+    // the cache keys on; a same-length rewrite would still answer this id,
+    // which is the trade the cache makes and the doc says so).
+    let again = registry.file_module_id("f").ok().flatten().expect("cached");
+    assert_eq!(again, first);
+    // The fingerprint is the image's - its sections - not the whole file's: a byte
+    // appended past the image, or one flipped in the file header, leaves the
+    // id alone. But a file whose image changed and whose size moved is read
+    // again, and answers its new id - a cache that answered without comparing
+    // the size would answer the old one here.
+    // The fingerprint covers the executable sections only - a byte anywhere
+    // else leaves it alone - so the change is made where the module says its
+    // first executable section is, at the file offset equal to its rva (how
+    // this platform's linker lays an executable out; the assert below is what
+    // proves the choice, not the comment). A byte appended past the image
+    // moves the size, and the file still parses.
+    let parsed =
+        kotama_host::LoadedModule::parse(&std::fs::read(&me).expect("self")).expect("parses");
+    let text_rva = (0u64..)
+        .map(|rva| rva * 0x1000)
+        .find_map(|rva| {
+            parsed
+                .section_at(rva)
+                .filter(|s| s.executable)
+                .map(|s| s.rva)
+        })
+        .expect("an executable section");
+    let mut changed = std::fs::read(&me).expect("self");
+    let at = usize::try_from(text_rva).expect("fits");
+    changed[at] ^= 0xff;
+    changed.push(0);
+    std::fs::write(scratch.path(), &changed).expect("rewrites");
+    let reparsed = kotama_host::LoadedModule::parse(&changed).expect("still parses");
+    assert_ne!(
+        reparsed.module_id().to_hex(),
+        first,
+        "the flipped byte is in the image: rva {text_rva}"
+    );
+    let after = registry.file_module_id("f").ok().flatten().expect("an id");
+    assert_ne!(after, first, "a changed image is a different image");
+    // The door still judges the path, every time: with the file replaced by a
+    // symlink into /proc the question is refused - not answered from the cache,
+    // not read through the link. A cache consulted before the door would answer.
+    std::fs::remove_file(scratch.path()).expect("unlinks");
+    std::os::unix::fs::symlink("/proc/self/environ", scratch.path()).expect("links into /proc");
+    let err = registry
+        .file_module_id("f")
+        .expect_err("the door refuses a symlink into /proc");
+    assert!(matches!(err, FileReadError::Read(_)), "{err}");
+}
