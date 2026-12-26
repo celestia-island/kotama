@@ -272,6 +272,14 @@ fn file_module(
         .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
+/// The module id of the file at ' + chr(96) + 'path' + chr(96) + ', when it parses: the fingerprint
+/// ' + chr(96) + 'file_module_id' + chr(96) + ' gives a loaded module, read from disk alone.
+fn file_module_id_of(path: &str) -> Option<String> {
+    kotama_cfg::load_module(path)
+        .ok()
+        .map(|(module, _)| module.module_id().to_hex())
+}
+
 /// A refused or failed file read, in the face's words: a denial carries the
 /// registry's own message; a failed read is folded so the OS's words do not
 /// say which paths exist.
@@ -671,7 +679,12 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
             )));
         }
         let space = module.address_space();
-        return kotama_cfg::live_xrefs(
+        // Over the function table the file's own discovery answers - the one
+        // `func_list` reads, symbols and unwind tables included. (The live walk
+        // discovers with empty tables; run on a file it answered "no function"
+        // for most of what `func_list` listed.)
+        let functions = kotama_scan::discover(&module);
+        return kotama_cfg::xrefs_with(
             kotama_cfg::LiveImage {
                 module_id: module.module_id(),
                 container: module.container,
@@ -681,6 +694,7 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
                 sections: &module.sections,
                 space: &space,
             },
+            &functions,
             key.rva,
         )
         .map_err(|error| JsonRpcError::invalid_params(&format!("xref_query: {error}")));
@@ -1412,9 +1426,17 @@ fn parse_address(text: &str) -> Result<u64, JsonRpcError> {
 }
 fn session_status(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcError> {
     if let Some(file) = registry.file_reference(session_id) {
+        // The file's module id - its content fingerprint - is the one id every
+        // static tool wants; without it here an agent could only learn it from
+        // a wrong-id error. None when the file no longer parses.
+        let module_id = file_module_id_of(&file.path);
+        let mut target = json!({ "kind": "file", "path": file.path });
+        if let Some(id) = &module_id {
+            target["module_id"] = json!(id);
+        }
         return Ok(json!({
             "session_id": file.id,
-            "target": { "kind": "file", "path": file.path },
+            "target": target,
             "grant": grant_of(&file.grant),
         }));
     }
@@ -1471,9 +1493,13 @@ fn open_file_session(
             )));
         }
     };
+    let mut target = json!({ "kind": "file", "path": reference.path });
+    if let Some(id) = file_module_id_of(&reference.path) {
+        target["module_id"] = json!(id);
+    }
     Ok(json!({
         "session_id": reference.id,
-        "target": { "kind": "file", "path": reference.path },
+        "target": target,
         "grant": grant_of(&reference.grant),
     }))
 }
@@ -1848,6 +1874,107 @@ mod tests {
         )
         .expect_err("another module");
         assert_eq!(error.code, -32602);
+    }
+
+    /// ' + chr(96) + 'xref_query' + chr(96) + ' on a file agrees with ' + chr(96) + 'func_list' + chr(96) + ' and ' + chr(96) + 'func_detail' + chr(96) + ' on the
+    /// same file: every function the table lists is a function the walk knows
+    /// (the live walk, discovering with empty tables, answered "no function"
+    /// for most of a file's rows), and the callees of a function are the call
+    /// edges its own page carries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_sessions_xrefs_agree_with_its_function_table_and_pages() {
+        let registry = Registry::new();
+        let me = std::env::current_exe().expect("this binary");
+        let path = me.to_str().expect("utf-8");
+        let opened = open_file(&registry, path);
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        let (module, _) = kotama_cfg::load_module(path).expect("loads");
+        let module_id = module.module_id().to_hex();
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        // Each walk builds the whole graph (about ten seconds on a test binary),
+        // so the sample is small: six rows show agreement, and one of them has
+        // callees to compare against its page.
+        let rows: Vec<Value> = page["functions"]
+            .as_array()
+            .expect("rows")
+            .iter()
+            .take(6)
+            .cloned()
+            .collect();
+        assert!(
+            rows.len() >= 4,
+            "a test binary has more functions than this"
+        );
+        // Every listed function is known to the walk: none answers "no function".
+        let mut with_callees = None;
+        for row in &rows {
+            let rva = row["rva"]
+                .as_str()
+                .expect("an rva")
+                .trim_start_matches("0x");
+            let xrefs = tool_json_owned(tools_call(
+                &registry,
+                &json!({"name": "xref_query", "arguments": {"session_id": id, "uri": format!("kotama://{module_id}/{rva}"), "kind": "calls"}}),
+            )
+            .expect("every listed function is a function to the walk"));
+            assert_eq!(xrefs["rva"], row["rva"], "{xrefs}");
+            let callees = xrefs["callees"].as_array().expect("callees");
+            if with_callees.is_none() && !callees.is_empty() {
+                with_callees = Some((rva.to_owned(), callees.clone()));
+            }
+        }
+        // The callees of one function are its page's call edges, target for target,
+        // read through every page of the function as the live test does.
+        let (rva, callees) = with_callees.expect("some function on the page calls something");
+        let mut page_targets: Vec<String> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut arguments =
+                json!({"session_id": id, "uri": format!("kotama://{module_id}/{rva}")});
+            if let Some(next) = &cursor {
+                arguments["cursor"] = json!(next);
+            }
+            let page = tool_json_owned(
+                tools_call(
+                    &registry,
+                    &json!({"name": "func_detail", "arguments": arguments}),
+                )
+                .expect("the page"),
+            );
+            page_targets.extend(
+                page["edges"]
+                    .as_array()
+                    .expect("edges")
+                    .iter()
+                    .filter(|e| e["kind"] == "call")
+                    .map(|e| e["to"].as_str().expect("a target").to_string()),
+            );
+            match page["page"]["next"].as_str() {
+                Some(next) if page["page"]["complete"] == json!(false) => {
+                    cursor = Some(next.to_string())
+                }
+                _ => break,
+            }
+        }
+        page_targets.sort();
+        page_targets.dedup();
+        let mut xref_targets: Vec<String> = callees
+            .iter()
+            .filter_map(|c| c["rva"].as_str())
+            .map(str::to_owned)
+            .collect();
+        xref_targets.sort();
+        xref_targets.dedup();
+        assert!(!page_targets.is_empty(), "{page_targets:?}");
+        assert_eq!(
+            xref_targets, page_targets,
+            "callees vs the page's call edges"
+        );
     }
 
     /// A file session's `evidence_get` answers the table rules the file has - a

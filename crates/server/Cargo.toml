@@ -17,6 +17,7 @@ kotama-proto.workspace = true
 kotama-contract.workspace = true
 kotama-cfg.workspace = true
 kotama-image.workspace = true
+kotama-scan.workspace = true
 plana.workspace = true
 kirino-config.workspace = true
 axum.workspace = true

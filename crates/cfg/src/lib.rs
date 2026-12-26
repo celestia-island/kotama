@@ -375,17 +375,21 @@ pub struct LiveImage<'a, S> {
 /// architecture but x86 / x86_64) - refused by name, not answered as an empty
 /// graph.
 pub fn live_xrefs(
-    LiveImage {
-        module_id,
+    image: LiveImage<'_, &dyn kotama::AddressSpace>,
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
+    let LiveImage {
         container,
         arch,
         image_base,
         entry_rva,
         sections,
         space,
-    }: LiveImage<'_, &dyn kotama::AddressSpace>,
-    function: u64,
-) -> Result<serde_json::Value, CfgError> {
+        ..
+    } = image;
+    // The live image has no symbol table: the function set is what the
+    // structural rules discover, the same set the live door's function table
+    // answers.
     let functions = kotama_scan::discover_with(
         kotama_scan::ScanView {
             container,
@@ -400,6 +404,31 @@ pub fn live_xrefs(
         },
         space,
     );
+    xrefs_with(image, &functions, function)
+}
+
+/// The cross-reference walk over a **given** function table: the same graph
+/// [`live_xrefs`] builds, for an image whose functions were
+/// discovered elsewhere. The file door uses this with `discover` on the parsed
+/// file - which reads the symbol and unwind tables the live image lacks - so
+/// `xref_query` and `func_list` on one file agree on which
+/// functions exist. The body width and the CFG are `live_xrefs`'s, so the call
+/// edges of a function read the same here as on the live door.
+///
+/// # Errors
+/// As [`live_xrefs`]: [`CfgError::NoFunction`] when `function` is not in `functions`;
+/// [`CfgError::NoGraph`] when the lifter cannot read the architecture.
+pub fn xrefs_with(
+    LiveImage {
+        module_id,
+        arch,
+        sections,
+        space,
+        ..
+    }: LiveImage<'_, &dyn kotama::AddressSpace>,
+    functions: &[kotama::FunctionEntry],
+    function: u64,
+) -> Result<serde_json::Value, CfgError> {
     let Some(entry) = functions.iter().find(|f| f.rva == function) else {
         return Err(CfgError::NoFunction {
             requested: Some(function),
@@ -419,7 +448,7 @@ pub fn live_xrefs(
         module_id,
         arch,
         entry,
-        live_body_limit(&functions, sections, entry),
+        live_body_limit(functions, sections, entry),
         &[],
     )
     .is_none()
@@ -431,11 +460,11 @@ pub fn live_xrefs(
     let mut callers: Vec<serde_json::Value> = Vec::new();
     let mut callees: Vec<serde_json::Value> = Vec::new();
     // mutate: M81 (the xrefs are built off nothing: no function reaches build_cfg)
-    for f in &functions {
+    for f in functions {
         // The same width live_project gives its function: the next discovered
         // function (or the load's end) bounds the body. A narrower or wider
         // window reads a different set of call edges.
-        let limit = live_body_limit(&functions, sections, f);
+        let limit = live_body_limit(functions, sections, f);
         let Some(cfg) = kotama_decomp::build_cfg(space, module_id, arch, f, limit, &[]) else {
             continue;
         };
