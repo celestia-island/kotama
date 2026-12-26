@@ -12,6 +12,7 @@ publish.workspace = true
 [dependencies]
 kotama-host.workspace = true
 kotama-proto.workspace = true
+libc.workspace = true
 serde.workspace = true
 
 [lints]

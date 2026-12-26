@@ -63,6 +63,71 @@ pub struct FileRef {
     pub grant: Grant,
 }
 
+/// The file a file session reads, opened by the door and held open for the
+/// length of one question. The path is what the session names; the handle is
+/// what is read - so nothing that happens to the path after the door's
+/// judgement can change what a tool reads. Opened without following a final
+/// symlink, on platforms that have the flag.
+pub struct FileReader {
+    file: std::fs::File,
+    path: String,
+}
+
+impl FileReader {
+    /// The path the file was opened on, resolved.
+    #[must_use]
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// The whole file, from the handle the door opened. The door has judged
+    /// the file's length against its bound; the read is of that same file.
+    ///
+    /// # Errors
+    /// The OS's read error, folded so the message names the path.
+    pub fn read(&self) -> Result<Vec<u8>, FileReadError> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        // mutate: M127 (the file is read back from its path, not from the handle)
+        (&self.file)
+            .take(MAX_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                FileReadError::Read(kotama_host::FileReadError::Read {
+                    path: self.path.clone(),
+                    error,
+                })
+            })?;
+        Ok(bytes)
+    }
+}
+
+/// What the read door hands out: the session's reference, and the file
+/// opened the way the door judges it.
+pub struct FileOpen {
+    /// The session's reference - the data a face may echo.
+    pub reference: FileRef,
+    /// The file, held open.
+    pub reader: FileReader,
+}
+
+impl std::fmt::Debug for FileReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileReader")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for FileOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileOpen")
+            .field("reference", &self.reference)
+            .field("reader", &self.reader)
+            .finish()
+    }
+}
+
 /// One file session in the registry's `files` table.
 struct FileRegistered {
     reference: FileRef,
@@ -94,6 +159,14 @@ struct FileStamp {
 impl FileStamp {
     fn of(path: &str) -> std::io::Result<Self> {
         let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
+
+    fn of_handle(reader: &FileReader) -> std::io::Result<Self> {
+        let meta = reader.file.metadata()?;
         Ok(Self {
             len: meta.len(),
             mtime: meta.modified().ok(),
@@ -849,7 +922,7 @@ fn under_proc(path: &std::path::Path) -> bool {
 /// # Errors
 /// As [`open_file`](Registry::open_file): a path under /proc, not a regular
 /// file, or over the bound - plus a relative or unresolvable path.
-fn recheck(path: &str) -> Result<std::path::PathBuf, FileOpenError> {
+fn recheck(path: &str) -> Result<(std::path::PathBuf, std::fs::File), FileOpenError> {
     let path = std::path::Path::new(path);
     if path.is_relative() {
         return Err(FileOpenError::NotFile(std::io::Error::other(
@@ -883,7 +956,31 @@ fn recheck(path: &str) -> Result<std::path::PathBuf, FileOpenError> {
             max: MAX_FILE_BYTES,
         });
     }
-    Ok(resolved)
+    // Opened without following a final symlink (where the flag exists), and
+    // judged again on the handle: between the stat above and this open the
+    // path could have changed, and the handle - not the path - is what every
+    // tool then reads.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&resolved).map_err(FileOpenError::NotFile)?;
+    let meta = file.metadata().map_err(FileOpenError::NotFile)?;
+    if !meta.is_file() {
+        return Err(FileOpenError::NotFile(std::io::Error::other(
+            "not a regular file",
+        )));
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(FileOpenError::TooLarge {
+            size: meta.len(),
+            max: MAX_FILE_BYTES,
+        });
+    }
+    Ok((resolved, file))
 }
 
 impl Registry {
@@ -972,8 +1069,9 @@ impl Registry {
         let path = path.into();
         // Judged as written and again resolved - see `recheck`. The checks live there so
         // that a read re-judges exactly what the open judged.
-        let resolved = recheck(&path)?;
-        std::fs::File::open(&resolved).map_err(FileOpenError::NotFile)?;
+        // The open is judged by `recheck`, which opens the file itself; the
+        // handle is dropped here and the session keeps only the path.
+        let (resolved, _judged) = recheck(&path)?;
         // The session holds the resolved path: every later read goes where the
         // checks above went, not where a symlink points tomorrow.
         let reference = FileRef {
@@ -1054,9 +1152,11 @@ impl Registry {
     pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
         // mutate: M125 (the module id is read without the door)
         let file = self.file_read_door(id)?;
-        let stamp = FileStamp::of(&file.path).map_err(|error| {
+        // Stamped on the handle the door opened: the stamp and the read below
+        // are of one file, whatever happens at the path in between.
+        let stamp = FileStamp::of_handle(&file.reader).map_err(|error| {
             FileReadError::Read(kotama_host::FileReadError::Read {
-                path: file.path.clone(),
+                path: file.reader.path().to_owned(),
                 error,
             })
         })?;
@@ -1076,13 +1176,13 @@ impl Registry {
         // The read is outside the lock, for the same reason as in `open_file`;
         // the lock is taken again only to write the answer back - and only if
         // the entry still names the path that was read.
-        let fresh = kotama_host::file_module_id(&file.path);
+        let fresh = kotama_host::module_id_of(&file.reader.read()?);
         {
             // The lock is held only for the write-back, in its own scope: the
             // guard cannot be forgotten here, and the read above is outside it.
             let mut state = self.lock();
             if let Some(entry) = state.files.get_mut(id) {
-                if entry.reference.path == file.path {
+                if entry.reference.path == file.reader.path() {
                     entry.module_id = Some(FileModuleId {
                         len: stamp.len,
                         mtime: stamp.mtime,
@@ -1114,7 +1214,7 @@ impl Registry {
     ///
     /// # Errors
     /// `Denied` when the session is unknown or its grant lacks `ReadMemory`.
-    pub fn file_read_door(&self, id: &str) -> Result<FileRef, FileReadError> {
+    pub fn file_read_door(&self, id: &str) -> Result<FileOpen, FileReadError> {
         if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
             return Err(FileReadError::Denied(id.to_owned()));
         }
@@ -1124,13 +1224,13 @@ impl Registry {
         // Re-judged on every read: the session holds a path, and what stands
         // at it now is what gets read. The reference's path follows the
         // resolution, so a symlink swapped in after the open is not followed.
-        file.path = recheck(&file.path)
-            .map_err(|error| {
-                FileReadError::Read(kotama_host::FileReadError::Read {
-                    path: file.path.clone(),
-                    error: std::io::Error::other(error.to_string()),
-                })
-            })?
+        let (resolved, handle) = recheck(&file.path).map_err(|error| {
+            FileReadError::Read(kotama_host::FileReadError::Read {
+                path: file.path.clone(),
+                error: std::io::Error::other(error.to_string()),
+            })
+        })?;
+        let path = resolved
             .to_str()
             .ok_or_else(|| {
                 FileReadError::Read(kotama_host::FileReadError::Read {
@@ -1139,7 +1239,11 @@ impl Registry {
                 })
             })?
             .to_owned();
-        Ok(file)
+        file.path = path.clone();
+        Ok(FileOpen {
+            reference: file,
+            reader: FileReader { file: handle, path },
+        })
     }
 
     /// A file session's function table: through the read door, then `discover` on the
@@ -1153,7 +1257,8 @@ impl Registry {
         id: &str,
     ) -> Result<Vec<kotama_host::FunctionEntry>, FileReadError> {
         let file = self.file_read_door(id)?;
-        kotama_host::file_functions(&file.path).map_err(FileReadError::Read)
+        let bytes = file.reader.read()?;
+        kotama_host::functions_of(&bytes).map_err(FileReadError::Read)
     }
 
     /// A file session's evidence for one rule at one rva, answered on a
@@ -1210,7 +1315,8 @@ impl Registry {
                 reason: "not a rule discovery uses".to_owned(),
             });
         };
-        match kotama_host::file_evidence(&file.path, rva, rule) {
+        let bytes = file.reader.read().map_err(FileEvidenceError::Read)?;
+        match kotama_host::evidence_of(&bytes, rva, rule) {
             Ok(origins) => Ok(origins),
             Err(kotama_host::FileEvidenceError::Read(error)) => Err(FileEvidenceError::Refused {
                 reason: error.to_string(),

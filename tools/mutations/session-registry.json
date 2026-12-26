@@ -100,10 +100,10 @@
       "repl": "        // mutate: M110 (evidence_get asks WriteMemory: a read-only session may not check a conclusion)\n        let (verdict, handle) = self.authorize_handle(id, Capability::WriteMemory);"
     },
     {
-      "name": "M115 (an unreadable path is registered as a file session)",
+      "name": "M115 (an unreadable path is registered as a file session - both stat guards)",
       "file": "r",
-      "find": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if !meta.is_file() {",
-      "repl": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {"
+      "find": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if !meta.is_file() {\n        return Err(FileOpenError::NotFile(std::io::Error::other(\n            \"not a regular file\",\n        )));\n    }\n    if meta.len() > MAX_FILE_BYTES {\n        return Err(FileOpenError::TooLarge {\n            size: meta.len(),\n            max: MAX_FILE_BYTES,\n        });\n    }\n    // Opened without following a final symlink (where the flag exists), and\n    // judged again on the handle: between the stat above and this open the\n    // path could have changed, and the handle - not the path - is what every\n    // tool then reads.\n    let mut options = std::fs::OpenOptions::new();\n    options.read(true);\n    #[cfg(target_os = \"linux\")]\n    {\n        use std::os::unix::fs::OpenOptionsExt;\n        options.custom_flags(libc::O_NOFOLLOW);\n    }\n    let file = options.open(&resolved).map_err(FileOpenError::NotFile)?;\n    let meta = file.metadata().map_err(FileOpenError::NotFile)?;\n    if !meta.is_file() {",
+      "repl": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {\n        return Err(FileOpenError::NotFile(std::io::Error::other(\n            \"not a regular file\",\n        )));\n    }\n    if meta.len() > MAX_FILE_BYTES {\n        return Err(FileOpenError::TooLarge {\n            size: meta.len(),\n            max: MAX_FILE_BYTES,\n        });\n    }\n    // Opened without following a final symlink (where the flag exists), and\n    // judged again on the handle: between the stat above and this open the\n    // path could have changed, and the handle - not the path - is what every\n    // tool then reads.\n    let mut options = std::fs::OpenOptions::new();\n    options.read(true);\n    #[cfg(target_os = \"linux\")]\n    {\n        use std::os::unix::fs::OpenOptionsExt;\n        options.custom_flags(libc::O_NOFOLLOW);\n    }\n    let file = options.open(&resolved).map_err(FileOpenError::NotFile)?;\n    let meta = file.metadata().map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {"
     },
     {
       "name": "M116 (a file session may take a live session's id - both guards)",
@@ -132,14 +132,20 @@
     {
       "name": "M125 the module id is read without the door",
       "file": "r",
-      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        let stamp = FileStamp::of(&file.path)",
-      "repl": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_reference(id).ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let stamp = FileStamp::of(&file.path)"
+      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        // Stamped on the handle the door opened: the stamp and the read below\n        // are of one file, whatever happens at the path in between.\n        let stamp = FileStamp::of_handle(&file.reader)",
+      "repl": "        // mutate: M125 (the module id is read without the door)\n        let reference = self\n            .file_reference(id)\n            .ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let handle = std::fs::File::open(&reference.path).map_err(|error| {\n            FileReadError::Read(kotama_host::FileReadError::Read {\n                path: reference.path.clone(),\n                error,\n            })\n        })?;\n        let file = FileOpen {\n            reader: FileReader { file: handle, path: reference.path.clone() },\n            reference,\n        };\n        // Stamped on the handle the door opened: the stamp and the read below\n        // are of one file, whatever happens at the path in between.\n        let stamp = FileStamp::of_handle(&file.reader)"
     },
     {
       "name": "M126 the module id cache ignores the file size",
       "file": "r",
       "find": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)",
       "repl": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| true)"
+    },
+    {
+      "name": "M127 the file is read back from its path, not from the handle",
+      "file": "r",
+      "find": "        // mutate: M127 (the file is read back from its path, not from the handle)\n        (&self.file)\n            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)",
+      "repl": "        // mutate: M127 (the file is read back from its path, not from the handle)\n        let path = self.path.clone();\n        return std::fs::read(path).map_err(|error| {\n            FileReadError::Read(kotama_host::FileReadError::Read {\n                path: self.path.clone(),\n                error,\n            })\n        });\n        (&self.file)\n            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)"
     }
   ]
 }

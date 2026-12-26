@@ -283,8 +283,11 @@ fn file_module(
 ) -> Result<(kotama_registry::FileRef, kotama_image::LoadedModule), kotama_registry::FileReadError>
 {
     let file = registry.file_read_door(session_id)?;
-    kotama_cfg::load_module(&file.path)
-        .map(|(module, _)| (file, module))
+    // Read from the handle the door opened - not from the path, which could
+    // be swapped for a symlink in the window after the door's judgement.
+    let bytes = file.reader.read()?;
+    kotama_cfg::load_module_from(&bytes, &file.reference.path)
+        .map(|(module, _)| (file.reference, module))
         .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
