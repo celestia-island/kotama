@@ -64,11 +64,11 @@ pub fn ping() -> Value {
     json!({})
 }
 
-/// `tools/list` for one session, or - with no `session` - the catalogue of
-/// what a read-only session could be shown, bound to no target. A session's
-/// list is narrowed twice: by its grant, and by the kind of its target (a file
-/// session is not shown the tools that need a process). With no session there
-/// is no kind to narrow by, and the catalogue stays whole.
+/// `tools/list` for one session, or - with no `session` - the whole read-only
+/// catalogue: what a read-only process session is shown, bound to no target. A
+/// session's list is narrowed twice: by its grant, and by the kind of its
+/// target (a file session is not shown the tools that need a process). With no
+/// session there is no kind to narrow by, and the catalogue stays whole.
 ///
 /// # Errors
 /// `-32602` when `session` is unknown - an unknown session has no grant to
