@@ -66,6 +66,39 @@ pub struct FileRef {
 /// One file session in the registry's `files` table.
 struct FileRegistered {
     reference: FileRef,
+    /// What the file's module id was when last read, keyed by the file's size
+    /// and mtime at that moment - both from the one stat the question costs.
+    /// The fingerprint is of the executable sections, read from the whole
+    /// file: a file whose size or mtime moved is read again; one whose neither
+    /// did is answered from here without reading. `None` is cached too - a
+    /// file that did not parse is not parsed again until it changes. The
+    /// trade: a file rewritten in place within the stat's resolution keeps its
+    /// old answer; the tools that read the image refuse the stale id by name,
+    /// so nothing answers old content - only the status label lags.
+    module_id: Option<FileModuleId>,
+}
+
+/// A file's module id as last computed, with what it was computed at.
+struct FileModuleId {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+    id: Option<String>,
+}
+
+/// What a question keys the cache on, from one stat of the path.
+struct FileStamp {
+    len: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn of(path: &str) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            len: meta.len(),
+            mtime: meta.modified().ok(),
+        })
+    }
 }
 
 /// Why a file session's evidence could not be produced.
@@ -951,18 +984,114 @@ impl Registry {
                 .to_owned(),
             grant: Grant::read_only(),
         };
+        // The fingerprint is read once here, while the file is open and its
+        // size known, so the face's `module_id` does not read the file again on
+        // every status call. Read before the lock is taken: a whole-file read
+        // under the registry's lock would hold every other session's question
+        // for as long as the read takes.
+        // The same path opened again with the same stamp is the same file:
+        // answered as the duplicate it is, without reading it again. Only a
+        // stamp that moved - or an entry that has no cached answer yet - is
+        // read, and the read is before the lock for the reason above.
+        let stamp = FileStamp::of(&reference.path).ok();
+        let unchanged = stamp.as_ref().is_some_and(|stamp| {
+            self.lock().files.get(&id).is_some_and(|entry| {
+                entry.reference.path == reference.path
+                    && entry.module_id.as_ref().is_some_and(|cached| {
+                        cached.len == stamp.len && cached.mtime == stamp.mtime
+                    })
+            })
+        });
+        if unchanged {
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        // An id a live session holds is refused before the read, not after it:
+        // the answer would be the same, and the whole file need not be read to
+        // reach it.
+        if self.lock().sessions.contains_key(&id) {
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        let module_id = stamp.map(|stamp| FileModuleId {
+            len: stamp.len,
+            mtime: stamp.mtime,
+            id: kotama_host::file_module_id(&reference.path),
+        });
         let mut state = self.lock();
         // mutate: M116 (a file session may take a live session's id)
-        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {
+        if let Some(entry) = state.files.get_mut(&id) {
+            // The stamp moved since the entry was written, or the entry had no
+            // answer: the read just made refreshes it - unless the id was
+            // taken by a different path, which keeps its own.
+            if entry.reference.path == reference.path {
+                entry.module_id = module_id;
+            }
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        if state.sessions.contains_key(&id) {
             return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
         }
         state.files.insert(
             id,
             FileRegistered {
                 reference: reference.clone(),
+                module_id,
             },
         );
         Ok(reference)
+    }
+
+    /// The module id a file session answers under - the fingerprint of its
+    /// executable sections, read from the whole file - through the read door,
+    /// and from the cache while the file's size and mtime hold. The file is
+    /// read whole once per stamp, outside the lock; a status call on an
+    /// unchanged file costs a stat, not a read.
+    ///
+    /// # Errors
+    /// As [`file_read_door`](Self::file_read_door): `Denied` for an unknown session or a
+    /// grant without `ReadMemory`, `Read` when the door's re-judge refuses (a
+    /// FIFO, a symlink into /proc, a file grown past the bound). `None` when
+    /// the file does not parse as an image.
+    pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
+        // mutate: M125 (the module id is read without the door)
+        let file = self.file_read_door(id)?;
+        let stamp = FileStamp::of(&file.path).map_err(|error| {
+            FileReadError::Read(kotama_host::FileReadError::Read {
+                path: file.path.clone(),
+                error,
+            })
+        })?;
+        let cached = {
+            let state = self.lock();
+            state
+                .files
+                .get(id)
+                .and_then(|entry| entry.module_id.as_ref())
+                // mutate: M126 (the module id cache ignores the file size)
+                .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)
+                .map(|cached| cached.id.clone())
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        // The read is outside the lock, for the same reason as in `open_file`;
+        // the lock is taken again only to write the answer back - and only if
+        // the entry still names the path that was read.
+        let fresh = kotama_host::file_module_id(&file.path);
+        {
+            // The lock is held only for the write-back, in its own scope: the
+            // guard cannot be forgotten here, and the read above is outside it.
+            let mut state = self.lock();
+            if let Some(entry) = state.files.get_mut(id) {
+                if entry.reference.path == file.path {
+                    entry.module_id = Some(FileModuleId {
+                        len: stamp.len,
+                        mtime: stamp.mtime,
+                        id: fresh.clone(),
+                    });
+                }
+            }
+        }
+        Ok(fresh)
     }
 
     /// The file session's reference, if `id` is one.

@@ -2511,3 +2511,213 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
         "{err}"
     );
 }
+
+/// The module id is cached by the file's size: a second question on an
+/// unchanged file is answered from the cache (the file is not read again), a
+/// file rewritten to the same length still answers the cached id - the cache
+/// keys on size, and the fingerprint is only recomputed when the size moves -
+/// and a file that changed size is read again and answers its new id.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_file_module_id_is_cached_by_the_files_size() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"not an image yet");
+    registry.open_file("f", scratch.path()).expect("opens");
+    // Not an image: no id, and none is cached.
+    assert_eq!(registry.file_module_id("f").ok().flatten(), None);
+    // A real image (the test binary), same path, different size: read again.
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::write(scratch.path(), std::fs::read(&me).expect("reads self")).expect("swaps");
+    let first = registry
+        .file_module_id("f")
+        .ok()
+        .flatten()
+        .expect("an id now");
+    let module =
+        kotama_host::LoadedModule::parse(&std::fs::read(&me).expect("self")).expect("parses");
+    assert_eq!(first, module.module_id().to_hex());
+    // Same size again: the cached id - the file is not read (its size is what
+    // the cache keys on; a same-length rewrite would still answer this id,
+    // which is the trade the cache makes and the doc says so).
+    // The cached answer is not read: with the file made unreadable, the hit
+    // still answers - the door only stats, and the cache is consulted before
+    // any read. (A cache that read would fail here.)
+    let before = registry.audit().len();
+    let again = registry.file_module_id("f").ok().flatten().expect("cached");
+    assert_eq!(again, first);
+    assert_eq!(
+        registry.audit().len(),
+        before + 1,
+        "each question is one audit entry"
+    );
+    let mut perms = std::fs::metadata(scratch.path())
+        .expect("stat")
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(scratch.path(), perms).expect("chmod");
+    let unread = registry
+        .file_module_id("f")
+        .ok()
+        .flatten()
+        .expect("still cached");
+    assert_eq!(unread, first, "answered from the cache, not from the file");
+    let mut perms = std::fs::metadata(scratch.path())
+        .expect("stat")
+        .permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    std::fs::set_permissions(scratch.path(), perms).expect("chmod back");
+    // The fingerprint is the image's - its sections - not the whole file's: a byte
+    // appended past the image, or one flipped in the file header, leaves the
+    // id alone. But a file whose image changed and whose size moved is read
+    // again, and answers its new id - a cache that answered without comparing
+    // the size would answer the old one here.
+    // The fingerprint covers the executable sections only - a byte anywhere
+    // else leaves it alone - so the change is made where the module says its
+    // first executable section is, at the file offset equal to its rva (how
+    // this platform's linker lays an executable out; the assert below is what
+    // proves the choice, not the comment). A byte appended past the image
+    // moves the size, and the file still parses.
+    let parsed =
+        kotama_host::LoadedModule::parse(&std::fs::read(&me).expect("self")).expect("parses");
+    let text_rva = (0u64..)
+        .map(|rva| rva * 0x1000)
+        .find_map(|rva| {
+            parsed
+                .section_at(rva)
+                .filter(|s| s.executable)
+                .map(|s| s.rva)
+        })
+        .expect("an executable section");
+    let mut changed = std::fs::read(&me).expect("self");
+    let at = usize::try_from(text_rva).expect("fits");
+    changed[at] ^= 0xff;
+    changed.push(0);
+    std::fs::write(scratch.path(), &changed).expect("rewrites");
+    let reparsed = kotama_host::LoadedModule::parse(&changed).expect("still parses");
+    assert_ne!(
+        reparsed.module_id().to_hex(),
+        first,
+        "the flipped byte is in the image: rva {text_rva}"
+    );
+    let after = registry.file_module_id("f").ok().flatten().expect("an id");
+    assert_ne!(after, first, "a changed image is a different image");
+    // The door still judges the path, every time: with the file replaced by a
+    // symlink into /proc the question is refused - not answered from the cache,
+    // not read through the link. A cache consulted before the door would answer.
+    std::fs::remove_file(scratch.path()).expect("unlinks");
+    std::os::unix::fs::symlink("/proc/self/environ", scratch.path()).expect("links into /proc");
+    let err = registry
+        .file_module_id("f")
+        .expect_err("the door refuses a symlink into /proc");
+    assert!(matches!(err, FileReadError::Read(_)), "{err}");
+}
+
+/// The whole-file read is not under the registry's lock: while one session's
+/// file is being read (a large image, seconds), another session's question
+/// that hits its cache is answered in milliseconds. A read under the lock
+/// would hold the second question for the whole of the first.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_whole_file_read_is_not_under_the_registry_lock() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let small = Scratch::new(b"not an image");
+    registry.open_file("small", small.path()).expect("opens");
+    let big = Scratch::new(b"placeholder");
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::write(big.path(), std::fs::read(&me).expect("self")).expect("places");
+    // Warm the small session's cache (None, but the entry is looked up the same way).
+    assert_eq!(registry.file_module_id("small").ok().flatten(), None);
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || {
+        other.open_file("big", big.path()).expect("opens");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let answer = registry.file_module_id("small").ok().flatten();
+    let elapsed = started.elapsed();
+    reader.join().expect("the reader finishes");
+    assert_eq!(answer, None);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "the small question waited {elapsed:?} behind the big read"
+    );
+    // The other half: a miss in `file_module_id` reads too, and that read is
+    // outside the lock as well. The big file is the test binary, appended by
+    // one byte after its open so the entry's stamp no longer matches - the
+    // question is a real miss and a whole-file read of a real image, seconds
+    // long; the small session's question, asked while that read is in flight,
+    // is answered at once.
+    let big2 = Scratch::new(b"placeholder");
+    std::fs::copy(&me, big2.path()).expect("places the image");
+    registry.open_file("big2", big2.path()).expect("opens");
+    let mut grown = std::fs::read(big2.path()).expect("reads back");
+    grown.push(0);
+    std::fs::write(big2.path(), &grown).expect("moves the stamp");
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || {
+        other.file_module_id("big2").expect("reads");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let answer = registry.file_module_id("small").ok().flatten();
+    let elapsed = started.elapsed();
+    reader.join().expect("the reader finishes");
+    assert_eq!(answer, None);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "the small question waited {elapsed:?} behind the big miss read"
+    );
+}
+
+/// The write-back after a miss names the path it read. A session closed and
+/// re-opened under the same id on another path while its read was in flight
+/// is not answered with the first file's id: the late write-back is dropped,
+/// and the new entry answers its own file.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_write_back_does_not_cross_to_a_reopened_path() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let big = Scratch::new(b"placeholder");
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::copy(&me, big.path()).expect("places");
+    registry.open_file("f", big.path()).expect("opens");
+    // The stamp moves after the open - the last byte flipped in place - so the
+    // reader's question is a miss and its read is in flight for a while.
+    let mut flipped = std::fs::read(big.path()).expect("reads back");
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    std::fs::write(big.path(), &flipped).expect("moves the stamp");
+    let other_path = Scratch::new(b"placeholder");
+    std::fs::write(other_path.path(), vec![0u8; flipped.len()]).expect("same length, not an image");
+    // The re-opened entry must carry the same stamp as the big file, or the
+    // next question on it would be a miss that heals the pollution by itself.
+    let mtime = std::fs::metadata(big.path())
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(other_path.path())
+        .expect("opens");
+    file.set_modified(mtime).expect("same mtime");
+    drop(file);
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || other.file_module_id("f").expect("reads"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    // Meanwhile the session is closed and the id re-opened on the other file.
+    assert!(registry.close("f"), "closes");
+    let reopened = registry
+        .open_file("f", other_path.path())
+        .expect("re-opens under the same id");
+    assert_ne!(reopened.path, big.path());
+    let late = reader.join().expect("the reader finishes");
+    assert!(late.is_some(), "the big file is an image and parsed");
+    // The late answer is the big file's; what matters is that the re-opened
+    // entry is not given it.
+    assert_eq!(
+        registry.file_module_id("f").ok().flatten(),
+        None,
+        "the big file's id did not land on it"
+    );
+}

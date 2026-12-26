@@ -106,10 +106,10 @@
       "repl": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {"
     },
     {
-      "name": "M116 (a file session may take a live session's id)",
+      "name": "M116 (a file session may take a live session's id - both guards)",
       "file": "r",
-      "find": "        // mutate: M116 (a file session may take a live session's id)\n        if state.sessions.contains_key(&id) || state.files.contains_key(&id) {",
-      "repl": "        // mutate: M116 (a file session may take a live session's id)\n        if state.files.contains_key(&id) {"
+      "find": "        if self.lock().sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }\n        let module_id = stamp.map(|stamp| FileModuleId {\n            len: stamp.len,\n            mtime: stamp.mtime,\n            id: kotama_host::file_module_id(&reference.path),\n        });\n        let mut state = self.lock();\n        // mutate: M116 (a file session may take a live session's id)\n        if let Some(entry) = state.files.get_mut(&id) {\n            // The stamp moved since the entry was written, or the entry had no\n            // answer: the read just made refreshes it - unless the id was\n            // taken by a different path, which keeps its own.\n            if entry.reference.path == reference.path {\n                entry.module_id = module_id;\n            }\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }\n        if state.sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }",
+      "repl": "        let module_id = stamp.map(|stamp| FileModuleId {\n            len: stamp.len,\n            mtime: stamp.mtime,\n            id: kotama_host::file_module_id(&reference.path),\n        });\n        let mut state = self.lock();\n"
     },
     {
       "name": "M117 (authorize_file answers from anything but the registered grant)",
@@ -128,6 +128,18 @@
       "file": "r",
       "find": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    if under_proc(path) {\n        return Err(FileOpenError::Proc);\n    }\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;\n    if under_proc(&resolved) {\n        return Err(FileOpenError::Proc);\n    }",
       "repl": "    // mutate: M120 (/proc is opened as a file session)\n    // Judged as written and again resolved: a /proc entry that does not exist is\n    // still refused as /proc, and dots and symlinks into /proc are caught too.\n    let resolved = std::fs::canonicalize(path).map_err(FileOpenError::NotFile)?;"
+    },
+    {
+      "name": "M125 the module id is read without the door",
+      "file": "r",
+      "find": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_read_door(id)?;\n        let stamp = FileStamp::of(&file.path)",
+      "repl": "        // mutate: M125 (the module id is read without the door)\n        let file = self.file_reference(id).ok_or_else(|| FileReadError::Denied(id.to_owned()))?;\n        let stamp = FileStamp::of(&file.path)"
+    },
+    {
+      "name": "M126 the module id cache ignores the file size",
+      "file": "r",
+      "find": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)",
+      "repl": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| true)"
     }
   ]
 }

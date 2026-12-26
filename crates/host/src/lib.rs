@@ -416,6 +416,16 @@ impl std::error::Error for EvidenceOriginError {}
 /// The evidence-origin types the scan crate defines, reachable through the host
 /// so a face that only links the host can name them.
 pub use kotama_image::LoadedModule;
+
+/// A file's module id - the fingerprint of its executable sections - or `None`
+/// when the file does not parse as an image. Reads the file whole; the registry
+/// keeps the answer keyed by the file's size so a repeated question costs a stat.
+pub fn file_module_id(path: &str) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    kotama_image::LoadedModule::parse(&bytes)
+        .ok()
+        .map(|module| module.module_id().to_hex())
+}
 pub use kotama_scan::origin::{EvidenceOrigin, OriginError, OriginKind};
 
 /// A file's function table: `discover` on the parsed file - the static twin of
