@@ -1030,6 +1030,39 @@ impl Registry {
     /// A file session's evidence for one rule at one rva: the file-side twin of
     /// [`evidence_get`](Self::evidence_get). Gate `ReadMemory` on the file door;
     /// the rule is named the same way, and an unanswerable one is `Refused`.
+    /// A file session's evidence for one rule at one rva, answered on a
+    /// module the caller loaded - the same module `func_list` read, companion PDB
+    /// included, so a row the table marks `pdb` has a `pdb` site here. The
+    /// gate is the read door's (audited, path re-judged); the rule is named as
+    /// everywhere.
+    ///
+    /// # Errors
+    /// `Read` when the door refuses; `Refused` for a rule discovery does not
+    /// use, or a target no site of the rule points at.
+    pub fn file_evidence_of(
+        &self,
+        id: &str,
+        module: &kotama_host::LoadedModule,
+        rva: u64,
+        rule: &str,
+    ) -> Result<Vec<kotama_host::EvidenceOrigin>, FileEvidenceError> {
+        self.file_read_door(id).map_err(FileEvidenceError::Read)?;
+        let Some(rule) = kotama_host::Evidence::from_short(rule) else {
+            return Err(FileEvidenceError::Refused {
+                reason: "not a rule discovery uses".to_owned(),
+            });
+        };
+        match kotama_host::file_evidence_of(module, rva, rule) {
+            Ok(origins) => Ok(origins),
+            Err(kotama_host::FileEvidenceError::Read(error)) => Err(FileEvidenceError::Refused {
+                reason: error.to_string(),
+            }),
+            Err(kotama_host::FileEvidenceError::Origin(error)) => Err(FileEvidenceError::Refused {
+                reason: error.to_string(),
+            }),
+        }
+    }
+
     pub fn file_evidence_get(
         &self,
         id: &str,

@@ -1478,4 +1478,118 @@ mod tests {
             None
         );
     }
+
+    /// A synthetic address space: one executable segment at 0x1000, which also
+    /// remembers the highest address anyone read - the width a walk used.
+    struct TextSpace {
+        segment: kotama::Segment,
+        bytes: Vec<u8>,
+        max_read: std::cell::Cell<u64>,
+    }
+
+    impl kotama::AddressSpace for TextSpace {
+        fn segments(&self) -> &[kotama::Segment] {
+            std::slice::from_ref(&self.segment)
+        }
+
+        fn read(&self, rva: u64, len: usize) -> Option<&[u8]> {
+            self.max_read.set(self.max_read.get().max(rva + len as u64));
+            if !self.segment.contains(rva, len) {
+                return None;
+            }
+            let offset = usize::try_from(rva.checked_sub(self.segment.rva)?).ok()?;
+            self.bytes.get(offset..offset.checked_add(len)?)
+        }
+    }
+
+    /// The walk reads each function to the next entry, not to its inferred size:
+    /// for a function whose inferred size stops short of the next one, the walk
+    /// reads past the size, up to the next entry. With a `None` width it would
+    /// stop at the size, and the call edges of the two ports would disagree.
+    #[test]
+    fn xrefs_with_reads_a_function_to_the_next_entry_not_its_size() {
+        // 0x1000: b8 00 00 00 00     mov eax, 0
+        // 0x1005: e8 fb 0f 00 00     call 0x100a + 0xffb = 0x2005
+        // 0x100a: c3                 ret
+        // 0x1010: c3                 ret (function B)
+        let mut bytes = vec![0u8; 0x100];
+        bytes[0x000..0x005].copy_from_slice(&[0xb8, 0, 0, 0, 0]);
+        bytes[0x005..0x00a].copy_from_slice(&[0xe8, 0xfb, 0x0f, 0x00, 0x00]);
+        bytes[0x00a] = 0xc3;
+        bytes[0x010] = 0xc3;
+        let text = TextSpace {
+            segment: kotama::Segment {
+                rva: 0x1000,
+                size: 0x100,
+                perms: kotama::Perms {
+                    read: true,
+                    write: false,
+                    execute: true,
+                },
+            },
+            bytes,
+            max_read: std::cell::Cell::new(0),
+        };
+        let space: &dyn kotama::AddressSpace = &text;
+        let entry = |rva: u64, size: u64| kotama::FunctionEntry {
+            rva,
+            size,
+            size_inferred: true,
+            name: None,
+            evidence: std::collections::BTreeSet::new(),
+        };
+        // A's inferred size stops at 0x1008; B starts at 0x1010.
+        let functions = vec![entry(0x1000, 8), entry(0x1010, 0x10)];
+        let sections = vec![SectionInfo {
+            name: ".text".to_owned(),
+            rva: 0x1000,
+            size: 0x100,
+            executable: true,
+        }];
+        let module_id = kotama::ModuleId::from_bytes([7; 32]);
+        let image = LiveImage {
+            module_id,
+            container: Container::Elf64,
+            arch: Arch::X86_64,
+            image_base: 0,
+            entry_rva: Some(0x1000),
+            sections: &sections,
+            space,
+        };
+        xrefs_with(image, &functions, 0x1000).expect("the walk answers");
+        // A was read past its inferred size (0x1008), up to B's start.
+        let high = text.max_read.get();
+        assert!(
+            high >= 0x1010,
+            "A read only to 0x{high:x}; the width was the size, not the next entry"
+        );
+        // The same walk with a None width stops at the size: this is the
+        // mutant the pin exists for, run by hand so the claim is checked.
+        text.max_read.set(0);
+        let functions_narrow = vec![entry(0x1000, 8)];
+        let sections_narrow = vec![SectionInfo {
+            name: ".text".to_owned(),
+            rva: 0x1000,
+            size: 0x8,
+            executable: true,
+        }];
+        xrefs_with(
+            LiveImage {
+                module_id,
+                container: Container::Elf64,
+                arch: Arch::X86_64,
+                image_base: 0,
+                entry_rva: Some(0x1000),
+                sections: &sections_narrow,
+                space,
+            },
+            &functions_narrow,
+            0x1000,
+        )
+        .expect("answers");
+        assert!(
+            text.max_read.get() <= 0x1008,
+            "a size-bounded read went past the size"
+        );
+    }
 }

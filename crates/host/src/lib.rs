@@ -415,6 +415,7 @@ impl std::error::Error for EvidenceOriginError {}
 
 /// The evidence-origin types the scan crate defines, reachable through the host
 /// so a face that only links the host can name them.
+pub use kotama_image::LoadedModule;
 pub use kotama_scan::origin::{EvidenceOrigin, OriginError, OriginKind};
 
 /// A file's function table: `discover` on the parsed file - the static twin of
@@ -477,6 +478,22 @@ impl std::error::Error for FileReadError {}
 /// static twin of [`TargetProcess::evidence_origin`]. The file has its symbol
 /// and unwind tables where the live image has none, so the table rules answer
 /// here where they say `NotFound` for a live image.
+///
+/// # Errors
+/// The file cannot be read or parsed; the rule is not one discovery uses; the
+/// target is not a place the rule can speak about.
+pub fn file_evidence_of(
+    module: &kotama_image::LoadedModule,
+    rva: u64,
+    rule: Evidence,
+) -> Result<Vec<EvidenceOrigin>, FileEvidenceError> {
+    kotama_scan::origin::origin(module, rva, rule).map_err(FileEvidenceError::Origin)
+}
+
+/// A file's evidence for one rule at one rva, read from disk: the same as
+/// [`file_evidence_of`] on a module parsed here without a companion PDB.
+/// Kept for callers that have only a path; the server reads the module once
+/// with [`kotama_cfg::load_module`] (which picks the PDB up) and calls the other.
 ///
 /// # Errors
 /// The file cannot be read or parsed; the rule is not one discovery uses; the

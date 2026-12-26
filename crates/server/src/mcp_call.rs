@@ -1213,8 +1213,10 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
                 "evidence_get: a file session has one module; the evidence_id names {key:?}"
             )));
         }
+        // On the module the table read, companion PDB included: a row marked
+        // `pdb` by `func_list` has a `pdb` site here, not a refusal.
         let origins = registry
-            .file_evidence_get(session_id, key.rva, rule)
+            .file_evidence_of(session_id, &module, key.rva, rule)
             .map_err(|error| match error {
                 kotama_registry::FileEvidenceError::Read(_) => {
                     JsonRpcError::invalid_params("evidence_get: cannot read the file")
