@@ -1687,7 +1687,9 @@ mod tests {
             );
         }
         for file_tool in [
+            "session_open",
             "session_status",
+            "session_close",
             "module_overview",
             "func_list",
             "func_detail",

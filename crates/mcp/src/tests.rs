@@ -1053,7 +1053,27 @@ fn a_process_tool_serves_a_process_and_not_a_file() {
         .filter(|tool| tool.target == Target::Process)
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(process_tools.len(), 13, "{process_tools:?}");
+    let mut sorted = process_tools.clone();
+    sorted.sort_unstable();
+    assert_eq!(
+        sorted,
+        [
+            "freeze_ctl",
+            "hook_ctl",
+            "hook_plan",
+            "live_modules",
+            "live_read",
+            "live_stacks",
+            "live_trace",
+            "ptr_scan",
+            "scan_next",
+            "scan_start",
+            "snapshot_diff",
+            "write_apply",
+            "write_plan",
+        ],
+        "the process-bound tools, by name",
+    );
     for tool in crate::tools() {
         match tool.target {
             Target::Process => {
