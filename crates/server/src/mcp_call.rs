@@ -75,6 +75,22 @@ fn tools_call_inner(registry: &Registry, params: &Value) -> Result<Value, JsonRp
             .and_then(Value::as_str)
             .ok_or_else(|| JsonRpcError::invalid_params(&format!("{name} needs a session_id")))
     };
+    // The same gate the list applies: a tool bound to a process is refused by
+    // name on a file session, so the list and the call agree - nothing a
+    // session is shown refuses for want of a target. The kind comes from the
+    // registry's table, never from the request.
+    // mutate: M123 (a file session is served a process tool)
+    if let Some(tool) = kotama_mcp::tools().iter().find(|tool| tool.name == name) {
+        if let Some(session) = arguments.get("session_id").and_then(Value::as_str) {
+            if registry.file_reference(session).is_some()
+                && !tool.serves_target(kotama_mcp::Target::File)
+            {
+                return Err(JsonRpcError::invalid_params(&format!(
+                    "{name} needs a process; this session is a file"
+                )));
+            }
+        }
+    }
     match name {
         "session_open" => session_open(registry, &arguments),
         "session_status" => session_status(registry, session_id()?),
@@ -1653,6 +1669,88 @@ mod tests {
             !names.contains(&"write_apply") && !names.contains(&"live_stacks"),
             "the file session's grant is the read-only set: {names:?}"
         );
+        // And nothing that needs a process: every tool the list names can be
+        // called on this session.
+        for process_tool in [
+            "live_modules",
+            "live_read",
+            "scan_start",
+            "scan_next",
+            "snapshot_diff",
+            "ptr_scan",
+            "write_plan",
+            "hook_plan",
+        ] {
+            assert!(
+                !names.contains(&process_tool),
+                "{process_tool} needs a process; a file session is not shown it: {names:?}"
+            );
+        }
+        for file_tool in [
+            "session_open",
+            "session_status",
+            "session_close",
+            "module_overview",
+            "func_list",
+            "func_detail",
+            "xref_query",
+            "evidence_get",
+            "schema_get",
+        ] {
+            assert!(
+                names.contains(&file_tool),
+                "{file_tool} serves a file session: {names:?}"
+            );
+        }
+    }
+
+    /// The call agrees with the list: a process tool is refused by name on a
+    /// file session - the same gate, asked at call time - while a tool that
+    /// serves either kind answers.
+    #[test]
+    fn a_file_session_is_not_served_a_process_tool() {
+        let registry = Registry::new();
+        let scratch = Scratch::new(b"x");
+        let opened = open_file(&registry, scratch.path());
+        let id = opened["session_id"].as_str().expect("an id");
+        // Each with a well-shaped argument set, so the shape gate passes and
+        // the kind is what refuses.
+        let zero = "0".repeat(64);
+        for (process_tool, arguments) in [
+            ("live_modules", json!({})),
+            ("scan_start", json!({"kind": "u32", "value": "7"})),
+            (
+                "ptr_scan",
+                json!({"address_ref": format!("kotama://{zero}/0")}),
+            ),
+            (
+                "write_plan",
+                json!({"uri": format!("kotama://{zero}/0"), "bytes_hex": "90"}),
+            ),
+        ] {
+            let mut arguments = arguments;
+            arguments["session_id"] = json!(id);
+            let error = tools_call(
+                &registry,
+                &json!({"name": process_tool, "arguments": arguments}),
+            )
+            .expect_err("needs a process");
+            assert_eq!(error.code, -32602, "{process_tool}: {error:?}");
+            assert!(
+                error.message.contains("needs a process"),
+                "{process_tool}: {}",
+                error.message
+            );
+        }
+        // A tool of either kind still answers - the gate is the kind, not the session.
+        let status = tool_json_owned(
+            tools_call(
+                &registry,
+                &json!({"name": "session_status", "arguments": {"session_id": id}}),
+            )
+            .expect("status serves a file session"),
+        );
+        assert_eq!(status["session_id"], id);
     }
 
     /// `write` is refused for a file session, a directory and a missing path

@@ -64,12 +64,16 @@ pub fn ping() -> Value {
     json!({})
 }
 
-/// `tools/list` for one session.
+/// `tools/list` for one session, or - with no `session` - the whole read-only
+/// catalogue: what a read-only process session is shown, bound to no target. A
+/// session's list is narrowed twice: by its grant, and by the kind of its
+/// target (a file session is not shown the tools that need a process). With no
+/// session there is no kind to narrow by, and the catalogue stays whole.
 ///
 /// # Errors
-/// `-32602` when `session` is missing or unknown - an unknown session has no
-/// grant to consult, and answering with an empty list would look like a session
-/// with no tools rather than a session that does not exist.
+/// `-32602` when `session` is unknown - an unknown session has no grant to
+/// consult, and answering with an empty list would look like a session with no
+/// tools rather than a session that does not exist.
 pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
     // `_meta` and `cursor` are the protocol's and are ignored. `session` is
     // kotama's own: a stock client sends `{}` and has no session yet (it opens
@@ -77,11 +81,23 @@ pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcE
     // answered with the read-only grant's tools - the static list, bound to no
     // target - and a session narrows it to that session's grant.
     // mutate: M114 (tools/list without a session is refused: a stock client sees no tools)
+    // The kind narrows a session's list to the tools that serve it; with no
+    // session there is no kind, and the list is the catalogue of what a
+    // read-only session could be shown - either kind included.
+    let mut target: Option<kotama_mcp::Target> = Some(kotama_mcp::Target::Process);
     let grant = match params.get("session").and_then(Value::as_str) {
-        None => kotama_proto::Grant::read_only(),
+        // No session: the static list, bound to no target of either kind.
+        None => {
+            target = None;
+            kotama_proto::Grant::read_only()
+        }
         Some(session) => {
-            // A file session is listed by its own grant, from its own table.
+            // A file session is listed by its own grant, from its own table -
+            // and by its kind: the tools that need a process are not in its
+            // list, so nothing it is shown refuses at call time for want of a
+            // target.
             if let Some(file) = registry.file_reference(session) {
+                target = Some(kotama_mcp::Target::File);
                 file.grant
             } else {
                 let Some(reference) = registry.reference(session) else {
@@ -101,7 +117,9 @@ pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcE
     // source that could drift from the catalog's own shape.
     let tools: Vec<Value> = kotama_mcp::tools()
         .iter()
-        .filter(|tool| tool.registered_for(&grant))
+        .filter(|tool| {
+            tool.registered_for(&grant) && target.is_none_or(|kind| tool.serves_target(kind))
+        })
         .map(|tool| serde_json::to_value(tool.to_wire()).expect("ToolSpec serialises"))
         .collect();
     Ok(json!({ "tools": tools }))

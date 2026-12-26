@@ -1,4 +1,4 @@
-use super::{Group, Tool};
+use super::{Group, Target, Tool};
 use kotama_proto::Capability::{Freeze, ListModules, ReadMemory, Trace, WriteMemory};
 use serde_json::json;
 
@@ -103,7 +103,7 @@ pub fn tools() -> Vec<Tool> {
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "live_read",
             Group::LiveReadOnly,
@@ -117,7 +117,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "module_id", "rva", "len"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "live_stacks",
             Group::LiveReadOnly,
@@ -130,7 +130,7 @@ pub fn tools() -> Vec<Tool> {
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "live_trace",
             Group::LiveReadOnly,
@@ -143,7 +143,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "uri", "duration_ms"],
             false,
-        ),
+        ).on_target(Target::Process),
         // 3.4 scan
         Tool::new(
             "scan_start",
@@ -157,7 +157,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "kind", "value"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "scan_next",
             Group::Scan,
@@ -170,7 +170,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["scan_id", "kind"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "snapshot_diff",
             Group::Scan,
@@ -179,7 +179,7 @@ pub fn tools() -> Vec<Tool> {
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "ptr_scan",
             Group::Scan,
@@ -192,7 +192,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "address_ref"],
             false,
-        ),
+        ).on_target(Target::Process),
         // 3.5 mutation: declared, not registered by default
         Tool::new(
             "write_plan",
@@ -206,7 +206,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "uri", "bytes_hex"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "write_apply",
             Group::Mutation,
@@ -218,7 +218,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "plan_id"],
             true,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "freeze_ctl",
             Group::Mutation,
@@ -231,7 +231,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "kind"],
             true,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "hook_plan",
             Group::Mutation,
@@ -244,7 +244,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "entry_uri", "hook_uri"],
             false,
-        ),
+        ).on_target(Target::Process),
         Tool::new(
             "hook_ctl",
             Group::Mutation,
@@ -257,7 +257,7 @@ pub fn tools() -> Vec<Tool> {
             }),
             &["session_id", "kind"],
             true,
-        ),
+        ).on_target(Target::Process),
         // 3.6 contract
         Tool::new(
             "schema_get",
