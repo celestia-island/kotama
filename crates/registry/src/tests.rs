@@ -2586,3 +2586,34 @@ fn the_file_module_id_is_cached_by_the_files_size() {
         .expect_err("the door refuses a symlink into /proc");
     assert!(matches!(err, FileReadError::Read(_)), "{err}");
 }
+
+/// The whole-file read is not under the registry's lock: while one session's
+/// file is being read (a large image, seconds), another session's question
+/// that hits its cache is answered in milliseconds. A read under the lock
+/// would hold the second question for the whole of the first.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_whole_file_read_is_not_under_the_registry_lock() {
+    let registry = std::sync::Arc::new(Registry::new());
+    let small = Scratch::new(b"not an image");
+    registry.open_file("small", small.path()).expect("opens");
+    let big = Scratch::new(b"placeholder");
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::write(big.path(), std::fs::read(&me).expect("self")).expect("places");
+    // Warm the small session's cache (None, but the entry is looked up the same way).
+    assert_eq!(registry.file_module_id("small").ok().flatten(), None);
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || {
+        other.open_file("big", big.path()).expect("opens");
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let started = std::time::Instant::now();
+    let answer = registry.file_module_id("small").ok().flatten();
+    let elapsed = started.elapsed();
+    reader.join().expect("the reader finishes");
+    assert_eq!(answer, None);
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "the small question waited {elapsed:?} behind the big read"
+    );
+}
