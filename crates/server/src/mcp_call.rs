@@ -5152,10 +5152,13 @@ mod tests {
         );
     }
 
-    /// A row the function table marks `pdb` has a `pdb` site in `evidence_get`:
-    /// the answer is on the module the table read (companion PDB included), not
-    /// on the PDB-less parse. Needs the MSVC fixture (PE + companion PDB); skips
-    /// when the fixtures are not built.
+    /// On a PE with a companion PDB, `func_list` itself carries the PDB rows -
+    /// the face reads the module the loader parsed, not the host's PDB-less twin -
+    /// and a row it marks `pdb` has a `pdb` site in `evidence_get`. Both halves
+    /// are pinned here: the row is taken from `func_list`'s own answer, so a
+    /// `func_list` that dropped the PDB fails, and the site is asked on it. Needs
+    /// the MSVC fixture (PE + companion PDB); skips when the fixtures are not
+    /// built.
     #[test]
     fn a_file_sessions_pdb_row_answers_pdb_evidence() {
         let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
@@ -5170,21 +5173,34 @@ mod tests {
         let registry = Registry::new();
         let opened = open_file(&registry, path_str);
         let id = opened["session_id"].as_str().expect("an id").to_owned();
-        let (module, _) = kotama_cfg::load_module(path_str).expect("loads");
-        let module_id = module.module_id().to_hex();
-        let functions = kotama_scan::discover(&module);
-        let Some(pdb_entry) = functions
-            .iter()
-            .find(|f| f.evidence.iter().any(|e| e.short() == "pdb"))
-        else {
+        // The row comes from `func_list` on the face, not from a table computed
+        // here: the claim is that the face's own table carries the PDB.
+        let module_id = opened["target"]["module_id"]
+            .as_str()
+            .expect("the open names the module");
+        let page = tool_json_owned(tools_call(
+            &registry,
+            &json!({"name": "func_list", "arguments": {"session_id": id, "module_id": module_id}}),
+        )
+        .expect("lists"));
+        let rows = page["functions"].as_array().expect("rows");
+        let Some(pdb_row) = rows.iter().find(|r| {
+            r["evidence"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|x| x == "pdb"))
+        }) else {
             // The fixture is there and carries no pdb row: that is the test's
             // premise failing, not an environment absence.
-            panic!("the MSVC fixture has no pdb evidence; the companion PDB was not picked up");
+            panic!("the MSVC fixture has no pdb evidence in func_list; the companion PDB was not picked up");
         };
+        let rva = pdb_row["rva"]
+            .as_str()
+            .expect("an rva")
+            .trim_start_matches("0x");
         let answer = tool_json_owned(
             tools_call(
                 &registry,
-                &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": format!("kotama://{module_id}/{:x}#pdb", pdb_entry.rva)}}),
+                &json!({"name": "evidence_get", "arguments": {"session_id": id, "evidence_id": format!("kotama://{module_id}/{rva}#pdb")}}),
             )
             .expect("answers"),
         );
