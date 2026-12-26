@@ -138,8 +138,8 @@
     {
       "name": "M126 the module id cache ignores the file size",
       "file": "r",
-      "find": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)",
-      "repl": "            // mutate: M126 (the module id cache ignores the file size)\n            .filter(|cached| true)"
+      "find": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)",
+      "repl": "                // mutate: M126 (the module id cache ignores the file size)\n                .filter(|cached| true)"
     }
   ]
 }
