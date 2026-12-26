@@ -5162,13 +5162,10 @@ mod tests {
             eprintln!("skip: fixtures not built");
             return;
         };
-        let dir = path.parent().expect("a dir");
-        let fixture = fixture("x86_64-windows-msvc/-O0/loops.pdb");
-        if fixture.is_none() {
+        if fixture("x86_64-windows-msvc/-O0/loops.pdb").is_none() {
             eprintln!("skip: no companion pdb");
             return;
         }
-        let _ = dir;
         let path_str = path.to_str().expect("utf-8");
         let registry = Registry::new();
         let opened = open_file(&registry, path_str);
@@ -5180,8 +5177,9 @@ mod tests {
             .iter()
             .find(|f| f.evidence.iter().any(|e| e.short() == "pdb"))
         else {
-            eprintln!("skip: no pdb evidence in this fixture");
-            return;
+            // The fixture is there and carries no pdb row: that is the test's
+            // premise failing, not an environment absence.
+            panic!("the MSVC fixture has no pdb evidence; the companion PDB was not picked up");
         };
         let answer = tool_json_owned(
             tools_call(
