@@ -989,19 +989,33 @@ impl Registry {
         // every status call. Read before the lock is taken: a whole-file read
         // under the registry's lock would hold every other session's question
         // for as long as the read takes.
-        let module_id = FileStamp::of(&reference.path)
-            .ok()
-            .map(|stamp| FileModuleId {
-                len: stamp.len,
-                mtime: stamp.mtime,
-                id: kotama_host::file_module_id(&reference.path),
-            });
+        // The same path opened again with the same stamp is the same file:
+        // answered as the duplicate it is, without reading it again. Only a
+        // stamp that moved - or an entry that has no cached answer yet - is
+        // read, and the read is before the lock for the reason above.
+        let stamp = FileStamp::of(&reference.path).ok();
+        let unchanged = stamp.as_ref().is_some_and(|stamp| {
+            self.lock().files.get(&id).is_some_and(|entry| {
+                entry.reference.path == reference.path
+                    && entry.module_id.as_ref().is_some_and(|cached| {
+                        cached.len == stamp.len && cached.mtime == stamp.mtime
+                    })
+            })
+        });
+        if unchanged {
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
+        let module_id = stamp.map(|stamp| FileModuleId {
+            len: stamp.len,
+            mtime: stamp.mtime,
+            id: kotama_host::file_module_id(&reference.path),
+        });
         let mut state = self.lock();
         // mutate: M116 (a file session may take a live session's id)
         if let Some(entry) = state.files.get_mut(&id) {
-            // The same path opened again: the face answers the existing
-            // reference, and the read just made is not wasted - it refreshes
-            // the entry, unless the id was taken by a different path.
+            // The stamp moved since the entry was written, or the entry had no
+            // answer: the read just made refreshes it - unless the id was
+            // taken by a different path, which keeps its own.
             if entry.reference.path == reference.path {
                 entry.module_id = module_id;
             }
@@ -1040,18 +1054,19 @@ impl Registry {
                 error,
             })
         })?;
-        let state = self.lock();
-        let cached = state
-            .files
-            .get(id)
-            .and_then(|entry| entry.module_id.as_ref())
-            // mutate: M126 (the module id cache ignores the file size)
-            .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)
-            .map(|cached| cached.id.clone());
+        let cached = {
+            let state = self.lock();
+            state
+                .files
+                .get(id)
+                .and_then(|entry| entry.module_id.as_ref())
+                // mutate: M126 (the module id cache ignores the file size)
+                .filter(|cached| cached.len == stamp.len && cached.mtime == stamp.mtime)
+                .map(|cached| cached.id.clone())
+        };
         if let Some(cached) = cached {
             return Ok(cached);
         }
-        drop(state);
         // The read is outside the lock, for the same reason as in `open_file`;
         // the lock is taken again only to write the answer back - and only if
         // the entry still names the path that was read.

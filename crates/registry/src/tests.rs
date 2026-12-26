@@ -2643,12 +2643,17 @@ fn the_whole_file_read_is_not_under_the_registry_lock() {
         "the small question waited {elapsed:?} behind the big read"
     );
     // The other half: a miss in `file_module_id` reads too, and that read is
-    // outside the lock as well. The big file is not an image, so every
-    // question on it is a miss and a whole-file read; the small session's
-    // question, asked while that read is in flight, is answered at once.
+    // outside the lock as well. The big file is the test binary, appended by
+    // one byte after its open so the entry's stamp no longer matches - the
+    // question is a real miss and a whole-file read of a real image, seconds
+    // long; the small session's question, asked while that read is in flight,
+    // is answered at once.
     let big2 = Scratch::new(b"placeholder");
-    std::fs::write(big2.path(), vec![0u8; 64 << 20]).expect("places a non-image");
+    std::fs::copy(&me, big2.path()).expect("places the image");
     registry.open_file("big2", big2.path()).expect("opens");
+    let mut grown = std::fs::read(big2.path()).expect("reads back");
+    grown.push(0);
+    std::fs::write(big2.path(), &grown).expect("moves the stamp");
     let other = std::sync::Arc::clone(&registry);
     let reader = std::thread::spawn(move || {
         other.file_module_id("big2").expect("reads");
@@ -2675,29 +2680,44 @@ fn a_late_write_back_does_not_cross_to_a_reopened_path() {
     let registry = std::sync::Arc::new(Registry::new());
     let big = Scratch::new(b"placeholder");
     let me = std::env::current_exe().expect("this binary");
-    std::fs::write(big.path(), std::fs::read(&me).expect("self")).expect("places");
+    std::fs::copy(&me, big.path()).expect("places");
     registry.open_file("f", big.path()).expect("opens");
-    let other_path = Scratch::new(b"not an image");
+    // The stamp moves after the open - the last byte flipped in place - so the
+    // reader's question is a miss and its read is in flight for a while.
+    let mut flipped = std::fs::read(big.path()).expect("reads back");
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    std::fs::write(big.path(), &flipped).expect("moves the stamp");
+    let other_path = Scratch::new(b"placeholder");
+    std::fs::write(other_path.path(), vec![0u8; flipped.len()]).expect("same length, not an image");
+    // The re-opened entry must carry the same stamp as the big file, or the
+    // next question on it would be a miss that heals the pollution by itself.
+    let mtime = std::fs::metadata(big.path())
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(other_path.path())
+        .expect("opens");
+    file.set_modified(mtime).expect("same mtime");
+    drop(file);
     let other = std::sync::Arc::clone(&registry);
-    let reader = std::thread::spawn(move || {
-        // The entry's stamp does not match (the file was rewritten after the
-        // open), so this is a miss and a whole-file read.
-        other.file_module_id("f").expect("reads")
-    });
+    let reader = std::thread::spawn(move || other.file_module_id("f").expect("reads"));
     std::thread::sleep(std::time::Duration::from_millis(50));
-    // Meanwhile the session is closed and the id re-opened on another file.
+    // Meanwhile the session is closed and the id re-opened on the other file.
     assert!(registry.close("f"), "closes");
     let reopened = registry
         .open_file("f", other_path.path())
         .expect("re-opens under the same id");
     assert_ne!(reopened.path, big.path());
     let late = reader.join().expect("the reader finishes");
-    // The late answer is whatever the big file parsed to; what matters is
-    // that the re-opened entry is not given it.
+    assert!(late.is_some(), "the big file is an image and parsed");
+    // The late answer is the big file's; what matters is that the re-opened
+    // entry is not given it.
     assert_eq!(
         registry.file_module_id("f").ok().flatten(),
         None,
-        "the re-opened file is not an image, and the big file's id did not land on it"
+        "the big file's id did not land on it"
     );
-    let _ = late;
 }
