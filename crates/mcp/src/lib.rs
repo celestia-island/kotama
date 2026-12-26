@@ -177,15 +177,13 @@ impl Tool {
             .is_none_or(|capability| grant.has(capability))
     }
 
-    /// Does this tool serve a session whose target is this kind? The list and
-    /// the call both ask, so a tool is never listed for a session that cannot
-    /// call it: a file session is not shown the process tools, and a process
-    /// session is not shown a file-only tool. `Target::Any` as
-    /// the kind asks the weaker question - is this tool bound to no kind - and
-    /// is what a list without a session uses.
+    /// Does this tool serve a session whose target is this kind? A session's
+    /// list and its calls both ask, so a file session is neither shown nor
+    /// served the process tools. A list with no session does not ask - there is
+    /// no kind to narrow by, and that list is the whole read-only catalogue.
     #[must_use]
     pub fn serves_target(&self, kind: Target) -> bool {
-        // mutate: M123 (a file session is listed the process tools)
+        // mutate: M124 (serves_target ignores the kind: a file session is shown and served the process tools)
         self.target == Target::Any || self.target == kind
     }
 

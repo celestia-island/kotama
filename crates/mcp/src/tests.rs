@@ -1048,7 +1048,6 @@ fn the_catalogue_uses_no_keyword_the_gate_does_not_implement() {
 /// thirteen that need a process say so, and the rest serve either.
 #[test]
 fn a_process_tool_serves_a_process_and_not_a_file() {
-    let read_only = kotama_proto::Grant::read_only();
     let process_tools: Vec<&str> = crate::tools()
         .iter()
         .filter(|tool| tool.target == Target::Process)
@@ -1069,7 +1068,5 @@ fn a_process_tool_serves_a_process_and_not_a_file() {
             }
             Target::File => unreachable!("no tool is bound to the file kind alone"),
         }
-        // The binding is the catalog's own; the grant still gates the same way.
-        let _ = tool.registered_for(&read_only);
     }
 }

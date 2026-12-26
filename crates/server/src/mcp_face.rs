@@ -64,12 +64,16 @@ pub fn ping() -> Value {
     json!({})
 }
 
-/// `tools/list` for one session.
+/// `tools/list` for one session, or - with no `session` - the catalogue of
+/// what a read-only session could be shown, bound to no target. A session's
+/// list is narrowed twice: by its grant, and by the kind of its target (a file
+/// session is not shown the tools that need a process). With no session there
+/// is no kind to narrow by, and the catalogue stays whole.
 ///
 /// # Errors
-/// `-32602` when `session` is missing or unknown - an unknown session has no
-/// grant to consult, and answering with an empty list would look like a session
-/// with no tools rather than a session that does not exist.
+/// `-32602` when `session` is unknown - an unknown session has no grant to
+/// consult, and answering with an empty list would look like a session with no
+/// tools rather than a session that does not exist.
 pub fn tools_list(registry: &Registry, params: &Value) -> Result<Value, JsonRpcError> {
     // `_meta` and `cursor` are the protocol's and are ignored. `session` is
     // kotama's own: a stock client sends `{}` and has no session yet (it opens
