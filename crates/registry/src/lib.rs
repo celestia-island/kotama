@@ -1005,6 +1005,12 @@ impl Registry {
         if unchanged {
             return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
         }
+        // An id a live session holds is refused before the read, not after it:
+        // the answer would be the same, and the whole file need not be read to
+        // reach it.
+        if self.lock().sessions.contains_key(&id) {
+            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));
+        }
         let module_id = stamp.map(|stamp| FileModuleId {
             len: stamp.len,
             mtime: stamp.mtime,

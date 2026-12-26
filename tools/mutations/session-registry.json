@@ -106,10 +106,10 @@
       "repl": "    let meta = std::fs::metadata(&resolved).map_err(FileOpenError::NotFile)?;\n    if false && !meta.is_file() {"
     },
     {
-      "name": "M116 (a file session may take a live session's id)",
+      "name": "M116 (a file session may take a live session's id - both guards)",
       "file": "r",
-      "find": "        if state.sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }",
-      "repl": ""
+      "find": "        if self.lock().sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }\n        let module_id = stamp.map(|stamp| FileModuleId {\n            len: stamp.len,\n            mtime: stamp.mtime,\n            id: kotama_host::file_module_id(&reference.path),\n        });\n        let mut state = self.lock();\n        // mutate: M116 (a file session may take a live session's id)\n        if let Some(entry) = state.files.get_mut(&id) {\n            // The stamp moved since the entry was written, or the entry had no\n            // answer: the read just made refreshes it - unless the id was\n            // taken by a different path, which keeps its own.\n            if entry.reference.path == reference.path {\n                entry.module_id = module_id;\n            }\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }\n        if state.sessions.contains_key(&id) {\n            return Err(FileOpenError::Register(RegisterError::DuplicateId(id)));\n        }",
+      "repl": "        let module_id = stamp.map(|stamp| FileModuleId {\n            len: stamp.len,\n            mtime: stamp.mtime,\n            id: kotama_host::file_module_id(&reference.path),\n        });\n        let mut state = self.lock();\n"
     },
     {
       "name": "M117 (authorize_file answers from anything but the registered grant)",
