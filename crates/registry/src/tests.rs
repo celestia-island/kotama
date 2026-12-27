@@ -2399,11 +2399,14 @@ fn a_file_over_the_bound_is_refused_without_being_read() {
 }
 
 /// The bound is applied again at the read, not only at the door's stat: the
-/// door judged a one-byte file and opened it, the file is grown to one byte
-/// past the bound before the read, and the read answers `TooLarge` - not a
+/// door judged a one-byte file and opened it, the file is grown a page past
+/// the bound before the read, and the read answers `TooLarge` - not a
 /// prefix of the file parsed, fingerprinted and served as if it were the
 /// whole of it. The growth is sparse, so only the read's own bound can
-/// refuse this: the door's stat saw a small file.
+/// refuse this: the door's stat saw a small file. The file is larger than
+/// one byte past the bound on purpose: the size in the error is where the
+/// read stopped, which pins the stop - a read with no bound would answer the
+/// file's whole size, and one cut at the bound would not refuse at all.
 #[test]
 fn a_file_that_grew_after_the_door_judged_it_is_refused_not_truncated() {
     let registry = Registry::new();
@@ -2417,17 +2420,18 @@ fn a_file_that_grew_after_the_door_judged_it_is_refused_not_truncated() {
         .open(scratch.path())
         .expect("opens for writing");
     grown
-        .set_len(MAX_FILE_BYTES + 1)
+        .set_len(MAX_FILE_BYTES + 4096)
         .expect("sparsely sizes it");
     drop(grown);
     let err = open.reader.read().expect_err("over the bound");
+    // It reads one byte past the bound and stops there: that byte is what
+    // tells the read it went over, and the file has 4095 more to give. A
+    // read cut at the bound would answer a prefix; one with no bound would
+    // answer all 4096.
     assert!(
         matches!(err, FileReadError::TooLarge { size, max } if size == MAX_FILE_BYTES + 1 && max == MAX_FILE_BYTES),
         "{err}"
     );
-    // It reads one byte past the bound and stops there: that byte is what
-    // tells the read it went over. A read cut at the bound would answer a
-    // prefix - which is what the door's own stat is for, not this.
     let shown = err.to_string();
     assert!(shown.contains("over the bound"), "{shown}");
 }

@@ -158,6 +158,12 @@
       "file": "r",
       "find": "            .take(MAX_FILE_BYTES.saturating_add(1))",
       "repl": "            .take(MAX_FILE_BYTES)"
+    },
+    {
+      "name": "M131 the read has no bound at all, so it answers the whole grown file",
+      "file": "r",
+      "find": "            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)",
+      "repl": "            .read_to_end(&mut bytes)"
     }
   ]
 }

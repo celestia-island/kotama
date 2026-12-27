@@ -95,6 +95,7 @@ impl FileReader {
         let mut bytes = Vec::new();
         // One byte past the bound is enough to tell it went over - and it is
         // what stops a file without an end from being read forever.
+        // mutate: M131 (the read has no bound at all, so it answers the whole grown file)
         // mutate: M130 (the read is cut at the bound itself, so the byte that tells is never read)
         // mutate: M127 (the file is read back from its path, not from the handle)
         (&self.file)
