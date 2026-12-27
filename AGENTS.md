@@ -46,7 +46,12 @@
   `cargo clippy --workspace --all-targets`，门禁至少在一侧全跑。
 - **Linux 台架**没有 `just` 也没有 `python` 别名：按 `justfile` 配方逐条用 `python3` 手工执行；
   `KOTAMA_REQUIRE_FIXTURES=1` 让各 crate 的 `fixture()` 在夹具缺失时失败而不是跳过（只约束走这个
-  辅助函数的测试），`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。
+  辅助函数的测试），`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。**多车道候选**（接受 msvc 或 gnu 对的
+  测试）按**存在性**探每条车道，只对**每台主机都能造**的那条问 `fixture()`——对造不出的车道问它，
+  REQUIRE 会在回退之前就 panic（#311 的 server `pdb_row` 对 MSVC 探针如此，`just test` 恰好导出该变量 →
+  Linux `just gate` 在 server 上恒红；#313 修：server `pe_with_pdb` 按两种伴生名判成对，单测
+  `a_pe_counts_as_paired_only_with_its_companion`；REQUIRE 对 GNU 对缺席仍咬——负对照实测 panic 点名
+  `x86_64-windows-gnu/-O2/loops.exe`，不设 REQUIRE 则 skip）。
 
 `ci.yml` 仅 `workflow_dispatch`（编译 + deny 道，自托管 runner）；`depspec-lint` / `family-versions` /
 `verify-versions` 在 `master` 推送时跑。

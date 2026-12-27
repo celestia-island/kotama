@@ -1581,6 +1581,43 @@ mod tests {
         }
     }
 
+    /// A PE fixture with its companion PDB - either name the loader accepts -
+    /// when that pair stands, judged by existence alone. It serves a test that
+    /// accepts any one of several lanes: a lane this host cannot build is not a
+    /// missing build, so the required-fixture question is not asked here but
+    /// once, for the lane every host can build.
+    fn pe_with_pdb(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+        let stem = exe.with_extension("pdb");
+        let appended = std::path::PathBuf::from(format!("{}.pdb", exe.display()));
+        (exe.is_file() && (stem.is_file() || appended.is_file())).then(|| exe.to_path_buf())
+    }
+
+    /// The pair is judged by both names the loader accepts, and by both files: an
+    /// image without its companion is not a pair, nor is a companion without its
+    /// image. Bytes do not matter here - the test that uses it parses the real
+    /// thing.
+    #[test]
+    fn a_pe_counts_as_paired_only_with_its_companion() {
+        let dir = std::env::temp_dir().join(format!("kotama-pdb-pair-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("makes a dir");
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(dir.clone());
+        let exe = dir.join("loops.exe");
+        std::fs::write(&exe, b"MZ").expect("places the image");
+        assert_eq!(pe_with_pdb(&exe), None, "an image alone is not a pair");
+        std::fs::write(dir.join("loops.pdb"), b"MSF").expect("places the stem companion");
+        assert_eq!(pe_with_pdb(&exe), Some(exe.clone()));
+        std::fs::remove_file(dir.join("loops.pdb")).expect("removes the stem companion");
+        std::fs::write(dir.join("loops.exe.pdb"), b"MSF").expect("places the appended companion");
+        assert_eq!(pe_with_pdb(&exe), Some(exe.clone()));
+        std::fs::remove_file(&exe).expect("removes the image");
+        assert_eq!(pe_with_pdb(&exe), None, "a companion alone is not a pair");
+    }
     /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
     /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
     /// 两者并行时 pointer scan 会看见重复指针而漏链——串行跑。
@@ -5264,22 +5301,40 @@ mod tests {
     /// and a row it marks `pdb` has a `pdb` site in `evidence_get`. Both halves
     /// are pinned here: the row is taken from `func_list`'s own answer, so a
     /// `func_list` that dropped the PDB fails, and the site is asked on it. Needs
-    /// the MSVC fixture (PE + companion PDB); skips when the fixtures are not
-    /// built.
+    /// a PE fixture with a companion PDB - the MSVC pair on the Windows bench, the
+    /// GNU pair on any host with the zig lane; skips when no pair is built, and
+    /// under the required-fixture mode the GNU pair's absence is a missing build.
     #[test]
     fn a_file_sessions_pdb_row_answers_pdb_evidence() {
         // Any PE fixture with a companion PDB: the MSVC pair exists only on the
-        // native Windows bench, the GNU pair is built here by the zig lane.
+        // native Windows bench, the GNU pair is built on every host by the zig
+        // lane. The lanes are alternatives, so each is judged by existence -
+        // asking `fixture()` for the MSVC pair on a host that cannot build it
+        // would trip the required-fixture panic before the GNU pair is looked
+        // at, which is what made the gate's own environment red here.
         let Some(path) = ["x86_64-windows-msvc/-O0", "x86_64-windows-gnu/-O2"]
             .into_iter()
-            .filter_map(|dir| fixture(&format!("{dir}/loops.exe")))
-            .find(|exe| {
-                let stem = exe.with_extension("pdb");
-                let appended = std::path::PathBuf::from(format!("{}.pdb", exe.display()));
-                stem.is_file() || appended.is_file()
+            .map(|dir| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../fixtures/generated")
+                    .join(dir)
+                    .join("loops.exe")
             })
+            .filter_map(|exe| pe_with_pdb(&exe))
+            .next()
         else {
-            eprintln!("skip: no PE fixture with a companion pdb");
+            // No pair stands. Only the GNU pair is buildable on every host, so
+            // it is the one the required-fixture mode asks for: missing there,
+            // it is a missing build, not a skip.
+            let exe = fixture("x86_64-windows-gnu/-O2/loops.exe");
+            eprintln!(
+                "skip: no PE fixture with a companion pdb{}",
+                if exe.is_some() {
+                    " (the GNU image stands without its companion)"
+                } else {
+                    ""
+                }
+            );
             return;
         };
         let path_str = path.to_str().expect("utf-8");
