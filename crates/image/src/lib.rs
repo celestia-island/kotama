@@ -113,10 +113,23 @@ impl fmt::Display for PdbError {
             Self::IdentityUnavailable => {
                 f.write_str("pdb identity unavailable: PE has no CodeView/RSDS record")
             }
-            Self::IdentityMismatch { expected, actual } => write!(
-                f,
-                "pdb identity mismatch: image {expected:?}, pdb {actual:?}"
-            ),
+            Self::IdentityMismatch { expected, actual } => {
+                let guid = |id: &PdbIdentity| {
+                    id.guid
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<Vec<_>>()
+                        .join("")
+                };
+                write!(
+                    f,
+                    "pdb identity mismatch: image {} age {}, pdb {} age {}",
+                    guid(expected),
+                    expected.age,
+                    guid(actual),
+                    actual.age
+                )
+            }
         }
     }
 }
@@ -2674,7 +2687,27 @@ mod tests {
         assert!(authenticate_pdb(expected, expected.guid, expected.age - 1, None).is_err());
     }
 
-    #[cfg(target_os = "windows")]
+    /// A mismatched identity is refused by name - a guid in hex and an age - not
+    /// by dumping the identity structures into the line the caller reads.
+    #[test]
+    fn an_identity_mismatch_is_shown_as_guid_and_age() {
+        let (_, _, identity) = synthetic_rsds();
+        let mut other = identity.clone();
+        other.age += 1;
+        let err = PdbError::IdentityMismatch {
+            expected: identity.clone(),
+            actual: other,
+        };
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("pdb identity mismatch: image "),
+            "{shown}"
+        );
+        assert!(!shown.contains("PdbIdentity"), "{shown}");
+        assert!(!shown.contains("["), "no byte arrays: {shown}");
+        assert!(shown.ends_with(" age 8"), "{shown}");
+    }
+
     #[test]
     fn authenticates_real_msvc_companion_pdb() {
         let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
