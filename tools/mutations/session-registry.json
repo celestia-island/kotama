@@ -146,6 +146,30 @@
       "file": "r",
       "find": "        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {\n            continue;\n        };\n        if !meta.file_type().is_file() {\n            continue;\n        }\n        let mut options = std::fs::OpenOptions::new();\n        options.read(true);\n        #[cfg(target_os = \"linux\")]\n        {\n            use std::os::unix::fs::OpenOptionsExt;\n            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);\n        }\n        // mutate: M128 (the companion PDB is opened with a final symlink followed)\n",
       "repl": "        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {\n            continue;\n        };\n        if false && !meta.file_type().is_file() {\n            continue;\n        }\n        let mut options = std::fs::OpenOptions::new();\n        options.read(true);\n        #[cfg(target_os = \"linux\")]\n        {\n            use std::os::unix::fs::OpenOptionsExt;\n            options.custom_flags(libc::O_NONBLOCK);\n        }\n        // mutate: M128 (the companion PDB is opened with a final symlink followed)\n"
+    },
+    {
+      "name": "M129 a read that went past the bound answers a prefix as the file",
+      "file": "r",
+      "find": "        // mutate: M129 (a read that went past the bound answers a prefix as the file)\n        if bytes.len() as u64 > MAX_FILE_BYTES {",
+      "repl": "        // mutate: M129 (a read that went past the bound answers a prefix as the file)\n        if false {"
+    },
+    {
+      "name": "M130 the read is cut at the bound itself, so the byte that tells is never read",
+      "file": "r",
+      "find": "            .take(MAX_FILE_BYTES.saturating_add(1))",
+      "repl": "            .take(MAX_FILE_BYTES)"
+    },
+    {
+      "name": "M131 the read has no bound at all, so it answers the whole grown file",
+      "file": "r",
+      "find": "            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)",
+      "repl": "            .read_to_end(&mut bytes)"
+    },
+    {
+      "name": "M132 the read's bound is exclusive: a file of exactly the bound is refused",
+      "file": "r",
+      "find": "        if bytes.len() as u64 > MAX_FILE_BYTES {",
+      "repl": "        if bytes.len() as u64 >= MAX_FILE_BYTES {"
     }
   ]
 }

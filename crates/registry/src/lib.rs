@@ -83,11 +83,20 @@ impl FileReader {
     /// The whole file, from the handle the door opened. The door has judged
     /// the file's length against its bound; the read is of that same file.
     ///
+    /// The bound is applied again while reading: a file that grew past it
+    /// between the judgement and this read is `TooLarge`, not a prefix
+    /// answered as if it were the file.
+    ///
     /// # Errors
-    /// The OS's read error, folded so the message names the path.
+    /// The OS's read error, folded so the message names the path; `TooLarge`
+    /// when the bytes read pass the bound.
     pub fn read(&self) -> Result<Vec<u8>, FileReadError> {
         use std::io::Read;
         let mut bytes = Vec::new();
+        // One byte past the bound is enough to tell it went over - and it is
+        // what stops a file without an end from being read forever.
+        // mutate: M131 (the read has no bound at all, so it answers the whole grown file)
+        // mutate: M130 (the read is cut at the bound itself, so the byte that tells is never read)
         // mutate: M127 (the file is read back from its path, not from the handle)
         (&self.file)
             .take(MAX_FILE_BYTES.saturating_add(1))
@@ -98,6 +107,14 @@ impl FileReader {
                     error,
                 })
             })?;
+        // mutate: M132 (the read's bound is exclusive: a file of exactly the bound is refused)
+        // mutate: M129 (a read that went past the bound answers a prefix as the file)
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(FileReadError::TooLarge {
+                size: bytes.len() as u64,
+                max: MAX_FILE_BYTES,
+            });
+        }
         Ok(bytes)
     }
 }
@@ -214,6 +231,14 @@ pub enum FileReadError {
     Read(kotama_host::FileReadError),
     /// The file could be read but is not an image the parser takes.
     Unparsable(String),
+    /// The bytes read passed the bound the door reads under: the file grew
+    /// after the door judged it, and a prefix is not the file.
+    TooLarge {
+        /// How many bytes the read returned.
+        size: u64,
+        /// How many it may return.
+        max: u64,
+    },
 }
 
 impl std::fmt::Display for FileReadError {
@@ -222,6 +247,12 @@ impl std::fmt::Display for FileReadError {
             Self::Denied(id) => write!(f, "denied ({id})"),
             Self::Read(error) => write!(f, "the read failed: {error}"),
             Self::Unparsable(reason) => write!(f, "not an image: {reason}"),
+            Self::TooLarge { size, max } => {
+                write!(
+                    f,
+                    "the read went over the bound: {size} bytes, at most {max}"
+                )
+            }
         }
     }
 }
@@ -1196,7 +1227,9 @@ impl Registry {
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door): `Denied` for an unknown session or a
     /// grant without `ReadMemory`, `Read` when the door's re-judge refuses (a
-    /// FIFO, a symlink into /proc, a file grown past the bound). `None` when
+    /// FIFO, a symlink into /proc, a file grown past the bound),
+    /// [`TooLarge`](FileReadError::TooLarge) when the file grows past the bound
+    /// after that judgement and the read refuses it. `None` when
     /// the file does not parse as an image.
     pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
         // mutate: M125 (the module id is read without the door)
@@ -1249,20 +1282,15 @@ impl Registry {
         self.lock().files.get(id).map(|file| file.reference.clone())
     }
 
-    /// A file session's function table: `discover` on the file, the static twin
-    /// of [`module_functions`](Self::module_functions). The gate is `ReadMemory`,
-    /// decided on the file table's own door and audited there.
-    ///
-    /// # Errors
-    /// `Unknown` session; `Denied` when its grant lacks `ReadMemory`; `Read` when
-    /// the file cannot be read or is not an image.
     /// The file session's read door: the `ReadMemory` verdict on the file table,
     /// audited, and - only with an allowed one - the reference to read through.
     /// Every file-side tool goes through here, so every file read is a recorded
     /// decision, as every live read is through [`authorize_handle`](Self::authorize_handle).
     ///
     /// # Errors
-    /// `Denied` when the session is unknown or its grant lacks `ReadMemory`.
+    /// `Denied` when the session is unknown or its grant lacks `ReadMemory`;
+    /// `Read` when the re-judge refuses what stands at the path now (not a regular
+    /// file, under /proc, over the bound, unresolvable).
     pub fn file_read_door(&self, id: &str) -> Result<FileOpen, FileReadError> {
         if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
             return Err(FileReadError::Denied(id.to_owned()));
@@ -1302,7 +1330,8 @@ impl Registry {
     ///
     /// # Errors
     /// `Denied` for an unknown session or a grant without `ReadMemory`;
-    /// `Read` when the file cannot be read or is not an image.
+    /// `Read` when the file cannot be read or is not an image; `TooLarge` when
+    /// the read passes the bound.
     pub fn file_module_functions(
         &self,
         id: &str,
@@ -1352,8 +1381,10 @@ impl Registry {
     /// takes the module the table was read from.
     ///
     /// # Errors
-    /// `Read` when the door refuses; `Refused` for a rule discovery does not
-    /// use, or a target no site of the rule points at.
+    /// `Read` when the door refuses or the read fails - a read past the bound
+    /// arrives as `Read(FileReadError::TooLarge)`; `Refused` for a rule
+    /// discovery does not use, a target no site of the rule points at, or a
+    /// file that does not parse.
     pub fn file_evidence_get(
         &self,
         id: &str,

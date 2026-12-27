@@ -2398,6 +2398,65 @@ fn a_file_over_the_bound_is_refused_without_being_read() {
     assert_eq!(registry.len(), 0);
 }
 
+/// The bound is applied again at the read, not only at the door's stat: the
+/// door judged a one-byte file and opened it, the file is grown a page past
+/// the bound before the read, and the read answers `TooLarge` - not a
+/// prefix of the file parsed, fingerprinted and served as if it were the
+/// whole of it. The growth is sparse, so only the read's own bound can
+/// refuse this: the door's stat saw a small file. The file is larger than
+/// one byte past the bound on purpose: the size in the error is where the
+/// read stopped, which pins the stop - a read with no bound would answer the
+/// file's whole size, and one cut at the bound would not refuse at all.
+#[test]
+fn a_file_that_grew_after_the_door_judged_it_is_refused_not_truncated() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    registry.open_file("f", scratch.path()).expect("opens");
+    let open = registry
+        .file_read_door("f")
+        .expect("the door admits the small file it saw");
+    let grown = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens for writing");
+    grown
+        .set_len(MAX_FILE_BYTES + 4096)
+        .expect("sparsely sizes it");
+    drop(grown);
+    let err = open.reader.read().expect_err("over the bound");
+    // It reads one byte past the bound and stops there: that byte is what
+    // tells the read it went over, and the file has 4095 more to give. A
+    // read cut at the bound would answer a prefix; one with no bound would
+    // answer all 4096.
+    assert!(
+        matches!(err, FileReadError::TooLarge { size, max } if size == MAX_FILE_BYTES + 1 && max == MAX_FILE_BYTES),
+        "{err}"
+    );
+    let shown = err.to_string();
+    assert!(shown.contains("over the bound"), "{shown}");
+}
+
+/// The other side of the read's bound: a file of exactly the bound is read
+/// whole. The bound is a ceiling, not an exclusive one - the same as at the
+/// door, and now pinned at the read as well. Sparse, so the read costs page
+/// cache and nothing on disk.
+#[test]
+fn a_file_exactly_at_the_bound_is_read_whole() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    file.set_len(MAX_FILE_BYTES).expect("sparsely sizes it");
+    drop(file);
+    registry
+        .open_file("f", scratch.path())
+        .expect("opens at the bound");
+    let open = registry.file_read_door("f").expect("the door admits");
+    let bytes = open.reader.read().expect("reads whole at the bound");
+    assert_eq!(bytes.len() as u64, MAX_FILE_BYTES);
+}
 /// The read door is a door: an unknown session is refused, and the refusal is
 /// in the audit. The two registry-side file tools go through it first, so with
 /// the session gone each refuses by name instead of reading anything.
