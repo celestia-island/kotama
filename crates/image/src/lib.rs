@@ -1697,14 +1697,11 @@ impl LoadedModule {
     /// # Errors
     /// 打不开 / 解析不动 PDB 时返回 [`PdbError`]；调用方可以选择降级（没有 PDB 就
     /// 继续用 `.pdata` / call 证据）。
-    pub fn load_pdb(&mut self, path: &std::path::Path) -> Result<usize, PdbError> {
+    pub fn load_pdb<'a, R: pdb::Source<'a> + 'a>(&mut self, reader: R) -> Result<usize, PdbError> {
         use pdb::FallibleIterator as _;
 
         let expected = self.pdb_identity.ok_or(PdbError::IdentityUnavailable)?;
-        let file = std::fs::File::open(path)
-            .map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
-        let mut pdb =
-            pdb::PDB::open(file).map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
+        let mut pdb = pdb::PDB::open(reader).map_err(|e| PdbError::Open(e.to_string()))?;
         let pdb_info = pdb
             .pdb_information()
             .map_err(|e| PdbError::Parse(e.to_string()))?;
@@ -1756,6 +1753,19 @@ impl LoadedModule {
         self.debug_functions
             .dedup_by(|a, b| a.sort_key() == b.sort_key());
         Ok(self.debug_functions.len() - before)
+    }
+
+    /// The same, from a path: opens the file and hands it to `load_pdb`. For
+    /// callers that read the image by path too - the CLI, tests - so the two
+    /// stay one pipeline. The registry's read door opens the file itself and
+    /// calls `load_pdb` on what it read.
+    ///
+    /// # Errors
+    /// As `load_pdb`, plus the open.
+    pub fn load_pdb_path(&mut self, path: &std::path::Path) -> Result<usize, PdbError> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
+        self.load_pdb(file)
     }
 
     /// 解析一个 ELF / PE 可执行文件。
@@ -2581,7 +2591,7 @@ mod tests {
             module.debug_functions.is_empty(),
             "no debug info before pdb"
         );
-        let added = module.load_pdb(&pdb).unwrap();
+        let added = module.load_pdb_path(&pdb).unwrap();
         assert!(
             added > 10,
             "mingw pdb should carry many procedures, got {added}"
@@ -2591,7 +2601,7 @@ mod tests {
             .iter()
             .any(|s| s.name == "main" && s.size > 0));
         // 幂等：重复载入不重复计。
-        let again = module.load_pdb(&pdb).unwrap();
+        let again = module.load_pdb_path(&pdb).unwrap();
         assert_eq!(again, 0);
     }
 
@@ -2686,7 +2696,7 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(module.pdb_identity.is_some());
-        let added = module.load_pdb(&pdb).unwrap();
+        let added = module.load_pdb_path(&pdb).unwrap();
         assert!(added > 0);
         assert!(module
             .debug_functions
@@ -2706,7 +2716,7 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(matches!(
-            module.load_pdb(&wrong_pdb),
+            module.load_pdb_path(&wrong_pdb),
             Err(PdbError::IdentityMismatch { .. })
         ));
         assert!(module.debug_functions.is_empty());

@@ -109,6 +109,11 @@ pub struct FileOpen {
     pub reference: FileRef,
     /// The file, held open.
     pub reader: FileReader,
+    /// The companion PDB, opened the way the image was - when one stands
+    /// beside it and passes the same judgement. `None` when there is none,
+    /// or when it fails the judgement: a companion only adds evidence, so its
+    /// absence is not a refusal of the image.
+    pub pdb: Option<FileReader>,
 }
 
 impl std::fmt::Debug for FileReader {
@@ -978,6 +983,44 @@ fn recheck(path: &str) -> Result<(std::path::PathBuf, std::fs::File), FileOpenEr
     Ok((resolved, file))
 }
 
+/// The companion PDB beside an opened image, opened under the same rules:
+/// the two candidate paths are judged without following a symlink, opened
+/// without following one and without blocking, and judged again on the
+/// handle. A candidate that is missing, is not a regular file, or is over
+/// the bound yields `None` - the companion only adds evidence, and the
+/// image was already admitted on its own.
+fn companion_pdb(image: &std::path::Path) -> Option<FileReader> {
+    let image = image.to_str()?;
+    for candidate in kotama_cfg::companion_pdb_candidates(image) {
+        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        // mutate: M128 (the companion PDB is opened with a final symlink followed)
+        let Ok(handle) = options.open(&candidate) else {
+            continue;
+        };
+        let Ok(meta) = handle.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let path = candidate.to_str()?.to_owned();
+        return Some(FileReader { file: handle, path });
+    }
+    None
+}
+
 impl Registry {
     /// An empty registry.
     #[must_use]
@@ -1246,9 +1289,11 @@ impl Registry {
             })?
             .to_owned();
         file.path = path.clone();
+        let pdb = companion_pdb(&resolved);
         Ok(FileOpen {
             reference: file,
             reader: FileReader { file: handle, path },
+            pdb,
         })
     }
 

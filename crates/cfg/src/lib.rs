@@ -50,14 +50,17 @@ use kotama_image::LoadedModule;
 use kotama_image::SectionInfo;
 use std::path::Path;
 
-fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
+/// The two paths a companion PDB may stand at, in the order they are looked
+/// for - `<stem>.pdb` beside the image, then `<image>.pdb` appended. Pure:
+/// whether either exists is for the caller to judge, so a door that opens the
+/// image under its own rules can open the companion under the same ones.
+#[must_use]
+pub fn companion_pdb_candidates(path: &str) -> [std::path::PathBuf; 2] {
     let base = Path::new(path);
     [
         base.with_extension("pdb"),
         std::path::PathBuf::from(format!("{path}.pdb")),
     ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
 }
 
 /// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败），
@@ -67,26 +70,34 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
 /// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
 pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    load_module_from(&data, path)
+    let pdb = companion_pdb(path).and_then(|candidate| std::fs::read(candidate).ok());
+    load_module_from(&data, pdb.as_deref(), path)
+}
+
+fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
+    companion_pdb_candidates(path)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 /// `load_module` on bytes the caller already holds - for a reader that
 /// opened the file under its own judgement (the registry's read door) and
-/// reads from the handle, not from the path. The companion PDB is still
-/// looked up by path: it is a different file, named by the image's own
-/// record, and is not what the door judges.
+/// reads from the handle, not from the path. The companion PDB arrives the
+/// same way, as bytes the door read; `path` is only for the diagnostics.
 ///
 /// # Errors
 /// The bytes are not an image this crate parses.
-pub fn load_module_from(data: &[u8], path: &str) -> Result<(LoadedModule, Vec<String>), String> {
+pub fn load_module_from(
+    data: &[u8],
+    pdb: Option<&[u8]>,
+    path: &str,
+) -> Result<(LoadedModule, Vec<String>), String> {
     let mut module = LoadedModule::parse(data).map_err(|err| format!("{path}: {err}"))?;
     let mut diagnostics = Vec::new();
-    if let Some(pdb) = companion_pdb(path) {
-        match module.load_pdb(&pdb) {
-            Ok(added) => {
-                diagnostics.push(format!("# pdb: {} (+{added} procedures)", pdb.display()))
-            }
-            Err(err) => diagnostics.push(format!("# pdb: {pdb:?} ignored: {err}")),
+    if let Some(pdb) = pdb {
+        match module.load_pdb(std::io::Cursor::new(pdb)) {
+            Ok(added) => diagnostics.push(format!("# pdb: (+{added} procedures)")),
+            Err(err) => diagnostics.push(format!("# pdb: ignored: {err}")),
         }
     }
     Ok((module, diagnostics))

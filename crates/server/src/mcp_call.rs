@@ -294,7 +294,11 @@ fn file_module(
     // bytes travel with the module: a tool that needs them again (the
     // overview's dynamic facts) uses these, not a second read by path.
     let bytes = file.reader.read()?;
-    kotama_cfg::load_module_from(&bytes, &file.reference.path)
+    let pdb = match &file.pdb {
+        Some(reader) => reader.read().ok(),
+        None => None,
+    };
+    kotama_cfg::load_module_from(&bytes, pdb.as_deref(), &file.reference.path)
         .map(|(module, _)| (file.reference, bytes, module))
         .map_err(kotama_registry::FileReadError::Unparsable)
 }

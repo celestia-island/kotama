@@ -2755,3 +2755,60 @@ fn the_file_is_read_from_the_handle_not_the_path() {
         .expect_err("the door re-judges");
     assert!(matches!(err, FileReadError::Read(_)), "{err}");
 }
+
+/// The companion PDB goes through the same door as the image: a real one is
+/// opened and its bytes answer; a symlink standing where the companion would
+/// be is not followed (the image is still admitted, without a companion); a
+/// FIFO is not opened at all.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_companion_pdb_passes_the_same_door_as_the_image() {
+    let registry = Registry::new();
+    let dir = std::env::temp_dir().join(format!("kotama-registry-pdb-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("makes a dir");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+    let image = dir.join("loops.exe");
+    std::fs::write(&image, b"MZ-not-really-an-image-but-bytes").expect("places the image");
+    let pdb = dir.join("loops.pdb");
+    std::fs::write(&pdb, b"Microsoft C/C++ MSF 7.00\r\n").expect("places the companion");
+    registry
+        .open_file("f", image.to_str().expect("utf-8"))
+        .expect("opens");
+    // A real companion: opened, and its bytes are the file's.
+    let open = registry.file_read_door("f").expect("the door admits");
+    let companion = open.pdb.as_ref().expect("the companion is opened");
+    assert_eq!(
+        companion.read().expect("reads"),
+        b"Microsoft C/C++ MSF 7.00\r\n"
+    );
+    // The companion becomes a symlink into /proc: not followed, and the
+    // image is still admitted - the companion only adds evidence.
+    std::fs::remove_file(&pdb).expect("unlinks");
+    std::os::unix::fs::symlink("/proc/self/environ", &pdb).expect("swaps in /proc");
+    let open = registry
+        .file_read_door("f")
+        .expect("the image is still admitted");
+    assert!(open.pdb.is_none(), "a symlink companion is not followed");
+    // The companion becomes a FIFO: not opened, not blocked on.
+    std::fs::remove_file(&pdb).expect("unlinks");
+    let ok = std::process::Command::new("mkfifo")
+        .arg(&pdb)
+        .status()
+        .expect("mkfifo");
+    assert!(ok.success());
+    let started = std::time::Instant::now();
+    let open = registry
+        .file_read_door("f")
+        .expect("the image is still admitted");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "blocked on the FIFO"
+    );
+    assert!(open.pdb.is_none(), "a FIFO companion is not opened");
+}
