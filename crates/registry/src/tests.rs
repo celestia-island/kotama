@@ -2398,6 +2398,39 @@ fn a_file_over_the_bound_is_refused_without_being_read() {
     assert_eq!(registry.len(), 0);
 }
 
+/// The bound is applied again at the read, not only at the door's stat: the
+/// door judged a one-byte file and opened it, the file is grown to one byte
+/// past the bound before the read, and the read answers `TooLarge` - not a
+/// prefix of the file parsed, fingerprinted and served as if it were the
+/// whole of it. The growth is sparse, so only the read's own bound can
+/// refuse this: the door's stat saw a small file.
+#[test]
+fn a_file_that_grew_after_the_door_judged_it_is_refused_not_truncated() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    registry.open_file("f", scratch.path()).expect("opens");
+    let open = registry
+        .file_read_door("f")
+        .expect("the door admits the small file it saw");
+    let grown = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens for writing");
+    grown
+        .set_len(MAX_FILE_BYTES + 1)
+        .expect("sparsely sizes it");
+    drop(grown);
+    let err = open.reader.read().expect_err("over the bound");
+    assert!(
+        matches!(err, FileReadError::TooLarge { size, max } if size == MAX_FILE_BYTES + 1 && max == MAX_FILE_BYTES),
+        "{err}"
+    );
+    // It reads one byte past the bound and stops there: that byte is what
+    // tells the read it went over. A read cut at the bound would answer a
+    // prefix - which is what the door's own stat is for, not this.
+    let shown = err.to_string();
+    assert!(shown.contains("over the bound"), "{shown}");
+}
 /// The read door is a door: an unknown session is refused, and the refusal is
 /// in the audit. The two registry-side file tools go through it first, so with
 /// the session gone each refuses by name instead of reading anything.

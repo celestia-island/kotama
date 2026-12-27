@@ -83,11 +83,19 @@ impl FileReader {
     /// The whole file, from the handle the door opened. The door has judged
     /// the file's length against its bound; the read is of that same file.
     ///
+    /// The bound is applied again while reading: a file that grew past it
+    /// between the judgement and this read is `TooLarge`, not a prefix
+    /// answered as if it were the file.
+    ///
     /// # Errors
-    /// The OS's read error, folded so the message names the path.
+    /// The OS's read error, folded so the message names the path; `TooLarge`
+    /// when the bytes read pass the bound.
     pub fn read(&self) -> Result<Vec<u8>, FileReadError> {
         use std::io::Read;
         let mut bytes = Vec::new();
+        // One byte past the bound is enough to tell it went over - and it is
+        // what stops a file without an end from being read forever.
+        // mutate: M130 (the read is cut at the bound itself, so the byte that tells is never read)
         // mutate: M127 (the file is read back from its path, not from the handle)
         (&self.file)
             .take(MAX_FILE_BYTES.saturating_add(1))
@@ -98,6 +106,13 @@ impl FileReader {
                     error,
                 })
             })?;
+        // mutate: M129 (a read that went past the bound answers a prefix as the file)
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(FileReadError::TooLarge {
+                size: bytes.len() as u64,
+                max: MAX_FILE_BYTES,
+            });
+        }
         Ok(bytes)
     }
 }
@@ -214,6 +229,14 @@ pub enum FileReadError {
     Read(kotama_host::FileReadError),
     /// The file could be read but is not an image the parser takes.
     Unparsable(String),
+    /// The bytes read passed the bound the door reads under: the file grew
+    /// after the door judged it, and a prefix is not the file.
+    TooLarge {
+        /// How many bytes the read returned.
+        size: u64,
+        /// How many it may return.
+        max: u64,
+    },
 }
 
 impl std::fmt::Display for FileReadError {
@@ -222,6 +245,12 @@ impl std::fmt::Display for FileReadError {
             Self::Denied(id) => write!(f, "denied ({id})"),
             Self::Read(error) => write!(f, "the read failed: {error}"),
             Self::Unparsable(reason) => write!(f, "not an image: {reason}"),
+            Self::TooLarge { size, max } => {
+                write!(
+                    f,
+                    "the read went over the bound: {size} bytes, at most {max}"
+                )
+            }
         }
     }
 }
