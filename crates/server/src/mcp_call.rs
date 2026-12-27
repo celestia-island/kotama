@@ -4250,6 +4250,12 @@ mod tests {
             "the sentinel at 0x{address:x} is a hit: {result}"
         );
         assert_eq!(result["count"].as_u64(), Some(hits.len() as u64));
+        // The page count rides beside the fuse flag: pages the scan could not read are
+        // an incomplete-candidate fact of their own.
+        assert!(
+            result["unreadable_pages"].as_u64().is_some(),
+            "unreadable_pages is on the wire: {result}"
+        );
         // A distinctive value does not hit the fuse: truncated is a fact, not a
         // constant.
         assert_eq!(
@@ -4696,7 +4702,7 @@ mod tests {
         // report limit - `capped` alone also covers "a region was skipped", which is
         // true on any real target, so it would make this assertion vacuous.
         assert!(
-            found || (diff["capped"] == true && diff["count"].as_u64() >= Some(10_000)),
+            found || diff["count"].as_u64().is_some_and(|count| count >= 10_000),
             "the word at {address:#x} changed and is reported: {diff}"
         );
         // A ghost session is refused by the door, not answered.

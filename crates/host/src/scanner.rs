@@ -132,6 +132,26 @@ fn region_fits_a_snapshot(region: Region) -> bool {
     region.size() <= REGION_CHUNK_BYTES
 }
 
+/// 读计划里的区：读不进来的记进跳过数——纯函数（读由调用方给），脱离进程可测。
+fn read_planned<F>(kept: &[Region], read: F) -> (BTreeMap<u64, Vec<u8>>, usize)
+where
+    F: Fn(u64, usize) -> Option<Vec<u8>>,
+{
+    let mut regions = BTreeMap::new();
+    let mut skipped = 0;
+    for &region in kept {
+        let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
+        match read(region.start, size) {
+            Some(bytes) => {
+                regions.insert(region.start, bytes);
+            }
+            // 读不进来的区同样不在快照里：与「太大」一起记进跳过数，别让它默默缺席。
+            None => skipped += 1,
+        }
+    }
+    (regions, skipped)
+}
+
 /// 快照的计划：留下能整区存的区，并数出因太大而跳过的——纯函数，脱离进程可测。
 fn snapshot_plan(regions: &[Region]) -> (Vec<Region>, usize) {
     let mut keep = Vec::new();
@@ -152,7 +172,7 @@ fn snapshot_plan(regions: &[Region]) -> (Vec<Region>, usize) {
 pub struct Snapshot {
     /// 地址 → 区域字节。
     pub regions: BTreeMap<u64, Vec<u8>>,
-    /// 比一块还大的区域**没有被搬进快照**的数量（它们不在 `regions` 里）。
+    /// **不在快照里的区域数**：比一块还大的、以及读不进来的（都不在 `regions` 里）。
     ///
     /// 扫描按块读、不设区域上限（见 [`REGION_CHUNK_BYTES`]），但快照是**整区**存字节：把
     /// 一片 1 GiB 的堆搬进宿主内存不是这个工具该干的事。所以快照仍按块大小设界，
@@ -166,28 +186,13 @@ impl Snapshot {
     /// # Errors
     /// 区域枚举失败。
     pub fn capture(process: &TargetProcess) -> Result<Self, HostError> {
-        let (kept, mut skipped_regions) = snapshot_plan(&writable_regions(process)?);
-        let mut regions = BTreeMap::new();
-        for region in kept {
-            let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
-            match process.read_absolute(region.start, size) {
-                Ok(bytes) => {
-                    regions.insert(region.start, bytes);
-                }
-                // 读不进来的区同样不在快照里：与「太大」一起记进跳过数，别让它默默缺席。
-                Err(_) => skipped_regions += 1,
-            }
-        }
+        let (kept, plan_skipped) = snapshot_plan(&writable_regions(process)?);
+        let (regions, read_skipped) =
+            read_planned(&kept, |at, take| process.read_absolute(at, take).ok());
         Ok(Self {
             regions,
-            skipped_regions,
+            skipped_regions: plan_skipped + read_skipped,
         })
-    }
-
-    /// 不在快照里的区域数（太大，或读不进来）。
-    #[must_use]
-    pub const fn skipped_regions(&self) -> usize {
-        self.skipped_regions
     }
 
     /// 读取快照里某地址的 `N` 字节。
@@ -1077,6 +1082,77 @@ mod tests {
         let (kept, skipped) = snapshot_plan(&[small, big]);
         assert_eq!(kept, vec![small], "only the region that fits is kept");
         assert_eq!(skipped, 1, "the one that does not fit is counted");
+    }
+
+    /// 跨块边界的字节串必须被扫到：块边界不是候选边界。
+    ///
+    /// mutate: M140 (a chunk does not read the bytes past its window).
+    #[test]
+    fn a_byte_pattern_across_a_region_chunk_edge_is_found() {
+        const PATTERN: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
+        let start = 0x10_0000u64;
+        let size = (REGION_CHUNK_BYTES + PAGE_BYTES) as usize;
+        let mut buffer = vec![0u8; size];
+        let edge = REGION_CHUNK_BYTES as usize;
+        // Two bytes before the edge, two after: only a chunk that reads past its window
+        // can see the whole pattern.
+        buffer[edge - 2..edge + 2].copy_from_slice(&PATTERN);
+        let read = |at: u64, len: usize| {
+            let begin = usize::try_from(at - start).ok()?;
+            let end = begin.checked_add(len)?;
+            if end > buffer.len() {
+                return None;
+            }
+            Some(buffer[begin..end].to_vec())
+        };
+        let mut hits = Vec::new();
+        let mut unreadable_pages = 0;
+        let fused = scan_region(
+            Region {
+                start,
+                end: start + size as u64,
+            },
+            &read,
+            &Value::Bytes(PATTERN.to_vec()),
+            &|found| found == &Value::Bytes(PATTERN.to_vec()),
+            &mut hits,
+            200_000,
+            &mut unreadable_pages,
+        );
+        assert!(!fused);
+        assert_eq!(unreadable_pages, 0);
+        assert_eq!(
+            hits.iter().map(|hit| hit.address).collect::<Vec<_>>(),
+            vec![start + edge as u64 - 2],
+            "the pattern straddling the chunk edge is a hit exactly once"
+        );
+    }
+
+    /// 快照的读失败与「太大」一样要计数：读不进来的区不能默默缺席。
+    ///
+    /// mutate: M141 (a snapshot region that cannot be read is not counted).
+    #[test]
+    fn a_snapshot_counts_the_regions_it_cannot_read() {
+        let kept = [
+            Region {
+                start: 0x1000,
+                end: 0x1008,
+            },
+            Region {
+                start: 0x2000,
+                end: 0x2008,
+            },
+        ];
+        let read = |at: u64, take: usize| {
+            if at == 0x2000 {
+                None
+            } else {
+                Some(vec![0u8; take])
+            }
+        };
+        let (regions, skipped) = read_planned(&kept, read);
+        assert_eq!(regions.len(), 1, "the readable region is in the snapshot");
+        assert_eq!(skipped, 1, "the unreadable one is counted");
     }
 
     /// 快照跳过过大区时 `diff_capped` 必须说「不完整」（不只是「撞了 MAX_DIFF_REPORT」）。

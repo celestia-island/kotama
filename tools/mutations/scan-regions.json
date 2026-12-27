@@ -40,6 +40,18 @@
       "file": "s",
       "find": "            skipped += 1;",
       "repl": "            skipped += 0;"
+    },
+    {
+      "name": "M140 a chunk does not read the bytes past its window",
+      "file": "s",
+      "find": "        let extra = width\n            .saturating_sub(1)\n            .min(region.end.saturating_sub(at + take));",
+      "repl": "        let extra = 0;"
+    },
+    {
+      "name": "M141 a snapshot region that cannot be read is not counted",
+      "file": "s",
+      "find": "            None => skipped += 1,",
+      "repl": "            None => {}"
     }
   ]
 }

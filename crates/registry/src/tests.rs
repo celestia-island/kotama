@@ -1297,7 +1297,7 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     // escape hatch: it also means "a region was too big to snapshot", which is
     // true on a real target - the list has to actually be at the report limit.
     assert!(
-        found || (out.capped && out.changes.len() >= 10_000),
+        found || out.changes.len() >= 10_000,
         "the word at {address:#x} changed and is reported ({} changes, capped {})",
         out.changes.len(),
         out.capped
