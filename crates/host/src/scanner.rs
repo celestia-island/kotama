@@ -922,7 +922,27 @@ mod tests {
         );
     }
 
-    /// 枚举**不丢**超大区：进程里挂一片比块大的可写映射，它必须出现在可写区列表里。
+    /// 快照跳过过大区时 `diff_capped` 必须说「不完整」（不只是「撞了 MAX_DIFF_REPORT」）。
+    ///
+    /// mutate: M137 (a skipped region does not cap the diff).
+    #[test]
+    fn a_snapshot_that_skipped_a_region_caps_the_diff() {
+        let mut before = Snapshot::default();
+        let mut after = Snapshot::default();
+        before.regions.insert(0x2000, vec![0u8; 8]);
+        after.regions.insert(0x2000, vec![1u8; 8]);
+        assert!(!diff_capped(&before, &after).1, "no skip, no cap");
+        // 同一份快照，只是「有区域被跳过」：变化表没撞上限，但基线不完整，仍要说出来。
+        let skipped = Snapshot {
+            regions: after.regions.clone(),
+            skipped_regions: 1,
+        };
+        let (changes, capped) = diff_capped(&before, &skipped);
+        assert_eq!(changes.len(), 1);
+        assert!(capped, "a skipped region is an incomplete baseline");
+    }
+
+    /// 枚举**不丢**超大区：进程里挂一片比可写映射，它必须出现在可写区列表里。
     ///
     /// #234 的残岛是「>64 MiB 的区被跳过且无标记」——那条规则让候选集静默变小
     /// （L14700 的 flake 就是它）。行为侧的钉见中间那条 sentinel 测试。
