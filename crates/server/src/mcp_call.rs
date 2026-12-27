@@ -1565,13 +1565,22 @@ mod tests {
     use super::*;
     use kotama_proto::Grant;
 
+    /// Where the fixture lanes land: one root, named once, so a probe and the
+    /// required-fixture question cannot drift onto two paths.
+    fn fixture_root() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/generated")
+    }
+
+    /// Whether a missing fixture is a missing build: the gate's own mode.
+    fn require_fixtures() -> bool {
+        std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1")
+    }
+
     fn fixture(rel: &str) -> Option<std::path::PathBuf> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated")
-            .join(rel);
+        let path = fixture_root().join(rel);
         if path.exists() {
             Some(path)
-        } else if std::env::var("KOTAMA_REQUIRE_FIXTURES").as_deref() == Ok("1") {
+        } else if require_fixtures() {
             panic!(
                 "required fixture missing: {}; run tools/build_fixtures.py",
                 path.display()
@@ -1581,6 +1590,97 @@ mod tests {
         }
     }
 
+    /// A PE fixture with its companion PDB - either name the loader accepts -
+    /// when that pair stands: two regular files, a companion reached through a
+    /// symlink being refused as the registry door refuses one. It serves a test
+    /// that accepts any one of several lanes: a lane this host cannot build is
+    /// not a missing build, so the required-fixture question is asked once, for
+    /// the lane every host can build - and for both halves of it.
+    fn pe_with_pdb(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+        // The metadata is read as the door reads the companion's: a half that is
+        // not a regular file is no half.
+        // mutate: M133-M134 (a symlinked half is followed / a directory counts)
+        fn regular_file(path: &std::path::Path) -> bool {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+        }
+        // The names come from the same function the registry door opens the
+        // companion with, so the two lists cannot drift apart.
+        let shown = exe.to_string_lossy();
+        let paired = kotama_cfg::companion_pdb_candidates(&shown)
+            .iter()
+            .any(|candidate| regular_file(candidate));
+        (regular_file(exe) && paired).then(|| exe.to_path_buf())
+    }
+
+    /// What a skip says about the half that stands: the note names it, so the
+    /// line is not read as "no fixtures at all". A function of the two halves,
+    /// pinned by a test.
+    fn skip_note(image: bool, companion: bool) -> &'static str {
+        match (image, companion) {
+            (true, false) => " (the GNU image stands without its companion)",
+            (false, true) => " (the GNU companion stands without its image)",
+            _ => "",
+        }
+    }
+
+    /// The pair is judged by both names the loader accepts, and by both files,
+    /// each a regular file: an image without its companion is not a pair, nor is
+    /// a companion without its image, nor a directory or a symlink standing where
+    /// a half belongs. Bytes do not matter here - the test that uses it parses
+    /// the real thing.
+    #[test]
+    fn a_pe_counts_as_paired_only_with_its_companion() {
+        let dir = ScratchDir::new("pdb-pair");
+        let exe = dir.0.join("loops.exe");
+        std::fs::write(&exe, b"MZ").expect("places the image");
+        assert_eq!(pe_with_pdb(&exe), None, "an image alone is not a pair");
+        std::fs::write(dir.0.join("loops.pdb"), b"MSF").expect("places the stem companion");
+        assert_eq!(pe_with_pdb(&exe), Some(exe.clone()));
+        std::fs::remove_file(dir.0.join("loops.pdb")).expect("removes the stem companion");
+        std::fs::write(dir.0.join("loops.exe.pdb"), b"MSF").expect("places the appended companion");
+        assert_eq!(pe_with_pdb(&exe), Some(exe.clone()));
+        // A directory is not a file, whatever its name says.
+        std::fs::remove_file(dir.0.join("loops.exe.pdb")).expect("removes the appended companion");
+        std::fs::create_dir_all(dir.0.join("loops.pdb")).expect("makes a directory in its place");
+        assert_eq!(pe_with_pdb(&exe), None, "a directory is not a companion");
+        std::fs::remove_dir_all(dir.0.join("loops.pdb")).expect("removes the directory");
+        // A symlink is not followed: the door reads the companion's metadata
+        // without following one and opens it the same way, so a probe that
+        // followed one would promise a pair the door refuses.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.0.join("real.pdb"), dir.0.join("loops.pdb"))
+                .expect("places a symlink");
+            std::fs::write(dir.0.join("real.pdb"), b"MSF").expect("places the target");
+            assert_eq!(
+                pe_with_pdb(&exe),
+                None,
+                "a symlinked companion is not a pair"
+            );
+            std::fs::remove_file(dir.0.join("loops.pdb")).expect("removes the symlink");
+        }
+        // A companion alone is not a pair either: the image goes, the
+        // companion stays.
+        std::fs::write(dir.0.join("loops.pdb"), b"MSF").expect("leaves the companion standing");
+        std::fs::remove_file(&exe).expect("removes the image");
+        assert_eq!(pe_with_pdb(&exe), None, "a companion alone is not a pair");
+    }
+
+    /// A skip names the half that is missing: the note is a function of the two
+    /// halves, pinned here rather than only by a run on a host with half a pair.
+    #[test]
+    fn a_skip_names_the_half_that_is_missing() {
+        assert_eq!(skip_note(false, false), "");
+        assert_eq!(
+            skip_note(true, false),
+            " (the GNU image stands without its companion)"
+        );
+        assert_eq!(
+            skip_note(false, true),
+            " (the GNU companion stands without its image)"
+        );
+        assert_eq!(skip_note(true, true), "");
+    }
     /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
     /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
     /// 两者并行时 pointer scan 会看见重复指针而漏链——串行跑。
@@ -1607,6 +1707,31 @@ mod tests {
 
     fn self_pid() -> i32 {
         i32::try_from(std::process::id()).expect("pid fits")
+    }
+
+    /// A fresh directory under the temp dir, removed when dropped. The pid alone
+    /// is not enough for a name: a killed run leaves its directory behind and a
+    /// later run can be handed the same pid.
+    struct ScratchDir(std::path::PathBuf);
+
+    impl ScratchDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "kotama-server-{tag}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("makes a dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     /// A file under the temp dir, removed when dropped (the registry's tests
@@ -5264,22 +5389,43 @@ mod tests {
     /// and a row it marks `pdb` has a `pdb` site in `evidence_get`. Both halves
     /// are pinned here: the row is taken from `func_list`'s own answer, so a
     /// `func_list` that dropped the PDB fails, and the site is asked on it. Needs
-    /// the MSVC fixture (PE + companion PDB); skips when the fixtures are not
-    /// built.
+    /// a PE fixture with a companion PDB - the MSVC pair on the Windows bench, the
+    /// GNU pair on any host with the zig lane. With no pair standing it skips,
+    /// and under the required-fixture mode the lane every host can build is
+    /// demanded whole: a missing half is a missing build.
     #[test]
     fn a_file_sessions_pdb_row_answers_pdb_evidence() {
         // Any PE fixture with a companion PDB: the MSVC pair exists only on the
-        // native Windows bench, the GNU pair is built here by the zig lane.
+        // native Windows bench, the GNU pair is built on every host by the zig
+        // lane. The lanes are alternatives, so each is judged by existence -
+        // asking `fixture()` for the MSVC pair on a host that cannot build it
+        // would trip the required-fixture panic before the GNU pair is looked
+        // at, which is what made the gate's own environment red here.
         let Some(path) = ["x86_64-windows-msvc/-O0", "x86_64-windows-gnu/-O2"]
             .into_iter()
-            .filter_map(|dir| fixture(&format!("{dir}/loops.exe")))
-            .find(|exe| {
-                let stem = exe.with_extension("pdb");
-                let appended = std::path::PathBuf::from(format!("{}.pdb", exe.display()));
-                stem.is_file() || appended.is_file()
-            })
+            .map(|dir| fixture_root().join(dir).join("loops.exe"))
+            .filter_map(|exe| pe_with_pdb(&exe))
+            .next()
         else {
-            eprintln!("skip: no PE fixture with a companion pdb");
+            // No pair stands. The GNU pair is the one every host can build, so
+            // `fixture` is asked for the whole of it here: a missing half panics
+            // under the mode (a missing build), and the skip below is the plain
+            // lane answer when no pair was built at all.
+            let image = fixture("x86_64-windows-gnu/-O2/loops.exe");
+            let companion = fixture("x86_64-windows-gnu/-O2/loops.pdb");
+            // Reaching the skip with the mode on means a half stood as something
+            // other than a regular file (a directory the probe refused), which is
+            // a broken fixture tree rather than a lane answer - and the question
+            // is answered here, not compiled away with the mode.
+            assert!(
+                !require_fixtures(),
+                "the required-fixture mode found no pair under {}; run tools/build_fixtures.py",
+                fixture_root().join("x86_64-windows-gnu/-O2").display()
+            );
+            eprintln!(
+                "skip: no PE fixture with a companion pdb{}",
+                skip_note(image.is_some(), companion.is_some())
+            );
             return;
         };
         let path_str = path.to_str().expect("utf-8");
@@ -5304,7 +5450,10 @@ mod tests {
         }) else {
             // The fixture is there and carries no pdb row: that is the test's
             // premise failing, not an environment absence.
-            panic!("the MSVC fixture has no pdb evidence in func_list; the companion PDB was not picked up");
+            panic!(
+                "func_list carries no pdb row for {}: the companion PDB was not picked up",
+                path.display()
+            );
         };
         let rva = pdb_row["rva"]
             .as_str()

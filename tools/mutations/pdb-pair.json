@@ -1,0 +1,27 @@
+{
+  "test": [
+    "-p",
+    "kotama-server",
+    "--lib",
+    "--",
+    "a_pe_counts_as_paired_only_with_its_companion"
+  ],
+  "files": {
+    "m": "crates/server/src/mcp_call.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M133 a companion reached through a symlink is followed",
+      "file": "m",
+      "find": "        fn regular_file(path: &std::path::Path) -> bool {\n            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())\n        }",
+      "repl": "        fn regular_file(path: &std::path::Path) -> bool {\n            path.is_file()\n        }"
+    },
+    {
+      "name": "M134 a directory counts as a half",
+      "file": "m",
+      "find": "        fn regular_file(path: &std::path::Path) -> bool {\n            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())\n        }",
+      "repl": "        fn regular_file(path: &std::path::Path) -> bool {\n            path.exists()\n        }"
+    }
+  ]
+}
