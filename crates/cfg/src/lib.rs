@@ -67,7 +67,19 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
 /// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
 pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
+    load_module_from(&data, path)
+}
+
+/// `load_module` on bytes the caller already holds - for a reader that
+/// opened the file under its own judgement (the registry's read door) and
+/// reads from the handle, not from the path. The companion PDB is still
+/// looked up by path: it is a different file, named by the image's own
+/// record, and is not what the door judges.
+///
+/// # Errors
+/// The bytes are not an image this crate parses.
+pub fn load_module_from(data: &[u8], path: &str) -> Result<(LoadedModule, Vec<String>), String> {
+    let mut module = LoadedModule::parse(data).map_err(|err| format!("{path}: {err}"))?;
     let mut diagnostics = Vec::new();
     if let Some(pdb) = companion_pdb(path) {
         match module.load_pdb(&pdb) {

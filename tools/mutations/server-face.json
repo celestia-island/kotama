@@ -137,8 +137,8 @@
     {
       "name": "M121 a file session's overview answers without the dynamic facts",
       "file": "c",
-      "find": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed = kotama_image::dynamic_info(&bytes, 0)\n        .map(|info| info.needed)\n        .unwrap_or_default();",
-      "repl": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed: Vec<String> = Vec::new();"
+      "find": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed = kotama_image::dynamic_info(bytes, 0)",
+      "repl": "    // mutate: M121 (a file session's overview answers without the dynamic facts)\n    let needed = kotama_image::dynamic_info(&[], 0)"
     },
     {
       "name": "M123 a file session is served a process tool",

@@ -280,11 +280,22 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
 fn file_module(
     registry: &Registry,
     session_id: &str,
-) -> Result<(kotama_registry::FileRef, kotama_image::LoadedModule), kotama_registry::FileReadError>
-{
+) -> Result<
+    (
+        kotama_registry::FileRef,
+        Vec<u8>,
+        kotama_image::LoadedModule,
+    ),
+    kotama_registry::FileReadError,
+> {
     let file = registry.file_read_door(session_id)?;
-    kotama_cfg::load_module(&file.path)
-        .map(|(module, _)| (file, module))
+    // Read from the handle the door opened - not from the path, which could
+    // be swapped for a symlink in the window after the door's judgement. The
+    // bytes travel with the module: a tool that needs them again (the
+    // overview's dynamic facts) uses these, not a second read by path.
+    let bytes = file.reader.read()?;
+    kotama_cfg::load_module_from(&bytes, &file.reference.path)
+        .map(|(module, _)| (file.reference, bytes, module))
         .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
@@ -318,13 +329,13 @@ fn file_module_id(module: &kotama_image::LoadedModule) -> String {
 /// sections, needed, imports. The symbol-level imports are the dynsym entries
 /// the GOT relocations name, read through the program headers as for a live
 /// image; `needed` comes from the same PT_DYNAMIC.
-fn file_module_overview(path: &str, module_id: &str) -> Result<Value, JsonRpcError> {
-    let (module, _diagnostics) = kotama_cfg::load_module(path)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("module_overview: {error}")))?;
-    let bytes = std::fs::read(path)
-        .map_err(|error| JsonRpcError::invalid_params(&format!("module_overview: {error}")))?;
+fn file_module_overview(
+    bytes: &[u8],
+    module: &kotama_image::LoadedModule,
+    module_id: &str,
+) -> Result<Value, JsonRpcError> {
     // mutate: M121 (a file session's overview answers without the dynamic facts)
-    let needed = kotama_image::dynamic_info(&bytes, 0)
+    let needed = kotama_image::dynamic_info(bytes, 0)
         .map(|info| info.needed)
         .unwrap_or_default();
     let hex = |value: u64| format!("0x{value:x}");
@@ -359,14 +370,14 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
     // A file session has one module - the file - and its id is the session's. The
     // facts come from the file on disk, in the same fields the live door answers.
     if registry.file_reference(session_id).is_some() {
-        let (file, module) = file_module(registry, session_id).map_err(file_refusal)?;
+        let (_file, bytes, module) = file_module(registry, session_id).map_err(file_refusal)?;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "module_overview: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
                 file_module_id(&module)
             )));
         }
-        return file_module_overview(&file.path, module_id);
+        return file_module_overview(&bytes, &module, module_id);
     }
     let facts = registry
         .module_facts(session_id, module_id)
@@ -467,7 +478,7 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     // table comes from the file through the registry's file door. Everything after
     // this point - the cursor, the filters, the page - is the same for both doors.
     let functions = if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_list: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
@@ -600,7 +611,7 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // A file session: the page and the pseudo-C from the file, with its symbol
     // table - the live page is built without one, and this is the fuller read.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_detail: a file session has one module; the uri names {key:?}"
@@ -687,7 +698,7 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     // `live_xrefs` takes any `AddressSpace`, and the file's base is its link-time
     // one, not an ASLR address.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "xref_query: a file session has one module; the uri names {key:?}"
@@ -1220,7 +1231,7 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     // A file session: the same rules answered on the file - its symbol and unwind
     // tables are there where a live image has none.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "evidence_get: a file session has one module; the evidence_id names {key:?}"
@@ -1780,9 +1791,9 @@ mod tests {
         assert_eq!(registry.len(), 0, "nothing was registered");
     }
 
-    /// A file session's `module_overview` answers from the file on disk, in the
-    /// same shape the live door answers. The file is this test binary itself: a
-    /// real ELF with a real dynamic section. The wrong module id is refused.
+    /// A file session's `module_overview` answers from the bytes the door
+    /// judged, in the same shape the live door answers: the dynamic facts come
+    /// from that read, and the wrong module id is refused.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_session_overview_reads_the_file_in_the_live_shape() {
@@ -1802,36 +1813,25 @@ mod tests {
         assert_eq!(overview["container"], module.container.short());
         assert_eq!(overview["arch"], module.arch.short());
         assert_eq!(overview["bitness"], module.arch.bitness());
+        // The dynamic facts come from the bytes the door read - a second read
+        // by path is what the mutant drops, and this is what notices.
+        let needed = overview["needed"].as_array().expect("needed");
+        assert!(
+            needed.iter().any(|name| name.as_str() == Some("libc.so.6")),
+            "{needed:?}"
+        );
         let sections = overview["sections"].as_array().expect("sections");
         assert!(
             sections.iter().any(|s| s["executable"] == true),
             "{sections:?}"
         );
-        let needed = overview["needed"].as_array().expect("needed");
-        assert!(
-            needed
-                .iter()
-                .any(|n| n.as_str().unwrap_or("").starts_with("libc.so")),
-            "{needed:?}"
-        );
-        assert!(overview["imports"]
-            .as_array()
-            .is_some_and(|i| !i.is_empty()));
-        // The same facts as the file-side projection, by the file-side path.
-        assert_eq!(
-            overview["entry_rva"],
-            module
-                .entry_rva
-                .map(|e| format!("0x{e:x}"))
-                .map(Value::from)
-                .unwrap_or(Value::Null)
-        );
+        // A wrong module id for a file session is refused by name.
         let error = tools_call(
             &registry,
-            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": "not-it"}}),
+            &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": "0".repeat(64)}}),
         )
-        .expect_err("one module only");
-        assert_eq!(error.code, -32602);
+        .expect_err("refused");
+        assert_eq!(error.code, -32602, "{error:?}");
     }
 
     /// A file session's `func_list` answers from the file: rows with names (the

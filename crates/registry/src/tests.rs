@@ -2467,7 +2467,7 @@ fn the_read_door_re_judges_what_stands_at_the_path_now() {
     // And back to a small file: the door opens again.
     std::fs::write(&path, b"x").expect("restores");
     let file = registry.file_read_door("f").expect("reads again");
-    assert_eq!(file.path, path.to_str().expect("utf-8"));
+    assert_eq!(file.reference.path, path.to_str().expect("utf-8"));
 }
 
 /// The module-side evidence door is a door: an unknown session is refused (and
@@ -2720,4 +2720,38 @@ fn a_late_write_back_does_not_cross_to_a_reopened_path() {
         None,
         "the big file's id did not land on it"
     );
+}
+
+/// The door hands out the file it judged, not the path: with the path swapped
+/// for a symlink into /proc after the door's judgement and before the read,
+/// the read still answers the original file's bytes. The five file tools read
+/// through this handle, so the window between the judgement and the read - the
+/// one an adversarial reviewer hammered 16,309 times through - is closed.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_file_is_read_from_the_handle_not_the_path() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"the bytes that were judged");
+    registry.open_file("f", scratch.path()).expect("opens");
+    let open = registry.file_read_door("f").expect("the door admits");
+    // The swap happens here, with the handle already open.
+    std::fs::remove_file(scratch.path()).expect("unlinks");
+    std::os::unix::fs::symlink("/proc/self/environ", scratch.path()).expect("swaps in /proc");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _guard = Guard(std::path::PathBuf::from(scratch.path()));
+    let read = open.reader.read().expect("reads");
+    assert_eq!(
+        read, b"the bytes that were judged",
+        "not /proc, not an error"
+    );
+    // And the next question, judged afresh, refuses the path.
+    let err = registry
+        .file_read_door("f")
+        .expect_err("the door re-judges");
+    assert!(matches!(err, FileReadError::Read(_)), "{err}");
 }
