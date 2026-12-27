@@ -737,7 +737,7 @@ pub struct PtrScanOutcome {
 pub struct SnapshotDiffOutcome {
     /// 基线与现在之间值变化了的 8 字节字（按地址升序）。
     pub changes: Vec<kotama_host::scanner::Change>,
-    /// 答案是否不完整：变化表撞了 host 的报告上限，或某一侧的快照跳过了区（太大 / 读不进来）。
+    /// 答案是否不完整：变化表撞了 host 的报告上限；某一侧的快照跳过了区（太大 / 一页都读不进来）或有读不进来的页；或某一段在另一侧没有（完整的）对应——那截字节未知。
     pub capped: bool,
 }
 /// 扫描值的类型别名（host 的 `scanner::Value`）。

@@ -88,6 +88,24 @@
       "file": "s",
       "find": "                    if let Some((start, held)) = run.take() {\n                        runs.insert(start, held);\n                    }\n                    unreadable_pages += 1;",
       "repl": "                    run.take();\n                    unreadable_pages += 1;"
+    },
+    {
+      "name": "M148 a run nobody compared does not make the answer incomplete",
+      "file": "s",
+      "find": "    capped = capped || short(&old, &old_covered) || short(&new, &new_covered);",
+      "repl": "    capped = capped;"
+    },
+    {
+      "name": "M149 a run counts as compared even when only part of it was",
+      "file": "s",
+      "find": "        old_covered[i] += compared;",
+      "repl": "        old_covered[i] += (old_end - old_start) / 8 * 8;"
+    },
+    {
+      "name": "M150 a page the baseline could not read does not cap the diff",
+      "file": "s",
+      "find": "        || before.unreadable_pages > 0",
+      "repl": "        || false"
     }
   ]
 }
