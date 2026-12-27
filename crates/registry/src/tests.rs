@@ -1293,9 +1293,11 @@ fn snapshot_diff_needs_a_scan_baseline_and_reports_changes() {
     });
     // A running process can change more words than the report holds, and a
     // cut list can only drop our word. Under the mutation the diff is empty
-    // and capped is false - so this still bites.
+    // and capped is false - so this still bites. `capped` alone is not the
+    // escape hatch: it also means "a region was too big to snapshot", which is
+    // true on a real target - the list has to actually be at the report limit.
     assert!(
-        found || out.capped,
+        found || (out.capped && out.changes.len() >= 10_000),
         "the word at {address:#x} changed and is reported ({} changes, capped {})",
         out.changes.len(),
         out.capped

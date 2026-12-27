@@ -1042,6 +1042,9 @@ fn scan_start(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
         "hits": hits,
         "count": outcome.hits.len(),
         "truncated": outcome.truncated,
+        // Pages that could not be read (a hole in a merged region): the candidate set is
+        // incomplete on them, which `truncated` no longer says (that flag is the fuse).
+        "unreadable_pages": outcome.unreadable_pages,
     }))
 }
 
@@ -1126,6 +1129,9 @@ fn scan_next(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
         "hits": hits,
         "count": outcome.hits.len(),
         "truncated": outcome.truncated,
+        // Pages that could not be read (a hole in a merged region): the candidate set is
+        // incomplete on them, which `truncated` no longer says (that flag is the fuse).
+        "unreadable_pages": outcome.unreadable_pages,
     }))
 }
 fn snapshot_diff(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcError> {
@@ -4686,10 +4692,11 @@ mod tests {
                 && change["old"].as_str() == Some("0x1122334455667788")
                 && change["new"].as_str() == Some("0x8899aabbccddeeff")
         });
-        // A cut list can drop our word; under the mutation capped is false and
-        // the diff empty, so this still bites.
+        // A cut list can drop our word; the escape hatch is the list being at the
+        // report limit - `capped` alone also covers "a region was skipped", which is
+        // true on any real target, so it would make this assertion vacuous.
         assert!(
-            found || diff["capped"] == true,
+            found || (diff["capped"] == true && diff["count"].as_u64() >= Some(10_000)),
             "the word at {address:#x} changed and is reported: {diff}"
         );
         // A ghost session is refused by the door, not answered.

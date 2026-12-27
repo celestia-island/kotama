@@ -19,7 +19,7 @@ use crate::TargetProcess;
 /// 一块读进来的字节上限——**区域本身不设上限**，大的按块读完（同 [`crate::pointer`] 的
 /// `chunk_bytes`）：单块设界是为了不把一整片 JIT 堆 / 线程 arena 一次性搬进内存，
 /// 而按块读让「比块大的区域」仍然是候选来源。#234 留下的「>64 MiB 区域被跳过且无标记」
-/// 那个盲区就是只设界不切块的后果（L14700 的 flake 由它触发）。
+/// 那个盲区就是只设界不切块的后果（批跑里那条 sentinel flake 由它触发）。
 pub(crate) const REGION_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 /// 首扫命中数上限（保险丝：全零区扫 `u32:0` 会命中百万级）。
 const MAX_HITS: usize = 200_000;
@@ -127,6 +127,26 @@ pub fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
     }
 }
 
+/// 一个区是否进快照：整区存字节，比一块还大的区不搬进宿主内存。
+fn region_fits_a_snapshot(region: Region) -> bool {
+    region.size() <= REGION_CHUNK_BYTES
+}
+
+/// 快照的计划：留下能整区存的区，并数出因太大而跳过的——纯函数，脱离进程可测。
+fn snapshot_plan(regions: &[Region]) -> (Vec<Region>, usize) {
+    let mut keep = Vec::new();
+    let mut skipped = 0;
+    for &region in regions {
+        if region_fits_a_snapshot(region) {
+            keep.push(region);
+        } else {
+            // 整区存字节的快照不搬超大区（扫描按块走，快照不）；跳过要记账。
+            skipped += 1;
+        }
+    }
+    (keep, skipped)
+}
+
 /// 一次区域快照（区域起始地址 → 字节）。
 #[derive(Default)]
 pub struct Snapshot {
@@ -146,23 +166,28 @@ impl Snapshot {
     /// # Errors
     /// 区域枚举失败。
     pub fn capture(process: &TargetProcess) -> Result<Self, HostError> {
+        let (kept, mut skipped_regions) = snapshot_plan(&writable_regions(process)?);
         let mut regions = BTreeMap::new();
-        let mut skipped_regions = 0;
-        for region in writable_regions(process)? {
-            if region.size() > REGION_CHUNK_BYTES {
-                // 整区存字节的快照不搬超大区（扫描按块走，快照不）；跳过要记账。
-                skipped_regions += 1;
-                continue;
-            }
+        for region in kept {
             let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
-            if let Ok(bytes) = process.read_absolute(region.start, size) {
-                regions.insert(region.start, bytes);
+            match process.read_absolute(region.start, size) {
+                Ok(bytes) => {
+                    regions.insert(region.start, bytes);
+                }
+                // 读不进来的区同样不在快照里：与「太大」一起记进跳过数，别让它默默缺席。
+                Err(_) => skipped_regions += 1,
             }
         }
         Ok(Self {
             regions,
             skipped_regions,
         })
+    }
+
+    /// 不在快照里的区域数（太大，或读不进来）。
+    #[must_use]
+    pub const fn skipped_regions(&self) -> usize {
+        self.skipped_regions
     }
 
     /// 读取快照里某地址的 `N` 字节。
@@ -197,7 +222,8 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 /// 两次快照的 diff，连同「变化表是否被报告上限截断」。
 ///
 /// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
-/// 当成「全部变化」。第二个分量说表被截断了。
+/// 当成「全部变化」。第二个分量说**答案不完整**：变化表撞了报告上限，或某一侧的快照
+/// 跳过了区（太大 / 读不进来）——两种原因共用一个旗，原因在 `capped` 的调用方文档里。
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
@@ -348,12 +374,17 @@ pub struct ScanSession {
     pub kind: Value,
     /// 当前命中集（升序，带上轮值）。
     pub hits: Vec<ScanHit>,
-    /// 候选集是否**不完整**：撞上 `MAX_HITS` 保险丝，或某一块读不进来。
+    /// 撞上 `MAX_HITS` 保险丝——**候选集被上限截断**。
     ///
     /// 保险丝静默丢候选是这类工具最常见的谎：不给标记，调用方会把
-    /// 「200k 个候选」当成「全部候选」。读不进来的块同理（块可能被 munmap、可能是
-    /// `[vvar]` 这类内核页）。续扫沿用首扫的这个事实（缺的候选不会回来）。
+    /// 「200k 个候选」当成「全部候选」。续扫沿用首扫的这个事实（缺的候选不会回来）。
     pub truncated: bool,
+    /// 读不进来的**页**数（映射里的洞：退出的线程栈、被 trim 的堆、`[vvar]` 一类内核页）。
+    ///
+    /// 与 `truncated` 分开记：一个是「上限截断」，一个是「地址空间里有读不到的地方」。
+    /// 事实相同（候选集在这几页上不完整），原因不同，调用方要能分辨——把它们并成一个
+    /// 布尔会让「一个退出的线程栈」读起来像「撞了保险丝」。
+    pub unreadable_pages: usize,
 }
 
 /// 首扫：在全部可写区域里找精确值。
@@ -390,22 +421,19 @@ fn scan_regions(
 ) -> Result<ScanSession, HostError> {
     let mut hits = Vec::new();
     let mut truncated = false;
+    let mut unreadable_pages = 0;
     for region in writable_regions(process)? {
-        for (at, take) in region_chunks(region) {
-            match process.read_absolute(at, usize::try_from(take).unwrap_or(usize::MAX)) {
-                Ok(bytes) => {
-                    if collect_region(at, &bytes, kind, keep, &mut hits, MAX_HITS) {
-                        truncated = true;
-                        break;
-                    }
-                }
-                // A chunk that cannot be read (a hole, a vanished mapping) loses its
-                // slots; the rest of the region is still tried, and the answer says the
-                // candidate set is incomplete.
-                Err(_) => truncated = true,
-            }
-        }
-        if truncated && hits.len() >= MAX_HITS {
+        let read = |at: u64, take: usize| process.read_absolute(at, take).ok();
+        if scan_region(
+            region,
+            &read,
+            kind,
+            keep,
+            &mut hits,
+            MAX_HITS,
+            &mut unreadable_pages,
+        ) {
+            truncated = true;
             break;
         }
     }
@@ -413,7 +441,76 @@ fn scan_regions(
         kind: kind.clone(),
         hits,
         truncated,
+        unreadable_pages,
     })
+}
+
+/// 读不进来的块按**页**重试的页大小（4 KiB）。
+const PAGE_BYTES: u64 = 4096;
+
+/// 扫一个区域：按块读、块失败就按页重试。返回是否撞上 `cap` 保险丝。
+///
+/// 块读失败不是「这块区域不可读」而是「这块里**有**读不到的页」：`writable_regions` 会把相邻
+/// 的 rw VMA 合并成一条区，而退出线程的栈、被 trim 的堆会在里面留洞——整块读下来一个 EIO
+/// 就把最大 64 MiB 的候选一起丢了。按页重试只丢掉洞里那几页。
+fn scan_region(
+    region: Region,
+    read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
+    kind: &Value,
+    keep: &dyn Fn(&Value) -> bool,
+    hits: &mut Vec<ScanHit>,
+    cap: usize,
+    unreadable_pages: &mut usize,
+) -> bool {
+    let width = kind.width() as u64;
+    for (at, take) in region_chunks(region) {
+        // Read `width - 1` bytes past the window so a byte pattern that straddles the
+        // chunk edge is still compared; the window itself stays `take` long.
+        let extra = width
+            .saturating_sub(1)
+            .min(region.end.saturating_sub(at + take));
+        if let Some(bytes) = read(at, usize::try_from(take + extra).unwrap_or(usize::MAX)) {
+            if collect_region_within(
+                at,
+                &bytes,
+                usize::try_from(take).unwrap_or(usize::MAX),
+                kind,
+                keep,
+                hits,
+                cap,
+            ) {
+                return true;
+            }
+            continue;
+        }
+        // A chunk can span a hole in a merged region (a retired thread stack, a trimmed
+        // heap): retry page by page, so only the hole's pages are lost.
+        let mut page = 0;
+        while page < take {
+            let at_page = at + page;
+            let len = (take - page).min(PAGE_BYTES);
+            // Exactly one page: a pattern straddling this page's edge is the price of a
+            // holed chunk (pages are the unit that can be read or not).
+            match read(at_page, usize::try_from(len).unwrap_or(usize::MAX)) {
+                Some(bytes) => {
+                    if collect_region_within(
+                        at_page,
+                        &bytes,
+                        usize::try_from(len).unwrap_or(usize::MAX),
+                        kind,
+                        keep,
+                        hits,
+                        cap,
+                    ) {
+                        return true;
+                    }
+                }
+                None => *unreadable_pages += 1,
+            }
+            page += len;
+        }
+    }
+    false
 }
 
 /// 把一个区域切成块：`(本块起始绝对地址, 本块长度)`，按序走完整个区域。
@@ -434,9 +531,29 @@ fn region_chunks(region: Region) -> impl Iterator<Item = (u64, u64)> {
 }
 
 /// 在一段字节里按 `kind` 的宽度与对齐收集命中——纯函数，对齐与上限语义由它钉住。
+///
+/// 整段即窗口：生产路径走 [`collect_region_within`]（块边界要多读几个字节）。
+#[cfg(test)]
 fn collect_region(
     region_start: u64,
     bytes: &[u8],
+    kind: &Value,
+    keep: &dyn Fn(&Value) -> bool,
+    hits: &mut Vec<ScanHit>,
+    cap: usize,
+) -> bool {
+    collect_region_within(region_start, bytes, bytes.len(), kind, keep, hits, cap)
+}
+
+/// [`collect_region`] 带**逻辑窗口**：只有落在 `limit` 之内的命中算数。
+///
+/// 分块扫时一块要比窗口多读 `width - 1` 字节，否则跨块边界的字节串（`Value::Bytes`，
+/// 对齐 1）永远比较不到；多读出来的那截不参与命中，靠 `limit` 截断。
+#[allow(clippy::too_many_arguments)]
+fn collect_region_within(
+    region_start: u64,
+    bytes: &[u8],
+    limit: usize,
     kind: &Value,
     keep: &dyn Fn(&Value) -> bool,
     hits: &mut Vec<ScanHit>,
@@ -449,7 +566,11 @@ fn collect_region(
     // hands out page-aligned regions, so this is usually a no-op — but a region that
     // starts mid-page must not shift every candidate slot.
     let mut offset = (alignment - region_start as usize % alignment) % alignment;
-    while let Some(window) = bytes.get(offset..offset.saturating_add(width)) {
+    let limit = limit.min(bytes.len());
+    while offset < limit {
+        let Some(window) = bytes.get(offset..offset.saturating_add(width)) else {
+            break;
+        };
         if let Some(found) = kind.from_bytes(window) {
             if keep(&found) {
                 hits.push(ScanHit {
@@ -509,6 +630,9 @@ pub fn next_scan(
         kind: session.kind.clone(),
         hits,
         truncated: session.truncated,
+        // The holes were found while walking the regions; a later narrow pass does not
+        // walk them again, so the fact travels with the session.
+        unreadable_pages: session.unreadable_pages,
     }
 }
 
@@ -734,6 +858,7 @@ mod tests {
             kind: value.clone(),
             hits: vec![hit(0x1000, 10)],
             truncated: false,
+            unreadable_pages: 0,
         };
         let mut after = session.clone();
         after.hits[0].value = Value::U32(12);
@@ -901,7 +1026,8 @@ mod tests {
             start: 0x10_0000,
             end: 0x10_0000 + size,
         };
-        let chunks: Vec<(u64, u64)> = region_chunks(region).collect();
+        // Bounded: a mutant that never advances must fail fast, not hang the run.
+        let chunks: Vec<(u64, u64)> = region_chunks(region).take(8).collect();
         assert_eq!(
             chunks.len(),
             4,
@@ -917,9 +1043,40 @@ mod tests {
             end: 0x2100,
         };
         assert_eq!(
-            region_chunks(small).collect::<Vec<_>>(),
+            region_chunks(small).take(4).collect::<Vec<_>>(),
             vec![(0x2000, 0x100)]
         );
+    }
+
+    /// 快照装不下的区：边界是「恰好一块」，且 `capture` 真的把它们计进 `skipped_regions`。
+    ///
+    /// mutate: M139 (a snapshot skips a region without counting it).
+    #[test]
+    fn a_snapshot_skips_the_regions_it_cannot_store() {
+        assert!(region_fits_a_snapshot(Region {
+            start: 0x1000,
+            end: 0x1000 + PAGE_BYTES,
+        }));
+        assert!(region_fits_a_snapshot(Region {
+            start: 0x1000,
+            end: 0x1000 + REGION_CHUNK_BYTES,
+        }));
+        assert!(!region_fits_a_snapshot(Region {
+            start: 0x1000,
+            end: 0x1001 + REGION_CHUNK_BYTES,
+        }));
+        // The plan is pure: a region that does not fit is not kept, and it is counted.
+        let small = Region {
+            start: 0x10_0000,
+            end: 0x10_0000 + REGION_CHUNK_BYTES,
+        };
+        let big = Region {
+            start: 0x20_0000,
+            end: 0x20_0000 + REGION_CHUNK_BYTES + 1,
+        };
+        let (kept, skipped) = snapshot_plan(&[small, big]);
+        assert_eq!(kept, vec![small], "only the region that fits is kept");
+        assert_eq!(skipped, 1, "the one that does not fit is counted");
     }
 
     /// 快照跳过过大区时 `diff_capped` 必须说「不完整」（不只是「撞了 MAX_DIFF_REPORT」）。
@@ -942,56 +1099,76 @@ mod tests {
         assert!(capped, "a skipped region is an incomplete baseline");
     }
 
-    /// 枚举**不丢**超大区：进程里挂一片比可写映射，它必须出现在可写区列表里。
+    /// 枚举**不丢**超大区：一条比块大的可写映射必须留在可写区列表里。
     ///
-    /// #234 的残岛是「>64 MiB 的区被跳过且无标记」——那条规则让候选集静默变小
-    /// （L14700 的 flake 就是它）。行为侧的钉见中间那条 sentinel 测试。
+    /// mutate: M136 (a writable region bigger than a chunk is dropped again).
     #[test]
     fn a_region_bigger_than_a_chunk_is_still_enumerated() {
-        // A fresh 70 MiB allocation lands in its own mapping (glibc mmaps anything
-        // this large), so the mapping itself is bigger than one chunk.
+        // A fresh 70 MiB allocation gets its own mapping (glibc mmaps anything this
+        // large), and the mapping is the thing the enumeration must keep.
         let mut big = vec![0u8; 70 * 1024 * 1024];
         big[0] = 1;
+        let start = big.as_ptr() as u64;
+        let end = start + big.len() as u64;
         let process = crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid"))
             .expect("opens this process");
         let regions = writable_regions(&process).expect("enumerates");
-        let biggest = regions.iter().map(Region::size).max().unwrap_or(0);
         assert!(
-            biggest > REGION_CHUNK_BYTES,
-            "a region bigger than a chunk stays in the list: biggest={biggest} regions={}",
+            regions
+                .iter()
+                .any(|region| region.start <= start && region.end >= end),
+            "the allocation's mapping is enumerated: {start:#x}..{end:#x}, regions={}",
             regions.len()
         );
         // Keep the allocation alive until after the assertion.
         assert_eq!(big[0], 1);
     }
 
-    /// 大区里的一枚哨兵**必须**被扫到：这条是「候选来源不因大小被丢」的行为钉。
+    /// 合并区里的**洞**只丢洞那几页：块读失败要按页重试，而不是整块 64 MiB 一起丢。
     ///
-    /// 70 MiB 的分配自成一条映射（glibc 对大于 mmap 阈值的分配直接 mmap），哨兵放在
-    /// 它的尾部；旧的 `size <= 64 MiB` 过滤会把整条映射从候选来源里删掉，哨兵就永远
-    /// 扫不到（L14700 的 flake 形态）。
+    /// `writable_regions` 把相邻 rw VMA 合并成一条区，而退出的线程栈 / 被 trim 的堆会在
+    /// 里面留洞；整块读会以一个 EIO 把整块候选带走（旧实现更狠：整区跳过）。
     ///
-    /// mutate: M136 (a writable region bigger than a chunk is dropped again).
+    /// mutate: M138 (a failed chunk is not retried page by page).
     #[test]
-    fn a_sentinel_inside_a_big_region_is_found() {
+    fn a_region_with_a_hole_loses_only_the_hole() {
         const SENTINEL: u64 = 0x5A5A_1234_9876_4321;
-        let mut big = vec![0u8; 70 * 1024 * 1024];
-        let last = big.len() - 8;
-        big[last..].copy_from_slice(&SENTINEL.to_le_bytes());
-        let sentinel_address = big.as_ptr() as u64 + last as u64;
-        let process = crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid"))
-            .expect("opens this process");
-        let session = first_scan(&process, &Value::U64(SENTINEL)).expect("scans");
-        assert!(
-            session
-                .hits
-                .iter()
-                .any(|hit| hit.address == sentinel_address),
-            "the sentinel at {sentinel_address:#x} is a hit: {} hits, truncated={}",
-            session.hits.len(),
-            session.truncated
+        let start = 0x10_0000u64;
+        let size = (PAGE_BYTES * 64) as usize;
+        let mut buffer = vec![0u8; size];
+        let sentinel_offset = size - 16;
+        buffer[sentinel_offset..sentinel_offset + 8].copy_from_slice(&SENTINEL.to_le_bytes());
+        // Three pages in the middle of the chunk read as EIO.
+        let hole = (PAGE_BYTES * 30) as usize..(PAGE_BYTES * 33) as usize;
+        let read = |at: u64, len: usize| {
+            let begin = usize::try_from(at - start).ok()?;
+            let end = begin.checked_add(len)?;
+            if end > buffer.len() || (begin < hole.end && end > hole.start) {
+                return None;
+            }
+            Some(buffer[begin..end].to_vec())
+        };
+        let region = Region {
+            start,
+            end: start + size as u64,
+        };
+        let mut hits = Vec::new();
+        let mut unreadable_pages = 0;
+        let fused = scan_region(
+            region,
+            &read,
+            &Value::U64(SENTINEL),
+            &|found| found == &Value::U64(SENTINEL),
+            &mut hits,
+            200_000,
+            &mut unreadable_pages,
         );
-        // The sentinel's low byte, and the allocation stays alive past the scan.
-        assert_eq!(big[last], 0x21);
+        assert!(!fused, "a few hits are not the fuse");
+        assert_eq!(unreadable_pages, 3, "only the hole's pages are lost");
+        assert!(
+            hits.iter()
+                .any(|hit| hit.address == start + sentinel_offset as u64),
+            "the sentinel past the hole is a hit: {hits:?}"
+        );
     }
 }

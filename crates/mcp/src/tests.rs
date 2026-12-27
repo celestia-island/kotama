@@ -359,10 +359,10 @@ fn the_wire_weighs_what_it_says() {
     let report = check().unwrap();
     assert_eq!(report.tools, 22);
     assert_eq!(report.registered_by_default, 19);
-    assert_eq!(report.total_bytes, 11192, "all 22 tools on the wire");
+    assert_eq!(report.total_bytes, 11264, "all 22 tools on the wire");
     // 17: the fresh session cannot call live_stacks / live_trace (they need Trace).
     assert_eq!(
-        report.default_bytes, 8908,
+        report.default_bytes, 8980,
         "the 17 a fresh session can call"
     );
 }

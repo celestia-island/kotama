@@ -324,20 +324,16 @@ fn module_snapshot(pid: i32) -> Result<OwnedHandle, HostError> {
 pub(crate) fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
     // Uncapped, like `readable_regions`: the scan reads a region in chunks, so a big
     // region stays a candidate source instead of being dropped.
-    regions_where(process, is_writable, None)
+    regions_where(process, is_writable)
 }
 
 /// 用 VirtualQueryEx 枚举已提交的可读区域（指针扫描的指针槽可能落在只读页里）。
 pub(crate) fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
     // Uncapped: the pointer scan reads in chunks, so large regions stay in the list.
-    regions_where(process, is_readable, None)
+    regions_where(process, is_readable)
 }
 
-fn regions_where(
-    process: &TargetProcess,
-    keep: fn(u32) -> bool,
-    cap: Option<u64>,
-) -> Result<Vec<Region>, HostError> {
+fn regions_where(process: &TargetProcess, keep: fn(u32) -> bool) -> Result<Vec<Region>, HostError> {
     let mut system = SYSTEM_INFO::default();
     // SAFETY: system 是有效的可写 SYSTEM_INFO；GetSystemInfo 不保留指针。
     unsafe { GetSystemInfo(&mut system) };
@@ -368,7 +364,7 @@ fn regions_where(
                 "VirtualQueryEx made no progress at {address:#x}"
             )));
         }
-        if info.State == MEM_COMMIT && cap.is_none_or(|cap| size <= cap) && keep(info.Protect) {
+        if info.State == MEM_COMMIT && keep(info.Protect) {
             regions.push(Region {
                 start: base,
                 end: next,

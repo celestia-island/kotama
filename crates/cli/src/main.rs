@@ -1634,11 +1634,14 @@ fn live_scan(process: kotama_host::TargetProcess, args: &[String]) -> ExitCode {
         count: usize,
         /// 候选集是否撞过保险丝（`MAX_HITS`）；true 时 `hits` 只是前缀。
         truncated: bool,
+        /// 读不进来的页数（合并区里的洞）：这几页上的候选集不完整，与保险丝分开报。
+        unreadable_pages: usize,
     }
     match serde_json::to_string_pretty(&ScanJson {
         hits,
         count: session.hits.len(),
         truncated: session.truncated,
+        unreadable_pages: session.unreadable_pages,
     }) {
         Ok(json) => {
             println!("{json}");
