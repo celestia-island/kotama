@@ -232,7 +232,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
-    // 两个来源都算「不完整」：变化表撞了 `MAX_DIFF_REPORT`，或某一侧的快照跳过了超大区。
+    // 两个来源都算「不完整」：变化表撞了 `MAX_DIFF_REPORT`，或某一侧的快照跳过了区（太大 / 读不进来）。
     let mut capped = before.skipped_regions > 0 || after.skipped_regions > 0;
     'regions: for (&start, old_bytes) in &before.regions {
         let Some(new_bytes) = after.regions.get(&start) else {
