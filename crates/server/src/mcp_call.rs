@@ -1835,6 +1835,85 @@ mod tests {
         assert_eq!(error.code, -32602, "{error:?}");
     }
 
+    /// A file tool answers the bytes the door judged, not the path: while the
+    /// path is flipped between the judged image and another one, every answer
+    /// is either the judged file's facts or a refusal - never the other file's
+    /// facts under the judged file's id. A tool that read by path after the door
+    /// would answer the other file's entry here, some fraction of the time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_tool_never_answers_the_impostor_at_the_path() {
+        let registry = Registry::new();
+        let a = Scratch::new(b"placeholder");
+        std::fs::copy(std::env::current_exe().expect("self"), a.path()).expect("places A");
+        let (judged, _) = kotama_cfg::load_module(a.path()).expect("loads A");
+        let module_id = judged.module_id().to_hex();
+        let b = Scratch::new(b"placeholder");
+        std::fs::copy("/bin/ls", b.path()).expect("places B");
+        let (impostor, _) = kotama_cfg::load_module(b.path()).expect("loads B");
+        assert_ne!(impostor.entry_rva, judged.entry_rva, "the fixtures differ");
+        let opened = open_file(&registry, a.path());
+        let id = opened["session_id"].as_str().expect("an id").to_owned();
+        // The path alternates between A (a hard link to the copy) and B (a symlink
+        // to the other image) while the tool is asked; the door judges whichever
+        // stands there at the moment, and the tool must answer that one.
+        let link = std::path::PathBuf::from(a.path());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = std::sync::Arc::clone(&stop);
+        let a_copy = Scratch::new(b"placeholder");
+        std::fs::copy(std::env::current_exe().expect("self"), a_copy.path()).expect("copy of A");
+        let a_copy_path = a_copy.path().to_owned();
+        let b_path = b.path().to_owned();
+        let link_in = link.clone();
+        let flipper = std::thread::spawn(move || {
+            let link = &link_in;
+            let mut on_a = true;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::fs::remove_file(link);
+                if on_a {
+                    // A hard link to A: not a symlink, so the door opens it.
+                    let _ = std::fs::hard_link(&a_copy_path, link);
+                } else {
+                    // A hard link to B as well: the door opens it too, and
+                    // what the tool answers must be what the door read.
+                    let _ = std::fs::hard_link(&b_path, link);
+                }
+                on_a = !on_a;
+            }
+        });
+        let mut answered = 0;
+        let mut refused = 0;
+        let mut impostor_answers = 0;
+        for _ in 0..40 {
+            match tools_call(
+                &registry,
+                &json!({"name": "module_overview", "arguments": {"session_id": id, "module_id": module_id}}),
+            ) {
+                Ok(result) => {
+                    let text = result["content"][0]["text"].as_str().expect("text");
+                    let answer: Value = serde_json::from_str(text).expect("json");
+                    answered += 1;
+                    if answer["entry"] == json!(format!("0x{:x}", impostor.entry_rva.unwrap_or(0)))
+                    {
+                        impostor_answers += 1;
+                    }
+                }
+                Err(_) => refused += 1,
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        flipper.join().expect("the flipper finishes");
+        let _ = std::fs::remove_file(&link);
+        assert!(
+            answered > 0,
+            "the door admitted nothing in 40 tries (refused {refused})"
+        );
+        assert_eq!(
+            impostor_answers, 0,
+            "answered B's entry under A's id ({answered} answered, {refused} refused)"
+        );
+    }
+
     /// A file session's `func_list` answers from the file: rows with names (the
     /// file has a symbol table; the live image does not, which is why the live
     /// door refuses `name_contains` and this one honours it), the cursor works,

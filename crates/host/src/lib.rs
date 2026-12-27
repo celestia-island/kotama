@@ -417,14 +417,6 @@ impl std::error::Error for EvidenceOriginError {}
 /// so a face that only links the host can name them.
 pub use kotama_image::LoadedModule;
 
-/// A file's module id - the fingerprint of its executable sections - or `None`
-/// when the file does not parse as an image. Reads the file whole; the registry
-/// keeps the answer keyed by the file's size so a repeated question costs a stat.
-pub fn file_module_id(path: &str) -> Option<String> {
-    module_id_of(&std::fs::read(path).ok()?)
-}
-
-/// A file's module id from its bytes - the kernel of `file_module_id` for a
 /// caller that holds the file open already, so nothing is read by path twice.
 #[must_use]
 pub fn module_id_of(bytes: &[u8]) -> Option<String> {

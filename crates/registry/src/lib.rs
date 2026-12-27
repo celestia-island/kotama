@@ -1068,10 +1068,11 @@ impl Registry {
         // handle is kept, and the fingerprint is read from it, so the file the
         // session's id was computed from is the file the door judged.
         let (resolved, judged) = recheck(&path)?;
-        let reader = FileReader {
-            file: judged,
-            path: String::new(),
-        };
+        let path = resolved
+            .to_str()
+            .ok_or_else(|| FileOpenError::NotFile(std::io::Error::other("not a utf-8 path")))?
+            .to_owned();
+        let reader = FileReader { file: judged, path };
         // The session holds the resolved path: every later read goes where the
         // checks above went, not where a symlink points tomorrow.
         let reference = FileRef {
