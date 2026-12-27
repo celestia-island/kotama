@@ -2435,6 +2435,28 @@ fn a_file_that_grew_after_the_door_judged_it_is_refused_not_truncated() {
     let shown = err.to_string();
     assert!(shown.contains("over the bound"), "{shown}");
 }
+
+/// The other side of the read's bound: a file of exactly the bound is read
+/// whole. The bound is a ceiling, not an exclusive one - the same as at the
+/// door, and now pinned at the read as well. Sparse, so the read costs page
+/// cache and nothing on disk.
+#[test]
+fn a_file_exactly_at_the_bound_is_read_whole() {
+    let registry = Registry::new();
+    let scratch = Scratch::new(b"x");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    file.set_len(MAX_FILE_BYTES).expect("sparsely sizes it");
+    drop(file);
+    registry
+        .open_file("f", scratch.path())
+        .expect("opens at the bound");
+    let open = registry.file_read_door("f").expect("the door admits");
+    let bytes = open.reader.read().expect("reads whole at the bound");
+    assert_eq!(bytes.len() as u64, MAX_FILE_BYTES);
+}
 /// The read door is a door: an unknown session is refused, and the refusal is
 /// in the audit. The two registry-side file tools go through it first, so with
 /// the session gone each refuses by name instead of reading anything.

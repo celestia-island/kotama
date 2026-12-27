@@ -164,6 +164,12 @@
       "file": "r",
       "find": "            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)",
       "repl": "            .read_to_end(&mut bytes)"
+    },
+    {
+      "name": "M132 the read's bound is exclusive: a file of exactly the bound is refused",
+      "file": "r",
+      "find": "        if bytes.len() as u64 > MAX_FILE_BYTES {",
+      "repl": "        if bytes.len() as u64 >= MAX_FILE_BYTES {"
     }
   ]
 }

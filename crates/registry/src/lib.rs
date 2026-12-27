@@ -107,6 +107,7 @@ impl FileReader {
                     error,
                 })
             })?;
+        // mutate: M132 (the read's bound is exclusive: a file of exactly the bound is refused)
         // mutate: M129 (a read that went past the bound answers a prefix as the file)
         if bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(FileReadError::TooLarge {
