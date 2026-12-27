@@ -16,8 +16,11 @@ use crate::HostError;
 use crate::MapEntry;
 use crate::TargetProcess;
 
-/// 单区域快照上限（超大可写区——JIT 堆一类——快照要设界）。
-pub(crate) const MAX_REGION_SNAPSHOT: u64 = 64 * 1024 * 1024;
+/// 一块读进来的字节上限——**区域本身不设上限**，大的按块读完（同 [`crate::pointer`] 的
+/// `chunk_bytes`）：单块设界是为了不把一整片 JIT 堆 / 线程 arena 一次性搬进内存，
+/// 而按块读让「比块大的区域」仍然是候选来源。#234 留下的「>64 MiB 区域被跳过且无标记」
+/// 那个盲区就是只设界不切块的后果（L14700 的 flake 由它触发）。
+pub(crate) const REGION_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
 /// 首扫命中数上限（保险丝：全零区扫 `u32:0` 会命中百万级）。
 const MAX_HITS: usize = 200_000;
 /// 快照 diff 报告的差异字数上限。
@@ -40,7 +43,10 @@ impl Region {
     }
 }
 
-/// 枚举目标进程的可写区域（Linux = maps；Windows = VirtualQueryEx；排除超大区）。
+/// 枚举目标进程的可写区域（Linux = maps；Windows = VirtualQueryEx）。
+///
+/// 这里**不筛区域大小**：超大区由调用方按 [`REGION_CHUNK_BYTES`] 分块读（同 `readable_regions`
+/// 的「Uncapped: 按块读」）。
 ///
 /// # Errors
 /// Linux maps 读取失败；Windows 区域枚举遇到不前进的异常布局时失败。
@@ -62,7 +68,6 @@ pub fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
         let mut out: Vec<Region> = crate::parse_maps(&maps)
             .iter()
             .filter(|entry: &&MapEntry| entry.readable && entry.writable)
-            .filter(|entry| entry.end.saturating_sub(entry.start) <= MAX_REGION_SNAPSHOT)
             .map(|entry| Region {
                 start: entry.start,
                 end: entry.end,
@@ -123,9 +128,16 @@ pub fn readable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostErro
 }
 
 /// 一次区域快照（区域起始地址 → 字节）。
+#[derive(Default)]
 pub struct Snapshot {
     /// 地址 → 区域字节。
     pub regions: BTreeMap<u64, Vec<u8>>,
+    /// 比一块还大的区域**没有被搬进快照**的数量（它们不在 `regions` 里）。
+    ///
+    /// 扫描按块读、不设区域上限（见 [`REGION_CHUNK_BYTES`]），但快照是**整区**存字节：把
+    /// 一片 1 GiB 的堆搬进宿主内存不是这个工具该干的事。所以快照仍按块大小设界，
+    /// 跳过的区域在这里记账，`diff_capped` 据此置 `capped`——候选/变化集不完整就要说出来。
+    skipped_regions: usize,
 }
 
 impl Snapshot {
@@ -135,13 +147,22 @@ impl Snapshot {
     /// 区域枚举失败。
     pub fn capture(process: &TargetProcess) -> Result<Self, HostError> {
         let mut regions = BTreeMap::new();
+        let mut skipped_regions = 0;
         for region in writable_regions(process)? {
+            if region.size() > REGION_CHUNK_BYTES {
+                // 整区存字节的快照不搬超大区（扫描按块走，快照不）；跳过要记账。
+                skipped_regions += 1;
+                continue;
+            }
             let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
             if let Ok(bytes) = process.read_absolute(region.start, size) {
                 regions.insert(region.start, bytes);
             }
         }
-        Ok(Self { regions })
+        Ok(Self {
+            regions,
+            skipped_regions,
+        })
     }
 
     /// 读取快照里某地址的 `N` 字节。
@@ -180,7 +201,8 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
-    let mut capped = false;
+    // 两个来源都算「不完整」：变化表撞了 `MAX_DIFF_REPORT`，或某一侧的快照跳过了超大区。
+    let mut capped = before.skipped_regions > 0 || after.skipped_regions > 0;
     'regions: for (&start, old_bytes) in &before.regions {
         let Some(new_bytes) = after.regions.get(&start) else {
             continue;
@@ -326,10 +348,11 @@ pub struct ScanSession {
     pub kind: Value,
     /// 当前命中集（升序，带上轮值）。
     pub hits: Vec<ScanHit>,
-    /// 首扫是否撞上 `MAX_HITS` 保险丝——**候选集不完整**。
+    /// 候选集是否**不完整**：撞上 `MAX_HITS` 保险丝，或某一块读不进来。
     ///
     /// 保险丝静默丢候选是这类工具最常见的谎：不给标记，调用方会把
-    /// 「200k 个候选」当成「全部候选」。续扫沿用首扫的这个事实（缺的候选不会回来）。
+    /// 「200k 个候选」当成「全部候选」。读不进来的块同理（块可能被 munmap、可能是
+    /// `[vvar]` 这类内核页）。续扫沿用首扫的这个事实（缺的候选不会回来）。
     pub truncated: bool,
 }
 
@@ -368,12 +391,21 @@ fn scan_regions(
     let mut hits = Vec::new();
     let mut truncated = false;
     for region in writable_regions(process)? {
-        let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
-        let Ok(bytes) = process.read_absolute(region.start, size) else {
-            continue;
-        };
-        if collect_region(region.start, &bytes, kind, keep, &mut hits, MAX_HITS) {
-            truncated = true;
+        for (at, take) in region_chunks(region) {
+            match process.read_absolute(at, usize::try_from(take).unwrap_or(usize::MAX)) {
+                Ok(bytes) => {
+                    if collect_region(at, &bytes, kind, keep, &mut hits, MAX_HITS) {
+                        truncated = true;
+                        break;
+                    }
+                }
+                // A chunk that cannot be read (a hole, a vanished mapping) loses its
+                // slots; the rest of the region is still tried, and the answer says the
+                // candidate set is incomplete.
+                Err(_) => truncated = true,
+            }
+        }
+        if truncated && hits.len() >= MAX_HITS {
             break;
         }
     }
@@ -381,6 +413,23 @@ fn scan_regions(
         kind: kind.clone(),
         hits,
         truncated,
+    })
+}
+
+/// 把一个区域切成块：`(本块起始绝对地址, 本块长度)`，按序走完整个区域。
+///
+/// 纯函数：块大小与「走完」两件事可以脱离进程测（区域的读失败由调用方记账）。
+fn region_chunks(region: Region) -> impl Iterator<Item = (u64, u64)> {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let size = region.size();
+        if offset >= size {
+            return None;
+        }
+        let take = (size - offset).min(REGION_CHUNK_BYTES);
+        let at = region.start + offset;
+        offset += take;
+        Some((at, take))
     })
 }
 
@@ -474,9 +523,11 @@ mod tests {
         let region_start = 0x10_000;
         let mut before = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         let mut after = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         // Every word differs: one more than the cap, so the cap is hit.
         let words = MAX_DIFF_REPORT + 1;
@@ -513,9 +564,11 @@ mod tests {
     fn a_diff_past_the_cap_stops_at_the_cap_across_regions() {
         let mut before = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         let mut after = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         // Three regions, each with more changes than the cap on its own.
         for region in 0..3u64 {
@@ -548,9 +601,11 @@ mod tests {
     fn diff_answers_in_address_order() {
         let mut before = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         let mut after = Snapshot {
             regions: std::collections::BTreeMap::new(),
+            skipped_regions: 0,
         };
         // A spans 0x1000..0x1018 (three words); its first and third word change.
         let mut a_after = vec![1u8; 8];
@@ -632,7 +687,10 @@ mod tests {
     fn snapshot_read_spans_regions() {
         let mut regions = BTreeMap::new();
         regions.insert(0x1000u64, vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
-        let snapshot = Snapshot { regions };
+        let snapshot = Snapshot {
+            regions,
+            skipped_regions: 0,
+        };
         assert_eq!(snapshot.read(0x1002, 3), Some(&[3u8, 4, 5][..]));
         assert_eq!(snapshot.read(0x0fff, 1), None);
         assert_eq!(snapshot.read(0x1008, 1), None);
@@ -649,7 +707,16 @@ mod tests {
             bytes[11] = 7;
             bytes
         });
-        let changes = diff(&Snapshot { regions: before }, &Snapshot { regions: after });
+        let changes = diff(
+            &Snapshot {
+                regions: before,
+                skipped_regions: 0,
+            },
+            &Snapshot {
+                regions: after,
+                skipped_regions: 0,
+            },
+        );
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0].address, 0x2000);
         assert_eq!(changes[1].address, 0x2008);
@@ -822,5 +889,89 @@ mod tests {
             100,
         );
         assert_eq!(u64_hits.len(), 2); // 对齐 8：0x3000 与 0x3008
+    }
+
+    /// 一个区域按块走完：块起点连续、块大小不超过上限、最后一块是余数、总和等于区域大小。
+    ///
+    /// mutate: M135 (only the first chunk of a region is read).
+    #[test]
+    fn region_chunks_cover_the_whole_region() {
+        let size = REGION_CHUNK_BYTES * 3 + 5;
+        let region = Region {
+            start: 0x10_0000,
+            end: 0x10_0000 + size,
+        };
+        let chunks: Vec<(u64, u64)> = region_chunks(region).collect();
+        assert_eq!(
+            chunks.len(),
+            4,
+            "three full chunks and a remainder: {chunks:?}"
+        );
+        assert_eq!(chunks[0], (0x10_0000, REGION_CHUNK_BYTES));
+        assert_eq!(chunks[1].0, 0x10_0000 + REGION_CHUNK_BYTES);
+        assert_eq!(chunks[3].1, 5);
+        assert_eq!(chunks.iter().map(|(_, take)| take).sum::<u64>(), size);
+        // A region smaller than one chunk is one chunk.
+        let small = Region {
+            start: 0x2000,
+            end: 0x2100,
+        };
+        assert_eq!(
+            region_chunks(small).collect::<Vec<_>>(),
+            vec![(0x2000, 0x100)]
+        );
+    }
+
+    /// 枚举**不丢**超大区：进程里挂一片比块大的可写映射，它必须出现在可写区列表里。
+    ///
+    /// #234 的残岛是「>64 MiB 的区被跳过且无标记」——那条规则让候选集静默变小
+    /// （L14700 的 flake 就是它）。行为侧的钉见中间那条 sentinel 测试。
+    #[test]
+    fn a_region_bigger_than_a_chunk_is_still_enumerated() {
+        // A fresh 70 MiB allocation lands in its own mapping (glibc mmaps anything
+        // this large), so the mapping itself is bigger than one chunk.
+        let mut big = vec![0u8; 70 * 1024 * 1024];
+        big[0] = 1;
+        let process = crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid"))
+            .expect("opens this process");
+        let regions = writable_regions(&process).expect("enumerates");
+        let biggest = regions.iter().map(Region::size).max().unwrap_or(0);
+        assert!(
+            biggest > REGION_CHUNK_BYTES,
+            "a region bigger than a chunk stays in the list: biggest={biggest} regions={}",
+            regions.len()
+        );
+        // Keep the allocation alive until after the assertion.
+        assert_eq!(big[0], 1);
+    }
+
+    /// 大区里的一枚哨兵**必须**被扫到：这条是「候选来源不因大小被丢」的行为钉。
+    ///
+    /// 70 MiB 的分配自成一条映射（glibc 对大于 mmap 阈值的分配直接 mmap），哨兵放在
+    /// 它的尾部；旧的 `size <= 64 MiB` 过滤会把整条映射从候选来源里删掉，哨兵就永远
+    /// 扫不到（L14700 的 flake 形态）。
+    ///
+    /// mutate: M136 (a writable region bigger than a chunk is dropped again).
+    #[test]
+    fn a_sentinel_inside_a_big_region_is_found() {
+        const SENTINEL: u64 = 0x5A5A_1234_9876_4321;
+        let mut big = vec![0u8; 70 * 1024 * 1024];
+        let last = big.len() - 8;
+        big[last..].copy_from_slice(&SENTINEL.to_le_bytes());
+        let sentinel_address = big.as_ptr() as u64 + last as u64;
+        let process = crate::TargetProcess::open(i32::try_from(std::process::id()).expect("pid"))
+            .expect("opens this process");
+        let session = first_scan(&process, &Value::U64(SENTINEL)).expect("scans");
+        assert!(
+            session
+                .hits
+                .iter()
+                .any(|hit| hit.address == sentinel_address),
+            "the sentinel at {sentinel_address:#x} is a hit: {} hits, truncated={}",
+            session.hits.len(),
+            session.truncated
+        );
+        // The sentinel's low byte, and the allocation stays alive past the scan.
+        assert_eq!(big[last], 0x21);
     }
 }

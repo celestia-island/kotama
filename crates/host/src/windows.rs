@@ -51,7 +51,7 @@ use windows_sys::Win32::System::Threading::PROCESS_VM_READ;
 use windows_sys::Win32::System::Threading::PROCESS_VM_WRITE;
 
 use crate::scanner::Region;
-use crate::scanner::MAX_REGION_SNAPSHOT;
+
 use crate::HostError;
 use crate::ProcessImage;
 use crate::TargetProcess;
@@ -322,7 +322,9 @@ fn module_snapshot(pid: i32) -> Result<OwnedHandle, HostError> {
 
 /// 用 VirtualQueryEx 枚举已提交的可写区域，保持与 Linux scanner 相同的合并语义。
 pub(crate) fn writable_regions(process: &TargetProcess) -> Result<Vec<Region>, HostError> {
-    regions_where(process, is_writable, Some(MAX_REGION_SNAPSHOT))
+    // Uncapped, like `readable_regions`: the scan reads a region in chunks, so a big
+    // region stays a candidate source instead of being dropped.
+    regions_where(process, is_writable, None)
 }
 
 /// 用 VirtualQueryEx 枚举已提交的可读区域（指针扫描的指针槽可能落在只读页里）。

@@ -1,0 +1,21 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "--",
+    "region_chunks_cover_the_whole_region"
+  ],
+  "files": {
+    "s": "crates/host/src/scanner.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M135 only the first chunk of a region is read",
+      "file": "s",
+      "find": "        offset += take;\n        Some((at, take))",
+      "repl": "        offset = size;\n        Some((at, take))"
+    }
+  ]
+}
