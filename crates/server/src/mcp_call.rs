@@ -1793,8 +1793,7 @@ mod tests {
 
     /// A file session's `module_overview` answers from the bytes the door
     /// judged, in the same shape the live door answers: the dynamic facts come
-    /// from that read, the wrong module id is refused, and a path swapped after
-    /// the judgement does not change the answer.
+    /// from that read, and the wrong module id is refused.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_session_overview_reads_the_file_in_the_live_shape() {

@@ -417,7 +417,8 @@ impl std::error::Error for EvidenceOriginError {}
 /// so a face that only links the host can name them.
 pub use kotama_image::LoadedModule;
 
-/// caller that holds the file open already, so nothing is read by path twice.
+/// A file's module id from its bytes - for a caller that holds the file open
+/// already, so nothing is read by path twice.
 #[must_use]
 pub fn module_id_of(bytes: &[u8]) -> Option<String> {
     kotama_image::LoadedModule::parse(bytes)
