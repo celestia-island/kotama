@@ -52,6 +52,12 @@
       "file": "s",
       "find": "            None => skipped += 1,",
       "repl": "            None => {}"
+    },
+    {
+      "name": "M142 an exact scan never matches",
+      "file": "s",
+      "find": "            Some(pattern) => pattern.matches(window).then(|| pattern.clone()),",
+      "repl": "            Some(_pattern) => None,"
     }
   ]
 }
