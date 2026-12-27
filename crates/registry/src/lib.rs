@@ -1226,7 +1226,9 @@ impl Registry {
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door): `Denied` for an unknown session or a
     /// grant without `ReadMemory`, `Read` when the door's re-judge refuses (a
-    /// FIFO, a symlink into /proc, a file grown past the bound). `None` when
+    /// FIFO, a symlink into /proc, a file grown past the bound),
+    /// [`TooLarge`](FileReadError::TooLarge) when the file grows past the bound
+    /// after that judgement and the read refuses it. `None` when
     /// the file does not parse as an image.
     pub fn file_module_id(&self, id: &str) -> Result<Option<String>, FileReadError> {
         // mutate: M125 (the module id is read without the door)
@@ -1280,19 +1282,15 @@ impl Registry {
     }
 
     /// A file session's function table: `discover` on the file, the static twin
-    /// of [`module_functions`](Self::module_functions). The gate is `ReadMemory`,
-    /// decided on the file table's own door and audited there.
-    ///
-    /// # Errors
-    /// `Unknown` session; `Denied` when its grant lacks `ReadMemory`; `Read` when
-    /// the file cannot be read or is not an image.
     /// The file session's read door: the `ReadMemory` verdict on the file table,
     /// audited, and - only with an allowed one - the reference to read through.
     /// Every file-side tool goes through here, so every file read is a recorded
     /// decision, as every live read is through [`authorize_handle`](Self::authorize_handle).
     ///
     /// # Errors
-    /// `Denied` when the session is unknown or its grant lacks `ReadMemory`.
+    /// `Denied` when the session is unknown or its grant lacks `ReadMemory`;
+    /// `Read` when the re-judge refuses what stands at the path now (not a regular
+    /// file, under /proc, over the bound, unresolvable).
     pub fn file_read_door(&self, id: &str) -> Result<FileOpen, FileReadError> {
         if self.authorize_file(id, Capability::ReadMemory) != Verdict::Allowed {
             return Err(FileReadError::Denied(id.to_owned()));
@@ -1332,7 +1330,8 @@ impl Registry {
     ///
     /// # Errors
     /// `Denied` for an unknown session or a grant without `ReadMemory`;
-    /// `Read` when the file cannot be read or is not an image.
+    /// `Read` when the file cannot be read or is not an image; `TooLarge` when
+    /// the read passes the bound.
     pub fn file_module_functions(
         &self,
         id: &str,
@@ -1382,7 +1381,8 @@ impl Registry {
     /// takes the module the table was read from.
     ///
     /// # Errors
-    /// `Read` when the door refuses; `Refused` for a rule discovery does not
+    /// `Read` when the door refuses or the file does not parse; `TooLarge` when
+    /// the read passes the bound; `Refused` for a rule discovery does not
     /// use, or a target no site of the rule points at.
     pub fn file_evidence_get(
         &self,
