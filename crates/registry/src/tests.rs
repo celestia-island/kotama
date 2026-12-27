@@ -2812,3 +2812,38 @@ fn the_companion_pdb_passes_the_same_door_as_the_image() {
     );
     assert!(open.pdb.is_none(), "a FIFO companion is not opened");
 }
+
+/// A companion over the bound is not opened, and the image stays admitted:
+/// the size is judged on the handle, so a sparse file that claims more than
+/// the bound is refused by its claimed size - not read to find out.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_oversized_companion_is_not_opened_and_the_image_stays_admitted() {
+    let registry = Registry::new();
+    let dir = std::env::temp_dir().join(format!("kotama-registry-pdb-big-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("makes a dir");
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = Guard(dir.clone());
+    let image = dir.join("loops.exe");
+    std::fs::write(&image, b"MZ-bytes").expect("places the image");
+    let pdb = dir.join("loops.pdb");
+    let file = std::fs::File::create(&pdb).expect("creates the companion");
+    file.set_len(MAX_FILE_BYTES + 1)
+        .expect("claims over the bound");
+    drop(file);
+    registry
+        .open_file("f", image.to_str().expect("utf-8"))
+        .expect("opens");
+    let started = std::time::Instant::now();
+    let open = registry.file_read_door("f").expect("the image is admitted");
+    assert!(open.pdb.is_none(), "an oversized companion is not opened");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the size was judged without reading"
+    );
+}

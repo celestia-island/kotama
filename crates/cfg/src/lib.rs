@@ -1486,6 +1486,44 @@ mod tests {
         );
     }
 
+    /// A companion that is present but cannot be read says so - the file was
+    /// found, and why it added nothing is what the caller reads. No fixture:
+    /// the image is this test binary and the companion is a file made
+    /// unreadable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_companion_is_a_line_not_silence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("kotama-cfg-pdb-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("makes a dir");
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(dir.clone());
+        let image = dir.join("loops.exe");
+        std::fs::copy(std::env::current_exe().expect("this binary"), &image)
+            .expect("places the image");
+        let pdb = dir.join("loops.pdb");
+        std::fs::write(&pdb, b"Microsoft C/C++ MSF 7.00").expect("places the companion");
+        let mut perms = std::fs::metadata(&pdb).expect("stats").permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&pdb, perms).expect("makes it unreadable");
+        let (_, diagnostics) = load_module(image.to_str().expect("utf-8")).expect("loads");
+        let _ = std::fs::set_permissions(&pdb, {
+            let mut p = std::fs::metadata(&pdb).expect("stats").permissions();
+            p.set_mode(0o644);
+            p
+        });
+        assert_eq!(diagnostics.len(), 1, "one line, not zero: {diagnostics:?}");
+        assert!(
+            diagnostics[0].starts_with("# pdb: ") && diagnostics[0].contains("loops.pdb ignored: "),
+            "names the file and the refusal: {diagnostics:?}"
+        );
+    }
     #[test]
     fn addresses_parse_in_both_spellings() {
         assert_eq!(parse_address("0x1040"), Some(0x1040));

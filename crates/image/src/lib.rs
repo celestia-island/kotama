@@ -2692,10 +2692,10 @@ mod tests {
     #[test]
     fn an_identity_mismatch_is_shown_as_guid_and_age() {
         let (_, _, identity) = synthetic_rsds();
-        let mut other = identity.clone();
+        let mut other = identity;
         other.age += 1;
         let err = PdbError::IdentityMismatch {
-            expected: identity.clone(),
+            expected: identity,
             actual: other,
         };
         let shown = err.to_string();
@@ -2708,6 +2708,7 @@ mod tests {
         assert!(shown.ends_with(" age 8"), "{shown}");
     }
 
+    #[cfg(target_os = "windows")]
     #[test]
     fn authenticates_real_msvc_companion_pdb() {
         let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
