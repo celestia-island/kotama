@@ -1381,9 +1381,10 @@ impl Registry {
     /// takes the module the table was read from.
     ///
     /// # Errors
-    /// `Read` when the door refuses or the file does not parse - a read past the
-    /// bound arrives as `Read(FileReadError::TooLarge)`; `Refused` for a rule
-    /// discovery does not use, or a target no site of the rule points at.
+    /// `Read` when the door refuses or the read fails - a read past the bound
+    /// arrives as `Read(FileReadError::TooLarge)`; `Refused` for a rule
+    /// discovery does not use, a target no site of the rule points at, or a
+    /// file that does not parse.
     pub fn file_evidence_get(
         &self,
         id: &str,
