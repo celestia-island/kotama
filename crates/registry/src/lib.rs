@@ -1282,7 +1282,6 @@ impl Registry {
         self.lock().files.get(id).map(|file| file.reference.clone())
     }
 
-    /// A file session's function table: `discover` on the file, the static twin
     /// The file session's read door: the `ReadMemory` verdict on the file table,
     /// audited, and - only with an allowed one - the reference to read through.
     /// Every file-side tool goes through here, so every file read is a recorded
@@ -1382,9 +1381,9 @@ impl Registry {
     /// takes the module the table was read from.
     ///
     /// # Errors
-    /// `Read` when the door refuses or the file does not parse; `TooLarge` when
-    /// the read passes the bound; `Refused` for a rule discovery does not
-    /// use, or a target no site of the rule points at.
+    /// `Read` when the door refuses or the file does not parse - a read past the
+    /// bound arrives as `Read(FileReadError::TooLarge)`; `Refused` for a rule
+    /// discovery does not use, or a target no site of the rule points at.
     pub fn file_evidence_get(
         &self,
         id: &str,
