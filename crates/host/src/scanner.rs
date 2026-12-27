@@ -320,6 +320,18 @@ impl Value {
         }
     }
 
+    /// 这一段字节是不是**恰好**这个值。
+    ///
+    /// 字节串走切片比较（**不分配**——[`Self::from_bytes`] 会为每个候选位置 `to_vec()` 一次，
+    /// 一个 64 MiB 的区逐字节扫 AOB 就是上亿次小分配）；定宽数值解码后比较（栈上，不分配）。
+    #[must_use]
+    fn matches(&self, window: &[u8]) -> bool {
+        match self {
+            Self::Bytes(pattern) => window == pattern.as_slice(),
+            _ => self.from_bytes(window).as_ref() == Some(self),
+        }
+    }
+
     /// 数值化（u64 视域；浮点走位模式）。
     #[must_use]
     fn as_key(&self) -> u64 {
@@ -397,7 +409,7 @@ pub struct ScanSession {
 /// # Errors
 /// 区域枚举失败。
 pub fn first_scan(process: &TargetProcess, value: &Value) -> Result<ScanSession, HostError> {
-    scan_regions(process, value, &|found| found == value)
+    scan_regions(process, value, Some(value), &|found| found == value)
 }
 
 /// 首扫（**未知初值**）：不看槽里是什么，把每个对齐槽的当前值都记下来。
@@ -410,7 +422,7 @@ pub fn first_scan(process: &TargetProcess, value: &Value) -> Result<ScanSession,
 /// # Errors
 /// 区域枚举失败。
 pub fn first_scan_unknown(process: &TargetProcess, kind: &Value) -> Result<ScanSession, HostError> {
-    scan_regions(process, kind, &keep_unknown)
+    scan_regions(process, kind, None, &keep_unknown)
 }
 
 /// 未知初值的保留策略：**全收**——零值与非零一样是候选，
@@ -422,6 +434,7 @@ fn keep_unknown(_found: &Value) -> bool {
 fn scan_regions(
     process: &TargetProcess,
     kind: &Value,
+    exact: Option<&Value>,
     keep: &dyn Fn(&Value) -> bool,
 ) -> Result<ScanSession, HostError> {
     let mut hits = Vec::new();
@@ -433,6 +446,7 @@ fn scan_regions(
             region,
             &read,
             kind,
+            exact,
             keep,
             &mut hits,
             MAX_HITS,
@@ -455,13 +469,17 @@ const PAGE_BYTES: u64 = 4096;
 
 /// 扫一个区域：按块读、块失败就按页重试。返回是否撞上 `cap` 保险丝。
 ///
+/// `exact` 原样下传（见 [`collect_region_within`]）：精确首扫的快路径、未知首扫的解码路径。
+///
 /// 块读失败不是「这块区域不可读」而是「这块里**有**读不到的页」：`writable_regions` 会把相邻
 /// 的 rw VMA 合并成一条区，而退出线程的栈、被 trim 的堆会在里面留洞——整块读下来一个 EIO
 /// 就把最大 64 MiB 的候选一起丢了。按页重试只丢掉洞里那几页。
+#[allow(clippy::too_many_arguments)]
 fn scan_region(
     region: Region,
     read: &dyn Fn(u64, usize) -> Option<Vec<u8>>,
     kind: &Value,
+    exact: Option<&Value>,
     keep: &dyn Fn(&Value) -> bool,
     hits: &mut Vec<ScanHit>,
     cap: usize,
@@ -480,6 +498,7 @@ fn scan_region(
                 &bytes,
                 usize::try_from(take).unwrap_or(usize::MAX),
                 kind,
+                exact,
                 keep,
                 hits,
                 cap,
@@ -503,6 +522,7 @@ fn scan_region(
                         &bytes,
                         usize::try_from(len).unwrap_or(usize::MAX),
                         kind,
+                        exact,
                         keep,
                         hits,
                         cap,
@@ -547,10 +567,23 @@ fn collect_region(
     hits: &mut Vec<ScanHit>,
     cap: usize,
 ) -> bool {
-    collect_region_within(region_start, bytes, bytes.len(), kind, keep, hits, cap)
+    collect_region_within(
+        region_start,
+        bytes,
+        bytes.len(),
+        kind,
+        None,
+        keep,
+        hits,
+        cap,
+    )
 }
 
 /// [`collect_region`] 带**逻辑窗口**：只有落在 `limit` 之内的命中算数。
+///
+/// `exact` 给精确首扫（`Some`）：字节串走切片比较、命中克隆模式；定宽数值仍解码（命中值要进
+/// 增/减序）。`None` 是未知初值首扫，逐槽解码并问 `keep`。注意 test-only 的 [`collect_region`]
+/// 包装固定传 `None`——它只覆盖未知路径。
 ///
 /// 分块扫时一块要比窗口多读 `width - 1` 字节，否则跨块边界的字节串（`Value::Bytes`，
 /// 对齐 1）永远比较不到；多读出来的那截不参与命中，靠 `limit` 截断。
@@ -560,11 +593,16 @@ fn collect_region_within(
     bytes: &[u8],
     limit: usize,
     kind: &Value,
+    exact: Option<&Value>,
     keep: &dyn Fn(&Value) -> bool,
     hits: &mut Vec<ScanHit>,
     cap: usize,
 ) -> bool {
     let width = kind.width();
+    debug_assert!(
+        exact.is_none_or(|pattern| pattern.width() == width),
+        "an exact pattern is judged in the same width as the scan"
+    );
     let alignment = usize::try_from(kind.alignment()).unwrap_or(1);
     // Absolute alignment, like Cheat Engine: the slot address `region_start + offset`
     // must be a multiple of the alignment, not the offset inside the region. maps
@@ -576,15 +614,30 @@ fn collect_region_within(
         let Some(window) = bytes.get(offset..offset.saturating_add(width)) else {
             break;
         };
-        if let Some(found) = kind.from_bytes(window) {
-            if keep(&found) {
-                hits.push(ScanHit {
-                    address: region_start + offset as u64,
-                    value: found,
-                });
-                if hits.len() >= cap {
-                    return true;
-                }
+        // An exact scan compares the window to the pattern and clones it on a hit: no
+        // decode, no per-position allocation. The unknown-value scan has to hand back
+        // the decoded value for every slot, so it decodes.
+        let found = match exact {
+            // The exact scan's `keep` is `found == pattern` by construction. For byte
+            // patterns that is a slice comparison and the hit keeps the pattern; the
+            // fixed-width kinds still decode, because the hit's value feeds the
+            // increased/decreased ordering (`as_key` reads float bits, where `-0.0` and
+            // `0.0` differ although they compare equal).
+            Some(pattern) => match pattern {
+                Value::Bytes(_) => pattern.matches(window).then(|| pattern.clone()),
+                _ => kind
+                    .from_bytes(window)
+                    .filter(|found: &Value| found == pattern),
+            },
+            None => kind.from_bytes(window),
+        };
+        if let Some(found) = found.filter(|found| exact.is_some() || keep(found)) {
+            hits.push(ScanHit {
+                address: region_start + offset as u64,
+                value: found,
+            });
+            if hits.len() >= cap {
+                return true;
             }
         }
         offset += alignment;
@@ -1086,7 +1139,8 @@ mod tests {
 
     /// 跨块边界的字节串必须被扫到：块边界不是候选边界。
     ///
-    /// mutate: M140 (a chunk does not read the bytes past its window).
+    /// mutate: M140 (a chunk does not read the bytes past its window)
+    /// mutate: M142 (an exact scan never matches, so nothing is reported).
     #[test]
     fn a_byte_pattern_across_a_region_chunk_edge_is_found() {
         const PATTERN: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
@@ -1097,6 +1151,9 @@ mod tests {
         // Two bytes before the edge, two after: only a chunk that reads past its window
         // can see the whole pattern.
         buffer[edge - 2..edge + 2].copy_from_slice(&PATTERN);
+        // A decoy that shares only the pattern's last byte: a comparison that looks at
+        // the last byte alone would report it (M143).
+        buffer[16..20].copy_from_slice(&[0x11, 0x22, 0x33, PATTERN[3]]);
         let read = |at: u64, len: usize| {
             let begin = usize::try_from(at - start).ok()?;
             let end = begin.checked_add(len)?;
@@ -1114,6 +1171,7 @@ mod tests {
             },
             &read,
             &Value::Bytes(PATTERN.to_vec()),
+            Some(&Value::Bytes(PATTERN.to_vec())),
             &|found| found == &Value::Bytes(PATTERN.to_vec()),
             &mut hits,
             200_000,
@@ -1234,6 +1292,7 @@ mod tests {
             region,
             &read,
             &Value::U64(SENTINEL),
+            Some(&Value::U64(SENTINEL)),
             &|found| found == &Value::U64(SENTINEL),
             &mut hits,
             200_000,
@@ -1241,10 +1300,29 @@ mod tests {
         );
         assert!(!fused, "a few hits are not the fuse");
         assert_eq!(unreadable_pages, 3, "only the hole's pages are lost");
-        assert!(
-            hits.iter()
-                .any(|hit| hit.address == start + sentinel_offset as u64),
-            "the sentinel past the hole is a hit: {hits:?}"
+        // Exactly one slot holds the sentinel: an exact scan that matched everything would
+        // list every aligned slot, and `any` would still pass.
+        assert_eq!(
+            hits.iter().map(|hit| hit.address).collect::<Vec<_>>(),
+            vec![start + sentinel_offset as u64],
+            "only the sentinel is a hit"
         );
+    }
+
+    /// 窗口只有**整体相等**才算命中：前缀相同、末字节相同的诱饵都不是。
+    ///
+    /// mutate: M143 (the byte comparison only looks at the last byte).
+    #[test]
+    fn a_window_matches_only_when_it_is_that_value() {
+        let pattern = Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]);
+        assert!(pattern.matches(&[0xde, 0xad, 0xbe, 0xef]));
+        assert!(
+            !pattern.matches(&[0x11, 0x22, 0x33, 0xef]),
+            "last byte only"
+        );
+        assert!(!pattern.matches(&[0xde, 0xad, 0xbe, 0x00]), "prefix only");
+        let number = Value::U32(0x1122_3344);
+        assert!(number.matches(&0x1122_3344_u32.to_le_bytes()));
+        assert!(!number.matches(&0x1122_3345_u32.to_le_bytes()));
     }
 }
