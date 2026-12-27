@@ -182,8 +182,7 @@ fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"truncated\": false"), "{stdout}");
-    // The page count rides beside the fuse flag (a hole in a merged region is its own
-    // fact, not a truncation).
+    // comment-gate-ok: the next line is a wire-shape presence check (the key rides with the field, and the MCP catalog description pins what it means); there is no behaviour here for a mutation to kill.
     assert!(stdout.contains("\"unreadable_pages\""), "{stdout}");
     let count: usize = stdout
         .lines()
