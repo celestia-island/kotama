@@ -56,8 +56,14 @@
     {
       "name": "M142 an exact scan never matches",
       "file": "s",
-      "find": "            Some(pattern) => pattern.matches(window).then(|| pattern.clone()),",
-      "repl": "            Some(_pattern) => None,"
+      "find": "                Value::Bytes(_) => pattern.matches(window).then(|| pattern.clone()),",
+      "repl": "                Value::Bytes(_) => Some(pattern.clone()),"
+    },
+    {
+      "name": "M143 the byte comparison only looks at the last byte",
+      "file": "s",
+      "find": "            Self::Bytes(pattern) => window == pattern.as_slice(),",
+      "repl": "            Self::Bytes(pattern) => window.last() == pattern.last(),"
     }
   ]
 }
