@@ -1755,19 +1755,6 @@ impl LoadedModule {
         Ok(self.debug_functions.len() - before)
     }
 
-    /// The same, from a path: opens the file and hands it to `load_pdb`. For
-    /// callers that read the image by path too - the CLI, tests - so the two
-    /// stay one pipeline. The registry's read door opens the file itself and
-    /// calls `load_pdb` on what it read.
-    ///
-    /// # Errors
-    /// As `load_pdb`, plus the open.
-    pub fn load_pdb_path(&mut self, path: &std::path::Path) -> Result<usize, PdbError> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
-        self.load_pdb(file)
-    }
-
     /// 解析一个 ELF / PE 可执行文件。
     ///
     /// # Errors
@@ -2591,7 +2578,9 @@ mod tests {
             module.debug_functions.is_empty(),
             "no debug info before pdb"
         );
-        let added = module.load_pdb_path(&pdb).unwrap();
+        let added = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert!(
             added > 10,
             "mingw pdb should carry many procedures, got {added}"
@@ -2601,7 +2590,9 @@ mod tests {
             .iter()
             .any(|s| s.name == "main" && s.size > 0));
         // 幂等：重复载入不重复计。
-        let again = module.load_pdb_path(&pdb).unwrap();
+        let again = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert_eq!(again, 0);
     }
 
@@ -2696,7 +2687,9 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(module.pdb_identity.is_some());
-        let added = module.load_pdb_path(&pdb).unwrap();
+        let added = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert!(added > 0);
         assert!(module
             .debug_functions
@@ -2716,7 +2709,7 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(matches!(
-            module.load_pdb_path(&wrong_pdb),
+            module.load_pdb(std::fs::File::open(&wrong_pdb).expect("opens")),
             Err(PdbError::IdentityMismatch { .. })
         ));
         assert!(module.debug_functions.is_empty());

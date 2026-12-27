@@ -678,7 +678,9 @@ fn pdb_function_range(exe: &Path, name: &str) -> (u64, u64) {
     let mut module = kotama_image::LoadedModule::parse(&data).expect("parse fixture image");
     let pdb = exe.with_extension("pdb");
     assert!(pdb.is_file(), "companion PDB missing: {}", pdb.display());
-    module.load_pdb_path(&pdb).expect("load companion PDB");
+    module
+        .load_pdb(std::fs::File::open(&pdb).expect("opens the companion"))
+        .expect("load companion PDB");
     let symbol = module
         .debug_functions
         .iter()

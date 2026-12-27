@@ -70,8 +70,21 @@ pub fn companion_pdb_candidates(path: &str) -> [std::path::PathBuf; 2] {
 /// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
 pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    let pdb = companion_pdb(path).and_then(|candidate| std::fs::read(candidate).ok());
-    load_module_from(&data, pdb.as_deref(), path)
+    let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
+    let mut diagnostics = Vec::new();
+    if let Some(candidate) = companion_pdb(path) {
+        let shown = candidate.display().to_string();
+        match std::fs::read(&candidate) {
+            Ok(bytes) => match module.load_pdb(std::io::Cursor::new(&bytes)) {
+                Ok(added) => diagnostics.push(format!("# pdb: {shown} (+{added} procedures)")),
+                Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
+            },
+            // Present but unreadable is a line of its own: the file was found,
+            // and why it added nothing is what the caller wants to read.
+            Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
+        }
+    }
+    Ok((module, diagnostics))
 }
 
 fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
@@ -82,22 +95,23 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
 
 /// `load_module` on bytes the caller already holds - for a reader that
 /// opened the file under its own judgement (the registry's read door) and
-/// reads from the handle, not from the path. The companion PDB arrives the
-/// same way, as bytes the door read; `path` is only for the diagnostics.
+/// reads from the handle, not from the path. The companion arrives the same
+/// way, with the path it was opened at so the diagnostics name it. `path` is
+/// the image's own, for the parse error only.
 ///
 /// # Errors
 /// The bytes are not an image this crate parses.
 pub fn load_module_from(
     data: &[u8],
-    pdb: Option<&[u8]>,
+    pdb: Option<(&str, &[u8])>,
     path: &str,
 ) -> Result<(LoadedModule, Vec<String>), String> {
     let mut module = LoadedModule::parse(data).map_err(|err| format!("{path}: {err}"))?;
     let mut diagnostics = Vec::new();
-    if let Some(pdb) = pdb {
-        match module.load_pdb(std::io::Cursor::new(pdb)) {
-            Ok(added) => diagnostics.push(format!("# pdb: (+{added} procedures)")),
-            Err(err) => diagnostics.push(format!("# pdb: ignored: {err}")),
+    if let Some((shown, bytes)) = pdb {
+        match module.load_pdb(std::io::Cursor::new(bytes)) {
+            Ok(added) => diagnostics.push(format!("# pdb: {shown} (+{added} procedures)")),
+            Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
         }
     }
     Ok((module, diagnostics))
@@ -1443,6 +1457,34 @@ pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph o
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The companion diagnostics name the file they are about, and a companion
+    /// that is present but does not parse still says so - the caller reads
+    /// why the evidence did not grow. No fixture needed: the image is this
+    /// test binary and the companion is a few bytes that are not a PDB.
+    #[test]
+    fn the_companion_diagnostics_name_the_file_and_say_why() {
+        let me = std::env::current_exe().expect("this binary");
+        let bytes = std::fs::read(&me).expect("reads");
+        let (_, clean) =
+            load_module_from(&bytes, None, "/some/loops.exe").expect("parses without a companion");
+        assert!(clean.is_empty(), "{clean:?}");
+        let (_, refused) = load_module_from(
+            &bytes,
+            Some(("/some/loops.pdb", b"not a pdb at all")),
+            "/some/loops.exe",
+        )
+        .expect("parses with a companion that does not");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with("# pdb: /some/loops.pdb ignored: "),
+            "names the file and why: {refused:?}"
+        );
+        assert!(
+            !refused[0].contains("PdbIdentity"),
+            "no structure dumps in a diagnostic: {refused:?}"
+        );
+    }
 
     #[test]
     fn addresses_parse_in_both_spellings() {

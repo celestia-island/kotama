@@ -295,12 +295,20 @@ fn file_module(
     // overview's dynamic facts) uses these, not a second read by path.
     let bytes = file.reader.read()?;
     let pdb = match &file.pdb {
-        Some(reader) => reader.read().ok(),
+        Some(reader) => reader
+            .read()
+            .ok()
+            .map(|bytes| (reader.path().to_owned(), bytes)),
         None => None,
     };
-    kotama_cfg::load_module_from(&bytes, pdb.as_deref(), &file.reference.path)
-        .map(|(module, _)| (file.reference, bytes, module))
-        .map_err(kotama_registry::FileReadError::Unparsable)
+    kotama_cfg::load_module_from(
+        &bytes,
+        pdb.as_ref()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+        &file.reference.path,
+    )
+    .map(|(module, _)| (file.reference, bytes, module))
+    .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
 /// The module id of a file session's file, when it parses: the fingerprint
