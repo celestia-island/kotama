@@ -113,10 +113,23 @@ impl fmt::Display for PdbError {
             Self::IdentityUnavailable => {
                 f.write_str("pdb identity unavailable: PE has no CodeView/RSDS record")
             }
-            Self::IdentityMismatch { expected, actual } => write!(
-                f,
-                "pdb identity mismatch: image {expected:?}, pdb {actual:?}"
-            ),
+            Self::IdentityMismatch { expected, actual } => {
+                let guid = |id: &PdbIdentity| {
+                    id.guid
+                        .iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<Vec<_>>()
+                        .join("")
+                };
+                write!(
+                    f,
+                    "pdb identity mismatch: image {} age {}, pdb {} age {}",
+                    guid(expected),
+                    expected.age,
+                    guid(actual),
+                    actual.age
+                )
+            }
         }
     }
 }
@@ -1697,14 +1710,11 @@ impl LoadedModule {
     /// # Errors
     /// 打不开 / 解析不动 PDB 时返回 [`PdbError`]；调用方可以选择降级（没有 PDB 就
     /// 继续用 `.pdata` / call 证据）。
-    pub fn load_pdb(&mut self, path: &std::path::Path) -> Result<usize, PdbError> {
+    pub fn load_pdb<'a, R: pdb::Source<'a> + 'a>(&mut self, reader: R) -> Result<usize, PdbError> {
         use pdb::FallibleIterator as _;
 
         let expected = self.pdb_identity.ok_or(PdbError::IdentityUnavailable)?;
-        let file = std::fs::File::open(path)
-            .map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
-        let mut pdb =
-            pdb::PDB::open(file).map_err(|e| PdbError::Open(format!("{}: {e}", path.display())))?;
+        let mut pdb = pdb::PDB::open(reader).map_err(|e| PdbError::Open(e.to_string()))?;
         let pdb_info = pdb
             .pdb_information()
             .map_err(|e| PdbError::Parse(e.to_string()))?;
@@ -2581,7 +2591,9 @@ mod tests {
             module.debug_functions.is_empty(),
             "no debug info before pdb"
         );
-        let added = module.load_pdb(&pdb).unwrap();
+        let added = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert!(
             added > 10,
             "mingw pdb should carry many procedures, got {added}"
@@ -2591,7 +2603,9 @@ mod tests {
             .iter()
             .any(|s| s.name == "main" && s.size > 0));
         // 幂等：重复载入不重复计。
-        let again = module.load_pdb(&pdb).unwrap();
+        let again = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert_eq!(again, 0);
     }
 
@@ -2673,6 +2687,27 @@ mod tests {
         assert!(authenticate_pdb(expected, expected.guid, expected.age - 1, None).is_err());
     }
 
+    /// A mismatched identity is refused by name - a guid in hex and an age - not
+    /// by dumping the identity structures into the line the caller reads.
+    #[test]
+    fn an_identity_mismatch_is_shown_as_guid_and_age() {
+        let (_, _, identity) = synthetic_rsds();
+        let mut other = identity;
+        other.age += 1;
+        let err = PdbError::IdentityMismatch {
+            expected: identity,
+            actual: other,
+        };
+        let shown = err.to_string();
+        assert!(
+            shown.starts_with("pdb identity mismatch: image "),
+            "{shown}"
+        );
+        assert!(!shown.contains("PdbIdentity"), "{shown}");
+        assert!(!shown.contains("["), "no byte arrays: {shown}");
+        assert!(shown.ends_with(" age 8"), "{shown}");
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn authenticates_real_msvc_companion_pdb() {
@@ -2686,7 +2721,9 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(module.pdb_identity.is_some());
-        let added = module.load_pdb(&pdb).unwrap();
+        let added = module
+            .load_pdb(std::fs::File::open(&pdb).expect("opens"))
+            .unwrap();
         assert!(added > 0);
         assert!(module
             .debug_functions
@@ -2706,7 +2743,7 @@ mod tests {
         };
         let mut module = LoadedModule::parse(&std::fs::read(path).unwrap()).unwrap();
         assert!(matches!(
-            module.load_pdb(&wrong_pdb),
+            module.load_pdb(std::fs::File::open(&wrong_pdb).expect("opens")),
             Err(PdbError::IdentityMismatch { .. })
         ));
         assert!(module.debug_functions.is_empty());

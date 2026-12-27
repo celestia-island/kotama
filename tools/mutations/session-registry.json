@@ -140,6 +140,12 @@
       "file": "r",
       "find": "        // mutate: M127 (the file is read back from its path, not from the handle)\n        (&self.file)\n            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)",
       "repl": "        // mutate: M127 (the file is read back from its path, not from the handle)\n        let path = self.path.clone();\n        return std::fs::read(path).map_err(|error| {\n            FileReadError::Read(kotama_host::FileReadError::Read {\n                path: self.path.clone(),\n                error,\n            })\n        });\n        (&self.file)\n            .take(MAX_FILE_BYTES.saturating_add(1))\n            .read_to_end(&mut bytes)"
+    },
+    {
+      "name": "M128 the companion PDB is judged without its file-type guard and with a final symlink followed",
+      "file": "r",
+      "find": "        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {\n            continue;\n        };\n        if !meta.file_type().is_file() {\n            continue;\n        }\n        let mut options = std::fs::OpenOptions::new();\n        options.read(true);\n        #[cfg(target_os = \"linux\")]\n        {\n            use std::os::unix::fs::OpenOptionsExt;\n            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);\n        }\n        // mutate: M128 (the companion PDB is opened with a final symlink followed)\n",
+      "repl": "        let Ok(meta) = std::fs::symlink_metadata(&candidate) else {\n            continue;\n        };\n        if false && !meta.file_type().is_file() {\n            continue;\n        }\n        let mut options = std::fs::OpenOptions::new();\n        options.read(true);\n        #[cfg(target_os = \"linux\")]\n        {\n            use std::os::unix::fs::OpenOptionsExt;\n            options.custom_flags(libc::O_NONBLOCK);\n        }\n        // mutate: M128 (the companion PDB is opened with a final symlink followed)\n"
     }
   ]
 }

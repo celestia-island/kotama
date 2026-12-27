@@ -294,9 +294,21 @@ fn file_module(
     // bytes travel with the module: a tool that needs them again (the
     // overview's dynamic facts) uses these, not a second read by path.
     let bytes = file.reader.read()?;
-    kotama_cfg::load_module_from(&bytes, &file.reference.path)
-        .map(|(module, _)| (file.reference, bytes, module))
-        .map_err(kotama_registry::FileReadError::Unparsable)
+    let pdb = match &file.pdb {
+        Some(reader) => reader
+            .read()
+            .ok()
+            .map(|bytes| (reader.path().to_owned(), bytes)),
+        None => None,
+    };
+    kotama_cfg::load_module_from(
+        &bytes,
+        pdb.as_ref()
+            .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+        &file.reference.path,
+    )
+    .map(|(module, _)| (file.reference, bytes, module))
+    .map_err(kotama_registry::FileReadError::Unparsable)
 }
 
 /// The module id of a file session's file, when it parses: the fingerprint
@@ -5256,14 +5268,20 @@ mod tests {
     /// built.
     #[test]
     fn a_file_sessions_pdb_row_answers_pdb_evidence() {
-        let Some(path) = fixture("x86_64-windows-msvc/-O0/loops.exe") else {
-            eprintln!("skip: fixtures not built");
+        // Any PE fixture with a companion PDB: the MSVC pair exists only on the
+        // native Windows bench, the GNU pair is built here by the zig lane.
+        let Some(path) = ["x86_64-windows-msvc/-O0", "x86_64-windows-gnu/-O2"]
+            .into_iter()
+            .filter_map(|dir| fixture(&format!("{dir}/loops.exe")))
+            .find(|exe| {
+                let stem = exe.with_extension("pdb");
+                let appended = std::path::PathBuf::from(format!("{}.pdb", exe.display()));
+                stem.is_file() || appended.is_file()
+            })
+        else {
+            eprintln!("skip: no PE fixture with a companion pdb");
             return;
         };
-        if fixture("x86_64-windows-msvc/-O0/loops.pdb").is_none() {
-            eprintln!("skip: no companion pdb");
-            return;
-        }
         let path_str = path.to_str().expect("utf-8");
         let registry = Registry::new();
         let opened = open_file(&registry, path_str);

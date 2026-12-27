@@ -50,14 +50,17 @@ use kotama_image::LoadedModule;
 use kotama_image::SectionInfo;
 use std::path::Path;
 
-fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
+/// The two paths a companion PDB may stand at, in the order they are looked
+/// for - `<stem>.pdb` beside the image, then `<image>.pdb` appended. Pure:
+/// whether either exists is for the caller to judge, so a door that opens the
+/// image under its own rules can open the companion under the same ones.
+#[must_use]
+pub fn companion_pdb_candidates(path: &str) -> [std::path::PathBuf; 2] {
     let base = Path::new(path);
     [
         base.with_extension("pdb"),
         std::path::PathBuf::from(format!("{path}.pdb")),
     ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
 }
 
 /// 装载一个二进制（含伴生 PDB 的自动发现；PDB 只提升证据，没有也不失败），
@@ -67,26 +70,48 @@ fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
 /// 怎么处置。一个库函数替调用方往 stderr 写东西，等于让 GUI 进程说没人听的话。
 pub fn load_module(path: &str) -> Result<(LoadedModule, Vec<String>), String> {
     let data = std::fs::read(path).map_err(|err| format!("cannot read {path}: {err}"))?;
-    load_module_from(&data, path)
+    let mut module = LoadedModule::parse(&data).map_err(|err| format!("{path}: {err}"))?;
+    let mut diagnostics = Vec::new();
+    if let Some(candidate) = companion_pdb(path) {
+        let shown = candidate.display().to_string();
+        match std::fs::read(&candidate) {
+            Ok(bytes) => match module.load_pdb(std::io::Cursor::new(&bytes)) {
+                Ok(added) => diagnostics.push(format!("# pdb: {shown} (+{added} procedures)")),
+                Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
+            },
+            // Present but unreadable is a line of its own: the file was found,
+            // and why it added nothing is what the caller wants to read.
+            Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
+        }
+    }
+    Ok((module, diagnostics))
+}
+
+fn companion_pdb(path: &str) -> Option<std::path::PathBuf> {
+    companion_pdb_candidates(path)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
 }
 
 /// `load_module` on bytes the caller already holds - for a reader that
 /// opened the file under its own judgement (the registry's read door) and
-/// reads from the handle, not from the path. The companion PDB is still
-/// looked up by path: it is a different file, named by the image's own
-/// record, and is not what the door judges.
+/// reads from the handle, not from the path. The companion arrives the same
+/// way, with the path it was opened at so the diagnostics name it. `path` is
+/// the image's own, for the parse error only.
 ///
 /// # Errors
 /// The bytes are not an image this crate parses.
-pub fn load_module_from(data: &[u8], path: &str) -> Result<(LoadedModule, Vec<String>), String> {
+pub fn load_module_from(
+    data: &[u8],
+    pdb: Option<(&str, &[u8])>,
+    path: &str,
+) -> Result<(LoadedModule, Vec<String>), String> {
     let mut module = LoadedModule::parse(data).map_err(|err| format!("{path}: {err}"))?;
     let mut diagnostics = Vec::new();
-    if let Some(pdb) = companion_pdb(path) {
-        match module.load_pdb(&pdb) {
-            Ok(added) => {
-                diagnostics.push(format!("# pdb: {} (+{added} procedures)", pdb.display()))
-            }
-            Err(err) => diagnostics.push(format!("# pdb: {pdb:?} ignored: {err}")),
+    if let Some((shown, bytes)) = pdb {
+        match module.load_pdb(std::io::Cursor::new(bytes)) {
+            Ok(added) => diagnostics.push(format!("# pdb: {shown} (+{added} procedures)")),
+            Err(err) => diagnostics.push(format!("# pdb: {shown} ignored: {err}")),
         }
     }
     Ok((module, diagnostics))
@@ -1433,6 +1458,72 @@ pub const USAGE: &str = "  cfg <path>              Emit the control-flow graph o
 mod tests {
     use super::*;
 
+    /// The companion diagnostics name the file they are about, and a companion
+    /// that is present but does not parse still says so - the caller reads
+    /// why the evidence did not grow. No fixture needed: the image is this
+    /// test binary and the companion is a few bytes that are not a PDB.
+    #[test]
+    fn the_companion_diagnostics_name_the_file_and_say_why() {
+        let me = std::env::current_exe().expect("this binary");
+        let bytes = std::fs::read(&me).expect("reads");
+        let (_, clean) =
+            load_module_from(&bytes, None, "/some/loops.exe").expect("parses without a companion");
+        assert!(clean.is_empty(), "{clean:?}");
+        let (_, refused) = load_module_from(
+            &bytes,
+            Some(("/some/loops.pdb", b"not a pdb at all")),
+            "/some/loops.exe",
+        )
+        .expect("parses with a companion that does not");
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(
+            refused[0].starts_with("# pdb: /some/loops.pdb ignored: "),
+            "names the file and why: {refused:?}"
+        );
+        assert!(
+            !refused[0].contains("PdbIdentity"),
+            "no structure dumps in a diagnostic: {refused:?}"
+        );
+    }
+
+    /// A companion that is present but cannot be read says so - the file was
+    /// found, and why it added nothing is what the caller reads. No fixture:
+    /// the image is this test binary and the companion is a file made
+    /// unreadable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unreadable_companion_is_a_line_not_silence() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("kotama-cfg-pdb-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("makes a dir");
+        struct Guard(std::path::PathBuf);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Guard(dir.clone());
+        let image = dir.join("loops.exe");
+        std::fs::copy(std::env::current_exe().expect("this binary"), &image)
+            .expect("places the image");
+        let pdb = dir.join("loops.pdb");
+        std::fs::write(&pdb, b"Microsoft C/C++ MSF 7.00").expect("places the companion");
+        let mut perms = std::fs::metadata(&pdb).expect("stats").permissions();
+        perms.set_mode(0o000);
+        std::fs::set_permissions(&pdb, perms).expect("makes it unreadable");
+        let (_, diagnostics) = load_module(image.to_str().expect("utf-8")).expect("loads");
+        let _ = std::fs::set_permissions(&pdb, {
+            let mut p = std::fs::metadata(&pdb).expect("stats").permissions();
+            p.set_mode(0o644);
+            p
+        });
+        assert_eq!(diagnostics.len(), 1, "one line, not zero: {diagnostics:?}");
+        assert!(
+            diagnostics[0].starts_with("# pdb: ") && diagnostics[0].contains("loops.pdb ignored: "),
+            "names the file and the refusal: {diagnostics:?}"
+        );
+    }
     #[test]
     fn addresses_parse_in_both_spellings() {
         assert_eq!(parse_address("0x1040"), Some(0x1040));
