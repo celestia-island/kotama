@@ -45,8 +45,8 @@ impl Region {
 
 /// 枚举目标进程的可写区域（Linux = maps；Windows = VirtualQueryEx）。
 ///
-/// 这里**不筛区域大小**：超大区由调用方按 [`REGION_CHUNK_BYTES`] 分块读（同 `readable_regions`
-/// 的「Uncapped: 按块读」）。
+/// 这里**不筛区域大小**（同 `readable_regions` 的「Uncapped」）：扫描按 [`REGION_CHUNK_BYTES`]
+/// 分块读；快照把装不下的区跳过并计数（[`Snapshot::capture`]）。
 ///
 /// # Errors
 /// Linux maps 读取失败；Windows 区域枚举遇到不前进的异常布局时失败。
@@ -224,7 +224,7 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
     diff_capped(before, after).0
 }
 
-/// 两次快照的 diff，连同「变化表是否被报告上限截断」。
+/// 两次快照的 diff，连同「答案是否不完整」（变化表撞了报告上限，或某一侧的快照跳过了区）。
 ///
 /// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
 /// 当成「全部变化」。第二个分量说**答案不完整**：变化表撞了报告上限，或某一侧的快照
@@ -384,7 +384,7 @@ pub struct ScanSession {
     /// 保险丝静默丢候选是这类工具最常见的谎：不给标记，调用方会把
     /// 「200k 个候选」当成「全部候选」。续扫沿用首扫的这个事实（缺的候选不会回来）。
     pub truncated: bool,
-    /// 读不进来的**页**数（映射里的洞：退出的线程栈、被 trim 的堆、`[vvar]` 一类内核页）。
+    /// 读不进来的**页**数（映射里的洞：退出的线程栈、被 trim 的堆）。
     ///
     /// 与 `truncated` 分开记：一个是「上限截断」，一个是「地址空间里有读不到的地方」。
     /// 事实相同（候选集在这几页上不完整），原因不同，调用方要能分辨——把它们并成一个
@@ -1053,7 +1053,7 @@ mod tests {
         );
     }
 
-    /// 快照装不下的区：边界是「恰好一块」，且 `capture` 真的把它们计进 `skipped_regions`。
+    /// 快照装不下的区：边界是「恰好一块」，且计划把它们计数（`capture` 的读失败那半见 `read_planned` 的测试）。
     ///
     /// mutate: M139 (a snapshot skips a region without counting it).
     #[test]
