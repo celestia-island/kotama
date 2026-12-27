@@ -484,8 +484,10 @@ pub struct ScanOutcome {
     pub scan_id: String,
     /// 命中集（升序）。
     pub hits: Vec<kotama_host::scanner::ScanHit>,
-    /// 撞上命中上限——候选集不完整。
+    /// 撞上命中上限——候选集被上限截断。
     pub truncated: bool,
+    /// 读不进来的页数（合并区里的洞）：候选集在这几页上不完整，与 `truncated` 分开记。
+    pub unreadable_pages: usize,
 }
 
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
@@ -735,7 +737,7 @@ pub struct PtrScanOutcome {
 pub struct SnapshotDiffOutcome {
     /// 基线与现在之间值变化了的 8 字节字（按地址升序）。
     pub changes: Vec<kotama_host::scanner::Change>,
-    /// 变化表是否撞了 host 的报告上限而被截断。
+    /// 答案是否不完整：变化表撞了 host 的报告上限，或某一侧的快照跳过了区（太大 / 读不进来）。
     pub capped: bool,
 }
 /// 扫描值的类型别名（host 的 `scanner::Value`）。
@@ -1679,6 +1681,7 @@ impl Registry {
             scan_id: String::new(),
             hits: session.hits.clone(),
             truncated: session.truncated,
+            unreadable_pages: session.unreadable_pages,
         };
         // The scan lives in the registry, keyed by a scan id: scan_next takes
         // no session id, so the id has to carry its own lookup. The session id
@@ -1788,6 +1791,7 @@ impl Registry {
                 scan_id: scan_id.to_string(),
                 hits: session.hits.clone(),
                 truncated: session.truncated,
+                unreadable_pages: session.unreadable_pages,
             };
             let mut state = self.lock();
             let Some(stored) = state.scans.get_mut(scan_id) else {

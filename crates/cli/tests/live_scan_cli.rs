@@ -182,6 +182,7 @@ fn a_small_process_is_not_truncated_and_aligns_on_absolute_addresses() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"truncated\": false"), "{stdout}");
+    assert!(stdout.contains("\"unreadable_pages\""), "{stdout}");
     let count: usize = stdout
         .lines()
         .find(|line| line.contains("\"count\""))

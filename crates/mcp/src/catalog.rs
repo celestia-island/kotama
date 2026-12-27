@@ -149,7 +149,7 @@ pub fn tools() -> Vec<Tool> {
             "scan_start",
             Group::Scan,
             Some(ReadMemory),
-            "First scan of writable regions. kind: u32 | i32 | u64 | f32 | bytes.",
+            "First scan of writable regions. kind: u32 | i32 | u64 | f32 | bytes. Answers the hits, the count, the truncation flag (the hit cap) and unreadable_pages (pages the scan could not read).",
             json!({
                 "session_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["u32", "i32", "u64", "f32", "bytes"]},
@@ -162,7 +162,7 @@ pub fn tools() -> Vec<Tool> {
             "scan_next",
             Group::Scan,
             Some(ReadMemory),
-            "Narrow a scan. kind: unchanged | changed | increased | decreased; times repeats it with no pause. Returns the hits, the count and the truncation flag.",
+            "Narrow a scan. kind: unchanged | changed | increased | decreased; times repeats it with no pause. Returns the hits, the count, the truncation flag (the hit cap) and unreadable_pages (pages the scan could not read).",
             json!({
                 "scan_id": {"type": "string"},
                 "kind": {"type": "string", "enum": ["unchanged", "changed", "increased", "decreased"]},
@@ -175,7 +175,7 @@ pub fn tools() -> Vec<Tool> {
             "snapshot_diff",
             Group::Scan,
             Some(ReadMemory),
-            "Diff the session's writable-region baseline against now, as 8-byte words. The baseline is taken when scan_start runs and re-taken on each later scan_start; capped says whether the change list was cut at the limit.",
+            "Diff the session's writable-region baseline against now, as 8-byte words. The baseline is taken when scan_start runs and re-taken on each later scan_start; capped says the answer is incomplete: the change list was cut at the limit, or the baseline skipped a region (too big to snapshot, or unreadable).",
             json!({"session_id": {"type": "string"}}),
             &["session_id"],
             false,
