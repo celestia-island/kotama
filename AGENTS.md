@@ -49,8 +49,8 @@
   辅助函数的测试），`KOTAMA_ZIG` / `KOTAMA_WINE` 指向下文的路径。**多车道候选**（同一测试接受 msvc
   或 gnu 两对之一）按**存在性**探每条车道；一条都不在时才把 `fixture()` 问给**每台主机都能造**的那条
   车道——对造不出的车道问它会在回退之前就 panic，于是「缺的构建」与「走错车道」分得开。必答的是
-  **一整对**（映像 + 伴生 PDB，两者都须是普通文件、不跟随 symlink）：缺哪半点名哪半；不设
-  `KOTAMA_REQUIRE_FIXTURES` 则 skip，并在文案里说明是哪一半在。
+  **一整对**（映像 + 伴生 PDB，两者都须是普通文件、不跟随 symlink）：缺哪半点名哪半，半在位但不是
+  普通文件则报错点名那条车道的目录；不设 `KOTAMA_REQUIRE_FIXTURES` 则 skip，并在文案里说明是哪一半在。
 
 `ci.yml` 仅 `workflow_dispatch`（编译 + deny 道，自托管 runner）；`depspec-lint` / `family-versions` /
 `verify-versions` 在 `master` 推送时跑。

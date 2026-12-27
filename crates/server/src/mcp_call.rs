@@ -1612,14 +1612,14 @@ mod tests {
         (regular_file(exe) && paired).then(|| exe.to_path_buf())
     }
 
-    /// What a skip says when the image stands without its companion: the note
-    /// names the half that is there, so the line is not read as "no fixtures at
-    /// all". A function of the two halves, pinned by a test.
+    /// What a skip says about the half that stands: the note names it, so the
+    /// line is not read as "no fixtures at all". A function of the two halves,
+    /// pinned by a test.
     fn skip_note(image: bool, companion: bool) -> &'static str {
-        if image && !companion {
-            " (the GNU image stands without its companion)"
-        } else {
-            ""
+        match (image, companion) {
+            (true, false) => " (the GNU image stands without its companion)",
+            (false, true) => " (the GNU companion stands without its image)",
+            _ => "",
         }
     }
 
@@ -1659,6 +1659,9 @@ mod tests {
             );
             std::fs::remove_file(dir.0.join("loops.pdb")).expect("removes the symlink");
         }
+        // A companion alone is not a pair either: the image goes, the
+        // companion stays.
+        std::fs::write(dir.0.join("loops.pdb"), b"MSF").expect("leaves the companion standing");
         std::fs::remove_file(&exe).expect("removes the image");
         assert_eq!(pe_with_pdb(&exe), None, "a companion alone is not a pair");
     }
@@ -1672,8 +1675,11 @@ mod tests {
             skip_note(true, false),
             " (the GNU image stands without its companion)"
         );
+        assert_eq!(
+            skip_note(false, true),
+            " (the GNU companion stands without its image)"
+        );
         assert_eq!(skip_note(true, true), "");
-        assert_eq!(skip_note(false, true), "");
     }
     /// 与 registry 同一件事：这些测试读写**本进程**内存（`scan_start` 的基线是全进程
     /// 快照，`ptr_scan` 的夹具靠「窗口里没有别的槽」）。全进程快照会把夹具指针复制进堆，
@@ -5397,12 +5403,7 @@ mod tests {
         // at, which is what made the gate's own environment red here.
         let Some(path) = ["x86_64-windows-msvc/-O0", "x86_64-windows-gnu/-O2"]
             .into_iter()
-            .map(|dir| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../fixtures/generated")
-                    .join(dir)
-                    .join("loops.exe")
-            })
+            .map(|dir| fixture_root().join(dir).join("loops.exe"))
             .filter_map(|exe| pe_with_pdb(&exe))
             .next()
         else {
@@ -5414,10 +5415,12 @@ mod tests {
             let companion = fixture("x86_64-windows-gnu/-O2/loops.pdb");
             // Reaching the skip with the mode on means a half stood as something
             // other than a regular file (a directory the probe refused), which is
-            // a broken fixture tree rather than a lane answer.
-            debug_assert!(
+            // a broken fixture tree rather than a lane answer - and the question
+            // is answered here, not compiled away with the mode.
+            assert!(
                 !require_fixtures(),
-                "the required-fixture mode panics on a missing half before a skip"
+                "the required-fixture mode found no pair under {}; run tools/build_fixtures.py",
+                fixture_root().join("x86_64-windows-gnu/-O2").display()
             );
             eprintln!(
                 "skip: no PE fixture with a companion pdb{}",
