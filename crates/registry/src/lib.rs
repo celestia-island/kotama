@@ -898,7 +898,10 @@ fn plan_read_error(error: kotama_host::ReadModuleError) -> PlanError {
 /// `session_close` 今天不可用（面层按待裁拒绝），打开着的文件会话只增不减：每个
 /// 常驻 1× 文件大小（上限 `MAX_FILE_BYTES` = 256 MiB），十来个会话就能把内存吃光。
 /// 超过上限时**最久没被用到的会话先失忆**（它的下一次查询重新读、重新解析）。
-const PARSE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+///
+/// 这是**默认值**：部署可经 `Registry::with_parse_cache_cap` 换（`kotama serve` 读
+/// `KOTAMA_CONFIG` 的 `registry.parse_cache.bytes`）。
+pub const PARSE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// The registry.
 ///
@@ -1142,12 +1145,24 @@ fn companion_pdb(image: &std::path::Path) -> Option<FileReader> {
 }
 
 impl Registry {
-    /// An empty registry.
+    /// An empty registry with the default parse-cache cap.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_parse_cache_cap(PARSE_CACHE_BYTES)
+    }
+
+    /// An empty registry whose parse cache is capped at `cap` bytes (the sum of the
+    /// sessions' `LoadedModule::data`).
+    ///
+    /// The cap is a deployment parameter (`kotama serve` reads it from
+    /// `KOTAMA_CONFIG`), so it is set once here rather than changed while the
+    /// registry is in use. `0` caches no parse at all; the compiled default is
+    /// [`PARSE_CACHE_BYTES`].
+    #[must_use]
+    pub fn with_parse_cache_cap(cap: usize) -> Self {
         Self {
             scan_guard: Mutex::new(()),
-            parse_cache_cap: PARSE_CACHE_BYTES,
+            parse_cache_cap: cap,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 files: HashMap::new(),

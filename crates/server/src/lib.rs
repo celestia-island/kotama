@@ -55,5 +55,7 @@ pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
 pub use mcp_call::{tools_call, TOOLS_CALL};
 pub use mcp_face::{tools_list, TOOLS_LIST};
 pub use policy::{
-    from_config as bind_policy_from_config, BindPolicy, BindRefusal, PolicyConfigError,
+    from_config as bind_policy_from_config, parse_cache_bytes_from_store,
+    service_config_from_config, service_config_from_file, service_config_from_store, BindPolicy,
+    BindRefusal, PolicyConfigError, ServiceConfig, PARSE_CACHE_KEY,
 };

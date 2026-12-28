@@ -2,9 +2,15 @@
 //! HTTP - on a registry that starts empty. A session is opened through the
 //! face itself (`tools/call` `session_open`), never from the command line.
 //!
+//! The deployment parameters come from the family config file (`KOTAMA_CONFIG`)
+//! for both transports: `registry.parse_cache.bytes` caps the parse cache the
+//! registry starts with. A file that is there and wrong stops the command before
+//! anything is served.
+//!
 //! `--stdio` (the default) reads one JSON-RPC request per line on stdin and
 //! writes one reply per line on stdout until stdin ends. It binds no address,
-//! so no bind policy is consulted; stderr stays free for diagnostics.
+//! so no bind policy is consulted (the config file is still read for the
+//! parse-cache cap); stderr stays free for diagnostics.
 //!
 //! `--http <addr>` binds the address through the bind policy (`lan_only` unless
 //! the family config file names more, #259): loopback and the private ranges
@@ -23,7 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use kotama_registry::Registry;
-use kotama_server::{bind_policy_from_config, serve_http, serve_stdio};
+use kotama_server::{serve_http, serve_stdio, service_config_from_config};
 
 pub const USAGE: &str = concat!(
     "  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP).\n",
@@ -67,7 +73,14 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         index += 1;
     }
-    let registry = Arc::new(Registry::new());
+    let config = match service_config_from_config() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("kotama: serve: configuration: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let registry = Arc::new(Registry::with_parse_cache_cap(config.parse_cache_bytes));
     if stdio {
         return match serve_stdio(&registry) {
             Ok(()) => ExitCode::SUCCESS,
@@ -81,13 +94,7 @@ pub fn run(args: &[String]) -> ExitCode {
         eprintln!("kotama: serve needs --stdio or --http <addr>");
         return ExitCode::from(2);
     };
-    let policy = match bind_policy_from_config() {
-        Ok(policy) => policy,
-        Err(error) => {
-            eprintln!("kotama: serve: bind policy: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let policy = config.bind;
     // A multi-thread runtime, belt and braces with the face's own offload: the
     // handlers run on the blocking pool (`http.rs`'s `blocking`), so a slow
     // call - an `xref_query` over a large image is 80 s - never holds a runtime
