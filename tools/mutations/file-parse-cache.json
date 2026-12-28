@@ -34,8 +34,8 @@
     {
       "name": "M155 the late parse is written back to whatever entry holds the id",
       "file": "crates/registry/src/lib.rs",
-      "find": "                if entry.reference.path == file.reader.path() {\n                    entry.loaded = Some(FileLoaded {",
-      "repl": "                if true {\n                    entry.loaded = Some(FileLoaded {"
+      "find": "            let names_the_path = state\n                .files\n                .get(id)\n                .is_some_and(|entry| entry.reference.path == file.reader.path());",
+      "repl": "            let names_the_path = state.files.contains_key(id);"
     },
     {
       "name": "M156 the parse cache compares the length only",

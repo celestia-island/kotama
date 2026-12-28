@@ -2642,6 +2642,161 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
     );
 }
 
+/// 解析缓存有全局上限：打开着的文件会话不释放（`session_close` 仍不可用），每个常驻
+/// 1× 文件大小——超过上限时**最久没被用到的会话先失忆**，`close` 释放自己的份额。
+///
+/// mutate: M162 (the parse cache never evicts: it grows past its cap).
+/// mutate: M163 (a single parse over the cap is remembered anyway).
+/// mutate: M165 (close keeps the session's parse-cache account).
+/// mutate: M166 (re-remembering an id leaves its old account in the LRU list).
+/// mutate: M167 (an over-cap parse leaves the session's earlier parse cached).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_parse_cache_forgets_the_least_recently_used_session() {
+    let _serial = self_memory();
+    let me = std::env::current_exe().expect("this binary");
+    let bytes = std::fs::read(&me).expect("reads self");
+    let mut registry = Registry::new();
+    // A cap below one file: nothing is remembered.
+    registry.parse_cache_cap = 1;
+    let first = Scratch::new(&bytes);
+    registry.open_file("a", first.path()).expect("opens");
+    let (_file, probe) = registry.file_module("a").expect("parses");
+    let size = probe.data.len();
+    assert!(size > 1, "the image is bigger than a byte");
+    let (_file, again) = registry.file_module("a").expect("parses again");
+    assert!(
+        !std::sync::Arc::ptr_eq(&probe, &again),
+        "over the cap: not remembered"
+    );
+    assert!(
+        registry.lock().files.get("a").expect("a").loaded.is_none(),
+        "an over-cap parse leaves nothing behind (not even an older entry)"
+    );
+    // A cap that holds one file: the parse is remembered until it is hit again.
+    registry.parse_cache_cap = size + 1;
+    let (_file, warm) = registry.file_module("a").expect("parses");
+    let (_file, hit) = registry.file_module("a").expect("hits");
+    assert!(
+        std::sync::Arc::ptr_eq(&warm, &hit),
+        "under the cap: remembered"
+    );
+    // Re-remembering the same id (stamp moved) keeps one account, not two. The cap is
+    // raised so no eviction runs here: two accounts for one id have to show up directly.
+    registry.parse_cache_cap = 2 * size;
+    let retouch = std::fs::OpenOptions::new()
+        .write(true)
+        .open(first.path())
+        .expect("opens");
+    retouch
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+        .expect("moves the mtime");
+    drop(retouch);
+    let (_file, _moved) = registry.file_module("a").expect("parses the moved file");
+    {
+        let state = registry.lock();
+        let ids: Vec<&str> = state
+            .parse_cache_lru
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["a"],
+            "one account per session, however often it parses"
+        );
+    }
+    // A parse over the cap drops the session's earlier parse too: its account is gone, so
+    // the old module must not stay cached outside the books.
+    registry.parse_cache_cap = 1;
+    let retouch_over = std::fs::OpenOptions::new()
+        .write(true)
+        .open(first.path())
+        .expect("opens");
+    retouch_over
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .expect("moves the mtime again");
+    drop(retouch_over);
+    let (_file, _oversize) = registry.file_module("a").expect("parses the changed file");
+    assert!(registry.lock().files.get("a").expect("a").loaded.is_none());
+
+    registry.parse_cache_cap = size + 1;
+    // b's parse evicts a (the oldest one), so a has to parse fresh below.
+    let (_file, reloaded) = registry.file_module("a").expect("parses again");
+    let other = Scratch::new(&bytes);
+    registry.open_file("b", other.path()).expect("opens");
+    let (_file, _b) = registry.file_module("b").expect("parses");
+    let (_file, after) = registry.file_module("a").expect("parses again");
+    assert!(
+        !std::sync::Arc::ptr_eq(&reloaded, &after),
+        "the least recently used session was evicted"
+    );
+    // A close releases the session's share of the budget.
+    assert!(registry.close("a"), "closes");
+    assert!(
+        registry.lock().parse_cache_lru.is_empty(),
+        "close drops a's parse-cache account"
+    );
+}
+
+/// 命中把会话移到最新端，所以下一轮淘汰的是另一个（不是只有直接调 `touch_parse` 才算数——
+/// 这里走的是 `file_module` 真正的命中路径）。
+///
+/// mutate: M164 (a cache hit does not touch the LRU order).
+#[cfg(target_os = "linux")]
+#[test]
+fn the_parse_cache_hit_bumps_the_session_ahead_of_the_next_eviction() {
+    let _serial = self_memory();
+    let me = std::env::current_exe().expect("this binary");
+    let bytes = std::fs::read(&me).expect("reads self");
+    let mut registry = Registry::new();
+    registry.parse_cache_cap = 1;
+    let probe = Scratch::new(&bytes);
+    registry.open_file("a", probe.path()).expect("opens");
+    let (_file, one) = registry.file_module("a").expect("parses");
+    let size = one.data.len();
+    // A cap for two files, three sessions: after a hit, the unhit one goes.
+    registry.parse_cache_cap = 2 * size;
+    let (_file, a1) = registry.file_module("a").expect("parses");
+    let b = Scratch::new(&bytes);
+    registry.open_file("b", b.path()).expect("opens");
+    let (_file, b1) = registry.file_module("b").expect("parses");
+    // The hit: a moves to the newest end, b is now the oldest.
+    let (_file, a2) = registry.file_module("a").expect("hits");
+    assert!(std::sync::Arc::ptr_eq(&a1, &a2), "a is cached");
+    let c = Scratch::new(&bytes);
+    registry.open_file("c", c.path()).expect("opens");
+    let (_file, _c1) = registry.file_module("c").expect("parses");
+    let (_file, a3) = registry.file_module("a").expect("still cached");
+    assert!(
+        std::sync::Arc::ptr_eq(&a2, &a3),
+        "the hit session survived the eviction"
+    );
+    let (_file, b2) = registry.file_module("b").expect("parses again");
+    assert!(
+        !std::sync::Arc::ptr_eq(&b1, &b2),
+        "the session that was not touched got evicted"
+    );
+}
+
+/// LRU 序本身：命中把会话移到最新端（下一轮淘汰的是更早的那个）。
+#[cfg(target_os = "linux")]
+#[test]
+fn the_parse_cache_hit_moves_the_session_to_the_newest_end() {
+    let registry = Registry::new();
+    {
+        let mut state = registry.lock();
+        state.parse_cache_lru = vec![("a".to_string(), 5), ("b".to_string(), 5)];
+        state.touch_parse("a");
+        let order: Vec<&str> = state
+            .parse_cache_lru
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(order, vec!["b", "a"], "a hit moves the session to the end");
+    }
+}
+
 /// A file session parses its file **once per stamp**: reading and parsing an
 /// image per call was 5 s of every tool call on a big file. A file that changed
 /// is parsed again - the cache keys on the handle's size and mtime.
