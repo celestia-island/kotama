@@ -21,8 +21,26 @@
     {
       "name": "M163 a single parse over the cap is remembered anyway",
       "file": "crates/registry/src/lib.rs",
-      "find": "        if size > cap {\n            return;\n        }",
+      "find": "        if size > cap {\n            // Too big to keep: no account, and any older parse of this session goes too -\n            // otherwise it would sit outside the books.\n            if let Some(entry) = self.files.get_mut(id) {\n                entry.loaded = None;\n            }\n            return;\n        }",
       "repl": "        if size > usize::MAX {\n            return;\n        }"
+    },
+    {
+      "name": "M164 a cache hit does not touch the LRU order",
+      "file": "crates/registry/src/lib.rs",
+      "find": "            if hit.is_some() {\n                state.touch_parse(id);\n            }",
+      "repl": "            let _ = hit.is_some();"
+    },
+    {
+      "name": "M165 close keeps the session's parse-cache account",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        if file {\n            state.forget_parse(id);\n        }",
+      "repl": "        let _ = file;"
+    },
+    {
+      "name": "M166 re-remembering an id leaves its old account in the LRU list",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        let size = loaded.module.data.len();\n        self.forget_parse(id);\n        if size > cap {",
+      "repl": "        let size = loaded.module.data.len();\n        if size > cap {"
     }
   ]
 }

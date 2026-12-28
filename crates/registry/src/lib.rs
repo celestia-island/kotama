@@ -934,6 +934,11 @@ impl State {
         let size = loaded.module.data.len();
         self.forget_parse(id);
         if size > cap {
+            // Too big to keep: no account, and any older parse of this session goes too -
+            // otherwise it would sit outside the books.
+            if let Some(entry) = self.files.get_mut(id) {
+                entry.loaded = None;
+            }
             return;
         }
         self.parse_cache_lru.push((id.to_owned(), size));
@@ -1372,9 +1377,10 @@ impl Registry {
     ///
     /// The kept module holds the file's own bytes (`LoadedModule::data`), so an open
     /// file session keeps one file's size in memory - up to [`MAX_FILE_BYTES`]. There
-    /// is no cross-session sharing, but the total is capped at `PARSE_CACHE_BYTES`
-    /// (256 MiB): over the cap the least recently used session forgets its parse and
-    /// reads again on its next query. `close` releases the session's share.
+    /// is no cross-session sharing, but the total (counted over that `data`) is capped
+    /// at `PARSE_CACHE_BYTES` (256 MiB): over the cap the least recently used session
+    /// forgets its parse and reads again on its next query. A single parse larger than
+    /// the cap is not kept at all. `close` releases the session's share.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door), plus
