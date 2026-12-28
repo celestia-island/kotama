@@ -183,8 +183,6 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
 /// test needs no `unsafe` (the CLI crate has none, and the workspace lint
 /// keeps it that way).
 fn sigint(child: &std::process::Child) -> std::io::Result<()> {
-    // `sh` carries `kill` as a builtin: the image the test runs in has no
-    // `/usr/bin/kill` binary, and a builtin keeps the helper portable.
     let status = std::process::Command::new("sh")
         .args(["-c", "kill -INT \"$1\"", "sh", &child.id().to_string()])
         .status()?;
@@ -334,9 +332,6 @@ fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
     let output = child.wait_with_output().expect("waits");
     assert!(output.status.success(), "{output:?}");
 }
-/// A config file whose `registry.parse_cache.bytes` is not a byte count stops
-/// `serve` before anything is served: exit 1, the key named on stderr, nothing on
-/// stdout.
 #[test]
 fn a_bad_parse_cache_value_stops_serve_before_serving() {
     let path =
@@ -358,8 +353,6 @@ fn a_bad_parse_cache_value_stops_serve_before_serving() {
     assert!(outcome.stdout.is_empty(), "nothing is served");
 }
 
-/// A named cap leaves the stdio transport serving: the config is read before the
-/// registry starts, and a good value serves the face as before.
 #[test]
 fn a_named_parse_cache_cap_serves_stdio_as_before() {
     let path = std::env::temp_dir().join(format!("kotama-serve-cap-{}.toml", std::process::id()));
