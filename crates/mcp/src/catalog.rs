@@ -188,7 +188,17 @@ pub fn tools() -> Vec<Tool> {
             json!({
                 "session_id": {"type": "string"},
                 "address_ref": {"type": "string", "description": "a prior hit's reference"},
-                "depth": {"type": "integer", "minimum": 1, "maximum": 7}
+                "depth": {"type": "integer", "minimum": 1, "maximum": 7},
+                "max_slots": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "index at most this many slots (default 100000000); the scan stops there and sets slots_truncated"
+                },
+                "max_visits": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "expand at most this many address x slot pairs (default 2000000); the walk stops there and sets visits_truncated"
+                }
             }),
             &["session_id", "address_ref"],
             false,

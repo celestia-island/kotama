@@ -1408,8 +1408,33 @@ fn ptr_scan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErro
     if !(1..=7).contains(&depth) {
         return Err(JsonRpcError::invalid_params("ptr_scan: depth is 1..=7"));
     }
+    // Optional budgets. The defaults cut a live scan of a big process (max_slots
+    // 100M slots is 763 MiB of address space; max_visits 2M pairs), so a caller that
+    // knows the process can name its own - and the answer says which budget was hit.
+    let budget = |key: &str| -> Result<Option<usize>, JsonRpcError> {
+        match arguments.get(key) {
+            None => Ok(None),
+            Some(value) => {
+                let number = value.as_u64().ok_or_else(|| {
+                    JsonRpcError::invalid_params(&format!(
+                        "ptr_scan: {key} must be a non-negative integer"
+                    ))
+                })?;
+                usize::try_from(number).map(Some).map_err(|_| {
+                    JsonRpcError::invalid_params(&format!("ptr_scan: {key} is too large"))
+                })
+            }
+        }
+    };
+    let mut options = kotama_registry::PointerScanOptions::default();
+    if let Some(slots) = budget("max_slots")? {
+        options.max_slots = slots;
+    }
+    if let Some(visits) = budget("max_visits")? {
+        options.max_visits = visits;
+    }
     let outcome = registry
-        .ptr_scan(session_id, target, depth as usize)
+        .ptr_scan_with(session_id, target, depth as usize, &options)
         .map_err(|error| match error {
             kotama_registry::ScanError::Host(_) => {
                 JsonRpcError::invalid_params("ptr_scan: the scan failed")
@@ -4810,6 +4835,7 @@ mod tests {
                 &registry,
                 &json!({ "name": "ptr_scan", "arguments": {
                 "session_id": session_id, "address_ref": format!("0x{address:x}"), "depth": 2,
+                "max_slots": 4_000_000_000u64, "max_visits": 1_000_000_000u64,
             } }),
             )
             .expect("scans"),
@@ -4822,8 +4848,8 @@ mod tests {
             "the anchor is a stable identity: {out}"
         );
         assert_eq!(out["count"].as_u64(), Some(chains.len() as u64));
-        assert!(out["slots_truncated"].is_boolean(), "{out}");
-        assert!(out["visits_truncated"].is_boolean(), "{out}");
+        assert_eq!(out["slots_truncated"].as_bool(), Some(false), "{out}");
+        assert_eq!(out["visits_truncated"].as_bool(), Some(false), "{out}");
         assert!(out["unreadable_pages"].is_u64(), "{out}");
         let bad = tools_call(
             &registry,
@@ -4841,6 +4867,58 @@ mod tests {
         )
         .expect_err("depth over the cap");
         assert!(format!("{deep:?}").contains("at most 7"), "{deep:?}");
+        let starved = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "ptr_scan", "arguments": {
+                "session_id": session_id, "address_ref": format!("0x{address:x}"), "max_slots": 0,
+            } }),
+            )
+            .expect("scans with no slots"),
+        );
+        assert_eq!(
+            starved["slots_truncated"].as_bool(),
+            Some(true),
+            "{starved}"
+        );
+        assert_eq!(starved["count"].as_u64(), Some(0), "{starved}");
+        let negative = tools_call(
+            &registry,
+            &json!({ "name": "ptr_scan", "arguments": {
+            "session_id": session_id, "address_ref": format!("0x{address:x}"), "max_slots": -1,
+        } }),
+        )
+        .expect_err("negative budget");
+        assert!(
+            format!("{negative:?}").contains("max_slots")
+                && format!("{negative:?}").contains("at least 0"),
+            "{negative:?}"
+        );
+        let starved_visits = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "ptr_scan", "arguments": {
+                "session_id": session_id, "address_ref": format!("0x{address:x}"),
+                "max_slots": 4_000_000_000u64, "max_visits": 0,
+            } }),
+            )
+            .expect("scans with no visits"),
+        );
+        assert_eq!(
+            starved_visits["visits_truncated"].as_bool(),
+            Some(true),
+            "{starved_visits}"
+        );
+        assert_eq!(
+            starved_visits["slots_truncated"].as_bool(),
+            Some(false),
+            "{starved_visits}"
+        );
+        assert_eq!(
+            starved_visits["count"].as_u64(),
+            Some(0),
+            "{starved_visits}"
+        );
         SLOT.store(0, Ordering::SeqCst);
         drop(target);
     }

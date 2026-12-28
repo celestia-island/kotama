@@ -26,7 +26,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kotama_host::control::Session;
-use kotama_host::pointer::PointerScanOptions;
 use kotama_proto::{Capability, Grant, SessionRef, TargetRef};
 use serde::{Deserialize, Serialize};
 
@@ -511,6 +510,9 @@ pub struct ScanOutcome {
     pub unreadable_pages: usize,
 }
 
+/// 指针扫描选项的别名（host 的 `pointer::PointerScanOptions`）：`ptr_scan_with` 与
+/// 面（MCP `ptr_scan` 的可选 `max_slots` / `max_visits`）都按它填。
+pub use kotama_host::pointer::PointerScanOptions;
 /// 扫描谓词的别名（host 的 `scanner::Predicate`）。
 pub use kotama_host::scanner::Predicate as ScanPredicate;
 pub use kotama_host::EvidenceOrigin;
