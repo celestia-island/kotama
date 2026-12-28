@@ -132,24 +132,56 @@ fn region_fits_a_snapshot(region: Region) -> bool {
     region.size() <= REGION_CHUNK_BYTES
 }
 
-/// 读计划里的区：读不进来的记进跳过数——纯函数（读由调用方给），脱离进程可测。
-fn read_planned<F>(kept: &[Region], read: F) -> (BTreeMap<u64, Vec<u8>>, usize)
+/// 读计划里的区：整读失败就按页重试，洞两边的页各自连成段；**一页都读不进来**的区才记跳过数——纯函数（读由调用方给），脱离进程可测。
+///
+/// 调用方的 `read` 是要么给满 `len`、要么拒绝（生产是 `read_exact_at` 语义）。万一短读，
+/// 这里按**实际读到的长度**前进，段内地址随之后移——不据此做假设，也不替它补齐。
+fn read_planned<F>(kept: &[Region], read: F) -> (BTreeMap<u64, Vec<u8>>, usize, usize)
 where
     F: Fn(u64, usize) -> Option<Vec<u8>>,
 {
-    let mut regions = BTreeMap::new();
+    let mut runs: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut skipped = 0;
+    let mut unreadable_pages = 0;
     for &region in kept {
         let size = usize::try_from(region.size()).unwrap_or(usize::MAX);
-        match read(region.start, size) {
-            Some(bytes) => {
-                regions.insert(region.start, bytes);
+        if let Some(bytes) = read(region.start, size) {
+            runs.insert(region.start, bytes);
+            continue;
+        }
+        // 整读失败不等于整区不可读：合并区里有洞（退出的线程栈、被 trim 的堆），
+        // 按页重试——与扫描同一规则——洞两边的页各自连成段，只丢洞里那几页。
+        let before = runs.len();
+        let mut at = region.start;
+        let mut run: Option<(u64, Vec<u8>)> = None;
+        while at < region.end {
+            let len = usize::try_from((region.end - at).min(PAGE_BYTES)).unwrap_or(usize::MAX);
+            match read(at, len) {
+                Some(bytes) if !bytes.is_empty() => {
+                    let (start, mut held) = run.take().unwrap_or((at, Vec::new()));
+                    let step = u64::try_from(bytes.len()).unwrap_or(len as u64);
+                    held.extend_from_slice(&bytes);
+                    run = Some((start, held));
+                    at += step;
+                }
+                _ => {
+                    if let Some((start, held)) = run.take() {
+                        runs.insert(start, held);
+                    }
+                    unreadable_pages += 1;
+                    at += len as u64;
+                }
             }
-            // 读不进来的区同样不在快照里：与「太大」一起记进跳过数，别让它默默缺席。
-            None => skipped += 1,
+        }
+        if let Some((start, held)) = run.take() {
+            runs.insert(start, held);
+        }
+        // 一页都没读到的区才是「读不进来」：与「太大」一起记进跳过数，别让它默默缺席。
+        if runs.len() == before {
+            skipped += 1;
         }
     }
-    (regions, skipped)
+    (runs, skipped, unreadable_pages)
 }
 
 /// 快照的计划：留下能整区存的区，并数出因太大而跳过的——纯函数，脱离进程可测。
@@ -170,35 +202,42 @@ fn snapshot_plan(regions: &[Region]) -> (Vec<Region>, usize) {
 /// 一次区域快照（区域起始地址 → 字节）。
 #[derive(Default)]
 pub struct Snapshot {
-    /// 地址 → 区域字节。
-    pub regions: BTreeMap<u64, Vec<u8>>,
-    /// **不在快照里的区域数**：比一块还大的、以及读不进来的（都不在 `regions` 里）。
+    /// 段起始地址（页对齐）→ **可读连续段**的字节。
+    ///
+    /// 一个区整读成功就是一段；整读失败时按页重试（与扫描同一规则），洞——退出的线程
+    /// 栈、被 trim 的堆——把区切成几段，洞的页不在任何段里。
+    pub runs: BTreeMap<u64, Vec<u8>>,
+    /// **不在快照里的区域数**：比一块还大的、以及**一页都读不进来**的（都不在 `runs` 里）。
     ///
     /// 扫描按块读、不设区域上限（见 [`REGION_CHUNK_BYTES`]），但快照是**整区**存字节：把
     /// 一片 1 GiB 的堆搬进宿主内存不是这个工具该干的事。所以快照仍按块大小设界，
     /// 跳过的区域在这里记账，`diff_capped` 据此置 `capped`——候选/变化集不完整就要说出来。
     skipped_regions: usize,
+    /// 读不进来的**页**数（洞）。它们不在 `runs` 里，所以那几页的变化是**未知**——
+    /// `diff_capped` 据此置 `capped`：别把「没读到」说成「没变」。
+    unreadable_pages: usize,
 }
 
 impl Snapshot {
-    /// 抓取当前所有可写区域的快照（单区域读取失败 = 跳过，竞争窗口内被 munmap 属常态）。
+    /// 抓取当前所有可写区域的快照（整读失败按页重试；一页都读不进来的区 = 跳过，竞争窗口内被 munmap 属常态）。
     ///
     /// # Errors
     /// 区域枚举失败。
     pub fn capture(process: &TargetProcess) -> Result<Self, HostError> {
         let (kept, plan_skipped) = snapshot_plan(&writable_regions(process)?);
-        let (regions, read_skipped) =
+        let (runs, read_skipped, unreadable_pages) =
             read_planned(&kept, |at, take| process.read_absolute(at, take).ok());
         Ok(Self {
-            regions,
+            runs,
             skipped_regions: plan_skipped + read_skipped,
+            unreadable_pages,
         })
     }
 
     /// 读取快照里某地址的 `N` 字节。
     #[must_use]
     pub fn read(&self, address: u64, length: usize) -> Option<&[u8]> {
-        let (&start, bytes) = self.regions.range(..=address).next_back()?;
+        let (&start, bytes) = self.runs.range(..=address).next_back()?;
         let offset = usize::try_from(address - start).ok()?;
         bytes.get(offset..offset.checked_add(length)?)
     }
@@ -224,41 +263,101 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
     diff_capped(before, after).0
 }
 
-/// 两次快照的 diff，连同「答案是否不完整」（变化表撞了报告上限，或某一侧的快照跳过了区）。
+/// 两次快照的 diff，连同「答案是否不完整」。
 ///
 /// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
-/// 当成「全部变化」。第二个分量说**答案不完整**：变化表撞了报告上限，或某一侧的快照
-/// 跳过了区（太大 / 读不进来）——两种原因共用一个旗，原因在 `capped` 的调用方文档里。
+/// 当成「全部变化」。第二个分量说**答案不完整**，四个来源共用一个旗：变化表撞了报告上限；
+/// 某一侧的快照跳过了区（太大 / 一页都读不进来）；某一侧有读不进来的页；或**基线里**有
+/// 段没被完整地比过（现在被 munmap 了、被裁短了）——那截字节是**未知**，既不能当「没变」
+/// 也不能当「变了」。只在**新**一侧出现的段不算：那是新分配的内存，本表从不报它。
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
-    // 两个来源都算「不完整」：变化表撞了 `MAX_DIFF_REPORT`，或某一侧的快照跳过了区（太大 / 读不进来）。
-    let mut capped = before.skipped_regions > 0 || after.skipped_regions > 0;
-    'regions: for (&start, old_bytes) in &before.regions {
-        let Some(new_bytes) = after.regions.get(&start) else {
-            continue;
-        };
-        let common = old_bytes.len().min(new_bytes.len()) / 8 * 8;
-        for offset in (0..common).step_by(8) {
-            let mut old_word = [0u8; 8];
-            let mut new_word = [0u8; 8];
-            old_word.copy_from_slice(&old_bytes[offset..offset + 8]);
-            new_word.copy_from_slice(&new_bytes[offset..offset + 8]);
+    // 四个来源都算「答案不完整」：变化表撞了 `MAX_DIFF_REPORT`；某一侧的快照跳过了区
+    // （太大 / 一页都读不进来）；某一侧有读不进来的页；或基线里有段没被比满——那截
+    // 字节是**未知**，不是没变。
+    let mut capped = before.skipped_regions > 0
+        || after.skipped_regions > 0
+        || before.unreadable_pages > 0
+        || after.unreadable_pages > 0;
+    // 段与段之间至少隔着一个洞：写区列表只合并首尾相接的 VMA，页级重试又只在读失败处断开，
+    // 所以相邻段不可能存在——8 字节字不会横跨两段而落在缝里。
+    fn spans(snapshot: &Snapshot) -> Vec<(u64, u64, &[u8])> {
+        let spans: Vec<(u64, u64, &[u8])> = snapshot
+            .runs
+            .iter()
+            .map(|(&start, bytes)| (start, start + bytes.len() as u64, bytes.as_slice()))
+            .collect();
+        debug_assert!(
+            spans.windows(2).all(|pair| pair[0].1 < pair[1].0),
+            "runs never touch: a hole separates them"
+        );
+        debug_assert!(
+            spans.iter().all(|(start, _, _)| start % 8 == 0),
+            "a run starts on an 8-byte boundary, so its words line up"
+        );
+        spans
+    }
+    let (old, new) = (spans(before), spans(after));
+    // 只比**两边都读得到**的地址：一段只在一边出现（洞、基线里被 munmap 的线程栈、
+    // 被裁短的堆）时，那段字节是**未知**——不能当「没变」，也不能当「变了」。
+    // 所以基线里每个段记下它被比较了多少字节；比不满的段让答案不完整（见下面的 `short`）。
+    // **只有基线这一侧算**：基线里没有的地址（新出现的映射）本就不是这张表承诺要报的东西，
+    // 把它们记成「未知」会让活体目标上 `capped` 几乎恒真（adv R2 实测：40 ms 的堆 churn 就多出
+    // 12 个新段）。
+    let mut old_covered = vec![0u64; old.len()];
+    let (mut i, mut j) = (0usize, 0usize);
+    'spans: while i < old.len() && j < new.len() {
+        let (old_start, old_end, old_bytes) = old[i];
+        let (new_start, new_end, new_bytes) = new[j];
+        // 段起点页对齐，交叠起点因而同样对齐；8 字节字按**绝对地址**对齐着比。
+        let from = old_start.max(new_start).next_multiple_of(8);
+        let to = old_end.min(new_end);
+        let mut at = from;
+        let mut compared = 0u64;
+        while at + 8 <= to {
+            let old_at = usize::try_from(at - old_start).unwrap_or(usize::MAX);
+            let new_at = usize::try_from(at - new_start).unwrap_or(usize::MAX);
+            let (Some(old_word), Some(new_word)) = (
+                old_bytes.get(old_at..old_at + 8),
+                new_bytes.get(new_at..new_at + 8),
+            ) else {
+                break;
+            };
             if old_word != new_word {
+                let mut old_raw = [0u8; 8];
+                old_raw.copy_from_slice(old_word);
+                let mut new_raw = [0u8; 8];
+                new_raw.copy_from_slice(new_word);
                 out.push(Change {
-                    address: start + offset as u64,
-                    old: u64::from_le_bytes(old_word),
-                    new: u64::from_le_bytes(new_word),
+                    address: at,
+                    old: u64::from_le_bytes(old_raw),
+                    new: u64::from_le_bytes(new_raw),
                 });
                 if out.len() >= MAX_DIFF_REPORT {
                     capped = true;
-                    // Both loops: the cap is on the list, not on each region.
-                    break 'regions;
+                    // Both loops: the cap is on the list, not on each run.
+                    break 'spans;
                 }
             }
+            at += 8;
+            compared += 8;
+        }
+        old_covered[i] += compared;
+        if old_end <= new_end {
+            i += 1;
+        } else {
+            j += 1;
         }
     }
-    out.sort_by_key(|change| change.address);
+    // 基线里有段没被比满：那截字节是未知（现在没有对应 / 被裁短 / 现在是洞）。答案因此不完整。
+    let short = |spans: &[(u64, u64, &[u8])], covered: &[u64]| {
+        spans
+            .iter()
+            .zip(covered)
+            .any(|((start, end, _), seen)| *seen < (end - start) / 8 * 8)
+    };
+    capped = capped || short(&old, &old_covered);
     (out, capped)
 }
 
@@ -704,12 +803,14 @@ mod tests {
     fn a_diff_past_the_report_cap_says_so() {
         let region_start = 0x10_000;
         let mut before = Snapshot {
-            regions: std::collections::BTreeMap::new(),
+            runs: std::collections::BTreeMap::new(),
             skipped_regions: 0,
+            unreadable_pages: 0,
         };
         let mut after = Snapshot {
-            regions: std::collections::BTreeMap::new(),
+            runs: std::collections::BTreeMap::new(),
             skipped_regions: 0,
+            unreadable_pages: 0,
         };
         // Every word differs: one more than the cap, so the cap is hit.
         let words = MAX_DIFF_REPORT + 1;
@@ -719,22 +820,14 @@ mod tests {
             old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
             new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
         }
-        before.regions.insert(region_start, old_bytes);
-        after.regions.insert(region_start, new_bytes);
+        before.runs.insert(region_start, old_bytes);
+        after.runs.insert(region_start, new_bytes);
         let (changes, capped) = diff_capped(&before, &after);
         assert!(capped, "one past the cap is capped");
         assert_eq!(changes.len(), MAX_DIFF_REPORT);
         // Under the cap, the flag is false and nothing is lost.
-        after
-            .regions
-            .get_mut(&region_start)
-            .unwrap()
-            .truncate(8 * 3);
-        before
-            .regions
-            .get_mut(&region_start)
-            .unwrap()
-            .truncate(8 * 3);
+        after.runs.get_mut(&region_start).unwrap().truncate(8 * 3);
+        before.runs.get_mut(&region_start).unwrap().truncate(8 * 3);
         let (changes, capped) = diff_capped(&before, &after);
         assert!(!capped, "three words are under the cap");
         assert_eq!(changes.len(), 3);
@@ -745,12 +838,14 @@ mod tests {
     #[test]
     fn a_diff_past_the_cap_stops_at_the_cap_across_regions() {
         let mut before = Snapshot {
-            regions: std::collections::BTreeMap::new(),
+            runs: std::collections::BTreeMap::new(),
             skipped_regions: 0,
+            unreadable_pages: 0,
         };
         let mut after = Snapshot {
-            regions: std::collections::BTreeMap::new(),
+            runs: std::collections::BTreeMap::new(),
             skipped_regions: 0,
+            unreadable_pages: 0,
         };
         // Three regions, each with more changes than the cap on its own.
         for region in 0..3u64 {
@@ -762,8 +857,8 @@ mod tests {
                 old_bytes.extend_from_slice(&(index as u64).to_le_bytes());
                 new_bytes.extend_from_slice(&(!(index as u64)).to_le_bytes());
             }
-            before.regions.insert(start, old_bytes);
-            after.regions.insert(start, new_bytes);
+            before.runs.insert(start, old_bytes);
+            after.runs.insert(start, new_bytes);
         }
         let (changes, capped) = diff_capped(&before, &after);
         assert!(capped);
@@ -774,39 +869,57 @@ mod tests {
         );
     }
 
-    /// 输出按地址升序——这是契约。夹具让区域 A 的第二个变化（0x1010）在
-    /// 区域 B 的变化（0x1008）**之前**被访问（地址却更大）：BTreeMap 先走 A 再走
-    /// B，收集序是 0x1000, 0x1010, 0x1008，尾排序把它理成地址序。
+    /// **基线**有、现在没有（或没比满）的段：那截字节是未知——不报变化，但答案必须承认自己不完整；只在新增侧出现的段不算（见下）。
     ///
-    /// mutate: no-sort (dropping the final sort hands the caller an unsorted list).
+    /// mutate: M148 (a run nobody compared does not make the answer incomplete).
+    /// mutate: M149 (a run counts as compared even when only part of it was).
+    /// mutate: M151 (a run that only appeared makes the answer incomplete).
+    #[test]
+    fn a_diff_says_so_when_a_region_run_has_no_counterpart() {
+        let mut before = Snapshot::default();
+        before.runs.insert(0x8000, vec![0u8; 16]);
+        // Identical snapshots say nothing is unknown.
+        let mut copy = Snapshot::default();
+        copy.runs.insert(0x8000, vec![0u8; 16]);
+        assert!(!diff_capped(&before, &copy).1, "identical is complete");
+        assert!(!diff_capped(&Snapshot::default(), &Snapshot::default()).1);
+        // A run that only the **new** side has is not unknown: those bytes did not exist in
+        // the baseline, and this list never promised to report new memory. Counting them made
+        // `capped` almost always true on a live target (M151).
+        let mut grown = Snapshot::default();
+        grown.runs.insert(0x8000, vec![0u8; 16]);
+        grown.runs.insert(0x9000, vec![0u8; 16]);
+        let (changes, capped) = diff_capped(&before, &grown);
+        assert!(changes.is_empty(), "the shared run did not change");
+        assert!(!capped, "a run that only appeared is not a missing answer");
+        // A baseline run with no counterpart now (a thread stack that went away): unknown.
+        let (changes, capped) = diff_capped(&grown, &before);
+        assert!(changes.is_empty(), "nothing is compared");
+        assert!(capped, "a baseline run with no counterpart is unknown");
+        // A baseline run that got shorter (a trimmed heap): the missing tail is unknown.
+        let mut trimmed = Snapshot::default();
+        trimmed.runs.insert(0x8000, vec![0u8; 8]);
+        let (changes, capped) = diff_capped(&before, &trimmed);
+        assert!(changes.is_empty());
+        assert!(capped, "a shortened run leaves its tail unknown");
+    }
+    /// 输出按地址升序——这是契约。两个段（中间一个洞）各有一处变化，答案必须按地址排。
     #[test]
     fn diff_answers_in_address_order() {
-        let mut before = Snapshot {
-            regions: std::collections::BTreeMap::new(),
-            skipped_regions: 0,
-        };
-        let mut after = Snapshot {
-            regions: std::collections::BTreeMap::new(),
-            skipped_regions: 0,
-        };
-        // A spans 0x1000..0x1018 (three words); its first and third word change.
-        let mut a_after = vec![1u8; 8];
-        a_after.extend_from_slice(&[0u8; 8]);
-        a_after.extend_from_slice(&[4u8; 8]);
-        before.regions.insert(0x1000, vec![0u8; 24]);
-        after.regions.insert(0x1000, a_after);
-        // B starts inside A at 0x1008; its first word changes.
-        let mut b_after = vec![2u8; 8];
-        b_after.extend_from_slice(&[0u8; 8]);
-        before.regions.insert(0x1008, vec![0u8; 16]);
-        after.regions.insert(0x1008, b_after);
+        let mut before = Snapshot::default();
+        let mut after = Snapshot::default();
+        // Two runs, a hole between them, one changed word in each.
+        before.runs.insert(0x1000, vec![0u8; 16]);
+        let mut first = vec![0u8; 16];
+        first[8] = 1;
+        after.runs.insert(0x1000, first);
+        before.runs.insert(0x3000, vec![0u8; 32]);
+        let mut second = vec![0u8; 32];
+        second[16] = 2;
+        after.runs.insert(0x3000, second);
         let changes = diff(&before, &after);
         let addresses: Vec<u64> = changes.iter().map(|change| change.address).collect();
-        assert_eq!(
-            addresses,
-            vec![0x1000, 0x1008, 0x1010],
-            "by address, whatever order the regions were visited in"
-        );
+        assert_eq!(addresses, vec![0x1008, 0x3010], "by address, run after run");
     }
 
     /// 一个没有地址空间的目标不是「没有可扫描区域」。exec 之后或者僵尸状态下，
@@ -866,16 +979,30 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_read_spans_regions() {
-        let mut regions = BTreeMap::new();
-        regions.insert(0x1000u64, vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
+    fn snapshot_read_spans_one_region_run_at_a_time() {
+        let mut runs = BTreeMap::new();
+        runs.insert(0x1000u64, vec![1u8, 2, 3, 4, 5, 6, 7, 8]);
+        runs.insert(0x2000u64, vec![9u8; 8]);
         let snapshot = Snapshot {
-            regions,
+            runs,
             skipped_regions: 0,
+            unreadable_pages: 0,
         };
         assert_eq!(snapshot.read(0x1002, 3), Some(&[3u8, 4, 5][..]));
         assert_eq!(snapshot.read(0x0fff, 1), None);
         assert_eq!(snapshot.read(0x1008, 1), None);
+        // Across the hole it refuses: a window is never stitched together from two runs.
+        assert_eq!(
+            snapshot.read(0x1006, 4),
+            None,
+            "0x1006..0x100a leaves the run"
+        );
+        assert_eq!(
+            snapshot.read(0x1ffc, 8),
+            None,
+            "0x1ffc..0x2004 crosses the hole"
+        );
+        assert_eq!(snapshot.read(0x2000, 8), Some(&[9u8; 8][..]));
     }
 
     #[test]
@@ -891,12 +1018,14 @@ mod tests {
         });
         let changes = diff(
             &Snapshot {
-                regions: before,
+                runs: before,
                 skipped_regions: 0,
+                unreadable_pages: 0,
             },
             &Snapshot {
-                regions: after,
+                runs: after,
                 skipped_regions: 0,
+                unreadable_pages: 0,
             },
         );
         assert_eq!(changes.len(), 2);
@@ -1107,8 +1236,6 @@ mod tests {
     }
 
     /// 快照装不下的区：边界是「恰好一块」，且计划把它们计数（`capture` 的读失败那半见 `read_planned` 的测试）。
-    ///
-    /// mutate: M139 (a snapshot skips a region without counting it).
     #[test]
     fn a_snapshot_skips_the_regions_it_cannot_store() {
         assert!(region_fits_a_snapshot(Region {
@@ -1186,11 +1313,11 @@ mod tests {
         );
     }
 
-    /// 快照的读失败与「太大」一样要计数：读不进来的区不能默默缺席。
+    /// 快照的读失败与「太大」一样要计数：**一页都读不进来**的区不能默默缺席。
     ///
-    /// mutate: M141 (a snapshot region that cannot be read is not counted).
+    /// mutate: M139 (a snapshot skips a region without counting it).
     #[test]
-    fn a_snapshot_counts_the_regions_it_cannot_read() {
+    fn a_snapshot_counts_a_region_it_cannot_read_at_all() {
         let kept = [
             Region {
                 start: 0x1000,
@@ -1208,9 +1335,112 @@ mod tests {
                 Some(vec![0u8; take])
             }
         };
-        let (regions, skipped) = read_planned(&kept, read);
-        assert_eq!(regions.len(), 1, "the readable region is in the snapshot");
+        let (runs, skipped, unreadable_pages) = read_planned(&kept, read);
+        assert_eq!(runs.len(), 1, "the readable region is in the snapshot");
         assert_eq!(skipped, 1, "the unreadable one is counted");
+        assert_eq!(unreadable_pages, 1, "its single page is the unreadable one");
+    }
+
+    /// 一个洞不该让整区从快照里消失：整读失败就按页重试，洞两边的页各自成段，
+    /// 只有洞那页记进 `unreadable_pages`，而洞**不是**「跳过的区」。
+    ///
+    /// mutate: M141 (a page that cannot be read is not counted).
+    /// mutate: M144 (a snapshot gives up on the whole region when one page fails).
+    /// mutate: M147 (the run collected before a hole is dropped).
+    #[test]
+    fn a_snapshot_region_with_a_hole_keeps_the_pages_around_it() {
+        let hole = 0x3000 + PAGE_BYTES;
+        let kept = [Region {
+            start: 0x3000,
+            end: 0x3000 + PAGE_BYTES * 3,
+        }];
+        let read = |at: u64, take: usize| {
+            let end = at + u64::try_from(take).unwrap_or(u64::MAX);
+            if at < hole + PAGE_BYTES && end > hole {
+                None
+            } else {
+                Some(vec![0xabu8; take])
+            }
+        };
+        let (runs, skipped, unreadable_pages) = read_planned(&kept, read);
+        assert_eq!(runs.len(), 2, "the pages around the hole are two runs");
+        assert_eq!(skipped, 0, "a hole is not a skipped region");
+        assert_eq!(unreadable_pages, 1, "exactly the hole page is unreadable");
+        let starts: Vec<u64> = runs.keys().copied().collect();
+        assert_eq!(starts, vec![0x3000, hole + PAGE_BYTES]);
+        let first = usize::try_from(PAGE_BYTES).expect("one page fits usize");
+        assert_eq!(
+            runs[&0x3000].len(),
+            first,
+            "the run before the hole is a page"
+        );
+    }
+
+    /// 洞把区切成两段：两边段表不同也要按**地址**比，且某侧有洞时答案是不完整。
+    ///
+    /// mutate: M145 (a diff only compares runs that start at the same address).
+    /// mutate: M146 (a page that could not be read does not cap the diff).
+    /// mutate: M150 (a page the baseline could not read does not cap the diff).
+    #[test]
+    fn a_diff_reads_changes_in_a_region_split_by_a_hole() {
+        let mut before = Snapshot::default();
+        let mut after = Snapshot::default();
+        let mut long = [0u8; 0x80];
+        long[0x70] = 3;
+        before.runs.insert(0x4000, vec![0u8; 0x80]);
+        // The same region, split by a hole that opened since: two runs, the change in the second.
+        after.runs.insert(0x4000, vec![0u8; 0x40]);
+        after.runs.insert(0x4048, long[0x48..].to_vec());
+        after.unreadable_pages = 1;
+        let (changes, capped) = diff_capped(&before, &after);
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.address)
+                .collect::<Vec<_>>(),
+            vec![0x4070],
+            "the change past the hole is found, at its own address"
+        );
+        assert!(
+            capped,
+            "a page nobody could read makes the answer incomplete"
+        );
+        // Same split on both sides and no holes: a change in the second run, and no cap.
+        let mut split_before = Snapshot::default();
+        let mut split_after = Snapshot::default();
+        split_before.runs.insert(0x4000, vec![0u8; 0x40]);
+        split_before.runs.insert(0x4048, vec![0u8; 0x38]);
+        split_after.runs.insert(0x4000, vec![0u8; 0x40]);
+        split_after.runs.insert(0x4048, vec![1u8; 0x38]);
+        let (changes, capped) = diff_capped(&split_before, &split_after);
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.address)
+                .collect::<Vec<_>>(),
+            (0x4048..0x4080).step_by(8).collect::<Vec<_>>(),
+            "every word of the second run changed"
+        );
+        assert!(!capped, "two complete snapshots are a complete answer");
+        // The same hole on both sides: the runs line up, so no run is short - but the hole
+        // is bytes nobody could read, so the answer is incomplete anyway.
+        let mut holed_before = Snapshot::default();
+        holed_before.runs.insert(0x5000, vec![0u8; 8]);
+        let mut holed_after = Snapshot::default();
+        holed_after.runs.insert(0x5000, vec![0u8; 8]);
+        holed_after.unreadable_pages = 1;
+        assert!(
+            diff_capped(&holed_before, &holed_after).1,
+            "an unreadable page caps the diff even when both sides agree on the hole"
+        );
+        // And the same on the baseline side: which side lost the page does not matter.
+        let mut holed_baseline = Snapshot::default();
+        holed_baseline.runs.insert(0x5000, vec![0u8; 8]);
+        holed_baseline.unreadable_pages = 1;
+        assert!(
+            diff_capped(&holed_baseline, &holed_before).1,
+            "a page the baseline could not read caps the diff too"
+        );
     }
 
     /// 快照跳过过大区时 `diff_capped` 必须说「不完整」（不只是「撞了 MAX_DIFF_REPORT」）。
@@ -1220,13 +1450,14 @@ mod tests {
     fn a_snapshot_that_skipped_a_region_caps_the_diff() {
         let mut before = Snapshot::default();
         let mut after = Snapshot::default();
-        before.regions.insert(0x2000, vec![0u8; 8]);
-        after.regions.insert(0x2000, vec![1u8; 8]);
+        before.runs.insert(0x2000, vec![0u8; 8]);
+        after.runs.insert(0x2000, vec![1u8; 8]);
         assert!(!diff_capped(&before, &after).1, "no skip, no cap");
         // 同一份快照，只是「有区域被跳过」：变化表没撞上限，但基线不完整，仍要说出来。
         let skipped = Snapshot {
-            regions: after.regions.clone(),
+            runs: after.runs.clone(),
             skipped_regions: 1,
+            unreadable_pages: 0,
         };
         let (changes, capped) = diff_capped(&before, &skipped);
         assert_eq!(changes.len(), 1);

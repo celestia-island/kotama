@@ -26,8 +26,8 @@
     {
       "name": "M137 a skipped region does not cap the diff",
       "file": "s",
-      "find": "    let mut capped = before.skipped_regions > 0 || after.skipped_regions > 0;",
-      "repl": "    let mut capped = false;"
+      "find": "    let mut capped = before.skipped_regions > 0\n        || after.skipped_regions > 0",
+      "repl": "    let mut capped = false"
     },
     {
       "name": "M138 a failed chunk is not retried page by page",
@@ -38,8 +38,8 @@
     {
       "name": "M139 a snapshot skips a region without counting it",
       "file": "s",
-      "find": "            skipped += 1;",
-      "repl": "            skipped += 0;"
+      "find": "        if runs.len() == before {\n            skipped += 1;\n        }",
+      "repl": "        if runs.len() == before && false {\n            skipped += 1;\n        }"
     },
     {
       "name": "M140 a chunk does not read the bytes past its window",
@@ -48,10 +48,10 @@
       "repl": "        let extra = 0;"
     },
     {
-      "name": "M141 a snapshot region that cannot be read is not counted",
+      "name": "M141 a page that cannot be read is not counted",
       "file": "s",
-      "find": "            None => skipped += 1,",
-      "repl": "            None => {}"
+      "find": "                    unreadable_pages += 1;",
+      "repl": "                    unreadable_pages += 0;"
     },
     {
       "name": "M142 an exact scan never matches",
@@ -64,6 +64,54 @@
       "file": "s",
       "find": "            Self::Bytes(pattern) => window == pattern.as_slice(),",
       "repl": "            Self::Bytes(pattern) => window.last() == pattern.last(),"
+    },
+    {
+      "name": "M144 a snapshot gives up on the whole region when one page fails",
+      "file": "s",
+      "find": "                _ => {\n                    if let Some((start, held)) = run.take() {\n                        runs.insert(start, held);\n                    }\n                    unreadable_pages += 1;\n                    at += len as u64;\n                }",
+      "repl": "                _ => {\n                    let _ = run.take();\n                    skipped += 1;\n                    unreadable_pages += 1;\n                    at = region.end;\n                }"
+    },
+    {
+      "name": "M145 a diff only compares runs that start at the same address",
+      "file": "s",
+      "find": "        let from = old_start.max(new_start).next_multiple_of(8);",
+      "repl": "        let from = old_start.next_multiple_of(8);"
+    },
+    {
+      "name": "M146 a page that could not be read does not cap the diff",
+      "file": "s",
+      "find": "        || after.unreadable_pages > 0;",
+      "repl": "        || false;"
+    },
+    {
+      "name": "M147 the run collected before a hole is dropped",
+      "file": "s",
+      "find": "                    if let Some((start, held)) = run.take() {\n                        runs.insert(start, held);\n                    }\n                    unreadable_pages += 1;",
+      "repl": "                    run.take();\n                    unreadable_pages += 1;"
+    },
+    {
+      "name": "M148 a run nobody compared does not make the answer incomplete",
+      "file": "s",
+      "find": "    capped = capped || short(&old, &old_covered);",
+      "repl": "    capped = capped;"
+    },
+    {
+      "name": "M149 a run counts as compared even when only part of it was",
+      "file": "s",
+      "find": "        old_covered[i] += compared;",
+      "repl": "        old_covered[i] += (old_end - old_start) / 8 * 8;"
+    },
+    {
+      "name": "M150 a page the baseline could not read does not cap the diff",
+      "file": "s",
+      "find": "        || before.unreadable_pages > 0",
+      "repl": "        || false"
+    },
+    {
+      "name": "M151 a run that only appeared makes the answer incomplete",
+      "file": "s",
+      "find": "    capped = capped || short(&old, &old_covered);",
+      "repl": "    capped = capped || short(&old, &old_covered) || new.len() > old.len();"
     }
   ]
 }
