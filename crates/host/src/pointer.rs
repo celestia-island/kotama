@@ -15,6 +15,9 @@ use std::collections::BTreeMap;
 use crate::scanner::Region;
 use crate::{HostError, TargetProcess};
 
+/// 页级重试的单位：块读失败时按页读，洞只丢洞那几页（与扫描同一规则）。
+const PAGE_BYTES: usize = 4096;
+
 /// 指针扫描参数。
 #[derive(Clone, Debug)]
 pub struct PointerScanOptions {
@@ -30,7 +33,7 @@ pub struct PointerScanOptions {
     ///
     /// 32 位目标（ELF class 1 / PE32，含 WOW64）的指针只占 4 字节，按 8 字节扫会漏链。
     pub slot_width: usize,
-    /// 单次读取的块大小——区间按块读，大区不再被整块丢弃。
+    /// 单次读取的块大小——区间按块读（块读失败按页重试，见 `build_index`），大区不再被整块丢弃。
     pub chunk_bytes: usize,
     /// 反推时最多展开多少个「地址 × 指向它的槽」对——撞上就停并标 `truncated`。
     ///
@@ -82,9 +85,10 @@ pub struct PointerScan {
     pub slots_scanned: usize,
     /// 索引过的「像指针的值」条数。
     pub slots_indexed: usize,
-    /// 候选集不完整：撞了 `max_slots`，或有区间读不进来（`[vvar]` 这类内核页）。
+    /// 候选集不完整：撞了 `max_slots` / `max_visits`，或有页读不进来（`[vvar]` 这类内核页）。
     pub truncated: bool,
-    /// 读失败被跳过的块数（区域消失、内核页 EIO）；`truncated` 因它们置位时看这里。
+    /// 读失败被跳过的**页**数：整块读失败后按页重试，读不进的那几页记在这里（区域消失、
+    /// 内核页 EIO 都是这种）；`truncated` 因它们置位时看这里。
     pub unreadable_chunks: usize,
     /// 反推时展开的「地址 × 槽」对数。
     pub visits: usize,
@@ -112,7 +116,8 @@ pub fn pointer_scan(
     Ok(scan_in(&regions, &read, &modules, target, &options))
 }
 
-/// 在给出的区间上跑一遍：建索引 → 反推链。读不进（`None`）的区间跳过。
+/// 在给出的区间上跑一遍：建索引 → 反推链。整块读失败就按页重试，读不进的页被计数并置
+/// `truncated`（不跳过整块）。
 #[must_use]
 pub fn scan_in(
     regions: &[Region],
@@ -152,42 +157,81 @@ pub fn build_index(
         while offset < size {
             let take = chunk.min(size - offset);
             let start = region.start + offset as u64;
-            // A failed chunk is skipped (region vanished or unreadable); the rest
-            // of the region is still tried in the next chunk.
-            let Some(bytes) = read(start, take) else {
-                scan.unreadable_chunks += 1;
-                // Skipping a chunk loses its slots: the candidate set is incomplete.
-                scan.truncated = true;
-                offset += take;
-                continue;
-            };
-            let mut inner = 0usize;
-            while let Some(window) = bytes.get(inner..inner.saturating_add(width)) {
-                if scan.slots_scanned >= options.max_slots {
-                    scan.truncated = true;
+            if let Some(bytes) = read(start, take) {
+                if index_chunk(&mut index, regions, start, &bytes, width, options, scan) {
                     return index;
                 }
-                let value = if width == 4 {
-                    let mut raw = [0u8; 4];
-                    raw.copy_from_slice(window);
-                    u64::from(u32::from_le_bytes(raw))
-                } else {
-                    let mut raw = [0u8; 8];
-                    raw.copy_from_slice(window);
-                    u64::from_le_bytes(raw)
-                };
-                let slot = start + inner as u64;
-                scan.slots_scanned += 1;
-                if in_regions(regions, value, 1) {
-                    index.entry(value).or_default().push(slot);
-                    scan.slots_indexed += 1;
+                offset += take;
+                continue;
+            }
+            // A chunk can span a hole (a page that is gone inside a merged mapping, or a
+            // kernel page): retry page by page, so only the hole's pages are lost - the
+            // same rule the scanner follows. A chunk lost whole was the candidate set
+            // lying about its own completeness.
+            //
+            // Pages start on page boundaries and the slot width divides a page (4 and 8 both
+            // divide 4096), so the page retry indexes exactly the slots a whole-chunk read
+            // would have. A `chunk_bytes` that is not a page multiple would start its page
+            // slices off the OS page boundaries, which can only make reads fail more; the
+            // slot grid itself is unaffected. The default chunk (64 MiB) is a page multiple.
+            let mut page = 0usize;
+            while page < take {
+                let at = start + page as u64;
+                let len = (take - page).min(PAGE_BYTES);
+                match read(at, len) {
+                    Some(bytes) => {
+                        if index_chunk(&mut index, regions, at, &bytes, width, options, scan) {
+                            return index;
+                        }
+                    }
+                    None => {
+                        scan.unreadable_chunks += 1;
+                        // Losing a page still loses its slots: the candidate set is incomplete.
+                        scan.truncated = true;
+                    }
                 }
-                inner += width;
+                page += len;
             }
             offset += take;
         }
     }
     index
+}
+
+/// Index one readable piece of memory; `true` when the slot budget is hit (stop scanning).
+fn index_chunk(
+    index: &mut BTreeMap<u64, Vec<u64>>,
+    regions: &[Region],
+    start: u64,
+    bytes: &[u8],
+    width: usize,
+    options: &PointerScanOptions,
+    scan: &mut PointerScan,
+) -> bool {
+    let mut inner = 0usize;
+    while let Some(window) = bytes.get(inner..inner.saturating_add(width)) {
+        if scan.slots_scanned >= options.max_slots {
+            scan.truncated = true;
+            return true;
+        }
+        let value = if width == 4 {
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(window);
+            u64::from(u32::from_le_bytes(raw))
+        } else {
+            let mut raw = [0u8; 8];
+            raw.copy_from_slice(window);
+            u64::from_le_bytes(raw)
+        };
+        let slot = start + inner as u64;
+        scan.slots_scanned += 1;
+        if in_regions(regions, value, 1) {
+            index.entry(value).or_default().push(slot);
+            scan.slots_indexed += 1;
+        }
+        inner += width;
+    }
+    false
 }
 
 /// 在索引上反推链：从 `target` 出发，逐层找「值落在 `[address - max_offset, address]` 里」
@@ -2126,6 +2170,94 @@ mod tests {
         let scan = scan_mem(&memory, &module(), 0x200000, &options);
         assert_eq!(scan.slots_scanned, 8);
         assert!(!scan.truncated);
+    }
+
+    /// 块里的洞只丢洞那几页：整块读失败时**按页重试**，洞两边的页仍进索引
+    ///（与 #314 的扫描同一规则）。块被整块丢掉时 ptr_scan 会**静默**少一批候选。
+    ///
+    /// mutate: M156 (a pointer scan gives up on the whole chunk when one page fails).
+    /// mutate: M158 (only the first unreadable page is counted).
+    #[test]
+    fn a_pointer_scan_chunk_with_a_hole_keeps_the_pages_around_it() {
+        const PAGE: usize = 4096;
+        let start = 0x200_000u64;
+        let total = PAGE * 4;
+        let regions = vec![Region {
+            start,
+            end: start + total as u64,
+        }];
+        let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+            let offset = usize::try_from(address - start).ok()?;
+            if offset + length > total || length > PAGE {
+                // A whole-chunk read fails: the region has a hole in it.
+                return None;
+            }
+            if offset / PAGE == 1 || offset / PAGE == 2 {
+                // Two hole pages: counting per chunk instead of per page would say one.
+                return None;
+            }
+            let mut bytes = vec![0u8; length];
+            if offset == 0 {
+                // A pointer in the first page aiming at a slot in the last page.
+                bytes[0..8].copy_from_slice(&(start + 3 * PAGE as u64).to_le_bytes());
+            }
+            if offset == 3 * PAGE {
+                bytes[0..8].copy_from_slice(&(start + 0x100).to_le_bytes());
+            }
+            Some(bytes)
+        };
+        let options = PointerScanOptions::default();
+        let scan = scan_in(&regions, &read, &[], start, &options);
+        assert_eq!(
+            scan.slots_scanned,
+            2 * (PAGE / 8),
+            "both readable pages are scanned, the hole page is not"
+        );
+        assert_eq!(scan.slots_indexed, 2, "the slots on both sides are indexed");
+        assert_eq!(scan.unreadable_chunks, 2, "both hole pages are unreadable");
+        assert!(scan.truncated, "a hole in the candidate set is not hidden");
+    }
+    /// 撞到 `max_slots` 就**立刻停**：后面的区不再读，也就不再产生 `unreadable_chunks`——
+    /// 早退晚退的差别会改答案的形状（读到哪为止）；契约写在 `index_chunk` 的 doc 里。
+    ///
+    /// mutate: M159 (hitting the slot budget does not stop the scan).
+    #[test]
+    fn a_pointer_scan_stops_when_the_slot_budget_is_hit() {
+        const PAGE: usize = 4096;
+        let first = 0x500_000u64;
+        let second = 0x600_000u64;
+        let regions = vec![
+            Region {
+                start: first,
+                end: first + PAGE as u64,
+            },
+            Region {
+                start: second,
+                end: second + PAGE as u64,
+            },
+        ];
+        let read = |address: u64, length: usize| -> Option<Vec<u8>> {
+            if address == first {
+                Some(vec![0u8; length])
+            } else {
+                // The second region cannot be read: reading it at all counts a page.
+                None
+            }
+        };
+        let options = PointerScanOptions {
+            max_slots: 8,
+            ..PointerScanOptions::default()
+        };
+        let scan = scan_in(&regions, &read, &[], first, &options);
+        assert_eq!(
+            scan.slots_scanned, 8,
+            "the budget stops the scan at eight slots"
+        );
+        assert!(scan.truncated, "hitting the budget is an incomplete answer");
+        assert_eq!(
+            scan.unreadable_chunks, 0,
+            "the second region is never read: the budget ended the scan"
+        );
     }
 
     /// 读不进来的块（`[vvar]` 这类内核页、被 munmap 的区）被**计数并置 `truncated`**：

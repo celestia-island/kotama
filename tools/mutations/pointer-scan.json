@@ -49,14 +49,14 @@
     {
       "name": "M8 the truncation flag is never set",
       "file": "p",
-      "find": "                    scan.truncated = true;\n                    return index;",
-      "repl": "                    return index;"
+      "find": "            scan.truncated = true;\n            return true;",
+      "repl": "            return true;"
     },
     {
       "name": "M9 every 8-byte word is indexed",
       "file": "p",
-      "find": "            if in_regions(regions, value, 1) {",
-      "repl": "            if true {"
+      "find": "        if in_regions(regions, value, 1) {",
+      "repl": "        if true {"
     },
     {
       "name": "M6 the ancestor set is not consulted",
@@ -67,8 +67,8 @@
     {
       "name": "M13 the region width is added to the containment check",
       "file": "p",
-      "find": "            if in_regions(regions, value, 1) {",
-      "repl": "            if in_regions(regions, value, 8) {"
+      "find": "        if in_regions(regions, value, 1) {",
+      "repl": "        if in_regions(regions, value, 8) {"
     },
     {
       "name": "M14 the module end is treated as inside",
@@ -79,8 +79,8 @@
     {
       "name": "M15 the slot budget is off by one",
       "file": "p",
-      "find": "            if scan.slots_scanned >= options.max_slots {",
-      "repl": "            if scan.slots_scanned > options.max_slots {"
+      "find": "        if scan.slots_scanned >= options.max_slots {",
+      "repl": "        if scan.slots_scanned > options.max_slots {"
     },
     {
       "name": "M16 the chain cap is off by one",
@@ -97,20 +97,20 @@
     {
       "name": "M22 only the first chunk of a region is read",
       "file": "p",
-      "find": "                inner += width;\n            }\n            offset += take;",
-      "repl": "                inner += width;\n            }\n            offset = size;"
+      "find": "                offset += take;\n                continue;",
+      "repl": "                offset = size;\n                continue;"
     },
     {
-      "name": "M29 an unreadable chunk is not reported",
+      "name": "M29 an unreadable page is not reported",
       "file": "p",
-      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
-      "repl": "                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;"
+      "find": "                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;",
+      "repl": "                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;"
     },
     {
-      "name": "M30 an unreadable chunk does not truncate",
+      "name": "M30 an unreadable page does not truncate",
       "file": "p",
-      "find": "                scan.unreadable_chunks += 1;\n                // Skipping a chunk loses its slots: the candidate set is incomplete.\n                scan.truncated = true;",
-      "repl": "                scan.unreadable_chunks += 1;"
+      "find": "                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;",
+      "repl": "                        scan.unreadable_chunks += 1;"
     },
     {
       "name": "M26 the PT_LOAD check is skipped",
@@ -219,6 +219,24 @@
       "file": "p",
       "find": "        for entry in &same_path {\n            for (vaddr, _, _, _, _) in &loads.segments {",
       "repl": "        for entry in same_path.iter().take(1) {\n            for (vaddr, _, _, _, _) in &loads.segments {"
+    },
+    {
+      "name": "M156 a pointer scan gives up on the whole chunk when one page fails",
+      "file": "p",
+      "find": "            let mut page = 0usize;\n            while page < take {",
+      "repl": "            let mut page = take;\n            while page < take {"
+    },
+    {
+      "name": "M158 only the first unreadable page is counted",
+      "file": "p",
+      "find": "                    None => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }",
+      "repl": "                    None if scan.unreadable_chunks == 0 => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }\n                    None => {}"
+    },
+    {
+      "name": "M159 hitting the slot budget does not stop the scan",
+      "file": "p",
+      "find": "        if scan.slots_scanned >= options.max_slots {\n            scan.truncated = true;\n            return true;\n        }",
+      "repl": "        if scan.slots_scanned >= options.max_slots {\n            scan.truncated = true;\n            return false;\n        }"
     }
   ]
 }
