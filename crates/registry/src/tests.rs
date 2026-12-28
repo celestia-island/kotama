@@ -955,8 +955,8 @@ fn ptr_scan_finds_a_chain_to_a_static_slot() {
         .unwrap();
     // Same budget as the depth test: the default `max_slots` truncates in a full-suite run.
     let options = kotama_host::pointer::PointerScanOptions {
-        max_slots: 1 << 32,
-        max_visits: 1 << 30,
+        max_slots: usize::MAX,
+        max_visits: usize::MAX,
         ..kotama_host::pointer::PointerScanOptions::default()
     };
     let out = registry
@@ -1075,13 +1075,16 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     };
     // A live process holds more slots than the default `max_slots` allows in a full-suite run, so
     // the default budget truncates there - which used to read as a rare "0 chains" (L14712). The
-    // test asks with a budget that cannot truncate it, and checks the answer says so.
+    // test asks with a budget that cannot cut the fixture out; `truncated` itself cannot be asserted
+    // false here, because unreadable kernel pages set it too (see below).
     let options = kotama_host::pointer::PointerScanOptions {
-        max_slots: 1 << 32,
-        max_visits: 1 << 30,
+        max_slots: usize::MAX,
+        max_visits: usize::MAX,
         ..kotama_host::pointer::PointerScanOptions::default()
     };
-    // The options do reach the scan: with no slots allowed, the answer is truncated and empty.
+    // With no slots allowed the answer comes back empty. `truncated` itself cannot tell the cases
+    // apart (unreadable kernel pages set it too), so the emptiness is the discriminator; below,
+    // `max_chains: 0` / `max_visits: 0` do the same job for their budgets.
     // mutate: M160 (ptr_scan_with ignores the options it was given).
     let starved = registry
         .ptr_scan_with(
@@ -1112,6 +1115,19 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         )
         .expect("limited scan");
     assert!(none.chains.is_empty(), "max_chains 0 is honoured");
+    // And the visit budget is forwarded too: with no visits allowed the walk stops before any chain.
+    let no_visits = registry
+        .ptr_scan_with(
+            "s1",
+            address,
+            2,
+            &kotama_host::pointer::PointerScanOptions {
+                max_visits: 0,
+                ..options.clone()
+            },
+        )
+        .expect("no-visit scan");
+    assert!(no_visits.chains.is_empty(), "max_visits 0 is honoured");
     let shallow = registry
         .ptr_scan_with("s1", address, 1, &options)
         .expect("depth 1");

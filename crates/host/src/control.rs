@@ -189,8 +189,10 @@ impl Session {
     ///
     /// mutate: M161 (pointer_scan_with does not put the depth argument into max_depth).
     ///
-    /// 存在是为了让调用方能用自己知道的预算（例如测试要证明「没被截断」而不是在
-    /// 进程槽数超过默认 `max_slots` 时偶然截断）；约束与门禁同 [`pointer_scan`](Self::pointer_scan)。
+    /// 存在是为了让调用方能用自己知道的预算（例如测试要保证进程槽数不撞默认 `max_slots`
+    /// 而偶然截断）。注意：Linux 活体扫描里 `truncated` 仍可能因读不到内核页而为 true——
+    /// 预算换的是「不因槽数/访问数截断」，不是「`truncated == false`」。约束与门禁同
+    /// [`pointer_scan`](Self::pointer_scan)。
     ///
     /// # Errors
     /// 区域枚举失败。
