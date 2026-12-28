@@ -177,9 +177,32 @@ impl Session {
         target: u64,
         depth: usize,
     ) -> Result<crate::pointer::PointerScan, HostError> {
+        self.pointer_scan_with(
+            target,
+            depth,
+            &crate::pointer::PointerScanOptions::default(),
+        )
+    }
+
+    /// 指针扫描（带预算等参数）：`depth` 写进 `options.max_depth`，其余（`max_slots` /
+    /// `max_visits` / `chunk_bytes` …）按调用方给的走。
+    ///
+    /// mutate: M161 (pointer_scan_with does not put the depth argument into max_depth).
+    ///
+    /// 存在是为了让调用方能用自己知道的预算（例如测试要证明「没被截断」而不是在
+    /// 进程槽数超过默认 `max_slots` 时偶然截断）；约束与门禁同 [`pointer_scan`](Self::pointer_scan)。
+    ///
+    /// # Errors
+    /// 区域枚举失败。
+    pub fn pointer_scan_with(
+        &self,
+        target: u64,
+        depth: usize,
+        options: &crate::pointer::PointerScanOptions,
+    ) -> Result<crate::pointer::PointerScan, HostError> {
         let options = crate::pointer::PointerScanOptions {
             max_depth: depth,
-            ..crate::pointer::PointerScanOptions::default()
+            ..options.clone()
         };
         crate::pointer::pointer_scan(&self.process, target, &options)
     }

@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kotama_host::control::Session;
+use kotama_host::pointer::PointerScanOptions;
 use kotama_proto::{Capability, Grant, SessionRef, TargetRef};
 use serde::{Deserialize, Serialize};
 
@@ -2028,10 +2029,32 @@ impl Registry {
         target: u64,
         depth: usize,
     ) -> Result<PtrScanOutcome, ScanError> {
+        self.ptr_scan_with(id, target, depth, &PointerScanOptions::default())
+    }
+
+    /// [`ptr_scan`](Self::ptr_scan) with the scan's own options: `depth` still sets
+    /// `max_depth`, the rest (`max_slots`, `max_visits`, `chunk_bytes`, ...) come
+    /// from the caller.
+    ///
+    /// The door and the answer are the same as `ptr_scan`'s; this exists for callers
+    /// that know their own budgets (a live scan of a big process hits the default
+    /// `max_slots` and truncates - a caller that wants to say "not truncated" has to
+    /// be able to raise the budget).
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the regions cannot be enumerated.
+    pub fn ptr_scan_with(
+        &self,
+        id: &str,
+        target: u64,
+        depth: usize,
+        options: &PointerScanOptions,
+    ) -> Result<PtrScanOutcome, ScanError> {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let scan = handle
-            .pointer_scan(target, depth)
+            .pointer_scan_with(target, depth, options)
             .map_err(ScanError::Host)?;
         // A module without a fingerprint keeps its path and has no uri; a
         // platform without a fingerprint reader (Windows) is the same. A plain
