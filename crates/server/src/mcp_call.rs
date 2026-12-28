@@ -277,38 +277,20 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
 /// "ReadMemory" verdict on the file table, audited - then the file on disk,
 /// parsed. Every file-side tool goes through here, so every file read is a
 /// recorded decision.
+/// The file session's parsed module, from the registry's cache while the file
+/// (and the companion beside it) still hold the stamps they were parsed at -
+/// reading and parsing an image per call made every tool call pay for it.
 fn file_module(
     registry: &Registry,
     session_id: &str,
 ) -> Result<
     (
         kotama_registry::FileRef,
-        Vec<u8>,
-        kotama_image::LoadedModule,
+        std::sync::Arc<kotama_image::LoadedModule>,
     ),
     kotama_registry::FileReadError,
 > {
-    let file = registry.file_read_door(session_id)?;
-    // Read from the handle the door opened - not from the path, which could
-    // be swapped for a symlink in the window after the door's judgement. The
-    // bytes travel with the module: a tool that needs them again (the
-    // overview's dynamic facts) uses these, not a second read by path.
-    let bytes = file.reader.read()?;
-    let pdb = match &file.pdb {
-        Some(reader) => reader
-            .read()
-            .ok()
-            .map(|bytes| (reader.path().to_owned(), bytes)),
-        None => None,
-    };
-    kotama_cfg::load_module_from(
-        &bytes,
-        pdb.as_ref()
-            .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
-        &file.reference.path,
-    )
-    .map(|(module, _)| (file.reference, bytes, module))
-    .map_err(kotama_registry::FileReadError::Unparsable)
+    registry.file_module(session_id)
 }
 
 /// The module id of a file session's file, when it parses: the fingerprint
@@ -382,14 +364,16 @@ fn module_overview(registry: &Registry, arguments: &Value) -> Result<Value, Json
     // A file session has one module - the file - and its id is the session's. The
     // facts come from the file on disk, in the same fields the live door answers.
     if registry.file_reference(session_id).is_some() {
-        let (_file, bytes, module) = file_module(registry, session_id).map_err(file_refusal)?;
+        let (_file, bytes, module) = registry
+            .file_module_with_bytes(session_id)
+            .map_err(file_refusal)?;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "module_overview: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
                 file_module_id(&module)
             )));
         }
-        return file_module_overview(&bytes, &module, module_id);
+        return file_module_overview(&bytes, module.as_ref(), module_id);
     }
     let facts = registry
         .module_facts(session_id, module_id)
@@ -490,7 +474,7 @@ fn func_list(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErr
     // table comes from the file through the registry's file door. Everything after
     // this point - the cursor, the filters, the page - is the same for both doors.
     let functions = if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if module_id != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_list: a file session has one module, {session_id:?}; {module_id:?} is not it ({})",
@@ -623,7 +607,7 @@ fn func_detail(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcE
     // A file session: the page and the pseudo-C from the file, with its symbol
     // table - the live page is built without one, and this is the fuller read.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "func_detail: a file session has one module; the uri names {key:?}"
@@ -710,7 +694,7 @@ fn xref_query(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcEr
     // `live_xrefs` takes any `AddressSpace`, and the file's base is its link-time
     // one, not an ASLR address.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "xref_query: a file session has one module; the uri names {key:?}"
@@ -1249,7 +1233,7 @@ fn evidence_get(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpc
     // A file session: the same rules answered on the file - its symbol and unwind
     // tables are there where a live image has none.
     if registry.file_reference(session_id).is_some() {
-        let module = file_module(registry, session_id).map_err(file_refusal)?.2;
+        let module = file_module(registry, session_id).map_err(file_refusal)?.1;
         if key.module.to_hex() != file_module_id(&module) {
             return Err(JsonRpcError::invalid_params(&format!(
                 "evidence_get: a file session has one module; the evidence_id names {key:?}"

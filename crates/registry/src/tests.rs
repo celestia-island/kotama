@@ -2573,6 +2573,37 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
     );
 }
 
+/// A file session parses its file **once per stamp**: reading and parsing an
+/// image per call was 5 s of every tool call on a big file. A file that changed
+/// is parsed again - the cache keys on the handle's size and mtime.
+///
+/// mutate: M152 (a file session parses its file on every call).
+/// mutate: M153 (the parse cache ignores the stamp).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_session_parses_its_image_once_per_stamp() {
+    let registry = Registry::new();
+    let me = std::env::current_exe().expect("this binary");
+    let scratch = Scratch::new(&std::fs::read(&me).expect("reads self"));
+    registry.open_file("f", scratch.path()).expect("opens");
+    let (_file, first) = registry.file_module("f").expect("parses");
+    let (_file, second) = registry.file_module("f").expect("answers");
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "an unchanged file is parsed once, not once per call"
+    );
+    // The cached module is the file's own: the id is the one the id cache answers.
+    assert_eq!(
+        first.module_id().to_hex(),
+        registry.file_module_id("f").ok().flatten().expect("an id"),
+    );
+    // A file that changed is parsed again - and one that is no longer an image
+    // is refused rather than answered from the cache.
+    std::fs::write(scratch.path(), b"not an image").expect("shrinks");
+    let error = registry.file_module("f").expect_err("no longer parses");
+    assert!(matches!(error, FileReadError::Unparsable(_)), "{error}");
+}
+
 /// The module id is cached by the file's size: a second question on an
 /// unchanged file is answered from the cache (the file is not read again), a
 /// file rewritten to the same length still answers the cached id - the cache

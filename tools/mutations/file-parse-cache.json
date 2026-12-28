@@ -1,0 +1,29 @@
+{
+  "files": {
+    "crates/registry/src/lib.rs": "crates/registry/src/lib.rs",
+    "crates/registry/src/tests.rs": "crates/registry/src/tests.rs"
+  },
+  "root": ".",
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "--",
+    "file_session_parses"
+  ],
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M152 a file session parses its file on every call",
+      "file": "crates/registry/src/lib.rs",
+      "find": "                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)",
+      "repl": "                .filter(|_cached| false)"
+    },
+    {
+      "name": "M153 the parse cache ignores the stamp",
+      "file": "crates/registry/src/lib.rs",
+      "find": "                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)",
+      "repl": "                .filter(|_cached| true)"
+    }
+  ]
+}
