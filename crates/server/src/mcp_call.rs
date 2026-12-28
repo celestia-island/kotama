@@ -1409,7 +1409,7 @@ fn ptr_scan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErro
         return Err(JsonRpcError::invalid_params("ptr_scan: depth is 1..=7"));
     }
     // Optional budgets. The defaults cut a live scan of a big process (max_slots
-    // 100M slots is an 800 MiB address space; max_visits 2M pairs), so a caller that
+    // 100M slots is 763 MiB of address space; max_visits 2M pairs), so a caller that
     // knows the process can name its own - and the answer says which budget was hit.
     let budget = |key: &str| -> Result<Option<usize>, JsonRpcError> {
         match arguments.get(key) {
@@ -4890,8 +4890,34 @@ mod tests {
         )
         .expect_err("negative budget");
         assert!(
-            format!("{negative:?}").contains("max_slots"),
+            format!("{negative:?}").contains("max_slots")
+                && format!("{negative:?}").contains("at least 0"),
             "{negative:?}"
+        );
+        let starved_visits = tool_json(
+            &tools_call(
+                &registry,
+                &json!({ "name": "ptr_scan", "arguments": {
+                "session_id": session_id, "address_ref": format!("0x{address:x}"),
+                "max_slots": 4_000_000_000u64, "max_visits": 0,
+            } }),
+            )
+            .expect("scans with no visits"),
+        );
+        assert_eq!(
+            starved_visits["visits_truncated"].as_bool(),
+            Some(true),
+            "{starved_visits}"
+        );
+        assert_eq!(
+            starved_visits["slots_truncated"].as_bool(),
+            Some(false),
+            "{starved_visits}"
+        );
+        assert_eq!(
+            starved_visits["count"].as_u64(),
+            Some(0),
+            "{starved_visits}"
         );
         SLOT.store(0, Ordering::SeqCst);
         drop(target);
