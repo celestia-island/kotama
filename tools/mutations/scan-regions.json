@@ -92,7 +92,7 @@
     {
       "name": "M148 a run nobody compared does not make the answer incomplete",
       "file": "s",
-      "find": "    capped = capped || short(&old, &old_covered) || short(&new, &new_covered);",
+      "find": "    capped = capped || short(&old, &old_covered);",
       "repl": "    capped = capped;"
     },
     {
@@ -106,6 +106,12 @@
       "file": "s",
       "find": "        || before.unreadable_pages > 0",
       "repl": "        || false"
+    },
+    {
+      "name": "M151 a run that only appeared makes the answer incomplete",
+      "file": "s",
+      "find": "    capped = capped || short(&old, &old_covered);",
+      "repl": "    capped = capped || short(&old, &old_covered) || new.len() > old.len();"
     }
   ]
 }

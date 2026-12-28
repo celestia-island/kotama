@@ -273,8 +273,9 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
-    // 三个来源都算「答案不完整」：变化表撞了 `MAX_DIFF_REPORT`，某一侧的快照跳过了区
-    // （太大 / 一页都读不进来），或某一侧有读不进来的页——洞里的变化是**未知**，不是没变。
+    // 四个来源都算「答案不完整」：变化表撞了 `MAX_DIFF_REPORT`；某一侧的快照跳过了区
+    // （太大 / 一页都读不进来）；某一侧有读不进来的页；或基线里有段没被比满——那截
+    // 字节是**未知**，不是没变。
     let mut capped = before.skipped_regions > 0
         || after.skipped_regions > 0
         || before.unreadable_pages > 0
@@ -282,18 +283,29 @@ pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     // 段与段之间至少隔着一个洞：写区列表只合并首尾相接的 VMA，页级重试又只在读失败处断开，
     // 所以相邻段不可能存在——8 字节字不会横跨两段而落在缝里。
     fn spans(snapshot: &Snapshot) -> Vec<(u64, u64, &[u8])> {
-        snapshot
+        let spans: Vec<(u64, u64, &[u8])> = snapshot
             .runs
             .iter()
             .map(|(&start, bytes)| (start, start + bytes.len() as u64, bytes.as_slice()))
-            .collect()
+            .collect();
+        debug_assert!(
+            spans.windows(2).all(|pair| pair[0].1 < pair[1].0),
+            "runs never touch: a hole separates them"
+        );
+        debug_assert!(
+            spans.iter().all(|(start, _, _)| start % 8 == 0),
+            "a run starts on a page, so its words are aligned"
+        );
+        spans
     }
     let (old, new) = (spans(before), spans(after));
     // 只比**两边都读得到**的地址：一段只在一边出现（洞、基线里被 munmap 的线程栈、
     // 被裁短的堆）时，那段字节是**未知**——不能当「没变」，也不能当「变了」。
-    // 所以每个段记下它被比较了多少字节；比不满的段让答案不完整（见下 `unseen`）。
+    // 所以基线里每个段记下它被比较了多少字节；比不满的段让答案不完整（见下面的 `short`）。
+    // **只有基线这一侧算**：基线里没有的地址（新出现的映射）本就不是这张表承诺要报的东西，
+    // 把它们记成「未知」会让活体目标上 `capped` 几乎恒真（adv R2 实测：40 ms 的堆 churn 就多出
+    // 12 个新段）。
     let mut old_covered = vec![0u64; old.len()];
-    let mut new_covered = vec![0u64; new.len()];
     let (mut i, mut j) = (0usize, 0usize);
     'spans: while i < old.len() && j < new.len() {
         let (old_start, old_end, old_bytes) = old[i];
@@ -332,21 +344,20 @@ pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
             compared += 8;
         }
         old_covered[i] += compared;
-        new_covered[j] += compared;
         if old_end <= new_end {
             i += 1;
         } else {
             j += 1;
         }
     }
-    // 有段没被比满：那截字节是未知（另一边没有对应，或没读得到）。答案因此不完整。
+    // 基线里有段没被比满：那截字节是未知（现在没有对应 / 被裁短 / 现在是洞）。答案因此不完整。
     let short = |spans: &[(u64, u64, &[u8])], covered: &[u64]| {
         spans
             .iter()
             .zip(covered)
             .any(|((start, end, _), seen)| *seen < (end - start) / 8 * 8)
     };
-    capped = capped || short(&old, &old_covered) || short(&new, &new_covered);
+    capped = capped || short(&old, &old_covered);
     (out, capped)
 }
 
@@ -862,38 +873,35 @@ mod tests {
     ///
     /// mutate: M148 (a run nobody compared does not make the answer incomplete).
     /// mutate: M149 (a run counts as compared even when only part of it was).
+    /// mutate: M151 (a run that only appeared makes the answer incomplete).
     #[test]
     fn a_diff_says_so_when_a_region_run_has_no_counterpart() {
         let mut before = Snapshot::default();
-        let mut after = Snapshot::default();
         before.runs.insert(0x8000, vec![0u8; 16]);
-        after.runs.insert(0x8000, vec![0u8; 16]);
-        assert!(
-            !diff_capped(&before, &after).1,
-            "nothing to be unsure about"
-        );
-        // A run that only one side has (a thread stack that went away, or a new mapping).
-        after.runs.insert(0x9000, vec![0u8; 16]);
-        let (changes, capped) = diff_capped(&before, &after);
-        assert!(changes.is_empty(), "no counterpart, nothing compared");
-        assert!(capped, "a run with no counterpart leaves bytes unknown");
-        let (changes, capped) = diff_capped(&after, &before);
-        assert!(
-            changes.is_empty(),
-            "the other direction compares nothing either"
-        );
-        assert!(capped, "a run only the new side has is unknown too");
-        // A run that got shorter: the missing tail is unknown.
-        let mut trimmed = Snapshot::default();
-        trimmed.runs.insert(0x8000, vec![0u8; 8]);
-        let (changes, capped) = diff_capped(&before, &trimmed);
-        assert!(changes.is_empty());
-        assert!(capped, "a shortened run leaves its tail unknown");
         // Identical snapshots say nothing is unknown.
         let mut copy = Snapshot::default();
         copy.runs.insert(0x8000, vec![0u8; 16]);
         assert!(!diff_capped(&before, &copy).1, "identical is complete");
         assert!(!diff_capped(&Snapshot::default(), &Snapshot::default()).1);
+        // A run that only the **new** side has is not unknown: those bytes did not exist in
+        // the baseline, and this list never promised to report new memory. Counting them made
+        // `capped` almost always true on a live target (M151).
+        let mut grown = Snapshot::default();
+        grown.runs.insert(0x8000, vec![0u8; 16]);
+        grown.runs.insert(0x9000, vec![0u8; 16]);
+        let (changes, capped) = diff_capped(&before, &grown);
+        assert!(changes.is_empty(), "the shared run did not change");
+        assert!(!capped, "a run that only appeared is not a missing answer");
+        // A baseline run with no counterpart now (a thread stack that went away): unknown.
+        let (changes, capped) = diff_capped(&grown, &before);
+        assert!(changes.is_empty(), "nothing is compared");
+        assert!(capped, "a baseline run with no counterpart is unknown");
+        // A baseline run that got shorter (a trimmed heap): the missing tail is unknown.
+        let mut trimmed = Snapshot::default();
+        trimmed.runs.insert(0x8000, vec![0u8; 8]);
+        let (changes, capped) = diff_capped(&before, &trimmed);
+        assert!(changes.is_empty());
+        assert!(capped, "a shortened run leaves its tail unknown");
     }
     /// 输出按地址升序——这是契约。两个段（中间一个洞）各有一处变化，答案必须按地址排。
     #[test]
