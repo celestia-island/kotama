@@ -1,13 +1,18 @@
-//! Where a face is allowed to listen.
+//! The deployment parameters this service reads from its one explicit file.
 //!
-//! Binding a listener is the moment a capability surface becomes reachable, so
-//! the decision is a value that can be tested on its own rather than a line
-//! inside a bind call. The default is the ruling's: loopback and the private
-//! ranges, nothing else. A public address has to be named explicitly.
+//! Two knobs live there. `face.bind.allowed` is where a face is allowed to listen:
+//! binding a listener is the moment a capability surface becomes reachable, so the
+//! decision is a value that can be tested on its own rather than a line inside a
+//! bind call. The default is the ruling's: loopback and the private ranges, nothing
+//! else. A public address has to be named explicitly. The wildcard address is
+//! refused by default even though it is "just" `0.0.0.0`: it listens on every interface
+//! the host has, public ones included, which is the thing this policy exists to
+//! prevent.
 //!
-//! The wildcard address is refused by default even though it is "just"
-//! `0.0.0.0`: it listens on every interface the host has, public ones included,
-//! which is the thing this policy exists to prevent.
+//! `registry.parse_cache.bytes` is the parse cache's total byte cap (the compiled
+//! default is `kotama_registry::PARSE_CACHE_BYTES`). Both live in the same file so a
+//! deployment states its parameters in one place; the schema refuses any key it does
+//! not declare.
 
 use kirino_config::{ConfigError, ConfigStore, ConfigStoreBuilder, KeySpec, Kind, Schema};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -131,11 +136,19 @@ fn is_link_local_v6(address: Ipv6Addr) -> bool {
 /// variable per knob.
 pub const CONFIG_FILE: &str = "KOTAMA_CONFIG";
 
-/// The one key this face declares: which public addresses it may bind, comma
-/// separated. Absent means loopback and the private ranges only.
+/// Which public addresses this face may bind, comma separated. Absent means
+/// loopback and the private ranges only.
 pub const ALLOWED_KEY: &str = "face.bind.allowed";
 
-/// The key schema this face owns.
+/// 解析缓存的总字节上限（按各会话 `LoadedModule::data` 之和计）：十进制字节数，或带
+/// `KiB` / `MiB` / `GiB` 后缀（1024 进制）。缺省 =
+/// `kotama_registry::PARSE_CACHE_BYTES`。
+///
+/// 值要写成 **TOML 字符串**：kirino 的 typing 把非字符串（例如裸整数）读作键缺席，
+/// 这与 `face.bind.allowed` 是同一套，已有测试钉着。
+pub const PARSE_CACHE_KEY: &str = "registry.parse_cache.bytes";
+
+/// The key schema this service owns.
 ///
 /// A file carrying any other key fails to load. That is the family's rule and it
 /// is load-bearing here: a name mistyped in the file would otherwise leave a
@@ -143,10 +156,13 @@ pub const ALLOWED_KEY: &str = "face.bind.allowed";
 /// working.
 #[must_use]
 pub fn schema() -> Schema {
-    Schema::new(vec![KeySpec::plain(ALLOWED_KEY)])
+    Schema::new(vec![
+        KeySpec::plain(ALLOWED_KEY),
+        KeySpec::plain(PARSE_CACHE_KEY),
+    ])
 }
 
-/// Why a policy could not be read from the configuration.
+/// Why a deployment parameter could not be read from the configuration.
 #[derive(Debug)]
 pub enum PolicyConfigError {
     /// The file could not be read, parsed, decrypted, or it named a key this face
@@ -154,10 +170,15 @@ pub enum PolicyConfigError {
     Config(ConfigError),
     /// A value of [`ALLOWED_KEY`] is not an IP address.
     Address(String),
-    /// The store passed in does not declare [`ALLOWED_KEY`], or declares it as a
-    /// secret. Either way there is no plain value to read, and answering with the
-    /// default would turn a mistyped schema into a policy that looks read.
+    /// [`PARSE_CACHE_KEY`] is not a byte count (a decimal number, or a
+    /// `KiB` / `MiB` / `GiB` suffix).
+    ParseCacheBytes(String),
+    /// The store passed in does not declare `key`, or declares it as a secret.
+    /// Either way there is no plain value to read, and answering with the default
+    /// would turn a mistyped schema into a parameter that looks read.
     Declared {
+        /// Which declared key the schema got wrong.
+        key: &'static str,
         /// The kind the store declared, or `None` when it declared nothing.
         found: Option<Kind>,
     },
@@ -170,12 +191,16 @@ impl std::fmt::Display for PolicyConfigError {
             Self::Address(value) => {
                 write!(formatter, "{ALLOWED_KEY}: {value:?} is not an IP address")
             }
-            Self::Declared { found: Some(kind) } => write!(
+            Self::ParseCacheBytes(value) => write!(
                 formatter,
-                "{ALLOWED_KEY} is declared as {kind:?}; it has to be plain"
+                "{PARSE_CACHE_KEY}: {value:?} is not a byte count (a decimal number, or a KiB/MiB/GiB suffix)"
             ),
-            Self::Declared { found: None } => {
-                write!(formatter, "the schema does not declare {ALLOWED_KEY}")
+            Self::Declared {
+                key,
+                found: Some(kind),
+            } => write!(formatter, "{key} is declared as {kind:?}; it has to be plain"),
+            Self::Declared { key, found: None } => {
+                write!(formatter, "the schema does not declare {key}")
             }
         }
     }
@@ -185,41 +210,15 @@ impl std::error::Error for PolicyConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
-            Self::Address(_) | Self::Declared { .. } => None,
+            Self::Address(_) | Self::ParseCacheBytes(_) | Self::Declared { .. } => None,
         }
     }
 }
 
-/// The policy a deployment asked for.
-///
-/// The path is for kirino to find: `CONFIG_FILE` names it, `file_from_env` reads
-/// it, and what an unset or non-UTF-8 value means belongs to the facility, not to
-/// this face. Reading the variable here instead would be the
-/// loader-in-a-service shape the facility exists to replace, and it would
-/// disagree with the facility on exactly those cases.
-///
-/// A file that is not there continues to the fallback - the family rule, and the
-/// fallback for this face is the ruling default. A file that is there and cannot
-/// be read or parsed is an error: that is the failure the rule calls a startup
-/// failure, and answering with the default would leave a public address silently
-/// refused while the operator believed the file had been read.
-///
-/// # Errors
-/// `PolicyConfigError` when the named file exists and is wrong.
-pub fn from_config() -> Result<BindPolicy, PolicyConfigError> {
-    load(
-        ConfigStore::builder()
-            .schema(schema())
-            .file_from_env(CONFIG_FILE),
-    )
-}
-
-/// The same, from a file named explicitly rather than through the environment.
-///
-/// This exists for callers that already know the path - and for the tests, which
-/// cannot set the process environment without racing every other test in the
-/// binary. The discovery above is not duplicated here; both paths end in the same
-/// builder and the same store.
+/// The bind policy from a file named explicitly (a caller that knows the path, or
+/// a test that cannot set the process environment without racing the rest of the
+/// binary). Every key the schema declares is validated - this cannot accept a file
+/// `service_config_from_file` refuses.
 ///
 /// # Errors
 /// `PolicyConfigError` when the file exists and is wrong.
@@ -227,15 +226,21 @@ pub fn from_file(path: impl Into<std::path::PathBuf>) -> Result<BindPolicy, Poli
     load(ConfigStore::builder().schema(schema()).file(path))
 }
 
-/// Resolve a builder into a policy, with the one rule the facility leaves to its
-/// caller: a file that is not there continues to the fallback.
-fn load(builder: ConfigStoreBuilder) -> Result<BindPolicy, PolicyConfigError> {
+/// Resolve a builder into a store, with the one rule the facility leaves to its
+/// caller: a file that is not there continues to the fallback (`None`).
+fn store_or_none(builder: ConfigStoreBuilder) -> Result<Option<ConfigStore>, PolicyConfigError> {
     match builder.load() {
-        Ok(store) => from_store(&store),
-        Err(ConfigError::Read { ref source, .. }) if src_kind_is_not_found(source) => {
-            Ok(BindPolicy::lan_only())
-        }
+        Ok(store) => Ok(Some(store)),
+        Err(ConfigError::Read { ref source, .. }) if src_kind_is_not_found(source) => Ok(None),
         Err(error) => Err(PolicyConfigError::Config(error)),
+    }
+}
+
+/// Resolve a builder into a policy: no file is the default, a bad one is an error.
+fn load(builder: ConfigStoreBuilder) -> Result<BindPolicy, PolicyConfigError> {
+    match store_or_none(builder)? {
+        Some(store) => from_store(&store),
+        None => Ok(BindPolicy::lan_only()),
     }
 }
 
@@ -250,21 +255,22 @@ fn src_kind_is_not_found(source: &std::io::Error) -> bool {
 /// not a choice made here, and it is pinned by a test so a change to it is
 /// visible rather than silent.
 ///
+/// Every other key in the schema is validated too, so an entry point that only
+/// returns the bind policy cannot accept a file `service_config_from_store` refuses.
+///
 /// # Errors
-/// [`PolicyConfigError::Declared`] when the store does not offer the key as a
-/// plain value, and [`PolicyConfigError::Address`] for a value that is not an IP
-/// address.
+/// [`PolicyConfigError::Declared`] when the store does not offer a key as a
+/// plain value, [`PolicyConfigError::Address`] for a value that is not an IP
+/// address, and [`PolicyConfigError::ParseCacheBytes`] for a bad cache cap.
 pub fn from_store(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> {
-    match store.schema().get(ALLOWED_KEY) {
-        Some(spec) if spec.kind() == Kind::Plain => {}
-        Some(spec) => {
-            return Err(PolicyConfigError::Declared {
-                found: Some(spec.kind()),
-            })
-        }
-        None => return Err(PolicyConfigError::Declared { found: None }),
-    }
-    let Some(value) = store.plain(ALLOWED_KEY) else {
+    let bind = read_bind(store)?;
+    parse_cache_bytes_from_store(store)?;
+    Ok(bind)
+}
+
+/// 只读绑定策略的半边；它自己也会被 `from_store` 包一层校验另一个键。
+fn read_bind(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> {
+    let Some(value) = plain_value(store, ALLOWED_KEY)? else {
         return Ok(BindPolicy::lan_only());
     };
     let mut policy = BindPolicy::lan_only();
@@ -279,6 +285,137 @@ pub fn from_store(store: &ConfigStore) -> Result<BindPolicy, PolicyConfigError> 
         policy = policy.allow(address);
     }
     Ok(policy)
+}
+
+/// A declared plain key's value, or `None` when the file does not set it.
+///
+/// The schema check is the reason this helper exists instead of a bare `store.plain`:
+/// a store that declares the key as a secret (or not at all) has no plain value to
+/// read, and answering with the default would make a mistyped schema look read.
+///
+/// # Errors
+/// [`PolicyConfigError::Declared`] when the key is not declared plain.
+fn plain_value(
+    store: &ConfigStore,
+    key: &'static str,
+) -> Result<Option<String>, PolicyConfigError> {
+    match store.schema().get(key) {
+        Some(spec) if spec.kind() == Kind::Plain => {}
+        Some(spec) => {
+            return Err(PolicyConfigError::Declared {
+                key,
+                found: Some(spec.kind()),
+            })
+        }
+        None => return Err(PolicyConfigError::Declared { key, found: None }),
+    }
+    Ok(store.plain(key))
+}
+
+/// The parameters this service reads from its one configuration file.
+#[derive(Clone, Debug)]
+pub struct ServiceConfig {
+    /// Where the HTTP face may listen (`face.bind.allowed`).
+    pub bind: BindPolicy,
+    /// The parse cache's total byte cap (`registry.parse_cache.bytes`); the compiled
+    /// default is `kotama_registry::PARSE_CACHE_BYTES`.
+    pub parse_cache_bytes: usize,
+}
+
+impl Default for ServiceConfig {
+    fn default() -> Self {
+        Self {
+            bind: BindPolicy::lan_only(),
+            parse_cache_bytes: kotama_registry::PARSE_CACHE_BYTES,
+        }
+    }
+}
+
+/// The whole deployment parameter set, from `CONFIG_FILE` (`KOTAMA_CONFIG`).
+///
+/// The path is for kirino to find: `CONFIG_FILE` names it, `file_from_env` reads
+/// it, and what an unset or non-UTF-8 value means belongs to the facility, not to
+/// this module. A file that is not there is the default (the family rule). A file
+/// that is there and wrong - syntax, an unknown key, a value that is not an address
+/// or not a byte count - is an error: the service must not start on silence.
+///
+/// # Errors
+/// [`PolicyConfigError`] when the named file exists and is wrong.
+pub fn service_config_from_config() -> Result<ServiceConfig, PolicyConfigError> {
+    service_config_from_builder(
+        ConfigStore::builder()
+            .schema(schema())
+            .file_from_env(CONFIG_FILE),
+    )
+}
+
+/// The same, from a file named explicitly rather than through the environment.
+///
+/// This exists for callers that already know the path - and for the tests, which
+/// cannot set the process environment without racing every other test in the
+/// binary. The discovery above is not duplicated here; both paths end in the same
+/// builder and the same store.
+///
+/// # Errors
+/// [`PolicyConfigError`] when the file exists and is wrong.
+pub fn service_config_from_file(
+    path: impl Into<std::path::PathBuf>,
+) -> Result<ServiceConfig, PolicyConfigError> {
+    service_config_from_builder(ConfigStore::builder().schema(schema()).file(path))
+}
+
+fn service_config_from_builder(
+    builder: ConfigStoreBuilder,
+) -> Result<ServiceConfig, PolicyConfigError> {
+    match store_or_none(builder)? {
+        Some(store) => service_config_from_store(&store),
+        None => Ok(ServiceConfig::default()),
+    }
+}
+
+/// Read both parameters out of an already-resolved store.
+///
+/// # Errors
+/// [`PolicyConfigError::Declared`] when the store does not offer a key as a plain
+/// value, [`PolicyConfigError::Address`] for a value of `face.bind.allowed` that is
+/// not an IP address, and [`PolicyConfigError::ParseCacheBytes`] for a value of
+/// `registry.parse_cache.bytes` that is not a byte count.
+pub fn service_config_from_store(store: &ConfigStore) -> Result<ServiceConfig, PolicyConfigError> {
+    Ok(ServiceConfig {
+        bind: read_bind(store)?,
+        parse_cache_bytes: parse_cache_bytes_from_store(store)?,
+    })
+}
+
+/// Read the parse cache's cap; absent = `kotama_registry::PARSE_CACHE_BYTES`.
+///
+/// # Errors
+/// [`PolicyConfigError::Declared`] / [`PolicyConfigError::ParseCacheBytes`] as above.
+pub fn parse_cache_bytes_from_store(store: &ConfigStore) -> Result<usize, PolicyConfigError> {
+    let Some(raw) = plain_value(store, PARSE_CACHE_KEY)? else {
+        return Ok(kotama_registry::PARSE_CACHE_BYTES);
+    };
+    parse_byte_count(&raw).ok_or(PolicyConfigError::ParseCacheBytes(raw))
+}
+
+/// `268435456` or `256MiB` - a decimal byte count with an optional binary suffix
+/// (`KiB` / `MiB` / `GiB`, 1024-based).
+fn parse_byte_count(text: &str) -> Option<usize> {
+    let text = text.trim();
+    let (digits, scale) = if let Some(head) = text.strip_suffix("GiB") {
+        (head, 1024usize * 1024 * 1024)
+    } else if let Some(head) = text.strip_suffix("MiB") {
+        (head, 1024usize * 1024)
+    } else if let Some(head) = text.strip_suffix("KiB") {
+        (head, 1024usize)
+    } else {
+        (text, 1usize)
+    };
+    let digits = digits.trim();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok()?.checked_mul(scale)
 }
 
 #[cfg(test)]
@@ -438,13 +575,15 @@ mod tests {
         assert!(policy.resolve(socket("0.0.0.0:8080")).is_err());
     }
 
-    /// This face declares exactly one key, and it is the one the file has to
-    /// spell. Declaring a second would quietly widen what the file may carry.
+    /// The service declares exactly the two keys the file has to spell: the bind
+    /// list and the parse-cache cap. Declaring a third would quietly widen what
+    /// the file may carry.
     #[test]
-    fn the_schema_declares_one_key() {
+    fn the_schema_declares_the_two_keys() {
         let schema = schema();
-        assert_eq!(schema.keys().len(), 1, "one key, not a bag of them");
-        assert_eq!(schema.keys()[0].path(), ALLOWED_KEY);
+        assert_eq!(schema.keys().len(), 2, "two keys, not a bag of them");
+        let paths: Vec<&str> = schema.keys().iter().map(|spec| spec.path()).collect();
+        assert_eq!(paths, vec![ALLOWED_KEY, PARSE_CACHE_KEY]);
     }
 
     /// A TOML array or integer reads as the key being absent, and the policy
@@ -539,7 +678,8 @@ mod tests {
             matches!(
                 error,
                 PolicyConfigError::Declared {
-                    found: Some(Kind::Secret)
+                    key: ALLOWED_KEY,
+                    found: Some(Kind::Secret),
                 }
             ),
             "{error:?}"
@@ -557,7 +697,13 @@ mod tests {
             .expect("a store with no file");
         let error = from_store(&store).expect_err("nothing to read");
         assert!(
-            matches!(error, PolicyConfigError::Declared { found: None }),
+            matches!(
+                error,
+                PolicyConfigError::Declared {
+                    key: ALLOWED_KEY,
+                    found: None
+                }
+            ),
             "{error:?}"
         );
     }
@@ -576,6 +722,114 @@ mod tests {
     #[test]
     fn the_variable_is_named_as_documented() {
         assert_eq!(CONFIG_FILE, "KOTAMA_CONFIG");
+    }
+
+    /// 上限的缺省：文件没写 = 编译期默认。
+    #[test]
+    fn no_parse_cache_key_keeps_the_compiled_cap() {
+        let file = scratch(r#"face.bind.allowed = "127.0.0.1""#);
+        let config = service_config_from_file(file.path()).expect("reads");
+        assert_eq!(config.parse_cache_bytes, kotama_registry::PARSE_CACHE_BYTES);
+        assert!(config.bind.resolve(socket("127.0.0.1:1")).is_ok());
+    }
+
+    /// 文件的值能覆盖上限；数字与带 1024 进制后缀两种写法都行。
+    #[test]
+    fn a_parse_cache_cap_is_read_in_bytes() {
+        for (text, expected) in [
+            ("1048576", 1048576usize),
+            ("0", 0),
+            ("256MiB", 256 * 1024 * 1024),
+            ("2GiB", 2 * 1024 * 1024 * 1024),
+            ("3KiB", 3 * 1024),
+            ("  1GiB  ", 1024 * 1024 * 1024),
+        ] {
+            let file = scratch(&format!(r#"registry.parse_cache.bytes = "{text}""#));
+            let config = service_config_from_file(file.path()).expect("reads");
+            assert_eq!(config.parse_cache_bytes, expected, "{text}");
+        }
+    }
+
+    /// 一个不像字节数的值让启动失败并点名键；default 不是答案。
+    #[test]
+    fn a_value_that_is_not_a_byte_count_is_an_error() {
+        for text in [
+            "lots",
+            "1.5GiB",
+            "MiB",
+            "",
+            "12MiB3",
+            "12MB",
+            "1gib",
+            "+1",
+            "18446744073709551615GiB",
+        ] {
+            let file = scratch(&format!(r#"registry.parse_cache.bytes = "{text}""#));
+            let error = service_config_from_file(file.path()).expect_err("no byte count");
+            assert!(
+                matches!(error, PolicyConfigError::ParseCacheBytes(ref value) if value == text),
+                "{text}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("registry.parse_cache.bytes"), "{message}");
+            assert!(message.contains("is not a byte count"), "{message}");
+        }
+    }
+
+    /// 两个键同时出现：各自生效。
+    #[test]
+    fn both_keys_are_read_from_one_file() {
+        let file = scratch(
+            r#"face.bind.allowed = "203.0.113.7"
+registry.parse_cache.bytes = "1MiB""#,
+        );
+        let config = service_config_from_file(file.path()).expect("reads");
+        assert!(config.bind.resolve(socket("203.0.113.7:1")).is_ok());
+        assert_eq!(config.parse_cache_bytes, 1024 * 1024);
+    }
+
+    /// kirino 的 typing 对第二个键同样成立：非字符串（整数）读作缺席 → 默认，不是错。
+    #[test]
+    fn a_parse_cache_value_that_is_not_a_string_reads_as_absent() {
+        let file = scratch(r#"registry.parse_cache.bytes = 1048576"#);
+        let config = service_config_from_file(file.path()).expect("typing is not an error here");
+        assert_eq!(config.parse_cache_bytes, kotama_registry::PARSE_CACHE_BYTES);
+    }
+
+    /// 无文件 = 全部默认。
+    #[test]
+    fn no_file_at_all_is_the_default_config() {
+        let missing =
+            std::env::temp_dir().join(format!("kotama-absent-config-{}", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        let config = service_config_from_file(missing).expect("absence is the default");
+        assert_eq!(config.parse_cache_bytes, kotama_registry::PARSE_CACHE_BYTES);
+        assert!(config.bind.resolve(socket("127.0.0.1:1")).is_ok());
+        assert!(config.bind.resolve(socket("203.0.113.7:1")).is_err());
+    }
+
+    /// 第二个键被声明成 secret 时，报错点名的是它自己的名字。
+    #[test]
+    fn a_bad_schema_for_the_parse_cache_key_names_that_key() {
+        let store = ConfigStore::builder()
+            .schema(Schema::new(vec![
+                KeySpec::plain(ALLOWED_KEY),
+                KeySpec::secret(PARSE_CACHE_KEY),
+            ]))
+            .load()
+            .expect("a store with no file");
+        let error = service_config_from_store(&store).expect_err("a secret is not plain");
+        assert!(
+            matches!(
+                error,
+                PolicyConfigError::Declared {
+                    key: PARSE_CACHE_KEY,
+                    found: Some(Kind::Secret)
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains(PARSE_CACHE_KEY), "{error}");
     }
 
     /// A scratch file that removes itself.

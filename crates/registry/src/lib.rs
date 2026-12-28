@@ -898,7 +898,10 @@ fn plan_read_error(error: kotama_host::ReadModuleError) -> PlanError {
 /// `session_close` 今天不可用（面层按待裁拒绝），打开着的文件会话只增不减：每个
 /// 常驻 1× 文件大小（上限 `MAX_FILE_BYTES` = 256 MiB），十来个会话就能把内存吃光。
 /// 超过上限时**最久没被用到的会话先失忆**（它的下一次查询重新读、重新解析）。
-const PARSE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+///
+/// 这是**默认值**：部署可经 `Registry::with_parse_cache_cap` 换（`kotama serve` 读
+/// `KOTAMA_CONFIG` 的 `registry.parse_cache.bytes`）。
+pub const PARSE_CACHE_BYTES: usize = 256 * 1024 * 1024;
 
 /// The registry.
 ///
@@ -1142,12 +1145,24 @@ fn companion_pdb(image: &std::path::Path) -> Option<FileReader> {
 }
 
 impl Registry {
-    /// An empty registry.
+    /// An empty registry with the default parse-cache cap.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_parse_cache_cap(PARSE_CACHE_BYTES)
+    }
+
+    /// An empty registry whose parse cache is capped at `cap` bytes (the sum of the
+    /// sessions' `LoadedModule::data`).
+    ///
+    /// The cap is a deployment parameter (`kotama serve` reads it from
+    /// `KOTAMA_CONFIG`), so it is set once here rather than changed while the
+    /// registry is in use. `0` caches no parse at all; the compiled default is
+    /// [`PARSE_CACHE_BYTES`].
+    #[must_use]
+    pub fn with_parse_cache_cap(cap: usize) -> Self {
         Self {
             scan_guard: Mutex::new(()),
-            parse_cache_cap: PARSE_CACHE_BYTES,
+            parse_cache_cap: cap,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 files: HashMap::new(),
@@ -1160,6 +1175,12 @@ impl Registry {
                 parse_cache_lru: Vec::new(),
             }),
         }
+    }
+
+    /// The parse-cache byte cap this registry was built with.
+    #[must_use]
+    pub fn parse_cache_cap(&self) -> usize {
+        self.parse_cache_cap
     }
 
     /// Open a live process by pid as a read-only session, registered under `id`.
@@ -1386,9 +1407,11 @@ impl Registry {
     /// The kept module holds the file's own bytes (`LoadedModule::data`), so an open
     /// file session keeps one file's size in memory - up to [`MAX_FILE_BYTES`]. There
     /// is no cross-session sharing, but the total (counted over that `data`) is capped
-    /// at `PARSE_CACHE_BYTES` (256 MiB): over the cap the least recently used session
-    /// forgets its parse and reads again on its next query. A single parse larger than
-    /// the cap is not kept at all. `close` releases the session's share.
+    /// at the registry's parse-cache cap (`PARSE_CACHE_BYTES` unless a deployment set
+    /// it from `KOTAMA_CONFIG`'s `registry.parse_cache.bytes`): over the cap the least
+    /// recently used session forgets its parse and reads again on its next query. A
+    /// single parse larger than the cap is not kept at all. `close` releases the
+    /// session's share.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door), plus

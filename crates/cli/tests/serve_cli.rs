@@ -183,8 +183,8 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
 /// test needs no `unsafe` (the CLI crate has none, and the workspace lint
 /// keeps it that way).
 fn sigint(child: &std::process::Child) -> std::io::Result<()> {
-    let status = std::process::Command::new("kill")
-        .args(["-INT", &child.id().to_string()])
+    let status = std::process::Command::new("sh")
+        .args(["-c", "kill -INT \"$1\"", "sh", &child.id().to_string()])
         .status()?;
     if status.success() {
         Ok(())
@@ -331,4 +331,60 @@ fn serve_stdio_takes_the_mcp_handshake_and_lists_tools_without_a_session() {
     drop(stdin);
     let output = child.wait_with_output().expect("waits");
     assert!(output.status.success(), "{output:?}");
+}
+#[test]
+fn a_bad_parse_cache_value_stops_serve_before_serving() {
+    let path =
+        std::env::temp_dir().join(format!("kotama-serve-bad-cap-{}.toml", std::process::id()));
+    std::fs::write(&path, "registry.parse_cache.bytes = \"lots\"\n").expect("writes the config");
+    let outcome = kotama()
+        .arg("serve")
+        .env("KOTAMA_CONFIG", &path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("runs");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(outcome.status.code(), Some(1), "{outcome:?}");
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert!(stderr.contains("registry.parse_cache.bytes"), "{stderr}");
+    assert!(stderr.contains("is not a byte count"), "{stderr}");
+    assert!(outcome.stdout.is_empty(), "nothing is served");
+}
+
+#[test]
+fn a_named_parse_cache_cap_serves_stdio_as_before() {
+    let path = std::env::temp_dir().join(format!("kotama-serve-cap-{}.toml", std::process::id()));
+    std::fs::write(&path, "registry.parse_cache.bytes = \"1MiB\"\n").expect("writes the config");
+    let mut child = kotama()
+        .arg("serve")
+        .env("KOTAMA_CONFIG", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{{}}}}"#
+    )
+    .expect("writes");
+    stdin.flush().expect("flushes");
+    let mut reply = String::new();
+    stdout.read_line(&mut reply).expect("a reply");
+    let reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON-RPC");
+    let names: Vec<&str> = reply["result"]["tools"]
+        .as_array()
+        .expect("a tool list")
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("a name"))
+        .collect();
+    assert!(names.contains(&"session_open"), "{names:?}");
+    drop(stdin);
+    let status = child.wait().expect("waits");
+    let _ = std::fs::remove_file(&path);
+    assert!(status.success(), "{status:?}");
 }

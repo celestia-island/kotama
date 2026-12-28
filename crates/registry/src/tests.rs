@@ -2752,6 +2752,18 @@ fn the_parse_cache_forgets_the_least_recently_used_session() {
     );
 }
 
+/// 上限是构造参数：默认 = `PARSE_CACHE_BYTES`，部署给的另一个值原样采用。
+#[test]
+fn the_parse_cache_cap_comes_from_the_constructor() {
+    let default = Registry::new();
+    assert_eq!(
+        default.parse_cache_cap, PARSE_CACHE_BYTES,
+        "the compiled default"
+    );
+    let configured = Registry::with_parse_cache_cap(7);
+    assert_eq!(configured.parse_cache_cap, 7, "the caller's number");
+}
+
 /// 命中把会话移到最新端，所以下一轮淘汰的是另一个（不是只有直接调 `touch_parse` 才算数——
 /// 这里走的是 `file_module` 真正的命中路径）。
 ///
