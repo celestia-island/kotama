@@ -267,9 +267,9 @@ pub fn diff(before: &Snapshot, after: &Snapshot) -> Vec<Change> {
 ///
 /// 静默丢变化是这类工具最常见的谎：不给标记，调用方会把「一万个变化」
 /// 当成「全部变化」。第二个分量说**答案不完整**，四个来源共用一个旗：变化表撞了报告上限；
-/// 某一侧的快照跳过了区（太大 / 一页都读不进来）；某一侧有读不进来的页；或某一段在
-/// 另一侧没有（完整的）对应（被 munmap 的线程栈、被裁短的堆）——那截字节是**未知**，
-/// 既不能当「没变」也不能当「变了」。
+/// 某一侧的快照跳过了区（太大 / 一页都读不进来）；某一侧有读不进来的页；或**基线里**有
+/// 段没被完整地比过（现在被 munmap 了、被裁短了）——那截字节是**未知**，既不能当「没变」
+/// 也不能当「变了」。只在**新**一侧出现的段不算：那是新分配的内存，本表从不报它。
 #[must_use]
 pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
     let mut out: Vec<Change> = Vec::new();
@@ -294,7 +294,7 @@ pub fn diff_capped(before: &Snapshot, after: &Snapshot) -> (Vec<Change>, bool) {
         );
         debug_assert!(
             spans.iter().all(|(start, _, _)| start % 8 == 0),
-            "a run starts on a page, so its words are aligned"
+            "a run starts on an 8-byte boundary, so its words line up"
         );
         spans
     }
@@ -869,7 +869,7 @@ mod tests {
         );
     }
 
-    /// 一边有、另一边没有的段：那截字节是未知——不报变化，但答案必须承认自己不完整。
+    /// **基线**有、现在没有（或没比满）的段：那截字节是未知——不报变化，但答案必须承认自己不完整；只在新增侧出现的段不算（见下）。
     ///
     /// mutate: M148 (a run nobody compared does not make the answer incomplete).
     /// mutate: M149 (a run counts as compared even when only part of it was).
