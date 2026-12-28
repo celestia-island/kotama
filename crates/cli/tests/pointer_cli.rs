@@ -139,16 +139,15 @@ fn a_real_process_yields_static_anchored_chains() {
     let count = report["count"].as_u64().unwrap();
     assert!(count > 1, "expected several chains, got {stdout}");
     assert_eq!(report["chains"].as_array().unwrap().len() as u64, count);
-    // A live process always carries [vvar] (EIO on read): that chunk is skipped,
-    // reported in `unreadable_chunks`, and it always turns `truncated` on — the
+    // A live process always carries [vvar] (EIO on read): that page is skipped and
+    // counted in `unreadable_pages`, so `truncated` is on through that cause — the
     // candidate set is incomplete and the JSON never hides it.
     //
-    // mutate: M29 (an unreadable chunk is not counted) / M30 (it does not truncate).
+    // mutate: M29 (an unreadable page is not counted) / M30 (it does not truncate).
     assert!(report["truncated"].as_bool().unwrap(), "{stdout}");
-    assert!(
-        report["unreadable_chunks"].as_u64().unwrap() > 0,
-        "{stdout}"
-    );
+    assert!(report["unreadable_pages"].as_u64().unwrap() > 0, "{stdout}");
+    assert!(report["slots_truncated"].is_boolean(), "{stdout}");
+    assert!(report["visits_truncated"].is_boolean(), "{stdout}");
     for chain in report["chains"].as_array().unwrap() {
         assert!(chain["module"].as_str().unwrap().starts_with('/'));
         assert!(chain["module_offset"].as_str().unwrap().starts_with("0x"));
@@ -314,6 +313,23 @@ fn max_visits_is_honoured_and_reported() {
         7,
         "a hard stop at the budget"
     );
+    assert!(report["truncated"].as_bool().unwrap(), "{out}");
+    assert!(report["visits_truncated"].as_bool().unwrap(), "{out}");
+    assert!(!report["slots_truncated"].as_bool().unwrap(), "{out}");
+}
+
+/// A slot budget too small to scan anything names that cause in the JSON.
+#[test]
+fn a_zero_slot_budget_reports_the_slot_cause() {
+    let output = kotama()
+        .args([&std::process::id().to_string(), "0x1", "--max-slots", "0"])
+        .output()
+        .unwrap();
+    let out = stdout_of(&output);
+    let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(report["slots_scanned"].as_u64().unwrap(), 0, "{out}");
+    assert!(report["slots_truncated"].as_bool().unwrap(), "{out}");
+    assert!(!report["visits_truncated"].as_bool().unwrap(), "{out}");
     assert!(report["truncated"].as_bool().unwrap(), "{out}");
 }
 

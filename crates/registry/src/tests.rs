@@ -1076,14 +1076,15 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
     // A live process holds more slots than the default `max_slots` allows in a full-suite run, so
     // the default budget truncates there - which used to read as a rare "0 chains" (L14712). The
     // test asks with a budget that cannot cut the fixture out; `truncated` itself cannot be asserted
-    // false here, because unreadable kernel pages set it too (see below).
+    // false here, because unreadable kernel pages set it too (see below) - the cause bits can:
+    // `slots_truncated` / `visits_truncated` are false on the widened budgets.
     let options = kotama_host::pointer::PointerScanOptions {
         max_slots: usize::MAX,
         max_visits: usize::MAX,
         ..kotama_host::pointer::PointerScanOptions::default()
     };
-    // With no slots allowed the answer comes back empty. `truncated` itself cannot tell the cases
-    // apart (unreadable kernel pages set it too), so the emptiness is the discriminator; below,
+    // With no slots allowed the answer comes back empty and `slots_truncated` names that cause
+    // (the aggregate `truncated` alone cannot: unreadable kernel pages set it too); below,
     // `max_chains: 0` / `max_visits: 0` do the same job for their budgets.
     // mutate: M160 (ptr_scan_with ignores the options it was given).
     let starved = registry
@@ -1098,6 +1099,8 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         )
         .expect("starved scan");
     assert!(starved.truncated, "no slots allowed is a truncated answer");
+    assert!(starved.slots_truncated, "the slot budget is the cause");
+    assert!(!starved.visits_truncated, "no visit budget was hit");
     assert!(starved.chains.is_empty(), "and it found nothing");
     // `max_chains` is a clean discriminator for "the options reach the scan": with zero
     // allowed chains the answer is empty, while a scan that ignored the options would
@@ -1115,6 +1118,11 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         )
         .expect("limited scan");
     assert!(none.chains.is_empty(), "max_chains 0 is honoured");
+    assert!(!none.slots_truncated, "max_chains is not one of the causes");
+    assert!(
+        !none.visits_truncated,
+        "max_chains is not one of the causes"
+    );
     // And the visit budget is forwarded too: with no visits allowed the walk stops before any chain.
     let no_visits = registry
         .ptr_scan_with(
@@ -1128,6 +1136,11 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         )
         .expect("no-visit scan");
     assert!(no_visits.chains.is_empty(), "max_visits 0 is honoured");
+    assert!(
+        no_visits.visits_truncated,
+        "the visit budget names its own cause"
+    );
+    assert!(!no_visits.slots_truncated, "no slot budget was hit");
     let shallow = registry
         .ptr_scan_with("s1", address, 1, &options)
         .expect("depth 1");

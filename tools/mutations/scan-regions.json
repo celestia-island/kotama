@@ -54,16 +54,16 @@
       "repl": "                    unreadable_pages += 0;"
     },
     {
-      "name": "M142 an exact scan never matches",
+      "name": "M142 every window matches the exact byte pattern",
       "file": "s",
-      "find": "                Value::Bytes(_) => pattern.matches(window).then(|| pattern.clone()),",
+      "find": "                Value::Bytes(bytes) => (window == bytes.as_slice()).then(|| pattern.clone()),",
       "repl": "                Value::Bytes(_) => Some(pattern.clone()),"
     },
     {
       "name": "M143 the byte comparison only looks at the last byte",
       "file": "s",
-      "find": "            Self::Bytes(pattern) => window == pattern.as_slice(),",
-      "repl": "            Self::Bytes(pattern) => window.last() == pattern.last(),"
+      "find": "                Value::Bytes(bytes) => (window == bytes.as_slice()).then(|| pattern.clone()),",
+      "repl": "                Value::Bytes(bytes) => (window.last() == bytes.last()).then(|| pattern.clone()),"
     },
     {
       "name": "M144 a snapshot gives up on the whole region when one page fails",

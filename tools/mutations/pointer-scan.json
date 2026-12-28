@@ -47,9 +47,9 @@
       "repl": "    (chains, visits, false)"
     },
     {
-      "name": "M8 the truncation flag is never set",
+      "name": "M8 a slot-budget truncation is not reported",
       "file": "p",
-      "find": "            scan.truncated = true;\n            return true;",
+      "find": "            scan.slots_truncated = true;\n            return true;",
       "repl": "            return true;"
     },
     {
@@ -103,14 +103,14 @@
     {
       "name": "M29 an unreadable page is not reported",
       "file": "p",
-      "find": "                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;",
-      "repl": "                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;"
+      "find": "                    None => {\n                        // Losing a page still loses its slots: the count is what sets `truncated`.\n                        scan.unreadable_pages += 1;\n                    }",
+      "repl": "                    None => {\n                        // Losing a page still loses its slots: the count is what sets `truncated`.\n                    }"
     },
     {
       "name": "M30 an unreadable page does not truncate",
       "file": "p",
-      "find": "                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;",
-      "repl": "                        scan.unreadable_chunks += 1;"
+      "find": "    scan.truncated = scan.slots_truncated || scan.visits_truncated || scan.unreadable_pages > 0;",
+      "repl": "    scan.truncated = scan.slots_truncated || scan.visits_truncated;"
     },
     {
       "name": "M26 the PT_LOAD check is skipped",
@@ -151,7 +151,7 @@
     {
       "name": "M36 hitting the budget does not truncate",
       "file": "p",
-      "find": "    if budget_hit {\n        scan.truncated = true;\n    }",
+      "find": "    if budget_hit {\n        scan.visits_truncated = true;\n    }",
       "repl": "    let _ = budget_hit;"
     },
     {
@@ -229,14 +229,14 @@
     {
       "name": "M158 only the first unreadable page is counted",
       "file": "p",
-      "find": "                    None => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }",
-      "repl": "                    None if scan.unreadable_chunks == 0 => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }\n                    None => {}"
+      "find": "                    None => {\n                        // Losing a page still loses its slots: the count is what sets `truncated`.\n                        scan.unreadable_pages += 1;\n                    }",
+      "repl": "                    None if scan.unreadable_pages == 0 => {\n                        // Losing a page still loses its slots: the count is what sets `truncated`.\n                        scan.unreadable_pages += 1;\n                    }\n                    None => {}"
     },
     {
       "name": "M159 hitting the slot budget does not stop the scan",
       "file": "p",
-      "find": "        if scan.slots_scanned >= options.max_slots {\n            scan.truncated = true;\n            return true;\n        }",
-      "repl": "        if scan.slots_scanned >= options.max_slots {\n            scan.truncated = true;\n            return false;\n        }"
+      "find": "        if scan.slots_scanned >= options.max_slots {\n            scan.slots_truncated = true;\n            return true;\n        }",
+      "repl": "        if scan.slots_scanned >= options.max_slots {\n            scan.slots_truncated = true;\n            return false;\n        }"
     }
   ]
 }
