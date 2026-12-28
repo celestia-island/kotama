@@ -2916,6 +2916,7 @@ fn a_file_session_does_not_carry_a_late_parse_to_a_reopened_path() {
         .expect_err("the reopened entry answers its own file");
     assert!(matches!(error, FileReadError::Unparsable(_)), "{error}");
 }
+
 /// The door hands out the file it judged, not the path: with the path swapped
 /// for a symlink into /proc after the door's judgement and before the read,
 /// the read still answers the original file's bytes. The five file tools read

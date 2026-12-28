@@ -160,8 +160,11 @@ struct FileRegistered {
     /// did is answered from here without reading. `None` is cached too - a
     /// file that did not parse is not parsed again until it changes. The
     /// trade: a file rewritten in place within the stat's resolution keeps its
-    /// old answer; the tools that read the image refuse the stale id by name,
-    /// so nothing answers old content - only the status label lags.
+    /// old answer. The tools refuse a stale id by name, but the parse cache
+    /// beside this field (`loaded`) answers the same stamp too - so a same-stamp
+    /// rewrite answers the old module, which carries the file's bytes: old
+    /// content, not just a lagging label. The exit is a new length or mtime,
+    /// `close`, or a restart.
     module_id: Option<FileModuleId>,
     /// The module parsed from the file, with the stamps it was parsed at. A
     /// file session's five facts tools ask for the image, not for a page of it:
@@ -1307,7 +1310,13 @@ impl Registry {
     ///
     /// Read and parse happen **outside** the registry's lock, and the cache is
     /// written back only while the entry still names the path that was read (an
-    /// id closed and reopened elsewhere keeps its own answer).
+    /// id closed and reopened elsewhere keeps its own answer). The stamp is taken
+    /// before the bytes and checked after them: a parse of a file that moved while
+    /// it was read is answered but not kept.
+    ///
+    /// The kept module holds the file's own bytes (`LoadedModule::data`), so every
+    /// open file session keeps one file's size in memory until it is closed - up to
+    /// [`MAX_FILE_BYTES`], with no cross-session sharing.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door), plus
@@ -1378,7 +1387,7 @@ impl Registry {
                 .files
                 .get(id)
                 .and_then(|entry| entry.loaded.as_ref())
-                // mutate: M152 (a file session parses its file on every call)
+                // mutate: M152 (parse on every call); M153/M154/M156 (the key's parts)
                 .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)
                 .map(|cached| cached.module.clone())
         };

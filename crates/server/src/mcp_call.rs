@@ -281,7 +281,7 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
 ///
 /// The four tools that need the module only come here; `module_overview`, which
 /// also needs the bytes for its dynamic facts, asks the registry for both at
-/// once. Either way the file is read through the door, once, and every read is
+/// once. Either way the file is read through the door at most once, and every read is
 /// a recorded decision.
 fn file_module(
     registry: &Registry,
