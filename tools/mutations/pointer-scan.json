@@ -227,7 +227,7 @@
       "repl": "            let mut page = take;\n            while page < take {"
     },
     {
-      "name": "M158 an unreadable chunk is counted once per chunk, not per page",
+      "name": "M158 only the first unreadable page is counted",
       "file": "p",
       "find": "                    None => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }",
       "repl": "                    None if scan.unreadable_chunks == 0 => {\n                        scan.unreadable_chunks += 1;\n                        // Losing a page still loses its slots: the candidate set is incomplete.\n                        scan.truncated = true;\n                    }\n                    None => {}"

@@ -169,10 +169,10 @@ pub fn build_index(
             // same rule the scanner follows. A chunk lost whole was the candidate set
             // lying about its own completeness.
             //
-            // The price is the one the scanner's page retry pays too: a slot straddling two
-            // pages is not indexed when its chunk had to be read this way (pages are the
-            // unit that can be read or not, and the next page may be the hole). A chunk
-            // read whole still indexes such a slot.
+            // Pages start on page boundaries and the slot width divides a page (4 and 8 both
+            // divide 4096), so for a page-aligned chunk the page retry indexes exactly the
+            // slots a whole-chunk read would have - only a `chunk_bytes` that is not a page
+            // multiple could split a slot, and the default (64 MiB) is.
             let mut page = 0usize;
             while page < take {
                 let at = start + page as u64;
