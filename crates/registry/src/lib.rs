@@ -1317,7 +1317,8 @@ impl Registry {
         id: &str,
     ) -> Result<(FileRef, Arc<kotama_host::LoadedModule>), FileReadError> {
         let file = self.file_read_door(id)?;
-        let module = self.load_module(id, &file, None)?;
+        let stamp = self.stamp_of(&file)?;
+        let module = self.load_module(id, &file, stamp, None)?;
         Ok((file.reference, module))
     }
 
@@ -1332,28 +1333,39 @@ impl Registry {
         id: &str,
     ) -> Result<(FileRef, Vec<u8>, Arc<kotama_host::LoadedModule>), FileReadError> {
         let file = self.file_read_door(id)?;
+        // The stamp is taken **before** the bytes: a parse is worth remembering only
+        // if the file did not move while it was read.
+        let stamp = self.stamp_of(&file)?;
         let bytes = file.reader.read()?;
         // The parse reads these same bytes: a reader is a handle, and reading it
         // twice would answer the empty rest of the file rather than the file.
-        let module = self.load_module(id, &file, Some(&bytes))?;
+        let module = self.load_module(id, &file, stamp, Some(&bytes))?;
         Ok((file.reference, bytes, module))
     }
 
-    /// The parsed module for a file the door already opened: from the cache
-    /// while the stamps hold, otherwise parsed from `bytes` (or read here when
-    /// the caller has not read them) and written back.
-    fn load_module(
-        &self,
-        id: &str,
-        file: &FileOpen,
-        bytes: Option<&[u8]>,
-    ) -> Result<Arc<kotama_host::LoadedModule>, FileReadError> {
-        let stamp = FileStamp::of_handle(&file.reader).map_err(|error| {
+    /// One stat of the handle the door opened - never of the path, which could
+    /// name a different file by now.
+    fn stamp_of(&self, file: &FileOpen) -> Result<FileStamp, FileReadError> {
+        FileStamp::of_handle(&file.reader).map_err(|error| {
             FileReadError::Read(kotama_host::FileReadError::Read {
                 path: file.reader.path().to_owned(),
                 error,
             })
-        })?;
+        })
+    }
+
+    /// The parsed module for a file the door already opened: from the cache
+    /// while the stamps hold, otherwise parsed from `bytes` (or read here when
+    /// the caller has not read them) and written back - but only if the file did
+    /// not move while it was read, or the entry would remember a parse of bytes
+    /// nobody asked about.
+    fn load_module(
+        &self,
+        id: &str,
+        file: &FileOpen,
+        stamp: FileStamp,
+        bytes: Option<&[u8]>,
+    ) -> Result<Arc<kotama_host::LoadedModule>, FileReadError> {
         // A companion that cannot be stamped counts as absent: it only adds
         // evidence, and its own read failure is folded away below, as before.
         let pdb = file
@@ -1387,6 +1399,10 @@ impl Registry {
                 .ok()
                 .map(|bytes| (reader.path().to_owned(), bytes))
         });
+        // The file must still be the file those bytes came from: a writer that landed
+        // between the read and here would leave the entry remembering a parse of bytes
+        // nobody asked about, forever.
+        let settled = FileStamp::of_handle(&file.reader).ok() == Some(stamp);
         let (module, _diagnostics) = kotama_cfg::load_module_from(
             bytes,
             pdb_bytes
@@ -1396,6 +1412,9 @@ impl Registry {
         )
         .map_err(FileReadError::Unparsable)?;
         let module = Arc::new(module);
+        if !settled {
+            return Ok(module);
+        }
         {
             // The lock is held only for the write-back, and only while the
             // entry still names the path that was read.

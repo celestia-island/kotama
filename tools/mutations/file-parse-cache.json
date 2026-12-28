@@ -9,7 +9,7 @@
     "kotama-registry",
     "--lib",
     "--",
-    "file_session_parses"
+    "a_file_session_"
   ],
   "anchor_comments": true,
   "mutations": [
@@ -24,6 +24,24 @@
       "file": "crates/registry/src/lib.rs",
       "find": "                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)",
       "repl": "                .filter(|_cached| true)"
+    },
+    {
+      "name": "M154 the parse cache ignores the companion's stamp",
+      "file": "crates/registry/src/lib.rs",
+      "find": "                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)",
+      "repl": "                .filter(|cached| cached.stamp == stamp)"
+    },
+    {
+      "name": "M155 the late parse is written back to whatever entry holds the id",
+      "file": "crates/registry/src/lib.rs",
+      "find": "                if entry.reference.path == file.reader.path() {\n                    entry.loaded = Some(FileLoaded {",
+      "repl": "                if true {\n                    entry.loaded = Some(FileLoaded {"
+    },
+    {
+      "name": "M156 the parse cache compares the length only",
+      "file": "crates/registry/src/lib.rs",
+      "find": "                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)",
+      "repl": "                .filter(|cached| cached.stamp.len == stamp.len && cached.pdb == pdb)"
     }
   ]
 }

@@ -2579,9 +2579,15 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
 ///
 /// mutate: M152 (a file session parses its file on every call).
 /// mutate: M153 (the parse cache ignores the stamp).
+/// mutate: M154 (the parse cache ignores the companion's stamp).
+/// mutate: M156 (the parse cache compares the length only).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_file_session_parses_its_image_once_per_stamp() {
+    // Parsing copies of this binary allocates tens of megabytes while other tests
+    // scan this process's own writable memory - serialized with them, as they are
+    // with each other.
+    let _serial = self_memory();
     let registry = Registry::new();
     let me = std::env::current_exe().expect("this binary");
     let scratch = Scratch::new(&std::fs::read(&me).expect("reads self"));
@@ -2597,6 +2603,38 @@ fn a_file_session_parses_its_image_once_per_stamp() {
         first.module_id().to_hex(),
         registry.file_module_id("f").ok().flatten().expect("an id"),
     );
+    // A file rewritten in place - same length, new mtime - is parsed again: the key
+    // is the pair, not the length.
+    let retouch = std::fs::OpenOptions::new()
+        .write(true)
+        .open(scratch.path())
+        .expect("opens");
+    retouch
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
+        .expect("moves the mtime");
+    drop(retouch);
+    let (_file, retouched) = registry.file_module("f").expect("parses again");
+    assert!(
+        !std::sync::Arc::ptr_eq(&second, &retouched),
+        "a new mtime with the same length is parsed again"
+    );
+    // The companion is part of the key: a PDB that moved is a different key even
+    // though the image did not move, so the names it carries are read again.
+    let with_pdb = Registry::new();
+    let image = Scratch::new(&std::fs::read(&me).expect("reads self"));
+    let pdb = format!("{}.pdb", image.path());
+    std::fs::write(&pdb, b"not a pdb yet").expect("writes a companion");
+    with_pdb.open_file("f", image.path()).expect("opens");
+    let (_file, warm) = with_pdb.file_module("f").expect("parses");
+    let mut grown = std::fs::read(&pdb).expect("reads the companion");
+    grown.push(b'!');
+    std::fs::write(&pdb, &grown).expect("moves the companion's stamp");
+    let (_file, after) = with_pdb.file_module("f").expect("parses again");
+    assert!(
+        !std::sync::Arc::ptr_eq(&warm, &after),
+        "a companion that moved is a different key"
+    );
+    let _ = std::fs::remove_file(&pdb);
     // The cache sits **behind the door**: with a warm cache, the path is swapped
     // for a symlink into /proc and the next question is refused - a cache
     // consulted before the door would answer the module it remembers.
@@ -2826,6 +2864,58 @@ fn a_late_write_back_does_not_cross_to_a_reopened_path() {
     );
 }
 
+/// A parse read off the old file must not land on the entry that replaced it:
+/// a session closed and re-opened under the same id on another path while the
+/// read is in flight keeps its own answer. The id cache has this test; the
+/// parse cache is the same shape.
+///
+/// mutate: M155 (the late parse is written back to whatever entry holds the id).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_session_does_not_carry_a_late_parse_to_a_reopened_path() {
+    let _serial = self_memory();
+    let registry = std::sync::Arc::new(Registry::new());
+    let big = Scratch::new(b"placeholder");
+    let me = std::env::current_exe().expect("this binary");
+    std::fs::copy(&me, big.path()).expect("places");
+    registry.open_file("f", big.path()).expect("opens");
+    // The stamp moves after the open - the last byte flipped in place - so the
+    // reader's question is a miss and its read is in flight for a while.
+    let mut flipped = std::fs::read(big.path()).expect("reads back");
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    std::fs::write(big.path(), &flipped).expect("moves the stamp");
+    let other_path = Scratch::new(b"placeholder");
+    std::fs::write(other_path.path(), vec![0u8; flipped.len()]).expect("same length, not an image");
+    // The re-opened entry must carry the same stamp as the big file, or the
+    // next question on it would be a miss that heals the pollution by itself.
+    let mtime = std::fs::metadata(big.path())
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(other_path.path())
+        .expect("opens");
+    file.set_modified(mtime).expect("same mtime");
+    drop(file);
+    let other = std::sync::Arc::clone(&registry);
+    let reader = std::thread::spawn(move || other.file_module("f").expect("parses the big file"));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(registry.close("f"), "closes");
+    let reopened = registry
+        .open_file("f", other_path.path())
+        .expect("re-opens under the same id");
+    assert_ne!(reopened.path, big.path());
+    let late = reader.join().expect("the reader finishes");
+    assert!(late.1.module_id().to_hex().len() > 8, "the big file parsed");
+    // The late parse is the big file's; the re-opened entry is not given it,
+    // and its own file is not an image.
+    let error = registry
+        .file_module("f")
+        .expect_err("the reopened entry answers its own file");
+    assert!(matches!(error, FileReadError::Unparsable(_)), "{error}");
+}
 /// The door hands out the file it judged, not the path: with the path swapped
 /// for a symlink into /proc after the door's judgement and before the read,
 /// the read still answers the original file's bytes. The five file tools read
