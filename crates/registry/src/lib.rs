@@ -160,9 +160,27 @@ struct FileRegistered {
     /// did is answered from here without reading. `None` is cached too - a
     /// file that did not parse is not parsed again until it changes. The
     /// trade: a file rewritten in place within the stat's resolution keeps its
-    /// old answer; the tools that read the image refuse the stale id by name,
-    /// so nothing answers old content - only the status label lags.
+    /// old answer. The tools refuse a stale id by name, but the parse cache
+    /// beside this field (`loaded`) answers the same stamp too - so a same-stamp
+    /// rewrite answers the old module, which carries the file's bytes: old
+    /// content, not just a lagging label. The exit is a new length or mtime,
+    /// `close`, or a restart.
     module_id: Option<FileModuleId>,
+    /// The module parsed from the file, with the stamps it was parsed at. A
+    /// file session's five facts tools ask for the image, not for a page of it:
+    /// reading and parsing a 178 MiB image per call was 5 s of every call.
+    /// Keyed like the id above (size + mtime of the handle), with the companion
+    /// PDB's stamp added - a PDB that changed moves the names the module carries.
+    loaded: Option<FileLoaded>,
+}
+
+/// A file's parsed module as last loaded, with what it was loaded at.
+struct FileLoaded {
+    /// The image's stamp when it was parsed.
+    stamp: FileStamp,
+    /// The companion PDB's stamp, when one stood beside it.
+    pdb: Option<FileStamp>,
+    module: Arc<kotama_host::LoadedModule>,
 }
 
 /// A file's module id as last computed, with what it was computed at.
@@ -172,7 +190,9 @@ struct FileModuleId {
     id: Option<String>,
 }
 
-/// What a question keys the cache on, from one stat of the path.
+/// What a question keys the cache on: one stat of the handle the door opened
+/// (never the path, which could name a different file by now).
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
     mtime: Option<std::time::SystemTime>,
@@ -1215,6 +1235,7 @@ impl Registry {
             FileRegistered {
                 reference: reference.clone(),
                 module_id,
+                loaded: None,
             },
         );
         Ok(reference)
@@ -1276,6 +1297,148 @@ impl Registry {
             }
         }
         Ok(fresh)
+    }
+
+    /// A file session's parsed module, loaded **once per stamp**.
+    ///
+    /// The door runs first (the same authorization and re-judge as every other
+    /// file question), then the handle is stamped: an unchanged file answers the
+    /// module parsed before and nothing is read; a file whose size or mtime moved
+    /// is read and parsed again, and the answer replaces the cached one. The
+    /// companion PDB is part of the key - a PDB that changed moves the names the
+    /// module carries.
+    ///
+    /// Read and parse happen **outside** the registry's lock, and the cache is
+    /// written back only while the entry still names the path that was read (an
+    /// id closed and reopened elsewhere keeps its own answer). The stamp is taken
+    /// before the bytes and checked after them: a parse of a file that moved while
+    /// it was read is answered but not kept.
+    ///
+    /// The kept module holds the file's own bytes (`LoadedModule::data`), so every
+    /// open file session keeps one file's size in memory until it is closed - up to
+    /// [`MAX_FILE_BYTES`], with no cross-session sharing.
+    ///
+    /// # Errors
+    /// As [`file_read_door`](Self::file_read_door), plus
+    /// [`Unparsable`](FileReadError::Unparsable) when the bytes are not an image.
+    pub fn file_module(
+        &self,
+        id: &str,
+    ) -> Result<(FileRef, Arc<kotama_host::LoadedModule>), FileReadError> {
+        let file = self.file_read_door(id)?;
+        let stamp = self.stamp_of(&file)?;
+        let module = self.load_module(id, &file, stamp, None)?;
+        Ok((file.reference, module))
+    }
+
+    /// [`file_module`](Self::file_module) together with the bytes it was parsed
+    /// from - for the one tool that also needs them (the overview's dynamic
+    /// facts). One door, one read, the parse from the cache when it holds.
+    ///
+    /// # Errors
+    /// As [`file_module`](Self::file_module).
+    pub fn file_module_with_bytes(
+        &self,
+        id: &str,
+    ) -> Result<(FileRef, Vec<u8>, Arc<kotama_host::LoadedModule>), FileReadError> {
+        let file = self.file_read_door(id)?;
+        // The stamp is taken **before** the bytes: a parse is worth remembering only
+        // if the file did not move while it was read.
+        let stamp = self.stamp_of(&file)?;
+        let bytes = file.reader.read()?;
+        // The parse reads these same bytes: a reader is a handle, and reading it
+        // twice would answer the empty rest of the file rather than the file.
+        let module = self.load_module(id, &file, stamp, Some(&bytes))?;
+        Ok((file.reference, bytes, module))
+    }
+
+    /// One stat of the handle the door opened - never of the path, which could
+    /// name a different file by now.
+    fn stamp_of(&self, file: &FileOpen) -> Result<FileStamp, FileReadError> {
+        FileStamp::of_handle(&file.reader).map_err(|error| {
+            FileReadError::Read(kotama_host::FileReadError::Read {
+                path: file.reader.path().to_owned(),
+                error,
+            })
+        })
+    }
+
+    /// The parsed module for a file the door already opened: from the cache
+    /// while the stamps hold, otherwise parsed from `bytes` (or read here when
+    /// the caller has not read them) and written back - but only if the file did
+    /// not move while it was read, or the entry would remember a parse of bytes
+    /// nobody asked about.
+    fn load_module(
+        &self,
+        id: &str,
+        file: &FileOpen,
+        stamp: FileStamp,
+        bytes: Option<&[u8]>,
+    ) -> Result<Arc<kotama_host::LoadedModule>, FileReadError> {
+        // A companion that cannot be stamped counts as absent: it only adds
+        // evidence, and its own read failure is folded away below, as before.
+        let pdb = file
+            .pdb
+            .as_ref()
+            .and_then(|reader| FileStamp::of_handle(reader).ok());
+        let cached = {
+            let state = self.lock();
+            state
+                .files
+                .get(id)
+                .and_then(|entry| entry.loaded.as_ref())
+                // mutate: M152 (parse on every call); M153/M154/M156 (the key's parts)
+                .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)
+                .map(|cached| cached.module.clone())
+        };
+        if let Some(cached) = cached {
+            return Ok(cached);
+        }
+        let read;
+        let bytes = match bytes {
+            Some(bytes) => bytes,
+            None => {
+                read = file.reader.read()?;
+                read.as_slice()
+            }
+        };
+        let pdb_bytes = file.pdb.as_ref().and_then(|reader| {
+            reader
+                .read()
+                .ok()
+                .map(|bytes| (reader.path().to_owned(), bytes))
+        });
+        // The file must still be the file those bytes came from: a writer that landed
+        // between the read and here would leave the entry remembering a parse of bytes
+        // nobody asked about, forever.
+        let settled = FileStamp::of_handle(&file.reader).ok() == Some(stamp);
+        let (module, _diagnostics) = kotama_cfg::load_module_from(
+            bytes,
+            pdb_bytes
+                .as_ref()
+                .map(|(path, bytes)| (path.as_str(), bytes.as_slice())),
+            &file.reference.path,
+        )
+        .map_err(FileReadError::Unparsable)?;
+        let module = Arc::new(module);
+        if !settled {
+            return Ok(module);
+        }
+        {
+            // The lock is held only for the write-back, and only while the
+            // entry still names the path that was read.
+            let mut state = self.lock();
+            if let Some(entry) = state.files.get_mut(id) {
+                if entry.reference.path == file.reader.path() {
+                    entry.loaded = Some(FileLoaded {
+                        stamp,
+                        pdb,
+                        module: module.clone(),
+                    });
+                }
+            }
+        }
+        Ok(module)
     }
 
     /// The file session's reference, if `id` is one.
