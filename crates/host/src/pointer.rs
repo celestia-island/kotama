@@ -149,8 +149,10 @@ pub fn scan_in(
 ///
 /// 只有值落在某个可读区间里的槽才进索引（那才可能是指针）；同值多槽全部留存。
 /// 建索引是整条车道里唯一一次全量读，之后的反推只在索引上走。
+///
+/// `scan_in` 的两步之一：两步都只置**原因位**，聚合的 `truncated` 由 `scan_in` 结算。
 #[must_use]
-pub fn build_index(
+pub(crate) fn build_index(
     regions: &[Region],
     read: Reader<'_>,
     options: &PointerScanOptions,
@@ -249,8 +251,10 @@ fn index_chunk(
 /// 展开量到 `max_visits` 即停并置 `visits_truncated`。
 ///
 /// `max_chains` 是硬闸：撞上就停，结果仍按（深度，模块路径，模块偏移，offsets）排序。
+///
+/// `scan_in` 的两步之一：返回的 `budget_hit` 由 `scan_in` 折成 `visits_truncated`。
 #[must_use]
-pub fn find_chains(
+pub(crate) fn find_chains(
     index: &BTreeMap<u64, Vec<u64>>,
     modules: &[(u64, u64, u64, String)],
     target: u64,
