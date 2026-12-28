@@ -41,6 +41,12 @@
       "file": "crates/registry/src/lib.rs",
       "find": "        let size = loaded.module.data.len();\n        self.forget_parse(id);\n        if size > cap {",
       "repl": "        let size = loaded.module.data.len();\n        if size > cap {"
+    },
+    {
+      "name": "M167 an over-cap parse leaves the session's earlier parse cached",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        if size > cap {\n            // Too big to keep: no account, and any older parse of this session goes too -\n            // otherwise it would sit outside the books.\n            if let Some(entry) = self.files.get_mut(id) {\n                entry.loaded = None;\n            }\n            return;\n        }",
+      "repl": "        if size > cap {\n            return;\n        }"
     }
   ]
 }

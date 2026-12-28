@@ -2649,6 +2649,7 @@ fn file_evidence_of_takes_the_module_and_gates_on_its_id() {
 /// mutate: M163 (a single parse over the cap is remembered anyway).
 /// mutate: M165 (close keeps the session's parse-cache account).
 /// mutate: M166 (re-remembering an id leaves its old account in the LRU list).
+/// mutate: M167 (an over-cap parse leaves the session's earlier parse cached).
 #[cfg(target_os = "linux")]
 #[test]
 fn the_parse_cache_forgets_the_least_recently_used_session() {
@@ -2705,6 +2706,20 @@ fn the_parse_cache_forgets_the_least_recently_used_session() {
             "one account per session, however often it parses"
         );
     }
+    // A parse over the cap drops the session's earlier parse too: its account is gone, so
+    // the old module must not stay cached outside the books.
+    registry.parse_cache_cap = 1;
+    let retouch_over = std::fs::OpenOptions::new()
+        .write(true)
+        .open(first.path())
+        .expect("opens");
+    retouch_over
+        .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .expect("moves the mtime again");
+    drop(retouch_over);
+    let (_file, _oversize) = registry.file_module("a").expect("parses the changed file");
+    assert!(registry.lock().files.get("a").expect("a").loaded.is_none());
+
     registry.parse_cache_cap = size + 1;
     let other = Scratch::new(&bytes);
     registry.open_file("b", other.path()).expect("opens");
