@@ -1177,6 +1177,12 @@ impl Registry {
         }
     }
 
+    /// The parse-cache byte cap this registry was built with.
+    #[must_use]
+    pub fn parse_cache_cap(&self) -> usize {
+        self.parse_cache_cap
+    }
+
     /// Open a live process by pid as a read-only session, registered under `id`.
     ///
     /// This is the read-only way a face opens a target (`open_write` is the
@@ -1401,9 +1407,11 @@ impl Registry {
     /// The kept module holds the file's own bytes (`LoadedModule::data`), so an open
     /// file session keeps one file's size in memory - up to [`MAX_FILE_BYTES`]. There
     /// is no cross-session sharing, but the total (counted over that `data`) is capped
-    /// at `PARSE_CACHE_BYTES` (256 MiB): over the cap the least recently used session
-    /// forgets its parse and reads again on its next query. A single parse larger than
-    /// the cap is not kept at all. `close` releases the session's share.
+    /// at the registry's parse-cache cap (`PARSE_CACHE_BYTES` unless a deployment set
+    /// it from `KOTAMA_CONFIG`'s `registry.parse_cache.bytes`): over the cap the least
+    /// recently used session forgets its parse and reads again on its next query. A
+    /// single parse larger than the cap is not kept at all. `close` releases the
+    /// session's share.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door), plus

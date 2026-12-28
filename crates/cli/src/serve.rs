@@ -8,9 +8,9 @@
 //! anything is served.
 //!
 //! `--stdio` (the default) reads one JSON-RPC request per line on stdin and
-//! writes one reply per line on stdout until stdin ends. It binds no address,
-//! so no bind policy is consulted (the config file is still read for the
-//! parse-cache cap); stderr stays free for diagnostics.
+//! writes one reply per line on stdout until stdin ends. It binds no address, so
+//! the bind policy is not used (the config file is read and validated either
+//! way); stderr stays free for diagnostics.
 //!
 //! `--http <addr>` binds the address through the bind policy (`lan_only` unless
 //! the family config file names more, #259): loopback and the private ranges
@@ -29,7 +29,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use kotama_registry::Registry;
-use kotama_server::{serve_http, serve_stdio, service_config_from_config};
+use kotama_server::{serve_http, serve_stdio, service_config_from_config, ServiceConfig};
 
 pub const USAGE: &str = concat!(
     "  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP).\n",
@@ -80,7 +80,7 @@ pub fn run(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let registry = Arc::new(Registry::with_parse_cache_cap(config.parse_cache_bytes));
+    let registry = Arc::new(registry_from(&config));
     if stdio {
         return match serve_stdio(&registry) {
             Ok(()) => ExitCode::SUCCESS,
@@ -130,4 +130,25 @@ pub fn run(args: &[String]) -> ExitCode {
         server.shutdown().await;
         ExitCode::SUCCESS
     })
+}
+
+/// The registry `serve` starts from: an empty one carrying the configured cap.
+fn registry_from(config: &ServiceConfig) -> Registry {
+    Registry::with_parse_cache_cap(config.parse_cache_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 配置里的上限必须真的到达 registry：`serve` 若退回 `Registry::new()`，这里
+    /// 断言的值会是编译期默认而不是配置里的那个。
+    #[test]
+    fn the_configured_parse_cache_cap_reaches_the_registry() {
+        let config = ServiceConfig {
+            parse_cache_bytes: 1234,
+            ..ServiceConfig::default()
+        };
+        assert_eq!(registry_from(&config).parse_cache_cap(), 1234);
+    }
 }

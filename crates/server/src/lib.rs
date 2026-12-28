@@ -6,9 +6,10 @@
 //!
 //! Four things live here:
 //!
-//! - [`policy`] — where the face is allowed to listen. Binding a listener is
-//!   the moment a capability surface becomes reachable, so the decision is a
-//!   value that can be tested on its own, not a line inside a bind call.
+//! - [`policy`] — the deployment parameters the family config file carries: where
+//!   the face is allowed to listen (binding a listener is the moment a capability
+//!   surface becomes reachable, so the decision is a value that can be tested on
+//!   its own, not a line inside a bind call) and the parse cache's byte cap.
 //! - [`face`] — the local wire. JSON-RPC 2.0 over a TCP socket, one message per
 //!   line; the envelope is plana's (`JsonRpcRequest` / `JsonRpcResponse` /
 //!   `JsonRpcError`), not one written here. Every decision in it goes through the
@@ -55,7 +56,7 @@ pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
 pub use mcp_call::{tools_call, TOOLS_CALL};
 pub use mcp_face::{tools_list, TOOLS_LIST};
 pub use policy::{
-    from_config as bind_policy_from_config, parse_cache_bytes_from_store,
-    service_config_from_config, service_config_from_file, service_config_from_store, BindPolicy,
-    BindRefusal, PolicyConfigError, ServiceConfig, PARSE_CACHE_KEY,
+    parse_cache_bytes_from_store, service_config_from_config, service_config_from_file,
+    service_config_from_store, BindPolicy, BindRefusal, PolicyConfigError, ServiceConfig,
+    PARSE_CACHE_KEY,
 };
