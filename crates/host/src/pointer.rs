@@ -170,9 +170,10 @@ pub fn build_index(
             // lying about its own completeness.
             //
             // Pages start on page boundaries and the slot width divides a page (4 and 8 both
-            // divide 4096), so for a page-aligned chunk the page retry indexes exactly the
-            // slots a whole-chunk read would have - only a `chunk_bytes` that is not a page
-            // multiple could split a slot, and the default (64 MiB) is.
+            // divide 4096), so the page retry indexes exactly the slots a whole-chunk read
+            // would have. A `chunk_bytes` that is not a page multiple would start its page
+            // slices off the OS page boundaries, which can only make reads fail more; the
+            // slot grid itself is unaffected. The default chunk (64 MiB) is a page multiple.
             let mut page = 0usize;
             while page < take {
                 let at = start + page as u64;
@@ -2175,7 +2176,7 @@ mod tests {
     ///（与 #314 的扫描同一规则）。块被整块丢掉时 ptr_scan 会**静默**少一批候选。
     ///
     /// mutate: M156 (a pointer scan gives up on the whole chunk when one page fails).
-    /// mutate: M158 (an unreadable chunk is counted once per chunk, not per page).
+    /// mutate: M158 (only the first unreadable page is counted).
     #[test]
     fn a_pointer_scan_chunk_with_a_hole_keeps_the_pages_around_it() {
         const PAGE: usize = 4096;
