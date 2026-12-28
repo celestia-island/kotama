@@ -2692,7 +2692,7 @@ fn the_parse_cache_forgets_the_least_recently_used_session() {
         .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))
         .expect("moves the mtime");
     drop(retouch);
-    let (_file, moved) = registry.file_module("a").expect("parses the moved file");
+    let (_file, _moved) = registry.file_module("a").expect("parses the moved file");
     {
         let state = registry.lock();
         let ids: Vec<&str> = state
@@ -2721,12 +2721,14 @@ fn the_parse_cache_forgets_the_least_recently_used_session() {
     assert!(registry.lock().files.get("a").expect("a").loaded.is_none());
 
     registry.parse_cache_cap = size + 1;
+    // b's parse evicts a (the oldest one), so a has to parse fresh below.
+    let (_file, reloaded) = registry.file_module("a").expect("parses again");
     let other = Scratch::new(&bytes);
     registry.open_file("b", other.path()).expect("opens");
     let (_file, _b) = registry.file_module("b").expect("parses");
     let (_file, after) = registry.file_module("a").expect("parses again");
     assert!(
-        !std::sync::Arc::ptr_eq(&moved, &after),
+        !std::sync::Arc::ptr_eq(&reloaded, &after),
         "the least recently used session was evicted"
     );
     // A close releases the session's share of the budget.
