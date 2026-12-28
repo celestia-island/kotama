@@ -1,0 +1,28 @@
+{
+  "files": {
+    "crates/registry/src/lib.rs": "crates/registry/src/lib.rs",
+    "crates/registry/src/tests.rs": "crates/registry/src/tests.rs"
+  },
+  "root": ".",
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "the_parse_cache"
+  ],
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M162 the parse cache never evicts: it grows past its cap",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        while total > cap {",
+      "repl": "        while total > usize::MAX {"
+    },
+    {
+      "name": "M163 a single parse over the cap is remembered anyway",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        if size > cap {\n            return;\n        }",
+      "repl": "        if size > usize::MAX {\n            return;\n        }"
+    }
+  ]
+}

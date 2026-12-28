@@ -885,6 +885,13 @@ fn plan_read_error(error: kotama_host::ReadModuleError) -> PlanError {
     }
 }
 
+/// 解析缓存的总字节上限（按各会话 `LoadedModule::data` 之和计）。
+///
+/// `session_close` 今天不可用（面层按待裁拒绝），打开着的文件会话只增不减：每个
+/// 常驻 1× 文件大小（上限 `MAX_FILE_BYTES` = 256 MiB），十来个会话就能把内存吃光。
+/// 超过上限时**最久没被用到的会话先失忆**（它的下一次查询重新读、重新解析）。
+const PARSE_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
 /// The registry.
 ///
 /// One lock for sessions and audit together: a decision is made and recorded
@@ -893,6 +900,8 @@ fn plan_read_error(error: kotama_host::ReadModuleError) -> PlanError {
 /// its decision recorded after a later one's.
 pub struct Registry {
     state: Mutex<State>,
+    /// 解析缓存的上限；默认 [`PARSE_CACHE_BYTES`]（测试把它调小来验淘汰）。
+    parse_cache_cap: usize,
     /// `scan_next` 的读-算-写串行化：版本重试不是给高并发用的，排队比抢着重试好。
     scan_guard: Mutex<()>,
 }
@@ -913,6 +922,50 @@ struct State {
     plans: HashMap<String, StoredPlan>,
     /// 下一个 `plan_id` 的号。
     next_plan_id: u64,
+    /// 解析缓存的 LRU 序（最旧在前）与每项的字节数——`(会话 id, 字节)`。
+    parse_cache_lru: Vec<(String, usize)>,
+}
+
+impl State {
+    /// 记下一次解析（写回时用）并守住全局上限：最久没被用到的会话先失忆。
+    ///
+    /// 单个就超过上限的那份不记——别为它把别人的全清掉。
+    fn remember_parse(&mut self, id: &str, loaded: FileLoaded, cap: usize) {
+        let size = loaded.module.data.len();
+        self.forget_parse(id);
+        if size > cap {
+            return;
+        }
+        self.parse_cache_lru.push((id.to_owned(), size));
+        let mut total: usize = self.parse_cache_lru.iter().map(|(_, n)| n).sum();
+        while total > cap {
+            let Some((victim, n)) = self.parse_cache_lru.first().cloned() else {
+                break;
+            };
+            self.parse_cache_lru.remove(0);
+            total -= n;
+            if let Some(entry) = self.files.get_mut(&victim) {
+                // The victim forgets its parse; its next query reads and parses again.
+                entry.loaded = None;
+            }
+        }
+        if let Some(entry) = self.files.get_mut(id) {
+            entry.loaded = Some(loaded);
+        }
+    }
+
+    /// 把 `id` 移到 LRU 的最新端（缓存命中时）。
+    fn touch_parse(&mut self, id: &str) {
+        if let Some(pos) = self.parse_cache_lru.iter().position(|(seen, _)| seen == id) {
+            let item = self.parse_cache_lru.remove(pos);
+            self.parse_cache_lru.push(item);
+        }
+    }
+
+    /// 忘掉 `id` 的解析账（关闭会话 / 重新记入前清旧账）。
+    fn forget_parse(&mut self, id: &str) {
+        self.parse_cache_lru.retain(|(seen, _)| seen != id);
+    }
 }
 
 /// 存在注册表里的一个扫描会话，连同它属于哪个 session。
@@ -1081,6 +1134,7 @@ impl Registry {
     pub fn new() -> Self {
         Self {
             scan_guard: Mutex::new(()),
+            parse_cache_cap: PARSE_CACHE_BYTES,
             state: Mutex::new(State {
                 sessions: HashMap::new(),
                 files: HashMap::new(),
@@ -1090,6 +1144,7 @@ impl Registry {
                 baselines: HashMap::new(),
                 plans: HashMap::new(),
                 next_plan_id: 0,
+                parse_cache_lru: Vec::new(),
             }),
         }
     }
@@ -1315,9 +1370,11 @@ impl Registry {
     /// before the bytes and checked after them: a parse of a file that moved while
     /// it was read is answered but not kept.
     ///
-    /// The kept module holds the file's own bytes (`LoadedModule::data`), so every
-    /// open file session keeps one file's size in memory until it is closed - up to
-    /// [`MAX_FILE_BYTES`], with no cross-session sharing.
+    /// The kept module holds the file's own bytes (`LoadedModule::data`), so an open
+    /// file session keeps one file's size in memory - up to [`MAX_FILE_BYTES`]. There
+    /// is no cross-session sharing, but the total is capped at `PARSE_CACHE_BYTES`
+    /// (256 MiB): over the cap the least recently used session forgets its parse and
+    /// reads again on its next query. `close` releases the session's share.
     ///
     /// # Errors
     /// As [`file_read_door`](Self::file_read_door), plus
@@ -1383,14 +1440,18 @@ impl Registry {
             .as_ref()
             .and_then(|reader| FileStamp::of_handle(reader).ok());
         let cached = {
-            let state = self.lock();
-            state
+            let mut state = self.lock();
+            let hit = state
                 .files
                 .get(id)
                 .and_then(|entry| entry.loaded.as_ref())
                 // mutate: M152 (parse on every call); M153/M154/M156 (the key's parts)
                 .filter(|cached| cached.stamp == stamp && cached.pdb == pdb)
-                .map(|cached| cached.module.clone())
+                .map(|cached| cached.module.clone());
+            if hit.is_some() {
+                state.touch_parse(id);
+            }
+            hit
         };
         if let Some(cached) = cached {
             return Ok(cached);
@@ -1427,16 +1488,23 @@ impl Registry {
         }
         {
             // The lock is held only for the write-back, and only while the
-            // entry still names the path that was read.
+            // entry still names the path that was read; the LRU cap may evict
+            // other sessions' parses here (never this one).
             let mut state = self.lock();
-            if let Some(entry) = state.files.get_mut(id) {
-                if entry.reference.path == file.reader.path() {
-                    entry.loaded = Some(FileLoaded {
+            let names_the_path = state
+                .files
+                .get(id)
+                .is_some_and(|entry| entry.reference.path == file.reader.path());
+            if names_the_path {
+                state.remember_parse(
+                    id,
+                    FileLoaded {
                         stamp,
                         pdb,
                         module: module.clone(),
-                    });
-                }
+                    },
+                    self.parse_cache_cap,
+                );
             }
         }
         Ok(module)
@@ -2498,6 +2566,9 @@ impl Registry {
         state.baselines.remove(id);
         // mutate: M118 (close keeps the file session)
         let file = state.files.remove(id).is_some();
+        if file {
+            state.forget_parse(id);
+        }
         state.sessions.remove(id).is_some() || file
     }
 
