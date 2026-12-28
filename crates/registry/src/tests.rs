@@ -953,10 +953,18 @@ fn ptr_scan_finds_a_chain_to_a_static_slot() {
     registry
         .register("s1", live_session(), Grant::read_only())
         .unwrap();
-    let out = registry.ptr_scan("s1", address, 2).expect("pointer scan");
+    // Same budget as the depth test: the default `max_slots` truncates in a full-suite run.
+    let options = kotama_host::pointer::PointerScanOptions {
+        max_slots: usize::MAX,
+        max_visits: usize::MAX,
+        ..kotama_host::pointer::PointerScanOptions::default()
+    };
+    let out = registry
+        .ptr_scan_with("s1", address, 2, &options)
+        .expect("pointer scan");
     assert!(
         !out.chains.is_empty(),
-        "the static slot holds the address, so a chain must reach it"
+        "the static slot holds the address, and a chain must reach it"
     );
     let with_uri = out.chains.iter().find(|c| c.uri.is_some());
     assert!(
@@ -1065,7 +1073,66 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
             .map(|chain| chain.offsets.clone())
             .collect()
     };
-    let shallow = registry.ptr_scan("s1", address, 1).expect("depth 1");
+    // A live process holds more slots than the default `max_slots` allows in a full-suite run, so
+    // the default budget truncates there - which used to read as a rare "0 chains" (L14712). The
+    // test asks with a budget that cannot cut the fixture out; `truncated` itself cannot be asserted
+    // false here, because unreadable kernel pages set it too (see below).
+    let options = kotama_host::pointer::PointerScanOptions {
+        max_slots: usize::MAX,
+        max_visits: usize::MAX,
+        ..kotama_host::pointer::PointerScanOptions::default()
+    };
+    // With no slots allowed the answer comes back empty. `truncated` itself cannot tell the cases
+    // apart (unreadable kernel pages set it too), so the emptiness is the discriminator; below,
+    // `max_chains: 0` / `max_visits: 0` do the same job for their budgets.
+    // mutate: M160 (ptr_scan_with ignores the options it was given).
+    let starved = registry
+        .ptr_scan_with(
+            "s1",
+            address,
+            2,
+            &kotama_host::pointer::PointerScanOptions {
+                max_slots: 0,
+                ..kotama_host::pointer::PointerScanOptions::default()
+            },
+        )
+        .expect("starved scan");
+    assert!(starved.truncated, "no slots allowed is a truncated answer");
+    assert!(starved.chains.is_empty(), "and it found nothing");
+    // `max_chains` is a clean discriminator for "the options reach the scan": with zero
+    // allowed chains the answer is empty, while a scan that ignored the options would
+    // answer from its default budget.
+    // mutate: M160 (ptr_scan_with ignores the options it was given).
+    let none = registry
+        .ptr_scan_with(
+            "s1",
+            address,
+            2,
+            &kotama_host::pointer::PointerScanOptions {
+                max_chains: 0,
+                ..options.clone()
+            },
+        )
+        .expect("limited scan");
+    assert!(none.chains.is_empty(), "max_chains 0 is honoured");
+    // And the visit budget is forwarded too: with no visits allowed the walk stops before any chain.
+    let no_visits = registry
+        .ptr_scan_with(
+            "s1",
+            address,
+            2,
+            &kotama_host::pointer::PointerScanOptions {
+                max_visits: 0,
+                ..options.clone()
+            },
+        )
+        .expect("no-visit scan");
+    assert!(no_visits.chains.is_empty(), "max_visits 0 is honoured");
+    let shallow = registry
+        .ptr_scan_with("s1", address, 1, &options)
+        .expect("depth 1");
+    // Note: `truncated` is also true when a kernel page cannot be read, so a live scan
+    // cannot assert it false - the widened budgets are what make the chain answer reliable (L14712).
     assert!(
         shallow.chains.iter().all(|chain| chain.offsets.len() <= 1),
         "at depth 1 every chain is the slot plus the field offset only: {:?}",
@@ -1076,7 +1143,9 @@ fn ptr_scan_forwards_the_depth_it_was_given() {
         "one hop cannot reach the target through the heap slot: {:?}",
         shallow.chains
     );
-    let deep = registry.ptr_scan("s1", address, 2).expect("depth 2");
+    let deep = registry
+        .ptr_scan_with("s1", address, 2, &options)
+        .expect("depth 2");
     let mine_deep = mine(&deep.chains);
     // A cut list can only make a positive assertion red, never green, so the
     // cap is read only when the positive fails - to say why.

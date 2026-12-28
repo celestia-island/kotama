@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use kotama_host::control::Session;
+use kotama_host::pointer::PointerScanOptions;
 use kotama_proto::{Capability, Grant, SessionRef, TargetRef};
 use serde::{Deserialize, Serialize};
 
@@ -749,7 +750,7 @@ pub struct PtrChain {
 pub struct PtrScanOutcome {
     /// 找到的链（已排序）。
     pub chains: Vec<PtrChain>,
-    /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进区间）。**`max_chains` 截断不在其中**——host 只回前 256 条链，不标记。
+    /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进页）。**`max_chains` 截断不在其中**——host 只回前 `max_chains` 条链（默认 256），不标记。
     pub truncated: bool,
 }
 /// `snapshot_diff` 的结果：对基线发生变化的 8 字节字，与表是否被截断。
@@ -2021,17 +2022,43 @@ impl Registry {
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
-    /// `ScanError::Host` when the regions cannot be enumerated.
+    /// `ScanError::Host` when the regions cannot be enumerated or the fingerprint
+    /// read fails.
     pub fn ptr_scan(
         &self,
         id: &str,
         target: u64,
         depth: usize,
     ) -> Result<PtrScanOutcome, ScanError> {
+        self.ptr_scan_with(id, target, depth, &PointerScanOptions::default())
+    }
+
+    /// [`ptr_scan`](Self::ptr_scan) with the scan's own options: `depth` still sets
+    /// `max_depth`, the rest (`max_slots`, `max_visits`, `chunk_bytes`, ...) come
+    /// from the caller.
+    ///
+    /// The door and the answer are the same as `ptr_scan`'s; this exists for callers
+    /// that know their own budgets (a live process can hold more slots than the
+    /// default `max_slots` allows, and the scan then truncates - a test that wants to
+    /// rule that out asks with a budget it knows is enough). Note that on Linux a
+    /// live scan can still report `truncated` because kernel pages cannot be read:
+    /// the budget rules out the slot/visit caps, not the `truncated` flag itself.
+    ///
+    /// # Errors
+    /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
+    /// `ScanError::Host` when the regions cannot be enumerated or the fingerprint
+    /// read fails.
+    pub fn ptr_scan_with(
+        &self,
+        id: &str,
+        target: u64,
+        depth: usize,
+        options: &PointerScanOptions,
+    ) -> Result<PtrScanOutcome, ScanError> {
         let (verdict, handle) = self.authorize_handle(id, Capability::ReadMemory);
         let handle = handle.ok_or(ScanError::Denied(verdict))?;
         let scan = handle
-            .pointer_scan(target, depth)
+            .pointer_scan_with(target, depth, options)
             .map_err(ScanError::Host)?;
         // A module without a fingerprint keeps its path and has no uri; a
         // platform without a fingerprint reader (Windows) is the same. A plain

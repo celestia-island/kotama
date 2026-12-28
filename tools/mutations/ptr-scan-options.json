@@ -1,0 +1,29 @@
+{
+  "files": {
+    "crates/registry/src/lib.rs": "crates/registry/src/lib.rs",
+    "crates/host/src/control.rs": "crates/host/src/control.rs",
+    "crates/registry/src/tests.rs": "crates/registry/src/tests.rs"
+  },
+  "root": ".",
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "ptr_scan"
+  ],
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M160 ptr_scan_with ignores the options it was given",
+      "file": "crates/registry/src/lib.rs",
+      "find": "        let scan = handle\n            .pointer_scan_with(target, depth, options)\n            .map_err(ScanError::Host)?;",
+      "repl": "        let scan = handle\n            .pointer_scan(target, depth)\n            .map_err(ScanError::Host)?;"
+    },
+    {
+      "name": "M161 pointer_scan_with does not put the depth argument into max_depth",
+      "file": "crates/host/src/control.rs",
+      "find": "        let options = crate::pointer::PointerScanOptions {\n            max_depth: depth,\n            ..options.clone()\n        };",
+      "repl": "        let options = crate::pointer::PointerScanOptions {\n            max_depth: 1,\n            ..options.clone()\n        };"
+    }
+  ]
+}
