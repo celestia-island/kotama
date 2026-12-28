@@ -358,8 +358,8 @@ fn a_bad_parse_cache_value_stops_serve_before_serving() {
     assert!(outcome.stdout.is_empty(), "nothing is served");
 }
 
-/// A cap the file names does not disturb the stdio transport: the config is read
-/// before the registry starts, and a good value still serves the face.
+/// A named cap leaves the stdio transport serving: the config is read before the
+/// registry starts, and a good value serves the face as before.
 #[test]
 fn a_named_parse_cache_cap_serves_stdio_as_before() {
     let path = std::env::temp_dir().join(format!("kotama-serve-cap-{}.toml", std::process::id()));
