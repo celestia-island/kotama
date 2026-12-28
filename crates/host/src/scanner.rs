@@ -1255,7 +1255,7 @@ mod tests {
     /// 跨块边界的字节串必须被扫到：块边界不是候选边界。
     ///
     /// mutate: M140 (a chunk does not read the bytes past its window)
-    /// mutate: M142 (an exact scan never matches, so nothing is reported).
+    /// mutate: M142 (every window matches the exact byte pattern, so decoys are reported too).
     #[test]
     fn a_byte_pattern_across_a_region_chunk_edge_is_found() {
         const PATTERN: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
