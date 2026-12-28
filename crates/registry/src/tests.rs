@@ -2597,8 +2597,20 @@ fn a_file_session_parses_its_image_once_per_stamp() {
         first.module_id().to_hex(),
         registry.file_module_id("f").ok().flatten().expect("an id"),
     );
+    // The cache sits **behind the door**: with a warm cache, the path is swapped
+    // for a symlink into /proc and the next question is refused - a cache
+    // consulted before the door would answer the module it remembers.
+    std::fs::remove_file(scratch.path()).expect("removes the scratch file");
+    std::os::unix::fs::symlink("/proc/self/mem", scratch.path()).expect("links into /proc");
+    let refused = registry.file_module("f").expect_err("refused at the door");
+    let text = refused.to_string();
+    assert!(
+        text.contains("/proc"),
+        "the door judged the path again rather than answering from the cache: {text}"
+    );
     // A file that changed is parsed again - and one that is no longer an image
     // is refused rather than answered from the cache.
+    std::fs::remove_file(scratch.path()).expect("removes the link");
     std::fs::write(scratch.path(), b"not an image").expect("shrinks");
     let error = registry.file_module("f").expect_err("no longer parses");
     assert!(matches!(error, FileReadError::Unparsable(_)), "{error}");

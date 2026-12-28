@@ -273,13 +273,16 @@ fn live_modules(registry: &Registry, session_id: &str) -> Result<Value, JsonRpcE
     Ok(json!({ "modules": modules }))
 }
 
-/// A file session's module: through the registry's read door - the
-/// "ReadMemory" verdict on the file table, audited - then the file on disk,
-/// parsed. Every file-side tool goes through here, so every file read is a
-/// recorded decision.
-/// The file session's parsed module, from the registry's cache while the file
-/// (and the companion beside it) still hold the stamps they were parsed at -
-/// reading and parsing an image per call made every tool call pay for it.
+/// A file session's parsed module: through the registry's read door - the
+/// "ReadMemory" verdict on the file table, audited - and from the registry's
+/// parse cache while the file (and the companion beside it) still hold the
+/// stamps they were parsed at. Reading and parsing an image per call made
+/// every tool call pay for it.
+///
+/// The four tools that need the module only come here; `module_overview`, which
+/// also needs the bytes for its dynamic facts, asks the registry for both at
+/// once. Either way the file is read through the door, once, and every read is
+/// a recorded decision.
 fn file_module(
     registry: &Registry,
     session_id: &str,

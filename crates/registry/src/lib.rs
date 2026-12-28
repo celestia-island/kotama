@@ -187,7 +187,8 @@ struct FileModuleId {
     id: Option<String>,
 }
 
-/// What a question keys the cache on, from one stat of the path.
+/// What a question keys the cache on: one stat of the handle the door opened
+/// (never the path, which could name a different file by now).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
