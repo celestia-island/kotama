@@ -1439,6 +1439,12 @@ fn ptr_scan(registry: &Registry, arguments: &Value) -> Result<Value, JsonRpcErro
         "chains": chains,
         "count": outcome.chains.len(),
         "truncated": outcome.truncated,
+        // The truncation causes travel beside the aggregate: a live scan on Linux is
+        // almost always truncated on unreadable kernel pages alone, which tells the
+        // caller nothing about whether its own budget was hit.
+        "slots_truncated": outcome.slots_truncated,
+        "visits_truncated": outcome.visits_truncated,
+        "unreadable_pages": outcome.unreadable_pages,
     }))
 }
 
@@ -4816,6 +4822,9 @@ mod tests {
             "the anchor is a stable identity: {out}"
         );
         assert_eq!(out["count"].as_u64(), Some(chains.len() as u64));
+        assert!(out["slots_truncated"].is_boolean(), "{out}");
+        assert!(out["visits_truncated"].is_boolean(), "{out}");
+        assert!(out["unreadable_pages"].is_u64(), "{out}");
         let bad = tools_call(
             &registry,
             &json!({ "name": "ptr_scan", "arguments": {

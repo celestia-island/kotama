@@ -6,7 +6,7 @@
 //!   链根不在模块里就不返回——CE 的扫描也是「静态基址 + 偏移」这一条形态；
 //! - `offsets` 语义：`p = 模块基址 + module_offset`；然后对每段偏移
 //!   `p = read_u64(p) + o`，结束时 `p == target`——最后一段就是「字段偏移」，与 CE 同义；
-//! - 一切遍历都带 `visited`，环不会把 BFS 挂住；候选与结果都设上限，撞上就标 `truncated`。
+//! - 一切遍历都带 `visited`，环不会把 BFS 挂住；候选与结果都设上限，撞上就把原因位置上去（`slots_truncated` / `visits_truncated` / `unreadable_pages`），`truncated` 是它们的或。
 //!
 //! 确定性：结果按（深度，模块路径，模块偏移，offsets）升序——同一内存两次输出逐字节相同。
 
@@ -25,7 +25,7 @@ pub struct PointerScanOptions {
     pub max_depth: usize,
     /// 指针值可以落在目标之前的多少字节内（「字段偏移」的搜索宽度）。
     pub max_offset: u64,
-    /// 索引的槽数上限——撞上即停并标 `truncated`。
+    /// 索引的槽数上限——撞上即停并置 `slots_truncated`。
     pub max_slots: usize,
     /// 返回链的条数上限。
     pub max_chains: usize,
@@ -35,7 +35,7 @@ pub struct PointerScanOptions {
     pub slot_width: usize,
     /// 单次读取的块大小——区间按块读（块读失败按页重试，见 `build_index`），大区不再被整块丢弃。
     pub chunk_bytes: usize,
-    /// 反推时最多展开多少个「地址 × 指向它的槽」对——撞上就停并标 `truncated`。
+    /// 反推时最多展开多少个「地址 × 指向它的槽」对——撞上就停并置 `visits_truncated`。
     ///
     /// 大堆上的指针图是指数宽的：一个 20M 槽的 Node 进程能走出亿万条路径，
     /// `max_chains` 挡在「找到足够多」之后，这个挡在「找了太久」之前。
@@ -85,11 +85,16 @@ pub struct PointerScan {
     pub slots_scanned: usize,
     /// 索引过的「像指针的值」条数。
     pub slots_indexed: usize,
-    /// 候选集不完整：撞了 `max_slots` / `max_visits`，或有页读不进来（`[vvar]` 这类内核页）。
+    /// 候选集不完整：**任一种原因**置位（`slots_truncated` / `visits_truncated` /
+    /// `unreadable_pages > 0`）——就是它们的或；看原因位，别把这个旗当成唯一线索。
     pub truncated: bool,
+    /// 索引撞了 `max_slots`：槽数到上限就停（`slots_scanned` 是量到的槽数）。
+    pub slots_truncated: bool,
+    /// 反推撞了 `max_visits`：展开到上限就停（`visits` 是展开数）。
+    pub visits_truncated: bool,
     /// 读失败被跳过的**页**数：整块读失败后按页重试，读不进的那几页记在这里（区域消失、
     /// 内核页 EIO 都是这种）；`truncated` 因它们置位时看这里。
-    pub unreadable_chunks: usize,
+    pub unreadable_pages: usize,
     /// 反推时展开的「地址 × 槽」对数。
     pub visits: usize,
 }
@@ -116,8 +121,8 @@ pub fn pointer_scan(
     Ok(scan_in(&regions, &read, &modules, target, &options))
 }
 
-/// 在给出的区间上跑一遍：建索引 → 反推链。整块读失败就按页重试，读不进的页被计数并置
-/// `truncated`（不跳过整块）。
+/// 在给出的区间上跑一遍：建索引 → 反推链。整块读失败就按页重试，读不进的页被计数
+/// （`unreadable_pages`，`truncated` 是它 > 0 的或；不跳过整块）。
 #[must_use]
 pub fn scan_in(
     regions: &[Region],
@@ -132,8 +137,11 @@ pub fn scan_in(
     scan.chains = chains;
     scan.visits = visits;
     if budget_hit {
-        scan.truncated = true;
+        scan.visits_truncated = true;
     }
+    // One aggregate for callers that only ask whether the answer is complete, derived
+    // from the causes so no branch can set one and forget the other.
+    scan.truncated = scan.slots_truncated || scan.visits_truncated || scan.unreadable_pages > 0;
     scan
 }
 
@@ -185,9 +193,8 @@ pub fn build_index(
                         }
                     }
                     None => {
-                        scan.unreadable_chunks += 1;
-                        // Losing a page still loses its slots: the candidate set is incomplete.
-                        scan.truncated = true;
+                        // Losing a page still loses its slots: the count is what sets `truncated`.
+                        scan.unreadable_pages += 1;
                     }
                 }
                 page += len;
@@ -211,7 +218,7 @@ fn index_chunk(
     let mut inner = 0usize;
     while let Some(window) = bytes.get(inner..inner.saturating_add(width)) {
         if scan.slots_scanned >= options.max_slots {
-            scan.truncated = true;
+            scan.slots_truncated = true;
             return true;
         }
         let value = if width == 4 {
@@ -239,7 +246,7 @@ fn index_chunk(
 ///
 /// 广度优先（浅链先出），每个前沿节点**只带自己的祖先集**：环被祖先挡住，汇合
 /// 路径（同一槽经两条不同路线到达）各自成链。层数到 `max_depth` 即收（上限 64），
-/// 展开量到 `max_visits` 即停并标 `truncated`。
+/// 展开量到 `max_visits` 即停并置 `visits_truncated`。
 ///
 /// `max_chains` 是硬闸：撞上就停，结果仍按（深度，模块路径，模块偏移，offsets）排序。
 #[must_use]
@@ -1079,9 +1086,9 @@ mod tests {
         // The cap is a fuse, not a promise of which chain survives.
         assert_eq!(capped.chains.len(), 1);
     }
-    /// 保险丝撞上要说：索引被截断 = 候选集不完整。
+    /// 保险丝撞上要说：索引被 slot 预算截断 = 候选集不完整，且原因位指名是 slot 预算。
     ///
-    /// mutate: M8 (the truncation flag is never set).
+    /// mutate: M8 (a slot-budget truncation is not reported).
     #[test]
     fn a_small_slot_budget_is_reported_as_truncated() {
         let memory = vec![(0x200000, block(0x200000, 0x100, &[]))];
@@ -1091,8 +1098,13 @@ mod tests {
         };
         let scan = scan_mem(&memory, &module(), 0x200000, &options);
         assert!(scan.truncated);
+        assert!(scan.slots_truncated, "the slot budget is the cause");
+        assert!(!scan.visits_truncated, "no visit budget was involved");
         assert_eq!(scan.slots_scanned, 4);
-        assert!(!scan_mem(&memory, &module(), 0x200000, &PointerScanOptions::default()).truncated);
+        let full = scan_mem(&memory, &module(), 0x200000, &PointerScanOptions::default());
+        assert!(!full.truncated);
+        assert!(!full.slots_truncated);
+        assert!(!full.visits_truncated);
     }
 
     /// 模块的结束地址不属于模块（`slot < end`）：末址上的槽不是静态锚。
@@ -1173,6 +1185,10 @@ mod tests {
         let scan = scan_mem(&memory, &module(), 0x200000, &no_slots);
         assert_eq!(scan.slots_scanned, 0);
         assert!(scan.truncated);
+        assert!(
+            scan.slots_truncated,
+            "a zero slot budget is a slot truncation"
+        );
         assert!(scan.chains.is_empty());
     }
 
@@ -1238,6 +1254,8 @@ mod tests {
         assert_eq!(full.chains.len(), 10, "{:?}", full.chains);
         assert!(full.chains.iter().all(|c| c.offsets.len() == 2));
         assert!(!full.truncated);
+        assert!(!full.visits_truncated, "no visit budget was hit");
+        assert!(!full.slots_truncated, "no slot budget was hit");
         // Too small to finish even depth 1: stops at exactly the budget and says so.
         let tiny = PointerScanOptions {
             max_visits: 5,
@@ -1246,6 +1264,8 @@ mod tests {
         let scan = scan_mem(&memory, &module(), 0x300000, &tiny);
         assert_eq!(scan.visits, 5, "the budget is a hard stop");
         assert!(scan.truncated, "hitting the budget must be reported");
+        assert!(scan.visits_truncated, "the visit budget is the cause");
+        assert!(!scan.slots_truncated, "no slot budget was hit");
         assert!(scan.chains.is_empty(), "{:?}", scan.chains);
         // Enough for depth 1 (10 visits) and part of depth 2: some chains come out,
         // the walk stops at the budget, and the flag is set.
@@ -1256,6 +1276,8 @@ mod tests {
         let scan = scan_mem(&memory, &module(), 0x300000, &half);
         assert_eq!(scan.visits, 15);
         assert!(scan.truncated);
+        assert!(scan.visits_truncated);
+        assert!(!scan.slots_truncated);
         assert!(!scan.chains.is_empty(), "shallow chains come out first");
         assert!(scan.chains.iter().all(|c| c.offsets.len() == 2));
     }
@@ -2214,10 +2236,12 @@ mod tests {
             "both readable pages are scanned, the hole page is not"
         );
         assert_eq!(scan.slots_indexed, 2, "the slots on both sides are indexed");
-        assert_eq!(scan.unreadable_chunks, 2, "both hole pages are unreadable");
+        assert_eq!(scan.unreadable_pages, 2, "both hole pages are unreadable");
         assert!(scan.truncated, "a hole in the candidate set is not hidden");
+        assert!(!scan.slots_truncated, "neither budget was involved");
+        assert!(!scan.visits_truncated, "neither budget was involved");
     }
-    /// 撞到 `max_slots` 就**立刻停**：后面的区不再读，也就不再产生 `unreadable_chunks`——
+    /// 撞到 `max_slots` 就**立刻停**：后面的区不再读，也就不再产生 `unreadable_pages`——
     /// 早退晚退的差别会改答案的形状（读到哪为止）；契约写在 `index_chunk` 的 doc 里。
     ///
     /// mutate: M159 (hitting the slot budget does not stop the scan).
@@ -2254,16 +2278,17 @@ mod tests {
             "the budget stops the scan at eight slots"
         );
         assert!(scan.truncated, "hitting the budget is an incomplete answer");
+        assert!(scan.slots_truncated, "the slot budget is the cause");
         assert_eq!(
-            scan.unreadable_chunks, 0,
+            scan.unreadable_pages, 0,
             "the second region is never read: the budget ended the scan"
         );
     }
 
-    /// 读不进来的块（`[vvar]` 这类内核页、被 munmap 的区）被**计数并置 `truncated`**：
-    /// 候选集确实不完整，调用方必须看得到。
+    /// 读不进来的块（`[vvar]` 这类内核页、被 munmap 的区）被**计数**（`unreadable_pages`），
+    /// `truncated` 因计数 > 0 置位：候选集确实不完整，调用方必须看得到。
     ///
-    /// mutate: M29 (an unreadable chunk is not counted) / M30 (it does not truncate).
+    /// mutate: M29 (an unreadable page is not counted) / M30 (it does not truncate).
     #[test]
     fn an_unreadable_chunk_is_counted_and_truncates() {
         let memory = [
@@ -2292,8 +2317,10 @@ mod tests {
         };
         let scan = scan_in(&regions, &read, &[], 0x200000, &options);
         assert_eq!(scan.slots_scanned, 8, "the readable block is still scanned");
-        assert_eq!(scan.unreadable_chunks, 1);
+        assert_eq!(scan.unreadable_pages, 1);
         assert!(scan.truncated);
+        assert!(!scan.slots_truncated, "no budget caused this truncation");
+        assert!(!scan.visits_truncated, "no budget caused this truncation");
     }
 
     /// 同一个槽经两条不同地址到达时，两条链都成立：祖先集只挡环，不剪汇合。

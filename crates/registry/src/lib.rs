@@ -750,8 +750,16 @@ pub struct PtrChain {
 pub struct PtrScanOutcome {
     /// 找到的链（已排序）。
     pub chains: Vec<PtrChain>,
-    /// 候选集不完整（host 的 `truncated`：撞了 `max_slots`/`max_visits` 或读不进页）。**`max_chains` 截断不在其中**——host 只回前 `max_chains` 条链（默认 256），不标记。
+    /// 候选集不完整：三种原因任一种（`slots_truncated` / `visits_truncated` /
+    /// `unreadable_pages > 0`）——host `truncated` 的或。**`max_chains` 截断不在其中**——
+    /// host 只回前 `max_chains` 条链（默认 256），不标记。
     pub truncated: bool,
+    /// 索引撞了 `max_slots`（host 的槽预算）。
+    pub slots_truncated: bool,
+    /// 反推撞了 `max_visits`（host 的展开预算）。
+    pub visits_truncated: bool,
+    /// 读失败被跳过的页数（host 的 `unreadable_pages`）。
+    pub unreadable_pages: usize,
 }
 /// `snapshot_diff` 的结果：对基线发生变化的 8 字节字，与表是否被截断。
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2094,6 +2102,9 @@ impl Registry {
     ///
     /// 门是 `ReadMemory`。`depth` 是链的最大层数（面限 1..=7）。
     ///
+    /// 结果带截断的原因位：`slots_truncated` / `visits_truncated` /
+    /// `unreadable_pages`，`truncated` 是它们的或。
+    ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
     /// `ScanError::Host` when the regions cannot be enumerated or the fingerprint
@@ -2117,6 +2128,8 @@ impl Registry {
     /// rule that out asks with a budget it knows is enough). Note that on Linux a
     /// live scan can still report `truncated` because kernel pages cannot be read:
     /// the budget rules out the slot/visit caps, not the `truncated` flag itself.
+    /// The cause bits say which one it was: `slots_truncated` / `visits_truncated` /
+    /// `unreadable_pages`.
     ///
     /// # Errors
     /// `ScanError::Denied` when the session is unknown or lacks `ReadMemory`;
@@ -2160,6 +2173,9 @@ impl Registry {
         Ok(PtrScanOutcome {
             chains,
             truncated: scan.truncated,
+            slots_truncated: scan.slots_truncated,
+            visits_truncated: scan.visits_truncated,
+            unreadable_pages: scan.unreadable_pages,
         })
     }
     /// 两次可写区快照的 8 字节字差异：会话的隐式基线（`scan_start` 时抓的）对现在。

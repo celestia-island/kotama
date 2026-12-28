@@ -419,18 +419,6 @@ impl Value {
         }
     }
 
-    /// 这一段字节是不是**恰好**这个值。
-    ///
-    /// 字节串走切片比较（**不分配**——[`Self::from_bytes`] 会为每个候选位置 `to_vec()` 一次，
-    /// 一个 64 MiB 的区逐字节扫 AOB 就是上亿次小分配）；定宽数值解码后比较（栈上，不分配）。
-    #[must_use]
-    fn matches(&self, window: &[u8]) -> bool {
-        match self {
-            Self::Bytes(pattern) => window == pattern.as_slice(),
-            _ => self.from_bytes(window).as_ref() == Some(self),
-        }
-    }
-
     /// 数值化（u64 视域；浮点走位模式）。
     #[must_use]
     fn as_key(&self) -> u64 {
@@ -723,7 +711,7 @@ fn collect_region_within(
             // increased/decreased ordering (`as_key` reads float bits, where `-0.0` and
             // `0.0` differ although they compare equal).
             Some(pattern) => match pattern {
-                Value::Bytes(_) => pattern.matches(window).then(|| pattern.clone()),
+                Value::Bytes(bytes) => (window == bytes.as_slice()).then(|| pattern.clone()),
                 _ => kind
                     .from_bytes(window)
                     .filter(|found: &Value| found == pattern),
@@ -1546,14 +1534,43 @@ mod tests {
     #[test]
     fn a_window_matches_only_when_it_is_that_value() {
         let pattern = Value::Bytes(vec![0xde, 0xad, 0xbe, 0xef]);
-        assert!(pattern.matches(&[0xde, 0xad, 0xbe, 0xef]));
-        assert!(
-            !pattern.matches(&[0x11, 0x22, 0x33, 0xef]),
-            "last byte only"
+        let start = 0x200000u64;
+        // Three windows: the pattern, a decoy sharing only its last byte, and a decoy
+        // sharing only its prefix.
+        let mut bytes = [0u8; 32];
+        bytes[0..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        bytes[8..12].copy_from_slice(&[0x11, 0x22, 0x33, 0xef]);
+        bytes[16..20].copy_from_slice(&[0xde, 0xad, 0xbe, 0x00]);
+        let read = |at: u64, len: usize| -> Option<Vec<u8>> {
+            let begin = usize::try_from(at - start).ok()?;
+            let end = begin.checked_add(len)?;
+            if end > bytes.len() {
+                return None;
+            }
+            Some(bytes[begin..end].to_vec())
+        };
+        let region = Region {
+            start,
+            end: start + bytes.len() as u64,
+        };
+        let mut hits = Vec::new();
+        let mut unreadable_pages = 0;
+        let fused = scan_region(
+            region,
+            &read,
+            &pattern,
+            Some(&pattern),
+            &|found| found == &pattern,
+            &mut hits,
+            200_000,
+            &mut unreadable_pages,
         );
-        assert!(!pattern.matches(&[0xde, 0xad, 0xbe, 0x00]), "prefix only");
-        let number = Value::U32(0x1122_3344);
-        assert!(number.matches(&0x1122_3344_u32.to_le_bytes()));
-        assert!(!number.matches(&0x1122_3345_u32.to_le_bytes()));
+        assert!(!fused, "a few hits are not the fuse");
+        assert_eq!(unreadable_pages, 0, "the whole buffer is readable");
+        assert_eq!(
+            hits.iter().map(|hit| hit.address).collect::<Vec<_>>(),
+            vec![start],
+            "only the whole window is a hit"
+        );
     }
 }

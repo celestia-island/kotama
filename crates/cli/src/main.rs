@@ -1506,7 +1506,9 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
         slots_scanned: usize,
         slots_indexed: usize,
         truncated: bool,
-        unreadable_chunks: usize,
+        slots_truncated: bool,
+        visits_truncated: bool,
+        unreadable_pages: usize,
         visits: usize,
     }
     let chains: Vec<ChainJson> = scan
@@ -1527,7 +1529,9 @@ fn live_pointer_scan(process: kotama_host::TargetProcess, args: &[String]) -> Ex
         slots_scanned: scan.slots_scanned,
         slots_indexed: scan.slots_indexed,
         truncated: scan.truncated,
-        unreadable_chunks: scan.unreadable_chunks,
+        slots_truncated: scan.slots_truncated,
+        visits_truncated: scan.visits_truncated,
+        unreadable_pages: scan.unreadable_pages,
         visits: scan.visits,
     }) {
         Ok(json) => {
