@@ -44,7 +44,7 @@ schema, scan_id, hits, count, truncated, unreadable_pages
 
 ## 谁产生它
 
-- `kotama-desktop` 的 `scan_start` / `scan_next` Tauri 命令（`crates/desktop/src/scan.rs`）。
+- `kotama-desktop` 的 `scan_start` / `scan_next` Tauri 命令（`crates/desktop/src/scan.rs`），以及消费它的扫描视图（`crates/desktop/ui/src/ScanPage.vue` + `scan.ts`）。
 - `kotama-server` 的 `tools/call` `scan_start` / `scan_next` 返回同一组字段（尚无 `schema`；桌面命令补上）。
 - CLI `kotama live scan` 的 JSON 输出共享 `hits / count / truncated / unreadable_pages` 四个字段（不带
   `scan_id` / `schema`，按 CLI 输出格式）。
