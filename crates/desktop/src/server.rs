@@ -161,30 +161,21 @@ impl ServerLink {
                 Value::Object(Default::default()),
                 PROBE_TIMEOUT,
             ) {
-                Ok(_) => match child.try_wait() {
-                    Ok(None) => {
-                        // The child logged its startup line before answering; no
-                        // further stderr is expected, so the pipe can be closed.
-                        let _ = child.stderr.take();
-                        return Ok(Self {
-                            child,
-                            socket,
-                            directory,
-                            client,
-                        });
-                    }
-                    Ok(Some(status)) => {
-                        let stderr = read_stderr(&mut child);
+                Ok(_) => {
+                    if let Err(error) = child_is_running(&mut child, binary) {
                         clean_up_socket(&socket, &directory);
-                        return Err(exit_message(binary, status, &stderr));
+                        return Err(error);
                     }
-                    Err(error) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        clean_up_socket(&socket, &directory);
-                        return Err(format!("waiting for {}: {error}", binary.display()));
-                    }
-                },
+                    // Keep the stderr pipe open: the server logs its startup line
+                    // after binding, which races with the first health answer. The
+                    // pipe holds it (a line or two) until the child is dropped.
+                    return Ok(Self {
+                        child,
+                        socket,
+                        directory,
+                        client,
+                    });
+                }
                 Err(error) => {
                     if let Ok(Some(status)) = child.try_wait() {
                         let stderr = read_stderr(&mut child);
@@ -230,6 +221,18 @@ fn read_stderr(child: &mut Child) -> String {
         let _ = pipe.read_to_string(&mut text);
     }
     text.trim().to_string()
+}
+
+/// Check the child is still running after it answered on its socket.
+fn child_is_running(child: &mut Child, binary: &Path) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => {
+            let stderr = read_stderr(child);
+            Err(exit_message(binary, status, &stderr))
+        }
+        Err(error) => Err(format!("waiting for {}: {error}", binary.display())),
+    }
 }
 
 fn exit_message(binary: &Path, status: ExitStatus, stderr: &str) -> String {
@@ -575,6 +578,28 @@ mod tests {
         assert!(message.ends_with("(exit status: 3)"), "{message}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn an_exited_child_is_not_running_and_a_live_one_is() {
+        let mut exited = Command::new("sh")
+            .args(["-c", "exit 7"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run a child that exits");
+        let _ = exited.wait().expect("reap the exited child");
+        let error = child_is_running(&mut exited, Path::new("fake-server"))
+            .expect_err("an exited child is not running");
+        assert!(error.contains("exited"), "{error}");
+
+        let mut alive = Command::new("sh")
+            .args(["-c", "sleep 5"])
+            .spawn()
+            .expect("run a live child");
+        assert!(child_is_running(&mut alive, Path::new("fake-server")).is_ok());
+        let _ = alive.kill();
+        let _ = alive.wait();
+    }
+
     /// When the sibling server binary was built too, the whole link runs: spawn,
     /// wait for health, request, drop and clean up.
     #[test]
@@ -586,6 +611,19 @@ mod tests {
         let link = ServerLink::spawn(&binary).expect("the server answers on its socket");
         let socket = link.socket.clone();
         let directory = link.directory.clone();
+        let child_id = link.child.id();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&directory)
+                .expect("the socket directory exists")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "the socket directory is private");
+        }
+        #[cfg(not(unix))]
+        let _ = child_id;
         let result = link
             .client()
             .request("kotama.health", json!({}))
@@ -597,6 +635,18 @@ mod tests {
             !directory.exists(),
             "the dropped link removes its directory"
         );
+        #[cfg(target_os = "linux")]
+        {
+            let proc_entry = format!("/proc/{child_id}");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while std::path::Path::new(&proc_entry).exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !std::path::Path::new(&proc_entry).exists(),
+                "the dropped link kills and reaps the child"
+            );
+        }
     }
 
     /// A child that dies after it was ready is cleared on the next request, so
