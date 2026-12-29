@@ -1,6 +1,6 @@
 [package]
 name = "kotama-desktop"
-description = "The desktop shell: Tauri commands over the static pipeline."
+description = "The desktop shell: Tauri commands over the static pipeline and the local server link."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,11 +23,13 @@ tauri-build = { version = "^2", features = [] }
 [dependencies]
 kotama-cfg.workspace = true
 kotama-contract.workspace = true
+plana.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 tauri = { version = "^2", features = [] }
+tokio.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tauri = { version = "^2", features = ["test"] }
 
 [lints]
