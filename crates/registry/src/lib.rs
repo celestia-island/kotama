@@ -838,7 +838,7 @@ pub enum PlanError {
     Stale,
     /// 写进去了但回读不是新字节。
     VerifyFailed,
-    /// 读或写本身失败（OS 的话；未授权的写也在这里，见 [`HostError::CapabilityDenied`]）。
+    /// 读或写本身失败（OS 的话；未授权的写也在这里，见 [`kotama_host::HostError::CapabilityDenied`]）。
     Host(kotama_host::HostError),
 }
 

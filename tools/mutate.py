@@ -256,11 +256,13 @@ def main() -> int:
     # The reverse (a comment naming an `M` this spec does not have) is not an
     # error, because one source file is shared by several specs: `lib.rs` carries
     # both this spec's M1-M16 and `proxy-built-table.json`'s M1-M13, which are
-    # two unrelated numbering. That is also why only ONE spec per source file may
-    # opt in — a second one would read the first's comments as its own anchors.
-    # Opt-in per spec (`"anchor_comments": true`): the existing specs were
-    # written before comments carried ids, and refusing them all would be a gate
-    # rejecting what it was never asked to check.
+    # two unrelated numbering. Several specs may opt in on the same source file
+    # (registry `lib.rs` has eight): the anchor scan reads every `mutate:` block in
+    # the files a spec lists, so an id is only safe while one number names one
+    # mutation across the specs that share the file. Opt-in is per spec
+    # (`"anchor_comments": true`): the existing specs were written before comments
+    # carried ids, and refusing them all would be a gate rejecting what it was
+    # never asked to check.
     ids = {
         match.group(1)
         for mutation in spec["mutations"]
