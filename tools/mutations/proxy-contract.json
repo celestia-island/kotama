@@ -6,7 +6,6 @@
     "kotama",
     "--",
     "hook_body",
-    "dllmain_only",
     "each_side_effect"
   ],
   "files": {
