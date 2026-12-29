@@ -98,7 +98,9 @@ impl Drop for LocalServer {
 /// On Unix the socket is left with 0o600 permissions and the parent directory's
 /// previous mode is restored after the bind (plana's binder chmods both to
 /// 0o777); a path that already exists is refused rather than unlinked. A named
-/// pipe on Windows has no file mode.
+/// pipe on Windows has no file mode or filesystem path to refuse. The parent
+/// restore is best effort when the parent is not ours to chmod, 0o700 when
+/// plana created it, and it also runs when the bind fails.
 ///
 /// # Errors
 /// [`ServeError::Socket`] when plana cannot create the listener (the directory
@@ -111,8 +113,14 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
         refuse_existing_socket_path(path)?;
         socket_parent_mode(path)
     };
-    let listener =
-        JsonRpcServer::bind_local(path).map_err(|error| ServeError::Socket(error.to_string()))?;
+    let listener = match JsonRpcServer::bind_local(path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            #[cfg(unix)]
+            let _ = restore_parent_mode(path, parent_mode);
+            return Err(ServeError::Socket(error.to_string()));
+        }
+    };
     #[cfg(unix)]
     tighten_socket_permissions(path, parent_mode)?;
     let backend = listener.backend();
@@ -173,27 +181,34 @@ fn refuse_existing_socket_path(path: &Path) -> Result<(), ServeError> {
 }
 
 /// plana's binder chmods the parent directory and the socket to 0o777; put the
-/// parent's captured mode back (best effort - /tmp is not ours to chmod) and
-/// keep the socket owner-only.
+/// parent's captured mode back - best effort for a parent that is not ours to
+/// chmod (/tmp), 0o700 for a directory plana created.
 #[cfg(unix)]
-fn tighten_socket_permissions(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
+fn restore_parent_mode(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
     use std::os::unix::fs::PermissionsExt;
     let parent = socket_parent(path);
     match parent_mode {
         Some(mode) => {
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
+            Ok(())
         }
-        None => {
-            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-                |error| {
-                    ServeError::Socket(format!(
-                        "restricting {} permissions: {error}",
-                        parent.display()
-                    ))
-                },
-            )?;
-        }
+        None if !parent.exists() => Ok(()),
+        None => std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                ServeError::Socket(format!(
+                    "restricting {} permissions: {error}",
+                    parent.display()
+                ))
+            },
+        ),
     }
+}
+
+/// Restore the parent directory first, then keep the socket owner-only.
+#[cfg(unix)]
+fn tighten_socket_permissions(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
+    use std::os::unix::fs::PermissionsExt;
+    restore_parent_mode(path, parent_mode)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
         ServeError::Socket(format!("setting {} permissions: {error}", path.display()))
     })
@@ -222,7 +237,9 @@ where
 ///
 /// Each line goes through [`handle`] on the blocking pool, so a slow tool call
 /// (a file read, `xref_query`) cannot hold the runtime worker that must keep
-/// accepting connections and listening for Ctrl-C.
+/// accepting connections and listening for Ctrl-C. plana's `read_line` reports a
+/// blank line and EOF both as `None`, so a blank line ends this connection (the
+/// stdio loop skips blank lines).
 async fn serve_connection(
     registry: Arc<Registry>,
     mut transport: JsonRpcTransport,
@@ -742,6 +759,35 @@ mod tests {
         assert!(matches!(error, ServeError::Socket(_)), "{error}");
         assert_eq!(std::fs::read(&path).expect("still there"), b"keep");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// bind 失败也要把父目录模式恢复：plana 在 bind 之前就 chmod 父目录到 0o777。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_restores_the_parent_mode_when_the_bind_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let parent = std::env::current_dir()
+            .expect("cwd")
+            .join(format!("kotama-local-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir(&parent).expect("creates the parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .expect("chmods the parent");
+        let path = parent.join(format!("{}.sock", "a".repeat(120)));
+        let error = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect_err("a path that long cannot bind");
+        assert!(matches!(error, ServeError::Socket(_)), "{error}");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&parent);
     }
 
     /// plana 的绑定会把父目录与 socket 都 chmod 0o777；本面恢复父目录原模式，

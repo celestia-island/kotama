@@ -66,8 +66,8 @@
     {
       "name": "M11 the listener uses the platform constructor instead of the interprocess one",
       "file": "f",
-      "find": "    let listener =\n        JsonRpcServer::bind_local(path).map_err(|error| ServeError::Socket(error.to_string()))?;",
-      "repl": "    let listener =\n        JsonRpcServer::bind(path).await.map_err(|error| ServeError::Socket(error.to_string()))?;"
+      "find": "JsonRpcServer::bind_local(path)",
+      "repl": "JsonRpcServer::bind(path).await"
     },
     {
       "name": "M12 the shipped PascalCase spelling is no longer accepted",

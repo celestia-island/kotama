@@ -18,9 +18,9 @@
 //!
 //! `--socket <path>` binds plana's local socket: a Unix-domain socket on Unix and
 //! a named pipe on Windows, through the interprocess listener. It binds no TCP
-//! address, so the bind policy is not asked. The path must not already exist; on
-//! Unix the socket is left 0o600 and the parent directory's previous mode is
-//! restored after the bind.
+//! address, so the bind policy is not asked. On Unix the path must not already
+//! exist, the socket is left 0o600 and the parent directory's previous mode is
+//! restored after the bind (best effort if the parent is not ours to chmod).
 //!
 //! The transports share the answers, not the plumbing: stdio runs the line loop
 //! to `face::handle`, the local socket runs the same `handle` over plana's
