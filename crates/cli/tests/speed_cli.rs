@@ -327,8 +327,23 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
     }
     let marker = format!("kotama-speed-cli-never-{}", std::process::id());
     let probe = format!("KOTAMA_SPEED_PROBE={marker}");
-    let scratch = std::env::temp_dir().join(format!("kotama-speed-cli-tmp-{marker}"));
-    std::fs::create_dir(&scratch).expect("make the private TMPDIR");
+    // Short on purpose: the launch socket lives under this directory and a
+    // unix socket path is capped at 108 bytes. A stale directory of the same
+    // name (a killed earlier run) is taken out first rather than failing here.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let scratch = std::env::temp_dir().join(format!(
+        "kotama-spd-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    match std::fs::create_dir(&scratch) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir(&scratch).expect("make the private TMPDIR");
+        }
+        Err(err) => panic!("make the private TMPDIR {}: {err}", scratch.display()),
+    }
     struct Scratch(std::path::PathBuf);
     impl Drop for Scratch {
         fn drop(&mut self) {
@@ -361,8 +376,8 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
     assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
     // Neither kill nor wait shows up as a survivor below; wait without kill
     // shows up as a command that only returns once the orphan expires. (Kill
-    // without wait leaves a zombie whose environ is empty: not seen here, and
-    // not a leak that outlives kotama.)
+    // without wait leaves a zombie whose environ cannot be read, so the scan
+    // skips it: not seen here, and not a leak that outlives kotama.)
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(40),
         "the connect window is 15 s; a wait without kill ran {:?}",
@@ -378,10 +393,10 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         survivors.is_empty(),
         "the target outlived the failure: pids {survivors:?}"
     );
-    let left: Vec<String> = std::fs::read_dir(&scratch)
+    let left: Vec<std::path::PathBuf> = std::fs::read_dir(&scratch)
         .expect("read the private TMPDIR")
         .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .map(|entry| entry.path())
         .collect();
     assert!(
         left.is_empty(),
