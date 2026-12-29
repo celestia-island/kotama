@@ -556,10 +556,8 @@ mod tests {
         );
     }
 
-    /// What a payload declares, as a pure function of its extras and its table — and
-    /// the arm this host compiles is exactly that.
-    ///
-    /// The speed-clock bodies resolve through the same hook request and the Hook capability is declared; an invalid scale factor is refused without touching state.
+    /// The speed-clock bodies resolve through the same hook request and the Hook
+    /// capability is declared; an invalid scale factor is refused without touching state.
     #[test]
     fn the_speed_hook_bodies_resolve_and_scale_clock_is_gated() {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -571,16 +569,27 @@ mod tests {
                 }
             }
             assert!(capabilities().contains(&kotama_proto::Capability::Hook));
-        }
-        match dispatch(Request::ScaleClock { factor_bits: 0 }) {
-            Response::Error { code, message } => {
-                assert_eq!(code, -32008);
-                assert!(message.contains("positive and finite"), "{message}");
+            match dispatch(Request::ScaleClock { factor_bits: 0 }) {
+                Response::Error { code, message } => {
+                    assert_eq!(code, -32008);
+                    assert!(message.contains("positive and finite"), "{message}");
+                }
+                other => panic!("{other:?}"),
             }
-            other => panic!("{other:?}"),
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        {
+            assert!(!capabilities().contains(&kotama_proto::Capability::Hook));
+            match dispatch(Request::ScaleClock { factor_bits: 0 }) {
+                Response::Error { code, .. } => assert_eq!(code, -32008),
+                other => panic!("{other:?}"),
+            }
         }
     }
 
+    /// What a payload declares, as a pure function of its extras and its table — and
+    /// the arm this host compiles is exactly that.
+    ///
     /// A cap-round mutant deleted the Windows arm's hook line and every test on this
     /// Linux host stayed green: the arm was `cfg`-compiled away here. The arms hold one
     /// call now and their difference lives in `platform_extras`, a `cfg` function — so

@@ -4,22 +4,35 @@
 //! positive finite factor and the anchors sampled when it is configured (the real
 //! monotonic value and the real realtime value). Virtual time is anchor + factor x
 //! (real monotonic - anchor); the realtime APIs and the monotonic API both derive
-//! from the same monotonic elapsed, so they agree and stay monotonic; factor 1
-//! takes the real path unchanged. The bodies call the raw syscall, never the
-//! hooked libc/vDSO entry, and allocate nothing.
+//! from the same monotonic elapsed, so they agree and stay monotonic within one
+//! configuration (calling ScaleClock again re-anchors, so the virtual clocks jump
+//! back to the real ones by design); factor 1 takes the real path unchanged. The
+//! bodies call the raw syscall, never the hooked libc/vDSO entry, and allocate
+//! nothing. The state is read through a seq-lock so a body running during a
+//! reconfigure never mixes fields from two generations.
 //!
 //! Only Linux x86_64 has these bodies; other targets declare no `Hook` capability.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
-    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+    use std::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     const NANOS: i64 = 1_000_000_000;
     const ONE: u64 = 0x3ff0_0000_0000_0000; // 1.0 f64 bits
 
+    static STATE_LOCK: Mutex<()> = Mutex::new(());
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     static FACTOR_BITS: AtomicU64 = AtomicU64::new(ONE);
     static ANCHOR_MONO_NS: AtomicI64 = AtomicI64::new(0);
     static ANCHOR_REAL_NS: AtomicI64 = AtomicI64::new(0);
+
+    #[derive(Clone, Copy)]
+    struct Snapshot {
+        factor: f64,
+        mono0: i64,
+        real0: i64,
+    }
 
     fn set_errno(errno: libc::c_int) {
         // SAFETY: libc's errno location is valid on the calling thread.
@@ -33,7 +46,7 @@ mod imp {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: valid timespec pointer; the raw syscall bypasses any hooked entry.
+        // SAFETY: valid timespec pointer; the raw syscall returns -1 and sets errno.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_clock_gettime,
@@ -44,7 +57,8 @@ mod imp {
         if rc == 0 {
             Ok(ts.tv_sec * NANOS + ts.tv_nsec)
         } else {
-            Err((-rc) as libc::c_int)
+            // SAFETY: errno location is valid on the calling thread.
+            Err(unsafe { *libc::__errno_location() })
         }
     }
 
@@ -52,33 +66,52 @@ mod imp {
         (ns.div_euclid(NANOS), ns.rem_euclid(NANOS))
     }
 
-    fn factor() -> f64 {
-        f64::from_bits(FACTOR_BITS.load(Ordering::Acquire))
+    /// One consistent (factor, anchors) generation. The writer holds `STATE_LOCK`
+    /// and flips `SEQ` to odd before its stores and back to even after; a reader
+    /// retries if the sequence changed under it.
+    fn snapshot() -> Snapshot {
+        loop {
+            let seq = SEQ.load(Ordering::SeqCst);
+            if seq & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let factor = f64::from_bits(FACTOR_BITS.load(Ordering::Relaxed));
+            let mono0 = ANCHOR_MONO_NS.load(Ordering::Relaxed);
+            let real0 = ANCHOR_REAL_NS.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            if SEQ.load(Ordering::SeqCst) == seq {
+                return Snapshot {
+                    factor,
+                    mono0,
+                    real0,
+                };
+            }
+        }
     }
 
-    fn virtual_monotonic_ns() -> Result<i64, libc::c_int> {
+    fn virtual_monotonic_ns(snap: Snapshot) -> Result<i64, libc::c_int> {
         let current = real_ns(libc::CLOCK_MONOTONIC)?;
-        let factor = factor();
-        if factor == 1.0 {
+        if snap.factor == 1.0 {
             return Ok(current);
         }
-        let anchor = ANCHOR_MONO_NS.load(Ordering::Relaxed) as f64;
-        Ok((anchor + factor * (current as f64 - anchor)) as i64)
+        let anchor = snap.mono0 as f64;
+        Ok((anchor + snap.factor * (current as f64 - anchor)) as i64)
     }
 
-    fn virtual_realtime_ns() -> Result<i64, libc::c_int> {
-        let factor = factor();
-        if factor == 1.0 {
+    fn virtual_realtime_ns(snap: Snapshot) -> Result<i64, libc::c_int> {
+        if snap.factor == 1.0 {
             return real_ns(libc::CLOCK_REALTIME);
         }
         let current = real_ns(libc::CLOCK_MONOTONIC)?;
-        let mono0 = ANCHOR_MONO_NS.load(Ordering::Relaxed) as f64;
-        let real0 = ANCHOR_REAL_NS.load(Ordering::Relaxed) as f64;
-        Ok((real0 + factor * (current as f64 - mono0)) as i64)
+        let mono0 = snap.mono0 as f64;
+        let real0 = snap.real0 as f64;
+        Ok((real0 + snap.factor * (current as f64 - mono0)) as i64)
     }
 
     /// Set the factor and sample the anchors; a non-positive or non-finite factor
-    /// leaves the state untouched.
+    /// leaves the state untouched. Writers serialize on `STATE_LOCK` and publish
+    /// atomically through `SEQ`.
     pub(crate) fn configure(factor_bits: u64) -> Result<(), String> {
         let factor = f64::from_bits(factor_bits);
         if !factor.is_finite() || factor <= 0.0 {
@@ -90,9 +123,14 @@ mod imp {
             .map_err(|errno| format!("clock_gettime(CLOCK_MONOTONIC): errno {errno}"))?;
         let real = real_ns(libc::CLOCK_REALTIME)
             .map_err(|errno| format!("clock_gettime(CLOCK_REALTIME): errno {errno}"))?;
+        let _writer = STATE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        SEQ.fetch_add(1, Ordering::SeqCst);
         ANCHOR_MONO_NS.store(mono, Ordering::Relaxed);
         ANCHOR_REAL_NS.store(real, Ordering::Relaxed);
-        FACTOR_BITS.store(factor_bits, Ordering::Release);
+        FACTOR_BITS.store(factor_bits, Ordering::Relaxed);
+        SEQ.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -114,9 +152,10 @@ mod imp {
             set_errno(libc::EFAULT);
             return -1;
         }
+        let snap = snapshot();
         let ns = match clockid {
-            libc::CLOCK_REALTIME => virtual_realtime_ns(),
-            libc::CLOCK_MONOTONIC => virtual_monotonic_ns(),
+            libc::CLOCK_REALTIME => virtual_realtime_ns(snap),
+            libc::CLOCK_MONOTONIC => virtual_monotonic_ns(snap),
             other => real_ns(other),
         };
         match ns {
@@ -140,7 +179,8 @@ mod imp {
         tv: *mut libc::timeval,
         tz: *mut libc::c_void,
     ) -> libc::c_int {
-        let ns = match virtual_realtime_ns() {
+        let snap = snapshot();
+        let ns = match virtual_realtime_ns(snap) {
             Ok(ns) => ns,
             Err(errno) => {
                 set_errno(errno);
@@ -157,7 +197,7 @@ mod imp {
         }
         if !tz.is_null() {
             // The timezone argument is obsolete: zero it so a non-null pointer still
-            // receives a deterministic value (two c_ints on this ABI).
+            // receives a deterministic value (two c_ints on this platform ABI).
             // SAFETY: pointer supplied by the caller; size_of two c_ints.
             unsafe {
                 std::ptr::write_bytes(tz as *mut u8, 0, 8);
@@ -167,7 +207,8 @@ mod imp {
     }
 
     pub(crate) extern "C" fn time_hook(out: *mut libc::time_t) -> libc::time_t {
-        let ns = match virtual_realtime_ns() {
+        let snap = snapshot();
+        let ns = match virtual_realtime_ns(snap) {
             Ok(ns) => ns,
             Err(errno) => {
                 set_errno(errno);
@@ -201,70 +242,112 @@ mod imp {
             value.tv_sec * NANOS + value.tv_nsec
         }
 
-        #[test]
-        fn the_three_bodies_share_one_scale_and_restore() {
-            assert!(lookup("scale-clock-gettime").is_some());
-            assert!(lookup("scale-gettimeofday").is_some());
-            assert!(lookup("scale-time").is_some());
-            assert!(lookup("no-such-body").is_none());
-            assert_eq!(factor(), 1.0);
-            configure(0.0f64.to_bits()).expect_err("zero factor refused");
-            configure(f64::NAN.to_bits()).expect_err("NaN factor refused");
-            configure(2.0f64.to_bits()).expect("factor 2 accepted");
-            let real_before = ns(clock(libc::CLOCK_REALTIME));
-            let mono_before = ns(clock(libc::CLOCK_MONOTONIC));
+        fn gtod() -> libc::timeval {
             let mut tv = libc::timeval {
                 tv_sec: 0,
                 tv_usec: 0,
             };
             assert_eq!(gettimeofday_hook(&mut tv, std::ptr::null_mut()), 0);
-            let mut t_out: libc::time_t = 0;
-            let t_before = time_hook(&mut t_out);
-            assert_eq!(t_out, t_before);
-            std::thread::sleep(std::time::Duration::from_millis(30));
-            let real_after = ns(clock(libc::CLOCK_REALTIME));
-            let mono_after = ns(clock(libc::CLOCK_MONOTONIC));
-            let mut tv2 = libc::timeval {
+            tv
+        }
+
+        fn time_val() -> (libc::time_t, libc::time_t) {
+            let mut out: libc::time_t = 0;
+            let ret = time_hook(&mut out);
+            (ret, out)
+        }
+
+        #[test]
+        fn the_three_bodies_share_one_scale_and_restore() {
+            // Each ABI name maps to its own body (rotating the names would break the call).
+            let gettime = lookup("scale-clock-gettime").expect("gettime body");
+            let gtod_body = lookup("scale-gettimeofday").expect("gettimeofday body");
+            let time_body = lookup("scale-time").expect("time body");
+            assert_eq!(gettime, clock_gettime_hook as *const () as u64);
+            assert_eq!(gtod_body, gettimeofday_hook as *const () as u64);
+            assert_eq!(time_body, time_hook as *const () as u64);
+            assert_ne!(gettime, gtod_body);
+            assert_ne!(gtod_body, time_body);
+            assert!(lookup("no-such-body").is_none());
+
+            // Default state (no configure): factor 1 answers the real clocks.
+            let real_now = real_ns(libc::CLOCK_REALTIME).expect("raw realtime");
+            let mono_now = real_ns(libc::CLOCK_MONOTONIC).expect("raw monotonic");
+            assert!((ns(clock(libc::CLOCK_REALTIME)) - real_now).abs() <= 5_000_000);
+            assert!((ns(clock(libc::CLOCK_MONOTONIC)) - mono_now).abs() <= 5_000_000);
+            let (t_ret, t_out) = time_val();
+            assert!((t_ret - real_now / NANOS).abs() <= 1);
+            assert_eq!(t_out, t_ret);
+            let tv = gtod();
+            let gtod_now = tv.tv_sec * NANOS + tv.tv_usec * 1000;
+            assert!((gtod_now - real_now).abs() <= 5_000_000);
+
+            // An invalid clock id surfaces the real errno (EINVAL), not errno=1.
+            let mut bad = libc::timespec {
                 tv_sec: 0,
-                tv_usec: 0,
+                tv_nsec: 0,
             };
-            assert_eq!(gettimeofday_hook(&mut tv2, std::ptr::null_mut()), 0);
-            let mut t_out2: libc::time_t = 0;
-            let t_after = time_hook(&mut t_out2);
-            assert_eq!(t_out2, t_after);
-            let real_delta = (real_after - real_before) as f64;
-            let mono_delta = (mono_after - mono_before) as f64;
+            assert_eq!(clock_gettime_hook(9999, &mut bad), -1);
+            assert_eq!(unsafe { *libc::__errno_location() }, libc::EINVAL);
+
+            // Configure 2.0: the anchors start the virtual clocks at the real ones.
+            configure(2.0f64.to_bits()).expect("factor 2 accepted");
+            let snap = snapshot();
+            assert_eq!(snap.factor, 2.0);
+            let mono_at = real_ns(libc::CLOCK_MONOTONIC).expect("raw monotonic");
+            let real_at = real_ns(libc::CLOCK_REALTIME).expect("raw realtime");
+            let expected_mono = snap.mono0 as f64 + 2.0 * (mono_at as f64 - snap.mono0 as f64);
+            let expected_real = snap.real0 as f64 + 2.0 * (mono_at as f64 - snap.mono0 as f64);
+            let virt_mono = ns(clock(libc::CLOCK_MONOTONIC));
+            let virt_real = ns(clock(libc::CLOCK_REALTIME));
             assert!(
-                mono_delta >= 20_000_000.0,
-                "monotonic advanced under scale: {mono_delta}"
-            );
-            // Elapsed is scaled: about 30ms real -> about 60ms virtual.
-            assert!(
-                (mono_delta / 30_000_000.0 - 2.0).abs() < 0.6,
-                "scale ratio {mono_delta}"
+                (virt_mono as f64 - expected_mono).abs() <= 5_000_000.0,
+                "{virt_mono} vs {expected_mono}"
             );
             assert!(
-                (real_delta - mono_delta).abs() < 5_000_000.0,
-                "{real_delta} vs {mono_delta}"
+                (virt_real as f64 - expected_real).abs() <= 5_000_000.0,
+                "{virt_real} vs {expected_real}"
             );
+            // The anchors keep the reported wall clock near the real one (deleting them
+            // would answer factor x uptime as the wall clock).
+            assert!(
+                (virt_real - real_at).abs() <= 100_000_000,
+                "{virt_real} vs {real_at}"
+            );
+            assert!(
+                (virt_mono - mono_at).abs() <= 100_000_000,
+                "{virt_mono} vs {mono_at}"
+            );
+            let (t_after, t_out_after) = time_val();
+            assert!((t_after - virt_real / NANOS).abs() <= 1);
+            assert_eq!(t_out_after, t_after);
+            let tv2 = gtod();
             let gtod_after = tv2.tv_sec * NANOS + tv2.tv_usec * 1000;
+            assert!((gtod_after - virt_real).abs() <= 5_000_000);
+            let before_v = virt_mono;
+            let raw_before = mono_at;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let raw_after = real_ns(libc::CLOCK_MONOTONIC).expect("raw monotonic");
+            let after_v = ns(clock(libc::CLOCK_MONOTONIC));
+            let elapsed = (raw_after - raw_before) as f64;
+            assert!(elapsed >= 5_000_000.0, "the sleep elapsed: {elapsed}");
             assert!(
-                (gtod_after - real_after).abs() <= 1_000_000,
-                "gettimeofday {gtod_after} vs {real_after}"
+                ((after_v - before_v) as f64 - 2.0 * elapsed).abs() <= 5_000_000.0,
+                "the scaled elapsed is twice the wall elapsed"
             );
-            assert!((t_after - real_after / NANOS).abs() <= 1);
-            // 1.0 restores the real path (the calls are separate, so allow a tick).
+            // An invalid factor rejects before touching the state.
+            configure(0.0f64.to_bits()).expect_err("zero factor refused");
+            configure(f64::NAN.to_bits()).expect_err("NaN factor refused");
+            let after_bad = snapshot();
+            assert_eq!(after_bad.factor, snap.factor);
+            assert_eq!(after_bad.mono0, snap.mono0);
+            assert_eq!(after_bad.real0, snap.real0);
+            // 1.0 restores the real path.
             configure(1.0f64.to_bits()).expect("restore factor 1");
-            assert!(
-                (ns(clock(libc::CLOCK_REALTIME)) - real_ns(libc::CLOCK_REALTIME).expect("raw"))
-                    .abs()
-                    <= 1_000_000
-            );
-            assert!(
-                (ns(clock(libc::CLOCK_MONOTONIC)) - real_ns(libc::CLOCK_MONOTONIC).expect("raw"))
-                    .abs()
-                    <= 1_000_000
-            );
+            let raw_restore = real_ns(libc::CLOCK_REALTIME).expect("raw realtime");
+            assert!((ns(clock(libc::CLOCK_REALTIME)) - raw_restore).abs() <= 5_000_000);
+            let raw_mono_restore = real_ns(libc::CLOCK_MONOTONIC).expect("raw monotonic");
+            assert!((ns(clock(libc::CLOCK_MONOTONIC)) - raw_mono_restore).abs() <= 5_000_000);
         }
     }
 }

@@ -397,6 +397,20 @@ mod tests {
         let bytes = encode(&answered).expect("encodes");
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
+    /// `ScaleClock` / `ClockScaled` 也要原样过线：factor_bits 的 u64 位模式不能被
+    /// 截断/改型（线上名字编码下类型漂移不可见）。
+    #[test]
+    fn the_scale_clock_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::ScaleClock {
+            factor_bits: 2.0f64.to_bits(),
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::ClockScaled);
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
+
     /// 已出货的 Windows C agent 在握手里硬编码 PascalCase 能力名；它的真实字节
     /// （msgpack：`81 a8 "Response" 81 a8 "HelloAck" 93 03 01 92 ab "ListModules" aa "ReadMemory"`）
     /// 必须仍然解得开。这条 fixture 是手抄的字节，不是用当前编码器现造的——

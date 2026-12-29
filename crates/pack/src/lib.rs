@@ -221,7 +221,8 @@ pub fn pack_target(
 /// manifest 能力与载荷握手共用同一份声明，写/冻结不随只读包静默开放。
 ///
 /// 只有 MSVC 的 Rust payload 声明了 `stack-snapshot`；GNU C agent 与 Linux cdylib
-/// 都没有该实现，manifest 必须和各自握手保持一致。
+/// 都没有该实现，manifest 必须和各自握手保持一致。Linux x86_64 的 cdylib 还声明
+/// `hook`（变速体）；每个 Rust cdylib 的 `HOOK_TABLE` 非空，所以也声明 `install-hook`。
 fn payload_capabilities(target: &str) -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = kotama_proto::READ_ONLY_CAPABILITIES
         .iter()
@@ -235,6 +236,14 @@ fn payload_capabilities(target: &str) -> Vec<&'static str> {
     // promises nothing. Mirrors `platform_extras` in the payload crate.
     if !target.contains("windows") {
         capabilities.push(kotama_proto::Capability::AllocExec.as_str());
+        if target.starts_with("x86_64-") {
+            capabilities.push(kotama_proto::Capability::Hook.as_str());
+        }
+    }
+    // Both Rust cdylib targets (Linux, Windows MSVC) ship the hook table; the
+    // Windows GNU target is the C agent and has none.
+    if target != "x86_64-pc-windows-gnu" {
+        capabilities.push(kotama_proto::Capability::InstallHook.as_str());
     }
     capabilities
 }
@@ -421,7 +430,17 @@ mod tests {
     fn manifest_capabilities_come_from_the_wire_declaration() {
         assert_eq!(
             payload_capabilities("x86_64-unknown-linux-gnu"),
-            ["list-modules", "read-memory", "alloc-exec"]
+            [
+                "list-modules",
+                "read-memory",
+                "alloc-exec",
+                "hook",
+                "install-hook",
+            ]
+        );
+        assert_eq!(
+            payload_capabilities("aarch64-unknown-linux-gnu"),
+            ["list-modules", "read-memory", "alloc-exec", "install-hook"]
         );
         assert_eq!(
             payload_capabilities("x86_64-pc-windows-gnu"),
@@ -429,7 +448,12 @@ mod tests {
         );
         assert_eq!(
             payload_capabilities("x86_64-pc-windows-msvc"),
-            ["list-modules", "read-memory", "stack-snapshot"]
+            [
+                "list-modules",
+                "read-memory",
+                "stack-snapshot",
+                "install-hook",
+            ]
         );
     }
 
