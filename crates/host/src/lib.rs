@@ -1782,7 +1782,8 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
-        /// 导入 `clock_gettime` / `gettimeofday` / `time`，但先睡够再调用——
+        /// 导入 `clock_gettime` / `gettimeofday` / `time`，但先阻塞（`while (!go) pause()`，
+        /// 不导入任何可缩放 API）再调用——
         /// 侦察看到的是懒绑定 PLT 桩。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn lazy_clock() -> Option<Self> {
