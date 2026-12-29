@@ -70,7 +70,9 @@
   C ABI 体（`scale-clock-gettime` / `scale-gettimeofday` / `scale-time`）与一份单一时钟状态
   （factor + 单调/实时锚点，`Request::ScaleClock` 设置，`Hook` 能力声明；原始 syscall、不分配）；
   `speed_wait` 提供等待组两个 C ABI 体（`scale-nanosleep` / `scale-usleep`，同一份状态）：等待
-  `请求 / factor` 真实耗时（缩放路径下限 1ms；factor==1 原样），`EINTR` 时 nanosleep 把剩余时间
+  `请求 / factor` 真实耗时（缩放路径下限 1ms——触发条件是 `请求 / factor < 1ms`，即 `d < factor × 1ms`：
+  factor 10 下 5ms 的虚拟睡、factor 100 下 50ms 的睡都会触发，此时读组时钟推进 factor×1ms 而
+  不是 d，「两组一致」在该区间不成立；factor==1 原样），`EINTR` 时 nanosleep 把剩余时间
   按虚拟单位回报（real × factor）并答 `-1/EINTR`，`usleep` 像 glibc 一样任何 `useconds_t`
   都接受（≥1s 也在内）、被信号打断同样直接 `-1/EINTR` 不重试；`clock_nanosleep` 原始 syscall、
   不分配；请求换算饱和（世纪级 tv_sec 夹到 i64::MAX 不 panic）；参数非法（null/`tv_nsec` 越界/

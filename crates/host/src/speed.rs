@@ -109,7 +109,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
     }
 }
 
-/// 把目标主映像的读组时钟按 `factor` 缩放。
+/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep）按 `factor` 缩放。
 ///
 /// `session` 必须是 [`Session::with_write`] 授出的写会话（安装要写目标内存）；
 /// `stream` 是与目标内载荷的连接，握手须声明 `Hook`（发 `ScaleClock`）与
