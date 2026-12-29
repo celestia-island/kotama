@@ -189,6 +189,7 @@ impl CapabilityIndex {
             Capability::Inject => 6,
             Capability::AllocExec => 7,
             Capability::Trace => 8,
+            Capability::Hook => 9,
         }
     }
 }

@@ -25,13 +25,15 @@ use kotama_proto::Request;
 use kotama_proto::Response;
 
 pub mod hook_guard;
+pub mod speed_clock;
 
 use hook_guard::{HookBody, HookEntry, HookSlot};
 
-/// Doubles the tick and stores it through the slot: the one hook body this payload
-/// declares. It is here so the install lane has a real row to resolve, and so a host
-/// that installs it sees a target whose output changes — the smallest honest proof
-/// that a declared body is reachable code, not a table of names.
+/// Doubles the tick and stores it through the slot: the Rust-signature hook body this
+/// payload declares. It is here so the install lane has a real row to resolve, and so a
+/// host that installs it sees a target whose output changes — the smallest honest proof
+/// that a declared body is reachable code, not a table of names. The C ABI speed-clock
+/// bodies live in [`speed_clock`] and resolve through the same `InstallHook` request.
 fn double_the_tick(slot: HookSlot) -> u64 {
     let doubled = u64::from(slot.tick) * 2;
     // SAFETY: the slot is the target's own return-value home, valid for the call.
@@ -39,10 +41,11 @@ fn double_the_tick(slot: HookSlot) -> u64 {
     doubled
 }
 
-/// The hook bodies this payload can hand a host. A `static` of `const`-constructible
-/// rows: nothing here allocates, registers, or runs at load — the table exists as
-/// data in the image, which is what lets a hook body be addressable before any
-/// service thread starts.
+/// The Rust-signature hook bodies this payload can hand a host. A `static` of
+/// `const`-constructible rows: nothing here allocates, registers, or runs at load — the
+/// table exists as data in the image, which is what lets a hook body be addressable
+/// before any service thread starts. The C ABI speed bodies are resolved after this
+/// table by `speed_clock::lookup`.
 static HOOK_TABLE: [HookEntry<u64>; 1] = [HookEntry {
     name: "double-the-tick",
     body: HookBody::new(double_the_tick as fn(HookSlot) -> u64),
@@ -123,17 +126,25 @@ pub(crate) fn dispatch(request: Request) -> Response {
         },
         // Resolve a declared hook body to its entry address. The payload does not write
         // the target here: the host installs the jump through its own capability gate.
-        Request::InstallHook { body } => match HookEntry::find(&HOOK_TABLE, &body) {
-            Some(entry) => {
-                // The entry is the function itself: a `fn` pointer is the body's address.
-                let entry_address = entry.body.entry_address();
-                Response::HookBody {
+        Request::InstallHook { body } => {
+            let entry = HookEntry::find(&HOOK_TABLE, &body)
+                .map(|entry| entry.body.entry_address())
+                .or_else(|| speed_clock::lookup(&body));
+            match entry {
+                Some(entry_address) => Response::HookBody {
                     entry: entry_address,
-                }
+                },
+                None => Response::Error {
+                    code: -32006,
+                    message: format!("no hook body named {body:?} in this payload"),
+                },
             }
-            None => Response::Error {
-                code: -32006,
-                message: format!("no hook body named {body:?} in this payload"),
+        }
+        Request::ScaleClock { factor_bits } => match speed_clock::configure(factor_bits) {
+            Ok(()) => Response::ClockScaled,
+            Err(message) => Response::Error {
+                code: -32008,
+                message,
             },
         },
         Request::StackSnapshot { max_frames } => match stack_snapshot(max_frames) {
@@ -167,7 +178,17 @@ fn platform_extras() -> &'static [kotama_proto::Capability] {
 /// 见 [`platform_extras`] 的平台说明：Linux 载荷没有自抓栈的实现，不声明。
 #[cfg(target_os = "linux")]
 fn platform_extras() -> &'static [kotama_proto::Capability] {
-    &[kotama_proto::Capability::AllocExec]
+    #[cfg(target_arch = "x86_64")]
+    {
+        &[
+            kotama_proto::Capability::AllocExec,
+            kotama_proto::Capability::Hook,
+        ]
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        &[kotama_proto::Capability::AllocExec]
+    }
 }
 
 /// `mmap` 一块 `PROT_READ | PROT_WRITE | PROT_EXEC` 内存，落在 `near` 的 rel32 范围内。
@@ -538,6 +559,28 @@ mod tests {
     /// What a payload declares, as a pure function of its extras and its table — and
     /// the arm this host compiles is exactly that.
     ///
+    /// The speed-clock bodies resolve through the same hook request and the Hook capability is declared; an invalid scale factor is refused without touching state.
+    #[test]
+    fn the_speed_hook_bodies_resolve_and_scale_clock_is_gated() {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            for name in ["scale-clock-gettime", "scale-gettimeofday", "scale-time"] {
+                match dispatch(Request::InstallHook { body: name.into() }) {
+                    Response::HookBody { entry } => assert_ne!(entry, 0, "{name}"),
+                    other => panic!("{name}: {other:?}"),
+                }
+            }
+            assert!(capabilities().contains(&kotama_proto::Capability::Hook));
+        }
+        match dispatch(Request::ScaleClock { factor_bits: 0 }) {
+            Response::Error { code, message } => {
+                assert_eq!(code, -32008);
+                assert!(message.contains("positive and finite"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// A cap-round mutant deleted the Windows arm's hook line and every test on this
     /// Linux host stayed green: the arm was `cfg`-compiled away here. The arms hold one
     /// call now and their difference lives in `platform_extras`, a `cfg` function — so
@@ -554,7 +597,16 @@ mod tests {
         // is AllocExec (the payload mmaps trampoline memory; the host has no remote
         // mmap); Windows's is StackSnapshot (its trampolines come from the host's
         // `alloc_remote`).
-        let linux = declared_capabilities(&[kotama_proto::Capability::AllocExec], &HOOK_TABLE);
+        let linux_extras: &[kotama_proto::Capability] =
+            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+                &[
+                    kotama_proto::Capability::AllocExec,
+                    kotama_proto::Capability::Hook,
+                ]
+            } else {
+                &[kotama_proto::Capability::AllocExec]
+            };
+        let linux = declared_capabilities(linux_extras, &HOOK_TABLE);
         let windows =
             declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
         for (name, set) in [("linux", &linux), ("windows", &windows)] {
@@ -569,15 +621,16 @@ mod tests {
         // And in order: read-only baseline, then the platform's extras, then the hook.
         // Nothing else pinned it — a reversed set passed every `contains` — and a host
         // reading the handshake top to bottom should see the baseline first.
-        assert_eq!(
-            linux,
-            [
-                kotama_proto::Capability::ListModules,
-                kotama_proto::Capability::ReadMemory,
-                kotama_proto::Capability::AllocExec,
-                kotama_proto::Capability::InstallHook,
-            ]
-        );
+        let mut expected_linux = vec![
+            kotama_proto::Capability::ListModules,
+            kotama_proto::Capability::ReadMemory,
+            kotama_proto::Capability::AllocExec,
+        ];
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            expected_linux.push(kotama_proto::Capability::Hook);
+        }
+        expected_linux.push(kotama_proto::Capability::InstallHook);
+        assert_eq!(linux, expected_linux);
         // The platform's own extra, and only its own.
         assert!(linux.contains(&kotama_proto::Capability::AllocExec));
         assert!(!windows.contains(&kotama_proto::Capability::AllocExec));
@@ -599,11 +652,20 @@ mod tests {
         assert!(capabilities().contains(&kotama_proto::Capability::InstallHook));
         // Comparing the arm to the function fed with the same extras is a tautology for
         // the extras themselves, so this host's extras are pinned by name as well.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(
+            platform_extras(),
+            &[
+                kotama_proto::Capability::AllocExec,
+                kotama_proto::Capability::Hook
+            ],
+            "the Linux x86_64 payload declares AllocExec plus Hook for the speed-clock bodies"
+        );
+        #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
         assert_eq!(
             platform_extras(),
             &[kotama_proto::Capability::AllocExec],
-            "the Linux payload's one extra is AllocExec (trampoline memory); StackSnapshot is Windows-only"
+            "non-x86_64 Linux has no speed-clock bodies, so only AllocExec"
         );
         #[cfg(target_os = "windows")]
         assert_eq!(
