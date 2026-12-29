@@ -1,5 +1,5 @@
-//! 变速读组时钟安装器（Linux x86_64）：只读侦察目标主映像导入了哪些时间 API，
-//! 经载荷解析 `speed_clock` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
+//! 变速安装器（Linux x86_64）：只读侦察目标主映像导入了哪些时间 API，
+//! 经载荷解析 `speed_clock` / `speed_wait` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
 //! 体，再用 [`wire::scale_clock`] 设置共享缩放因子。
 //!
 //! 本模块不改变传输路线：own-launch、任意 pid 注入与常驻通道的调用方都复用
@@ -30,14 +30,19 @@ use crate::time_probe::{time_probe, TimeApi};
 use crate::wire;
 use crate::HostError;
 
-/// 读组时钟 API 与载荷里 C ABI 钩子体名的对应表。
+/// 可缩放的时间 API 与载荷里 C ABI 钩子体名的对应表：读组三只时钟 + 等待组
+/// `nanosleep` / `usleep`，共享载荷里的同一份缩放状态——等待按 `请求 / factor`
+/// 真实耗时，所以程序「睡 50ms 再读自己的时钟」看到的仍是 50ms，只是墙钟走了
+/// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
 /// 顺序只影响 [`time_probe`] 的请求名列表；它按名字排序返回，安装按该顺序、
-/// 卸载按逆序进行。
-pub const CLOCK_HOOK_APIS: &[(&str, &str)] = &[
+/// 卸载按逆序进行。`select` / `poll` 超时不在此表。
+pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("clock_gettime", "scale-clock-gettime"),
     ("gettimeofday", "scale-gettimeofday"),
     ("time", "scale-time"),
+    ("nanosleep", "scale-nanosleep"),
+    ("usleep", "scale-usleep"),
 ];
 
 /// 已安装的一处时钟钩子摘要。
@@ -89,7 +94,7 @@ struct Restore {
 }
 
 fn hook_body_for(api: &str) -> Option<&'static str> {
-    CLOCK_HOOK_APIS
+    SPEED_HOOK_APIS
         .iter()
         .find_map(|(name, body)| (*name == api).then_some(*body))
 }
@@ -125,7 +130,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
 ///
 /// # Errors
 /// 因子非正/非有限；握手未声明 `Hook` 或 `InstallHook`；会话未授予写权限；目标
-/// 不是 64 位 x86_64 ELF；目标没有导入这三个可钩 API；GOT 槽未映射或重复；载荷
+/// 不是 64 位 x86_64 ELF；目标没有导入表内任何可钩 API；GOT 槽未映射或重复；载荷
 /// 解析不到钩子体；槽已指向本次解析出的钩子体；写目标内存失败。
 pub fn install_clock_speed<S>(
     stream: &mut S,
@@ -153,11 +158,11 @@ where
     }
     let main = live_main_elf(session.process())?;
     check_target_elf(main.arch, main.container, &main.path)?;
-    let names: Vec<&str> = CLOCK_HOOK_APIS.iter().map(|(name, _)| *name).collect();
+    let names: Vec<&str> = SPEED_HOOK_APIS.iter().map(|(name, _)| *name).collect();
     let probe = time_probe(session.process(), &names)?;
     if probe.apis.is_empty() {
         return Err(HostError::Proc(format!(
-            "target imports none of the hookable clock APIs: {}",
+            "target imports none of the hookable time APIs: {}",
             names.join(", ")
         )));
     }
@@ -437,7 +442,7 @@ mod tests {
     fn request_body_names(requests: &[Request]) -> Vec<&str> {
         requests
             .iter()
-            .take(CLOCK_HOOK_APIS.len())
+            .take_while(|request| matches!(request, Request::InstallHook { .. }))
             .map(|request| match request {
                 Request::InstallHook { body } => body.as_str(),
                 other => panic!("expected a hook-body request, got {other:?}"),
@@ -525,20 +530,20 @@ mod tests {
     }
 
     #[test]
-    fn a_target_without_clock_imports_is_refused_before_any_request() {
-        let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
-            eprintln!("skip: no cc to build the nanosleeper probe");
+    fn a_target_without_time_imports_is_refused_before_any_request() {
+        let Some(spawned) = crate::test_support::Spawned::busy_loop() else {
+            eprintln!("skip: no cc to build the busy-loop probe");
             return;
         };
-        let process = TargetProcess::open(spawned.pid()).expect("open the nanosleeper");
+        let process = TargetProcess::open(spawned.pid()).expect("open the busy loop");
         let session = Session::with_write(process).expect("with_write");
         let mut stream = Script::new(&[]);
         let error = install_clock_speed(&mut stream, &handshake(), &session, 2.0)
-            .expect_err("a target with no hookable clock imports is refused");
+            .expect_err("a target with no hookable time imports is refused");
         assert!(
             error
                 .to_string()
-                .contains("imports none of the hookable clock APIs"),
+                .contains("imports none of the hookable time APIs"),
             "{error}"
         );
         assert!(stream.written.is_empty(), "no request reaches the payload");
@@ -642,6 +647,62 @@ mod tests {
                 .expect("read the untouched slot");
             assert_eq!(slot, api.value.to_le_bytes(), "{} untouched", api.name);
         }
+    }
+
+    /// 只导入 `nanosleep` 的目标（`sleep` 的形状）：等待组让它可被缩放——
+    /// 恰好一只钩子落在 `nanosleep` 槽，体名 `scale-nanosleep`，不分配 trampoline。
+    #[test]
+    fn a_nanosleep_only_target_gets_its_nanosleep_slot_redirected() {
+        let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+            eprintln!("skip: no cc to build the nanosleeper probe");
+            return;
+        };
+        let process = TargetProcess::open(spawned.pid()).expect("open the nanosleeper");
+        let probe = time_probe(
+            &process,
+            &[
+                "clock_gettime",
+                "gettimeofday",
+                "time",
+                "nanosleep",
+                "usleep",
+            ],
+        )
+        .expect("probe the nanosleeper");
+        assert_eq!(probe.apis.len(), 1, "{:?}", probe.apis);
+        assert_eq!(probe.apis[0].name, "nanosleep");
+        let body = exports::remote_symbol(&process, "libc.so.6!getpid")
+            .expect("resolve getpid")
+            .into_iter()
+            .next()
+            .expect("libc exports getpid")
+            .address;
+        let responses: Vec<Response> =
+            vec![Response::HookBody { entry: body }, Response::ClockScaled];
+        let mut stream = Script::new(&responses);
+        let session = Session::with_write(process).expect("with_write");
+        let installed = install_clock_speed(&mut stream, &handshake(), &session, 3.0)
+            .expect("install the nanosleep hook");
+        assert_eq!(installed.hooks().len(), 1);
+        assert_eq!(installed.hooks()[0].api, "nanosleep");
+        assert_eq!(installed.hooks()[0].slot, probe.apis[0].got_slot);
+        assert_eq!(installed.hooks()[0].previous, probe.apis[0].value);
+        assert_eq!(
+            request_body_names(&stream.requests()),
+            vec!["scale-nanosleep"],
+            "the wait-group body is resolved by its own name"
+        );
+        let slot = session
+            .process()
+            .read_absolute(probe.apis[0].got_slot, 8)
+            .expect("read the redirected slot");
+        assert_eq!(slot, body.to_le_bytes());
+        remove_clock_speed(&session, &installed).expect("remove");
+        let slot = session
+            .process()
+            .read_absolute(probe.apis[0].got_slot, 8)
+            .expect("read the restored slot");
+        assert_eq!(slot, probe.apis[0].value.to_le_bytes());
     }
 
     /// 懒绑定目标：三只 API 的槽都指向 PLT 桩，安装器把主映像 GOT 槽改写成钩子
@@ -1112,10 +1173,12 @@ mod tests {
         }
     }
 
-    /// 真载荷端到端：own-launch 拉起一个先 `usleep` 再循环打印三只时钟的目标。
-    /// 一个回合是懒绑定（安装时三个槽仍是 PLT 桩），另一个回合目标先调用这三只
-    /// API、打印 `ready` 再睡（安装时槽已解析到 libc/vDSO），两回合都应经同一 GOT
-    /// 槽路径被缩放。只由 `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 开启。
+    /// 真载荷端到端：own-launch 拉起一个先 `usleep` 再循环（每轮睡 50ms、打印
+    /// 三只时钟）的目标。一个回合是懒绑定（安装时三只时钟槽仍是 PLT 桩；`usleep`
+    /// 已被开头的 2 秒睡调用解析），另一个回合目标先调用三只 API、打印 `ready`
+    /// 再睡（安装时槽已解析到 libc/vDSO）。两组都装上后，四轮 50ms 的睡在程序自己
+    /// 的时钟上仍是约 200ms（读组与等待组一致），而墙钟只走了约 20ms（factor 10）。
+    /// 只由 `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` 开启。
     #[test]
     fn live_e2e_a_preloaded_targets_clock_scales_through_the_installed_hooks() {
         if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
@@ -1240,8 +1303,8 @@ mod tests {
                 .expect("install the speed hooks");
             assert_eq!(
                 installed.hooks().len(),
-                3,
-                "all three clock APIs are hooked"
+                4,
+                "three clock APIs and usleep are hooked"
             );
             for _ in 0..3 {
                 line.clear();
@@ -1272,22 +1335,30 @@ mod tests {
             };
             let (first_mono, first_real) = parse(&line);
             let mut last_line = String::new();
+            let wall_started = std::time::Instant::now();
             for _ in 0..4 {
                 last_line.clear();
                 let read = std::io::BufRead::read_line(&mut reader, &mut last_line)
                     .expect("read a later scaled line");
                 assert_ne!(read, 0, "target exited while measuring");
             }
+            let wall = wall_started.elapsed();
             let (last_mono, last_real) = parse(&last_line);
             let virtual_mono = last_mono - first_mono;
             let virtual_real_ns = (last_real - first_real) * 1000;
+            // Four sleeps of 50 ms of virtual time: the program sees them as 200 ms.
             assert!(
-                virtual_mono > 800_000_000,
-                "warm={warm}: monotonic advances at factor 10: virtual={virtual_mono}ns"
+                (120_000_000..400_000_000).contains(&virtual_mono),
+                "warm={warm}: four 50 ms waits read as 200 ms: virtual={virtual_mono}ns"
             );
             assert!(
-                virtual_real_ns > 800_000_000,
-                "warm={warm}: realtime advances at factor 10: virtual={virtual_real_ns}ns"
+                (120_000_000..400_000_000).contains(&virtual_real_ns),
+                "warm={warm}: realtime agrees with monotonic: virtual={virtual_real_ns}ns"
+            );
+            // ... while only a tenth of that really passed.
+            assert!(
+                wall < std::time::Duration::from_millis(100),
+                "warm={warm}: factor 10 makes 200 ms of waits take 20 ms of wall time: {wall:?}"
             );
         }
     }

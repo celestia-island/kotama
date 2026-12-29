@@ -19,7 +19,7 @@ mod imp {
     use std::sync::atomic::{fence, AtomicI64, AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    const NANOS: i64 = 1_000_000_000;
+    pub(crate) const NANOS: i64 = 1_000_000_000;
     const ONE: u64 = 0x3ff0_0000_0000_0000; // 1.0 f64 bits
 
     static STATE_LOCK: Mutex<()> = Mutex::new(());
@@ -29,20 +29,20 @@ mod imp {
     static ANCHOR_REAL_NS: AtomicI64 = AtomicI64::new(0);
 
     #[derive(Clone, Copy)]
-    struct Snapshot {
-        factor: f64,
+    pub(crate) struct Snapshot {
+        pub(crate) factor: f64,
         mono0: i64,
         real0: i64,
     }
 
-    fn set_errno(errno: libc::c_int) {
+    pub(crate) fn set_errno(errno: libc::c_int) {
         // SAFETY: libc's errno location is valid on the calling thread.
         unsafe {
             *libc::__errno_location() = errno;
         }
     }
 
-    fn real_ns(clockid: libc::clockid_t) -> Result<i64, libc::c_int> {
+    pub(crate) fn real_ns(clockid: libc::clockid_t) -> Result<i64, libc::c_int> {
         let mut ts = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -63,14 +63,31 @@ mod imp {
         }
     }
 
-    fn split_ns(ns: i64) -> (i64, i64) {
+    pub(crate) fn split_ns(ns: i64) -> (i64, i64) {
         (ns.div_euclid(NANOS), ns.rem_euclid(NANOS))
+    }
+
+    /// How long a wait of `requested_ns` of virtual time really lasts under the
+    /// current factor: `requested / factor`, never below a millisecond so a
+    /// zero-length result still yields the CPU once. The wait group shares the
+    /// read group's one state, so a loop that sleeps and reads its own clock sees
+    /// consistent time.
+    ///
+    /// mutate: M1 (the wait is not scaled) / M6 (the floor is dropped) / M7 (a negative
+    /// wait is not clamped).
+    pub(crate) fn real_wait_ns(requested_ns: i64) -> i64 {
+        let factor = snapshot().factor;
+        if factor == 1.0 {
+            return requested_ns.max(0);
+        }
+        let scaled = (requested_ns.max(0) as f64 / factor) as i64;
+        scaled.max(1_000_000)
     }
 
     /// One consistent (factor, anchors) generation. The writer holds `STATE_LOCK`
     /// and flips `SEQ` to odd before its stores and back to even after; a reader
     /// retries if the sequence changed under it.
-    fn snapshot() -> Snapshot {
+    pub(crate) fn snapshot() -> Snapshot {
         loop {
             let seq = SEQ.load(Ordering::SeqCst);
             if seq & 1 == 1 {
@@ -141,7 +158,7 @@ mod imp {
             "scale-clock-gettime" => Some(clock_gettime_hook as *const () as usize as u64),
             "scale-gettimeofday" => Some(gettimeofday_hook as *const () as usize as u64),
             "scale-time" => Some(time_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_wait::lookup(other),
         }
     }
 
@@ -226,6 +243,10 @@ mod imp {
         sec
     }
 
+    /// Serializes the tests that reconfigure the one global speed state.
+    #[cfg(test)]
+    pub(crate) static TEST_STATE_LOCK: Mutex<()> = Mutex::new(());
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -260,6 +281,10 @@ mod imp {
 
         #[test]
         fn the_three_bodies_share_one_scale_and_restore() {
+            // The speed state is global: the wait-group tests configure it too.
+            let _state = TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             // Each ABI name maps to its own body (rotating the names would break the call).
             let gettime = lookup("scale-clock-gettime").expect("gettime body");
             let gtod_body = lookup("scale-gettimeofday").expect("gettimeofday body");
@@ -365,3 +390,37 @@ pub(crate) fn configure(_factor_bits: u64) -> Result<(), String> {
 pub(crate) fn lookup(_name: &str) -> Option<u64> {
     None
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn real_wait_ns(requested_ns: i64) -> i64 {
+    imp::real_wait_ns(requested_ns)
+}
+
+/// The factor the one speed state currently holds (1.0 until configured).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn current_factor() -> f64 {
+    imp::snapshot().factor
+}
+
+/// The raw monotonic clock in nanoseconds, read through the syscall (never
+/// through a hooked entry): the wait bodies' tests time with it.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn raw_monotonic_ns() -> i64 {
+    imp::real_ns(libc::CLOCK_MONOTONIC).unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn split_ns(ns: i64) -> (i64, i64) {
+    imp::split_ns(ns)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn set_errno(errno: libc::c_int) {
+    imp::set_errno(errno)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use imp::NANOS;
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use imp::TEST_STATE_LOCK;

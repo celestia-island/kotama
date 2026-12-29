@@ -1,0 +1,57 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_wait"
+  ],
+  "files": {
+    "w": "crates/payload/src/speed_wait.rs",
+    "c": "crates/payload/src/speed_clock.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the wait is not scaled",
+      "file": "c",
+      "find": "        let scaled = (requested_ns.max(0) as f64 / factor) as i64;\n        scaled.max(1_000_000)",
+      "repl": "        let _ = factor;\n        requested_ns.max(0)"
+    },
+    {
+      "name": "M2 an invalid request is slept instead of refused",
+      "file": "w",
+      "find": "        if requested.tv_sec < 0 || requested.tv_nsec < 0 || requested.tv_nsec >= NANOS {\n            speed_clock::set_errno(libc::EINVAL);\n            return -1;\n        }\n",
+      "repl": ""
+    },
+    {
+      "name": "M3 the remainder is reported in real time",
+      "file": "w",
+      "find": "        (real_remaining_ns.max(0) as f64 * factor) as i64",
+      "repl": "        real_remaining_ns.max(0)"
+    },
+    {
+      "name": "M4 an out-of-range usleep is slept instead of refused",
+      "file": "w",
+      "find": "        if usec >= 1_000_000 {\n            speed_clock::set_errno(libc::EINVAL);\n            return -1;\n        }\n",
+      "repl": ""
+    },
+    {
+      "name": "M5 the two wait names are swapped",
+      "file": "w",
+      "find": "            \"scale-nanosleep\" => Some(nanosleep_hook as *const () as usize as u64),\n            \"scale-usleep\" => Some(usleep_hook as *const () as usize as u64),",
+      "repl": "            \"scale-nanosleep\" => Some(usleep_hook as *const () as usize as u64),\n            \"scale-usleep\" => Some(nanosleep_hook as *const () as usize as u64),"
+    },
+    {
+      "name": "M6 the floor is dropped",
+      "file": "c",
+      "find": "        scaled.max(1_000_000)",
+      "repl": "        scaled"
+    },
+    {
+      "name": "M7 a negative wait is not clamped",
+      "file": "c",
+      "find": "            return requested_ns.max(0);",
+      "repl": "            return requested_ns;"
+    }
+  ]
+}
