@@ -258,3 +258,82 @@ describe("the shell", () => {
     }
   });
 });
+it("switches to the scan view, starts a scan, renders hits and narrows it", async () => {
+  invoke.mockReset();
+  invoke
+    .mockResolvedValueOnce({
+      schema: "kotama.scan/1",
+      scan_id: "scan-0",
+      hits: ["0x10", "0x20"],
+      count: 2,
+      truncated: false,
+      unreadable_pages: 0,
+    })
+    .mockResolvedValueOnce({
+      schema: "kotama.scan/1",
+      scan_id: "scan-0",
+      hits: ["0x20"],
+      count: 1,
+      truncated: true,
+      unreadable_pages: 2,
+    });
+  const wrapper = mountShell();
+  await nextTick();
+  const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text() === "Scan");
+  expect(tab, "the Scan tab exists").toBeTruthy();
+  await tab!.trigger("click");
+  await nextTick();
+  const scan = wrapper.find(".kotama-bar-actions [aria-label=Scan]");
+  expect(scan.exists()).toBe(true);
+  expect(scan.attributes("disabled")).toBeDefined();
+  await wrapper.find("input[aria-label=\"PID\"]").setValue("42");
+  await wrapper.find("input[aria-label=\"Value\"]").setValue("0x10");
+  expect(scan.attributes("disabled")).toBeUndefined();
+  await scan.trigger("click");
+  await new Promise((r) => setTimeout(r, 0));
+  await nextTick();
+  expect(invoke).toHaveBeenCalledWith("scan_start", { pid: "42", kind: "u32", value: "0x10" });
+  expect(wrapper.findAll(".kotama-hits code").map((n) => n.text())).toEqual(["0x10", "0x20"]);
+  expect(wrapper.find(".kotama-scan header").text()).toContain("2 hits");
+  await wrapper.find("select[aria-label=\"Narrow kind\"]").setValue("changed");
+  await wrapper.find("input[aria-label=\"Times\"]").setValue("3");
+  await wrapper.find(".kotama-scan footer button").trigger("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+  expect(invoke).toHaveBeenLastCalledWith("scan_next", {
+    scan_id: "scan-0",
+    kind: "changed",
+    times: 3,
+  });
+  expect(wrapper.findAll(".kotama-hits code").map((n) => n.text())).toEqual(["0x20"]);
+  const header = wrapper.find(".kotama-scan header").text();
+  expect(header).toContain("1 hits");
+  expect(header).toContain("truncated at the hit cap");
+  expect(header).toContain("2 unreadable pages");
+});
+it("refuses out-of-range narrow times before invoking scan_next", async () => {
+  invoke.mockReset();
+  invoke.mockResolvedValueOnce({
+   schema: "kotama.scan/1",
+    scan_id: "scan-0",
+    hits: ["0x10"],
+    count: 1,
+    truncated: false,
+    unreadable_pages: 0,
+  });
+  const wrapper = mountShell();
+  await nextTick();
+  const tab = wrapper.findAll(".hk-tabs-trigger").find((b) => b.text() === "Scan");
+  await tab!.trigger("click");
+  await nextTick();
+  await wrapper.find("input[aria-label=\"PID\"]").setValue("42");
+  await wrapper.find("input[aria-label=\"Value\"]").setValue("7");
+  await wrapper.find(".kotama-bar-actions [aria-label=Scan]").trigger("click");
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
+  await wrapper.find("input[aria-label=\"Times\"]").setValue("0");
+  await wrapper.find(".kotama-scan footer button").trigger("click");
+  await nextTick();
+  expect(invoke).toHaveBeenCalledTimes(1);
+  expect(wrapper.find(".kotama-error").text()).toContain("Times must be 1..=16.");
+});
