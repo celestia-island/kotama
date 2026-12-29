@@ -244,7 +244,7 @@ pub(crate) struct ScanStartRequest {
 
 /// Parse an unsigned integer written as decimal or `0x` hex.
 fn parse_unsigned(text: &str) -> Option<u64> {
-    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+    match text.strip_prefix("0x") {
         Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
             u64::from_str_radix(hex, 16).ok()
         }

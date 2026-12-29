@@ -259,4 +259,34 @@ mod tests {
             .expect("missing fields");
         assert!(error.contains("scan result"), "{error}");
     }
+
+    #[test]
+    fn start_forwards_string_values_unchanged() {
+        let mock = Mock::new(vec![Ok(json!({ "session_id": "s7" })), Ok(raw_scan())]);
+        let request = ScanStartRequest {
+            pid: 7,
+            kind: "u64".to_string(),
+            value: json!("0xffffffffffffffff"),
+        };
+        start(&mock, &request).expect("u64 scan starts");
+        assert_eq!(
+            mock.calls()[1].1,
+            json!({
+                "session_id": "s7",
+                "kind": "u64",
+                "value": "0xffffffffffffffff",
+            })
+        );
+        let mock = Mock::new(vec![Ok(json!({ "session_id": "s7" })), Ok(raw_scan())]);
+        let request = ScanStartRequest {
+            pid: 7,
+            kind: "bytes".to_string(),
+            value: json!("0a0b"),
+        };
+        start(&mock, &request).expect("bytes scan starts");
+        assert_eq!(
+            mock.calls()[1].1,
+            json!({ "session_id": "s7", "kind": "bytes", "value": "0a0b" })
+        );
+    }
 }

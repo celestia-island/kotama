@@ -24,6 +24,9 @@ use serde_json::Value;
 
 /// How long one request may take, end to end, before the view gets an error.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a tool call may take: `scan_start` and `scan_next times=16` walk
+/// the target's writable memory and a full scan is not a health check.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the child gets to bind its socket and answer the first health call.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one readiness probe waits on a half-started child.
@@ -38,11 +41,6 @@ pub(crate) struct FaceClient {
 impl FaceClient {
     fn new(socket: PathBuf) -> Self {
         Self { socket }
-    }
-
-    /// Send one JSON-RPC request and return its `result` value.
-    fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.request_with_timeout(method, params, REQUEST_TIMEOUT)
     }
 
     fn request_with_timeout(
@@ -330,7 +328,12 @@ impl ServerHost {
     where
         I: Fn() -> Result<PathBuf, String>,
     {
-        self.request_with(locate, "kotama.health", Value::Object(Default::default()))
+        self.request_with(
+            locate,
+            "kotama.health",
+            Value::Object(Default::default()),
+            REQUEST_TIMEOUT,
+        )
     }
 
     /// Call one `tools/call` tool and return the JSON carried in its text block.
@@ -346,11 +349,18 @@ impl ServerHost {
             locate,
             "tools/call",
             serde_json::json!({ "name": name, "arguments": arguments }),
+            TOOL_TIMEOUT,
         )?;
         unwrap_tool_result(name, &raw)
     }
 
-    fn request_with<I>(&self, locate: I, method: &str, params: Value) -> Result<Value, String>
+    fn request_with<I>(
+        &self,
+        locate: I,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String>
     where
         I: Fn() -> Result<PathBuf, String>,
     {
@@ -366,7 +376,7 @@ impl ServerHost {
             let link = guard
                 .as_ref()
                 .ok_or_else(|| "the server link is missing".to_string())?;
-            link.client().request(method, params)
+            link.client().request_with_timeout(method, params, timeout)
         };
         if result.is_err() {
             let dead = guard
@@ -389,22 +399,28 @@ fn unwrap_tool_result(name: &str, result: &Value) -> Result<Value, String> {
     let Some(text) = result
         .get("content")
         .and_then(Value::as_array)
-        .and_then(|blocks| blocks.first())
-        .and_then(|block| block.get("text"))
-        .and_then(Value::as_str)
+        .and_then(|blocks| {
+            blocks
+                .iter()
+                .find_map(|block| block.get("text").and_then(Value::as_str))
+        })
     else {
         return Err(format!("{name}: the tool result has no text content"));
     };
-    let parsed: Value = serde_json::from_str(text)
-        .map_err(|error| format!("{name}: the tool result text is not JSON: {error}"))?;
     if is_error {
-        let message = parsed
-            .get("message")
-            .and_then(Value::as_str)
-            .map_or_else(|| text.to_string(), str::to_string);
+        let message = serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|parsed| {
+                parsed
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| text.to_string());
         return Err(message);
     }
-    Ok(parsed)
+    serde_json::from_str(text)
+        .map_err(|error| format!("{name}: the tool result text is not JSON: {error}"))
 }
 
 #[cfg(test)]
@@ -490,7 +506,7 @@ mod tests {
         );
         let client = FaceClient::new(path.clone());
         let result = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect("health answers");
         assert_eq!(result, json!({"sessions": 0}));
         server.join().expect("mock server joins");
@@ -508,7 +524,7 @@ mod tests {
         );
         let client = FaceClient::new(path.clone());
         let error = client
-            .request("kotama.nope", json!({}))
+            .request_with_timeout("kotama.nope", json!({}), REQUEST_TIMEOUT)
             .expect_err("an error reply is an error");
         assert!(error.contains("method not found"), "{error}");
         server.join().expect("mock server joins");
@@ -527,11 +543,11 @@ mod tests {
         );
         let client = FaceClient::new(path.clone());
         let both = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("both cannot be accepted");
         assert!(both.contains("both a result and an error"), "{both}");
         let neither = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("neither cannot be accepted");
         assert!(
             neither.contains("neither a result nor an error"),
@@ -550,7 +566,7 @@ mod tests {
         );
         let client = FaceClient::new(path.clone());
         let version = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("a wrong version is refused");
         assert!(version.contains("version"), "{version}");
         server.join().expect("mock server joins");
@@ -564,7 +580,7 @@ mod tests {
         );
         let client = FaceClient::new(path.clone());
         let id = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("a wrong id is refused");
         assert!(id.contains("does not match request id"), "{id}");
         server.join().expect("mock server joins");
@@ -577,7 +593,7 @@ mod tests {
         let client = FaceClient::new(path);
         let started = Instant::now();
         let error = client
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("no socket means no answer");
         assert!(error.contains("connect"), "{error}");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -680,7 +696,7 @@ mod tests {
         let _ = child_id;
         let result = link
             .client()
-            .request("kotama.health", json!({}))
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect("health answers");
         assert_eq!(result, json!({"sessions": 0}));
         drop(link);
@@ -764,6 +780,12 @@ mod tests {
         });
         let error = unwrap_tool_result("scan_start", &result).expect_err("isError is an error");
         assert_eq!(error, "scan failed");
+        let plain = json!({
+            "content": [{ "type": "text", "text": "plain failure" }],
+            "isError": true
+        });
+        let error = unwrap_tool_result("scan_start", &plain).expect_err("isError is an error");
+        assert_eq!(error, "plain failure");
     }
 
     #[test]
@@ -775,6 +797,43 @@ mod tests {
             json!({ "content": [{ "type": "text", "text": "not json" }], "isError": false });
         let error = unwrap_tool_result("scan_start", &not_json).expect_err("text is JSON");
         assert!(error.contains("not JSON"), "{error}");
+        let second = json!({
+            "content": [{ "type": "image" }, { "type": "text", "text": "{\"ok\":true}" }],
+            "isError": false
+        });
+        assert_eq!(
+            unwrap_tool_result("scan_start", &second).expect("second block is text"),
+            json!({ "ok": true })
+        );
+    }
+
+    #[test]
+    fn a_request_that_exceeds_its_deadline_is_an_error() {
+        let path = socket_path("slow");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        let listener = runtime
+            .block_on(async { JsonRpcServer::bind_local(&path) })
+            .expect("bind slow socket");
+        let server = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                let mut transport = listener.accept().await.expect("accept one connection");
+                let _ = transport.read_line().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                let _ = transport.write_line("{\"jsonrpc\":\"2.0\"}").await;
+            });
+        });
+        let client = FaceClient::new(path.clone());
+        let started = Instant::now();
+        let error = client
+            .request_with_timeout("kotama.health", json!({}), Duration::from_millis(100))
+            .expect_err("the deadline passes");
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        server.join().expect("slow server joins");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

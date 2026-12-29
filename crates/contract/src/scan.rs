@@ -15,6 +15,7 @@ pub struct ScanJson {
     /// 结果所属的扫描 id（`scan_start` 铸造，`scan_next` 沿用）。
     pub scan_id: String,
     /// 命中地址（小写 `0x%x` 字符串数组）。
+    // mutate: M14 (scan hits typed as numbers)
     pub hits: Vec<String>,
     /// 命中数（= `hits.len()`，JSON number）。
     pub count: usize,

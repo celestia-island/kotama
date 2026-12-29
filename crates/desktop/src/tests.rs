@@ -761,6 +761,7 @@ fn scan_start_refuses_bad_pid_kind_and_values() {
         ("u32", "4294967296"),
         ("i32", "-2147483649"),
         ("u64", "0x"),
+        ("u64", "0X10"),
         ("f32", "inf"),
         ("bytes", ""),
     ] {

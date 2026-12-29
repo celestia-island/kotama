@@ -24,13 +24,18 @@ schema, scan_id, hits, count, truncated, unreadable_pages
 - `scan_next` 的 `kind` 是 `unchanged | changed | increased | decreased`；`times` 可选，1..=16，缺省 1。
 - `truncated` 与 `unreadable_pages` 都只陈述「不完整」，但原因不同：前者是命中上限保险丝，后者是读页失败；
   视图必须分开显示。
-- 同一次扫描/收窄的输出是确定性的。
+- 单次结果内 `hits` 按地址升序、无时间戳；活体内存会变，两次扫描的结果不保证相同。
 
 ## 没有的东西
 
 - 不含被扫描的值、值类型或新旧值：类型由首次 `scan_start` 的 `kind`（u32 / i32 / u64 / f32 / bytes）决定，
   值由调用方自己保存。
-- 不含目标进程名、模块或绝对基址。
+- 不含目标进程名与模块字段；`hits` 本身就是目标进程的**绝对虚拟地址**（不是 RVA），结果没有单独的基址字段。
+
+## 桌面命令参数（Tauri wire）
+
+- `invoke("scan_start", { pid, kind, value })`：`pid`、`kind`、`value` 都是**字符串**；`kind` 是 `u32 | i32 | u64 | f32 | bytes`。`u32`/`i32` 接受十进制或小写 `0x` 十六进制（`i32` 可带负号）；`f32` 接受有限的十进制数；`u64` 接受十进制或小写 `0x` 十六进制，仍以字符串形式转发给服务器；`bytes` 为非空 hex 字符串（具体 hex/长度校验由服务器给出错误）。
+- `invoke("scan_next", { scan_id, kind, times? })`：`scan_id`、`kind` 是字符串；`times` 是可选数字（1..=16）；`kind` 是 `unchanged | changed | increased | decreased`。
 
 ## 前向兼容
 

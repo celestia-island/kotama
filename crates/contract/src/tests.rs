@@ -709,7 +709,21 @@ fn schema_of_answers_each_contract_from_its_dto() {
     );
 }
 
-/// The four schemas are four different shapes: a swap of any two is caught by
+#[test]
+fn the_contract_names_are_the_known_set() {
+    assert_eq!(
+        CONTRACT_NAMES,
+        &[
+            "kotama.cfg/1",
+            "kotama.functions/1",
+            "kotama.pseudo/1",
+            "kotama.hex/1",
+            "kotama.scan/1",
+        ]
+    );
+}
+
+/// The wire schemas have different shapes: a swap of any two is caught by
 /// the property sets above, and this pins that they are not all one schema.
 #[test]
 fn the_four_schemas_are_distinct() {
@@ -771,7 +785,7 @@ fn each_schema_carries_a_field_only_it_has() {
             "{name} carries {field}: {}",
             got.schema["properties"]
         );
-        // ...and the other three do not.
+        // ...and the others do not.
         for (other, _) in only.iter().filter(|(n, _)| *n != name) {
             let theirs = schema_of(other).expect("derives").expect("a contract");
             assert!(

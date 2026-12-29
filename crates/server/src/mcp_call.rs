@@ -4737,7 +4737,7 @@ mod tests {
         );
         drop(sentinel);
     }
-    /// `schema_get` answers from the contract crate: the four wire contracts
+    /// `schema_get` answers from the contract crate: every wire contract
     /// each come back with their schema, the field list and the version; an
     /// unknown name is refused by name with the known ones listed; a call
     /// with no name is refused. No session is involved - a contract is public.
