@@ -1,20 +1,20 @@
 //! The HTTP face: the local wire's methods plus the MCP ones, behind plana's
 //! router.
 //!
-//! The TCP face (#241) speaks plana's envelope line by line over a socket; this
+//! The line face (#241) speaks plana's envelope line by line over a socket; this
 //! one mounts the same `dispatch` through plana's `RpcMethodMap` so the family's
 //! HTTP surface - POST and WebSocket on one route - serves it. Beside those, and
 //! here, the MCP methods - the `initialize` / `ping` handshake and `tools/list`
 //! from [`crate::mcp_face`], `tools/call` from [`crate::mcp_call`] - are
 //! registered under their protocol names beside the `kotama.` ones; the line face
 //! (`face`, which both the socket and stdio run) routes the same names to the
-//! same functions. No router is written here. The bind policy is the TCP face's,
+//! same functions. No router is written here. The bind policy is the line face's,
 //! unchanged: loopback and private ranges by default, a public address only when
 //! named.
 //!
-//! What differs from the TCP face is plana's router, not this crate: a malformed
+//! What differs from the line face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
-//! answered with `id: null` where the TCP face stays silent. Both are inherited
+//! answered with `id: null` where the line face stays silent. Both are inherited
 //! and are not papered over.
 
 use std::net::SocketAddr;
@@ -30,7 +30,7 @@ use crate::policy::BindPolicy;
 
 /// Build the method table the HTTP face serves.
 ///
-/// Every `kotama.` method goes through the same `dispatch` the TCP face uses, so a
+/// Every `kotama.` method goes through the same `dispatch` the line face uses, so a
 /// verdict is reached and audited identically whichever face asked. The MCP
 /// methods are registered beside them under their protocol names - an MCP client
 /// calls `tools/list`, not `kotama.tools/list`.
@@ -235,7 +235,7 @@ mod tests {
     }
 
     /// Over the real route, inherited from plana's `handle_request`: a
-    /// notification (no id) is answered with `id: null`, where the TCP face stays
+    /// notification (no id) is answered with `id: null`, where the line face stays
     /// silent. (The method-as-id shape belongs to `RpcMethodMap::dispatch`, which
     /// the router never calls; an earlier version of this test pinned that helper
     /// and called it the HTTP face.) This goes over a socket, so it is the route
@@ -254,13 +254,13 @@ mod tests {
         let json = post(server.local_addr(), line).await;
         assert_eq!(json["id"], Value::Null, "{json}");
         assert!(json.get("result").is_some(), "answered, not silenced");
-        // The TCP face on the same line: silence.
+        // The line face on the same line: silence.
         assert!(crate::face::handle(&registry, line).is_none());
         server.shutdown().await;
     }
 
     /// A malformed body is an HTTP 400, not a JSON-RPC envelope - inherited from
-    /// the router's extractor. A batch is also a 400 here where the TCP face says
+    /// the router's extractor. A batch is also a 400 here where the line face says
     /// `-32600`. Both are pinned so the table in the module doc cannot drift.
     #[tokio::test]
     async fn a_malformed_body_and_a_batch_are_http_400() {
@@ -272,7 +272,7 @@ mod tests {
         .await
         .expect("binds");
         // Three shapes, three different 400s - the router's extractor answers
-        // none of them with a JSON-RPC envelope the TCP face would produce:
+        // none of them with a JSON-RPC envelope the line face would produce:
         // a body that is not JSON is `text/plain`, and a JSON value the request
         // type cannot decode (a batch, a missing field, a bad id) is a bare
         // `-32700` object with no `jsonrpc` and no echoed id.
@@ -377,7 +377,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// Dropping the server stops it, and `shutdown` waits for it - the TCP face's
+    /// Dropping the server stops it, and `shutdown` waits for it - the line face's
     /// two guarantees, on this face too.
     #[tokio::test]
     async fn dropping_stops_and_shutdown_waits() {
@@ -411,7 +411,7 @@ mod tests {
         panic!("the listener still accepts after drop");
     }
 
-    /// The HTTP table covers what the TCP face routes. `METHODS` is one source
+    /// The HTTP table covers what the line face routes. `METHODS` is one source
     /// and `dispatch`'s `match` is another; this compares the table against the
     /// face itself, so a method dropped from the list fails here instead of only
     /// in review. The face is asked through `handle`, which never reads `METHODS`.
@@ -431,14 +431,14 @@ mod tests {
         let line = r#"{"jsonrpc":"2.0","id":1,"method":"kotama.HEALTH"}"#;
         for method in ["health", "audit", "reference", "authorize"] {
             let name = format!("kotama.{method}");
-            // The TCP face knows it: anything but -32601.
+            // The line face knows it: anything but -32601.
             let tcp =
                 crate::face::handle(&registry, &line.replace("HEALTH", method)).expect("answered");
             let tcp: Value = serde_json::from_str(&tcp).expect("json");
             assert_ne!(
                 tcp["error"]["code"],
                 json!(-32601),
-                "{name}: the TCP face routes it"
+                "{name}: the line face routes it"
             );
             // So must the HTTP table.
             let http = map.dispatch(Some(json!({})), &name).await;
@@ -450,7 +450,7 @@ mod tests {
         }
     }
 
-    /// A method outside the table is `-32601`, as on the TCP face.
+    /// A method outside the table is `-32601`, as on the line face.
     #[test]
     fn an_unknown_method_is_not_found() {
         let map = method_map(Arc::new(Registry::new()));
@@ -486,8 +486,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// The policy gates the HTTP face before anything is bound, as it does the
-    /// TCP one.
+    /// The policy gates the HTTP face before anything is bound.
     #[tokio::test]
     async fn a_public_address_is_refused_before_any_bind() {
         let error = serve_http(

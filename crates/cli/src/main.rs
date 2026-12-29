@@ -88,8 +88,9 @@ Commands:
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
                            Extract verbatim bytes or decoded text (feature-gated)
-  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP);
-                           default --stdio, one JSON-RPC request per line until stdin ends;
+  serve [--stdio] [--http <addr>] [--socket <path>]  Start the service surface (MCP over
+                           stdio, HTTP or a local socket); default --stdio, one JSON-RPC request
+                           per line until stdin ends;
 
 Options:
   -h, --help              Print this help
