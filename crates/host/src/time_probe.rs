@@ -191,8 +191,11 @@ fn decode_slot(raw: &[u8]) -> u64 {
 /// A lazy PLT stub leaves the `push imm32; jmp rel32` sequence as its slot's
 /// initial value: the PLT entry's first `jmp *slot` is before it (plain
 /// x86-64) or `value` itself is the IBT entry starting with `endbr64` before
-/// the push. The optional `bnd` prefix and the IBT prefix are both recognised;
-/// the push and the following jump to the resolver are required.
+/// the push. The optional `bnd` and IBT prefixes are recognised.
+///
+/// This is an opcode-shape heuristic: it does not decode the `jmp rel32` target
+/// and does not prove the entry is a PLT stub. A main-image function that
+/// happens to start with `push imm32; jmp rel32` would be classified as lazy.
 fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
     let mut index = 0;
     if bytes.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
@@ -207,8 +210,8 @@ fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
 }
 
 /// Read the bytes a lazy slot can point at and classify the PLT tail. A read
-/// failure is "not a known lazy stub", never a panic: a symbol that happens to
-/// point at an unmapped address is still an unmapped target.
+/// failure is "not a known lazy stub", never a panic; the caller keeps its
+/// existing `where_` (a failed read cannot turn an `unmapped` target into one).
 fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
     process
         .read_absolute(value, 16)
@@ -355,6 +358,33 @@ mod tests {
         assert!(!lazy_plt_stub_bytes(&prologue));
         let truncated = [0x68, 0, 0, 0, 0, 0xe9];
         assert!(!lazy_plt_stub_bytes(&truncated));
+        let no_jump = [0x68, 0, 0, 0, 0, 0x90, 0, 0, 0, 0];
+        assert!(
+            !lazy_plt_stub_bytes(&no_jump),
+            "push without a jmp is not a lazy stub"
+        );
+    }
+
+    /// 真懒绑定目标：槽里的值指向 PLT 桩，不是主映像实现；侦察必须报 `plt-stub`
+    ///（与 `speed` 的安装器使用同一分类）。
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn a_lazy_time_import_is_classified_as_its_plt_stub() {
+        let Some(child) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let process = TargetProcess::open(child.pid()).expect("open lazy clock target");
+        let probe = time_probe(&process, &["clock_gettime", "gettimeofday", "time"])
+            .expect("probe lazy clock target");
+        assert_eq!(probe.apis.len(), 3, "all three clock imports are reported");
+        for api in &probe.apis {
+            assert_eq!(
+                api.where_, "plt-stub",
+                "{} should be reported as its PLT stub: {api:?}",
+                api.name
+            );
+        }
     }
 
     fn which(program: &str) -> Option<String> {

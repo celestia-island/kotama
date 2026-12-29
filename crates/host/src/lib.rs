@@ -1892,7 +1892,7 @@ pub(crate) mod test_support {
         let library = dir.join("libfakeclock.so");
         std::fs::write(
             &library_source,
-            b"#include <time.h>\n#include <sys/time.h>\n__attribute__((noinline, used)) void kotama_trampoline_block(void) { __asm__ volatile(\".fill 512,1,0x90\"); }\nvoid kotama_hook_body(void) {}\nint clock_gettime(clockid_t id, struct timespec *ts) { (void)id; ts->tv_sec = 11; ts->tv_nsec = 0; return 0; }\nint gettimeofday(struct timeval *tv, void *tz) { (void)tz; tv->tv_sec = 22; tv->tv_usec = 0; return 0; }\ntime_t time(time_t *out) { time_t t = 33; if (out) *out = t; return t; }\n",
+            b"#include <time.h>\n#include <sys/time.h>\nvoid kotama_hook_body(void) {}\nint clock_gettime(clockid_t id, struct timespec *ts) { (void)id; ts->tv_sec = 11; ts->tv_nsec = 0; return 0; }\nint gettimeofday(struct timeval *tv, void *tz) { (void)tz; tv->tv_sec = 22; tv->tv_usec = 0; return 0; }\ntime_t time(time_t *out) { time_t t = 33; if (out) *out = t; return t; }\n",
         )
         .unwrap_or_else(|error| {
             panic!(

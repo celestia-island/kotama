@@ -569,7 +569,7 @@ mod tests {
     }
 
     /// `ScaleClock` 必须把因子按位原样送出（`to_bits`，不是字符串或截断的整数），
-    /// 并且只在载荷声明了 `Hook` 时发送；成功回包含无效负载。
+    /// 并且只在载荷声明了 `Hook` 时发送；成功回包是 `ClockScaled`。
     ///
     /// mutate: scale-clock-requires-no-capability / scale-clock-drops-factor /
     /// scale-clock-swallows-error.
