@@ -324,7 +324,11 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
     }
     let marker = format!("kotama-speed-cli-never-{}", std::process::id());
     let probe = format!("KOTAMA_SPEED_PROBE={marker}");
-    let started = std::time::SystemTime::now();
+    // The socket file is created a moment before kotama reports anything, and a
+    // filesystem timestamp can land a little before `now()` was read: start the
+    // window a little early so the leaked socket is inside it.
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+    let begun = Instant::now();
     let output = kotama()
         .args([
             "live",
@@ -346,6 +350,13 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         .output()
         .expect("run kotama live speed");
     assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
+    // kill without wait (or neither) shows up as a survivor; wait without kill
+    // shows up as a command that only returns once the orphan expires.
+    assert!(
+        begun.elapsed() < std::time::Duration::from_secs(40),
+        "the connect window is 15 s; a wait without kill ran {:?}",
+        begun.elapsed()
+    );
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("did not connect"),
         "{}",

@@ -45,7 +45,7 @@ WINDOWS_SYSTEM_LIBRARY = re.compile(
 # regular expression that has to match the whole reason.
 ALLOWED = (
     ("KOTAMA_LIVE_E2E", "KOTAMA_LIVE_E2E"),         # a live target process to inject into
-    ("KOTAMA_PAYLOAD_SO", "KOTAMA_PAYLOAD_SO"),     # a built libkotama_payload.so (the CLI live speed e2e)
+    ("KOTAMA_PAYLOAD_SO", re.compile(r"^set KOTAMA_PAYLOAD_SO=")),  # a built libkotama_payload.so (the CLI live speed e2e)
     ("KOTAMA_GHIDRA_E2E", "KOTAMA_GHIDRA_E2E"),     # the Ghidra install
     ("KOTAMA_PACK_E2E", "KOTAMA_PACK_E2E"),         # the packaging lane's toolchain
     ("KOTAMA_WINE_E2E", "KOTAMA_WINE_E2E"),         # a wine prefix to launch the payload in

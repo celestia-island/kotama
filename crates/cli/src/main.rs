@@ -744,7 +744,7 @@ fn live_speed(args: &[String]) -> ExitCode {
     let (payload, factor, command) = match parse_speed_args(args) {
         Ok(parsed) => parsed,
         Err(message) => {
-            eprintln!("kotama: {message}");
+            report_failure(&message);
             return ExitCode::from(2);
         }
     };
