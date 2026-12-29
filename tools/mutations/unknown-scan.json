@@ -24,8 +24,8 @@
     {
       "name": "M2 the candidate cap is dropped",
       "file": "s",
-      "find": "                if hits.len() >= cap {\n                    return true;\n                }",
-      "repl": "                if false {\n                    return true;\n                }"
+      "find": "            if hits.len() >= cap {\n                return true;\n            }",
+      "repl": "            if false {\n                return true;\n            }"
     },
     {
       "name": "M5 every slot is stepped one byte at a time",

@@ -27,8 +27,8 @@
     {
       "name": "M3 image drops arm from is_disassemblable",
       "file": "image",
-      "find": "            || self.is_arm32()\n    }",
-      "repl": "    }"
+      "find": "            || self.is_riscv32()\n            || self.is_arm32()\n            || self.is_loongarch64()\n    }",
+      "repl": "            || self.is_riscv32()\n            || self.is_loongarch64()\n    }"
     },
     {
       "name": "M4 router drops the arm route (arm reaches x86 gate)",
