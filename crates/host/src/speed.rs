@@ -112,19 +112,21 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
 ///
 /// 目标须是 64 位 x86_64 ELF 主映像；只改写**主映像**对这三个 API 的导入 GOT 槽，
 /// 不改共享库自己的槽或 libc/vDSO 实现入口（其它 DSO 与 libc 内部直达调用不在
-/// 覆盖内）。先解析全部钩子体并刷新每个槽的原值，再写槽，最后发 `ScaleClock`；
-/// 失败会回滚已写槽（回滚失败会与原始错误一起报出），此时不返回
-/// [`InstalledClockHooks`]。
+/// 覆盖内）。`stream` 必须连接到 `session` 所属目标内的载荷（协议握手不携带 pid，
+/// 本函数不校验流与目标的对应关系，调用方负责配对）。先解析全部钩子体并刷新每个
+/// 槽的原值，再写槽，最后发 `ScaleClock`；失败会回滚已写槽（回滚失败会与原始错误
+/// 一起报出），此时不返回 [`InstalledClockHooks`]。
 ///
-/// 本函数不是幂等的：同一目标上重复调用会看到槽已指向钩子体并报错；调用方应先
-/// [`remove_clock_speed`]，再重新安装（只想改 factor 时直接发 [`wire::scale_clock`]
-/// 即可）。`Session` 的写路径不串行化，调用方须保证安装/卸载期间没有并发写同一
-/// `Session`。
+/// 本函数不是幂等的：同一目标上重复调用会看到槽已指向**本次解析出的**钩子体并
+/// 报错；不同载荷实例的 body 地址不会触发该检查（会覆盖槽并把旧 body 记为
+/// previous）。调用方应先 [`remove_clock_speed`]，再重新安装（只想改 factor 时
+/// 直接发 [`wire::scale_clock`] 即可）。`Session` 的写路径不串行化，调用方须保证
+/// 安装/卸载期间没有并发写同一 `Session`。
 ///
 /// # Errors
 /// 因子非正/非有限；握手未声明 `Hook` 或 `InstallHook`；会话未授予写权限；目标
 /// 不是 64 位 x86_64 ELF；目标没有导入这三个可钩 API；GOT 槽未映射或重复；载荷
-/// 解析不到钩子体；槽已指向钩子体；写目标内存失败。
+/// 解析不到钩子体；槽已指向本次解析出的钩子体；写目标内存失败。
 pub fn install_clock_speed<S>(
     stream: &mut S,
     handshake: &Handshake,
@@ -161,7 +163,7 @@ where
     }
     let mut slots: Vec<(u64, &str)> = Vec::new();
     for api in &probe.apis {
-        if api.where_ == "unmapped" || api.value == 0 || api.got_slot == 0 {
+        if api.where_ == "unmapped" || api.got_slot == 0 {
             return Err(HostError::Proc(format!(
                 "clock API {} has no mapped GOT slot (slot {:#x} value {:#x})",
                 api.name, api.got_slot, api.value
@@ -271,13 +273,22 @@ pub fn remove_clock_speed(
     installed: &InstalledClockHooks,
 ) -> Result<(), HostError> {
     let pid = session.process().pid();
-    if installed.pid != pid || installed.boot_token != session.process().boot_token() {
+    let boot_token = session.process().boot_token();
+    if !same_target(installed.pid, &installed.boot_token, pid, boot_token) {
+        let detail = if installed.pid != pid {
+            format!("pid {} != pid {pid}", installed.pid)
+        } else {
+            format!("boot token mismatch on pid {pid}")
+        };
         return Err(HostError::Proc(format!(
-            "installed clock hooks belong to pid {} (boot token mismatch), not pid {pid}; refusing to write their addresses into another session",
-            installed.pid
+            "installed clock hooks do not belong to this session ({detail}); refusing to write their addresses into another target"
         )));
     }
     restore_all(session, &installed.restores)
+}
+
+fn same_target(installed_pid: i32, installed_token: &str, pid: i32, boot_token: &str) -> bool {
+    installed_pid == pid && installed_token == boot_token
 }
 
 fn restore_all(session: &Session, restores: &[Restore]) -> Result<(), HostError> {
@@ -306,7 +317,7 @@ fn with_rollback(context: &str, error: HostError, rollback: Result<(), HostError
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::{Cursor, Read, Write};
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -453,6 +464,23 @@ mod tests {
         }
     }
 
+    /// 架构门不能只测纯函数：真实 32 位 x86 目标必须在 `time_probe`/请求之前
+    /// 被 `install_clock_speed` 拒绝。
+    #[test]
+    fn install_refuses_a_32_bit_target_before_any_request() {
+        let Some(spawned) = crate::test_support::Spawned::i386_loop() else {
+            eprintln!("skip: no as/ld to build the i386 probe");
+            return;
+        };
+        let process = TargetProcess::open(spawned.pid()).expect("open the i386 target");
+        let session = Session::with_write(process).expect("with_write");
+        let mut stream = Script::new(&[]);
+        let error = install_clock_speed(&mut stream, &handshake(), &session, 2.0)
+            .expect_err("a 32-bit target is refused before any request");
+        assert!(error.to_string().contains("64-bit x86_64 ELF"), "{error}");
+        assert!(stream.written.is_empty(), "no request reaches the payload");
+    }
+
     #[test]
     fn an_invalid_factor_is_refused_before_touching_the_target_or_payload() {
         let process = TargetProcess::open(std::process::id() as i32).expect("open self");
@@ -557,6 +585,17 @@ mod tests {
         let mut stream = Script::new(&[]);
         let error = install_clock_speed(&mut stream, &handshake(), &session, 2.0)
             .expect_err("a zeroed clock slot is refused");
+        assert!(error.to_string().contains("no mapped GOT slot"), "{error}");
+        assert!(stream.written.is_empty(), "no request reaches the payload");
+        session
+            .write_bytes(probe.apis[0].got_slot, &probe.apis[0].value.to_le_bytes())
+            .expect("restore the first slot");
+        session
+            .write_bytes(probe.apis[1].got_slot, &0xdead_beefu64.to_le_bytes())
+            .expect("point the second slot at an unmapped value");
+        let mut stream = Script::new(&[]);
+        let error = install_clock_speed(&mut stream, &handshake(), &session, 2.0)
+            .expect_err("an unmapped nonzero slot is refused");
         assert!(error.to_string().contains("no mapped GOT slot"), "{error}");
         assert!(stream.written.is_empty(), "no request reaches the payload");
     }
@@ -722,6 +761,18 @@ mod tests {
             .next()
             .expect("libc exports getpid")
             .address;
+        let shared_entries: Vec<(u64, Vec<u8>)> = probe
+            .apis
+            .iter()
+            .map(|api| {
+                (
+                    api.value,
+                    process
+                        .read_absolute(api.value, 16)
+                        .expect("read the shared entry before install"),
+                )
+            })
+            .collect();
         let responses: Vec<Response> = (0..3)
             .map(|_| Response::HookBody { entry: body })
             .chain(std::iter::once(Response::ClockScaled))
@@ -750,6 +801,16 @@ mod tests {
                 body.to_le_bytes(),
                 "{} slot points at the body",
                 api.name
+            );
+        }
+        for (entry, original) in &shared_entries {
+            let current = session
+                .process()
+                .read_absolute(*entry, 16)
+                .expect("read the shared entry after install");
+            assert_eq!(
+                &current, original,
+                "a shared library entry must not be touched"
             );
         }
         let requests = stream.requests();
@@ -901,6 +962,107 @@ mod tests {
     }
 
     #[test]
+    fn same_target_requires_both_the_pid_and_the_boot_token() {
+        assert!(same_target(7, "token", 7, "token"));
+        assert!(!same_target(7, "token", 8, "token"));
+        assert!(!same_target(7, "token", 7, "other-token"));
+    }
+
+    #[test]
+    fn remove_checks_the_pid_and_boot_token_sides_separately() {
+        let process = TargetProcess::open(std::process::id() as i32).expect("open self");
+        let session = Session::read_only(process);
+        let pid = session.process().pid();
+        let token = session.process().boot_token().to_owned();
+        let base = || InstalledClockHooks {
+            hooks: Vec::new(),
+            restores: Vec::new(),
+            factor: 1.0,
+            pid,
+            boot_token: token.clone(),
+        };
+        remove_clock_speed(&session, &base()).expect("matching identity with no restores");
+
+        let mut wrong_token = base();
+        wrong_token.boot_token.push_str("-changed");
+        let error = remove_clock_speed(&session, &wrong_token).expect_err("token mismatch");
+        assert!(error.to_string().contains("boot token mismatch"), "{error}");
+        assert!(error.to_string().contains("do not belong"), "{error}");
+
+        let wrong_pid = InstalledClockHooks {
+            hooks: Vec::new(),
+            restores: Vec::new(),
+            factor: 1.0,
+            pid: pid.wrapping_add(1),
+            boot_token: token,
+        };
+        let error = remove_clock_speed(&session, &wrong_pid).expect_err("pid mismatch");
+        assert!(error.to_string().contains("pid"), "{error}");
+        assert!(error.to_string().contains("do not belong"), "{error}");
+    }
+
+    /// 侦察快照与写入之间槽被解析/改写：安装器在写前重读，`previous` 与回滚
+    /// 都用新值，而不是 `time_probe` 的旧快照。
+    #[test]
+    fn the_slot_value_is_re_read_after_the_probe_before_overwriting() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let process = TargetProcess::open(spawned.pid()).expect("open lazy clock target");
+        let probe = time_probe(&process, &["clock_gettime", "gettimeofday", "time"])
+            .expect("probe lazy clock target");
+        assert_eq!(probe.apis.len(), 3);
+        let body = exports::remote_symbol(&process, "libc.so.6!getpid")
+            .expect("resolve getpid")
+            .into_iter()
+            .next()
+            .expect("libc exports getpid")
+            .address;
+        let slot = probe.apis[0].got_slot;
+        let fresh = 0x1234_5678u64;
+        let mutator = Rc::new(RefCell::new(
+            Session::with_write(TargetProcess::open(spawned.pid()).expect("open the mutator"))
+                .expect("mutator with_write"),
+        ));
+        let mutated = Rc::new(Cell::new(false));
+        let mutator_handle = Rc::clone(&mutator);
+        let mutated_handle = Rc::clone(&mutated);
+        let responses: Vec<Response> = (0..3)
+            .map(|_| Response::HookBody { entry: body })
+            .chain(std::iter::once(Response::ClockScaled))
+            .collect();
+        let mut stream = Script::new(&responses).with_observer(move |request| {
+            if matches!(request, Request::InstallHook { .. }) && !mutated_handle.replace(true) {
+                mutator_handle
+                    .borrow()
+                    .write_bytes(slot, &fresh.to_le_bytes())
+                    .expect("rewrite the slot after the probe");
+            }
+        });
+        let session = Session::with_write(process).expect("with_write");
+        let installed = install_clock_speed(&mut stream, &handshake(), &session, 2.0)
+            .expect("install after the slot changed");
+        let first = installed
+            .hooks()
+            .iter()
+            .find(|hook| hook.api == probe.apis[0].name)
+            .expect("the first API is hooked");
+        assert_eq!(first.previous, fresh, "previous is the re-read slot value");
+        remove_clock_speed(&session, &installed).expect("remove");
+        let restored = session
+            .process()
+            .read_absolute(slot, 8)
+            .expect("read the restored slot");
+        assert_eq!(
+            restored,
+            fresh.to_le_bytes(),
+            "restore writes the re-read value"
+        );
+        assert!(mutated.get());
+    }
+
+    #[test]
     fn remove_refuses_a_handle_from_another_session_and_leaves_the_target_alone() {
         let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
             eprintln!("skip: no cc to build the lazy clock probe");
@@ -928,7 +1090,11 @@ mod tests {
         let other = Session::read_only(self_process);
         let error = remove_clock_speed(&other, &installed)
             .expect_err("another session must not write these slot addresses");
-        assert!(error.to_string().contains("belong to pid"), "{error}");
+        assert!(
+            error.to_string().contains("do not belong to this session"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("pid"), "{error}");
         for api in &probe.apis {
             let slot = session
                 .process()
@@ -1070,7 +1236,7 @@ mod tests {
                 }
             }
             let session = Session::with_write(process).expect("with_write");
-            let installed = install_clock_speed(&mut launched.stream, &handshake, &session, 5.0)
+            let installed = install_clock_speed(&mut launched.stream, &handshake, &session, 10.0)
                 .expect("install the speed hooks");
             assert_eq!(
                 installed.hooks().len(),
@@ -1105,7 +1271,6 @@ mod tests {
                 (mono, real)
             };
             let (first_mono, first_real) = parse(&line);
-            let started = Instant::now();
             let mut last_line = String::new();
             for _ in 0..4 {
                 last_line.clear();
@@ -1113,17 +1278,16 @@ mod tests {
                     .expect("read a later scaled line");
                 assert_ne!(read, 0, "target exited while measuring");
             }
-            let wall = started.elapsed().as_nanos();
             let (last_mono, last_real) = parse(&last_line);
             let virtual_mono = last_mono - first_mono;
             let virtual_real_ns = (last_real - first_real) * 1000;
             assert!(
-                virtual_mono > wall * 3,
-                "warm={warm}: monotonic advances faster: virtual={virtual_mono}ns wall={wall}ns"
+                virtual_mono > 800_000_000,
+                "warm={warm}: monotonic advances at factor 10: virtual={virtual_mono}ns"
             );
             assert!(
-                virtual_real_ns > wall * 3,
-                "warm={warm}: realtime advances faster: virtual={virtual_real_ns}ns wall={wall}ns"
+                virtual_real_ns > 800_000_000,
+                "warm={warm}: realtime advances at factor 10: virtual={virtual_real_ns}ns"
             );
         }
     }

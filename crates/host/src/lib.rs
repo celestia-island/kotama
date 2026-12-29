@@ -1793,10 +1793,20 @@ pub(crate) mod test_support {
         }
 
         /// 链接到本地 `libfakeclock.so`，启动即调用三只时钟 API——侦察看到的是
-        /// 已解析到共享库实现（`other`）的入口，供安装器走入口 trampoline 路径。
+        /// 已解析到共享库实现（`other`）的入口，供安装器验证已解析槽的 GOT 改写。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn fake_clock() -> Option<Self> {
             let path = clock_probe_path(true)?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
+
+        /// 一个静态链接的 32 位 x86 循环进程（`as --32` + `ld -m elf_i386`），
+        /// 让安装器的目标位数门可以被真实进程端到端验证。
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn i386_loop() -> Option<Self> {
+            let path = i386_loop_path()?;
             let mut spawned = Self::new(&path, &[]);
             spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
             Some(spawned)
@@ -1931,6 +1941,82 @@ pub(crate) mod test_support {
             return None;
         }
         Some(binary)
+    }
+
+    /// 编一个静态 32 位循环进程。缺 `as` 或 `ld` 时返回 `None`（按名跳过）；
+    /// 工具存在但失败则 panic。目录留给 [`Spawned`] 的 `probe_dir` 清理。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn i386_loop_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-i386-loop-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the i386 probe dir {}: {error}", dir.display()));
+        let source = dir.join("i386_loop.s");
+        let object = dir.join("i386_loop.o");
+        let binary = dir.join("i386_loop");
+        std::fs::write(
+            &source,
+            b".global _start\n_start:\n  movl $29, %eax\n  int $0x80\n  jmp _start\n",
+        )
+        .unwrap_or_else(|error| {
+            panic!("write the i386 probe source {}: {error}", source.display())
+        });
+        if run_tool(
+            "as",
+            &[
+                std::ffi::OsStr::new("--32"),
+                std::ffi::OsStr::new("-o"),
+                object.as_os_str(),
+                source.as_os_str(),
+            ],
+        )
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        if run_tool(
+            "ld",
+            &[
+                std::ffi::OsStr::new("-m"),
+                std::ffi::OsStr::new("elf_i386"),
+                std::ffi::OsStr::new("-N"),
+                std::ffi::OsStr::new("-o"),
+                binary.as_os_str(),
+                object.as_os_str(),
+            ],
+        )
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
+    }
+
+    /// 跑一个外部构建工具；缺失（`NotFound`）返回 `None`，失败 panic。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn run_tool(program: &str, args: &[&std::ffi::OsStr]) -> Option<()> {
+        match std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(out) if out.status.success() => Some(()),
+            Ok(out) => panic!(
+                "{program} failed to build a test fixture: {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => panic!("{program} could not be run: {err}"),
+        }
     }
 
     /// Dropping the handle reaps the child: nothing is left looping. A test
