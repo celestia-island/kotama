@@ -240,9 +240,9 @@ fn payload_capabilities(target: &str) -> Vec<&'static str> {
             capabilities.push(kotama_proto::Capability::Hook.as_str());
         }
     }
-    // Both Rust cdylib targets (Linux, Windows MSVC) ship the hook table; the
-    // Windows GNU target is the C agent and has none.
-    if target != "x86_64-pc-windows-gnu" {
+    // Both Rust cdylib targets (Linux, Windows MSVC) ship the hook table; both
+    // Windows GNU targets are the C agent and have none.
+    if !target.ends_with("-pc-windows-gnu") {
         capabilities.push(kotama_proto::Capability::InstallHook.as_str());
     }
     capabilities
@@ -443,18 +443,28 @@ mod tests {
             ["list-modules", "read-memory", "alloc-exec", "install-hook"]
         );
         assert_eq!(
-            payload_capabilities("x86_64-pc-windows-gnu"),
-            ["list-modules", "read-memory"]
+            payload_capabilities("i686-unknown-linux-gnu"),
+            ["list-modules", "read-memory", "alloc-exec", "install-hook"]
         );
-        assert_eq!(
-            payload_capabilities("x86_64-pc-windows-msvc"),
-            [
-                "list-modules",
-                "read-memory",
-                "stack-snapshot",
-                "install-hook",
-            ]
-        );
+        for target in ["x86_64-pc-windows-gnu", "i686-pc-windows-gnu"] {
+            assert_eq!(
+                payload_capabilities(target),
+                ["list-modules", "read-memory"],
+                "{target} is the C agent and declares no hook table"
+            );
+        }
+        for target in ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"] {
+            assert_eq!(
+                payload_capabilities(target),
+                [
+                    "list-modules",
+                    "read-memory",
+                    "stack-snapshot",
+                    "install-hook",
+                ],
+                "{target}"
+            );
+        }
     }
 
     #[test]

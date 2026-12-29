@@ -8,8 +8,9 @@
 //! configuration (calling ScaleClock again re-anchors, so the virtual clocks jump
 //! back to the real ones by design); factor 1 takes the real path unchanged. The
 //! bodies call the raw syscall, never the hooked libc/vDSO entry, and allocate
-//! nothing. The state is read through a seq-lock so a body running during a
-//! reconfigure never mixes fields from two generations.
+//! nothing. Only CLOCK_REALTIME and CLOCK_MONOTONIC are scaled; any other clock id
+//! passes through to the real syscall. The state is read through a seq-lock so a body
+//! running during a reconfigure never mixes fields from two generations.
 //!
 //! Only Linux x86_64 has these bodies; other targets declare no `Hook` capability.
 
