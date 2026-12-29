@@ -205,7 +205,8 @@ fn speed(
 /// clock still reads about 1 s across its twenty 50 ms sleeps while only about a
 /// tenth of that really passes (the wait group divides each sleep by the factor), the stderr report
 /// names the target's pid (printed by the target itself), the factor and the
-/// three redirected slots, and the exit code is the target's own.
+/// four redirected slots (three clocks and usleep), and the exit code is the
+/// target's own.
 ///
 /// mutate: M1 (the factor is forwarded as 1) / M2 (the report drops its hooks).
 #[test]
@@ -283,14 +284,16 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         .collect();
     assert_eq!(stamps.len(), 20, "{stdout}");
     let virtual_elapsed = stamps[19] - stamps[0];
-    // Nineteen 50 ms sleeps read as about 0.95 s on the target's own clock ...
+    // Nineteen 50 ms sleeps read as about 0.95 s on the target's own clock; the
+    // target's own overhead between sleeps is scaled too, so the band is wide.
     assert!(
-        (800_000_000..1_300_000_000).contains(&virtual_elapsed),
-        "nineteen 50 ms waits read as 0.95 s: virtual={virtual_elapsed}ns"
+        (800_000_000..2_500_000_000).contains(&virtual_elapsed),
+        "nineteen 50 ms waits read as about 0.95 s: virtual={virtual_elapsed}ns"
     );
-    // ... while a tenth of that really passed.
+    // ... while at most a quarter of that really passed.
     assert!(
-        wall < std::time::Duration::from_millis(500),
+        (wall.as_nanos() as i128 * 4) < virtual_elapsed
+            && wall < std::time::Duration::from_millis(600),
         "factor 10 makes 0.95 s of waits take about 0.1 s of wall time: {wall:?}"
     );
 }

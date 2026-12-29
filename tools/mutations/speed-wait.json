@@ -20,8 +20,8 @@
     {
       "name": "M2 an invalid request is slept instead of refused",
       "file": "w",
-      "find": "        if requested.tv_sec < 0 || requested.tv_nsec < 0 || requested.tv_nsec >= NANOS {\n            speed_clock::set_errno(libc::EINVAL);\n            return -1;\n        }\n",
-      "repl": ""
+      "find": "        let Some(requested_ns) = request_ns(&requested) else {\n            speed_clock::set_errno(libc::EINVAL);\n            return -1;\n        };",
+      "repl": "        let requested_ns = requested.tv_sec.saturating_mul(NANOS).saturating_add(requested.tv_nsec);"
     },
     {
       "name": "M3 the remainder is reported in real time",
@@ -30,10 +30,10 @@
       "repl": "        real_remaining_ns.max(0)"
     },
     {
-      "name": "M4 an out-of-range usleep is slept instead of refused",
+      "name": "M4 an interrupted usleep restarts instead of answering EINTR",
       "file": "w",
-      "find": "        if usec >= 1_000_000 {\n            speed_clock::set_errno(libc::EINVAL);\n            return -1;\n        }\n",
-      "repl": ""
+      "find": "        match sleep_round(speed_clock::real_wait_ns(requested), &mut remaining) {\n            Ok(()) => 0,\n            Err(errno) => {\n                speed_clock::set_errno(errno);\n                -1\n            }\n        }\n    }",
+      "repl": "        let mut left = speed_clock::real_wait_ns(requested);\n        loop {\n            match sleep_round(left, &mut remaining) {\n                Ok(()) => return 0,\n                Err(libc::EINTR) => left = remaining.tv_sec * NANOS + remaining.tv_nsec,\n                Err(errno) => {\n                    speed_clock::set_errno(errno);\n                    return -1;\n                }\n            }\n        }\n    }"
     },
     {
       "name": "M5 the two wait names are swapped",
@@ -52,6 +52,12 @@
       "file": "c",
       "find": "            return requested_ns.max(0);",
       "repl": "            return requested_ns;"
+    },
+    {
+      "name": "M8 the request overflows instead of saturating",
+      "file": "w",
+      "find": "        Some(req.tv_sec.saturating_mul(NANOS).saturating_add(req.tv_nsec))",
+      "repl": "        Some(req.tv_sec * NANOS + req.tv_nsec)"
     }
   ]
 }

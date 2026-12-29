@@ -57,6 +57,19 @@ mod imp {
             Err(unsafe { *libc::__errno_location() })
         }
     }
+    /// A request in nanoseconds, or `None` when the timespec is malformed (negative
+    /// field, or `tv_nsec` at or beyond a second). Saturating on the way: a request
+    /// of centuries clamps to `i64::MAX` instead of panicking inside a body that
+    /// cannot unwind.
+    ///
+    /// mutate: M8 (the request overflows instead of saturating).
+    pub(crate) fn request_ns(req: &libc::timespec) -> Option<i64> {
+        if req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= NANOS {
+            return None;
+        }
+        Some(req.tv_sec.saturating_mul(NANOS).saturating_add(req.tv_nsec))
+    }
+
     /// `int nanosleep(const struct timespec *req, struct timespec *rem)`: waits
     /// `req / factor` of real time. A null `req` is `EFAULT`; a negative or
     /// out-of-range request is `EINVAL`, checked before scaling so a negative
@@ -74,23 +87,24 @@ mod imp {
         }
         // SAFETY: non-null req pointer supplied by the caller.
         let requested = unsafe { *req };
-        if requested.tv_sec < 0 || requested.tv_nsec < 0 || requested.tv_nsec >= NANOS {
+        let Some(requested_ns) = request_ns(&requested) else {
             speed_clock::set_errno(libc::EINVAL);
             return -1;
-        }
+        };
         let mut remaining = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        match sleep_round(
-            speed_clock::real_wait_ns(requested.tv_sec * NANOS + requested.tv_nsec),
-            &mut remaining,
-        ) {
+        match sleep_round(speed_clock::real_wait_ns(requested_ns), &mut remaining) {
             Ok(()) => 0,
             Err(errno) => {
                 if errno == libc::EINTR && !rem.is_null() {
+                    let real_remaining = remaining
+                        .tv_sec
+                        .saturating_mul(NANOS)
+                        .saturating_add(remaining.tv_nsec);
                     let (sec, nsec) = speed_clock::split_ns(remaining_virtual_ns(
-                        remaining.tv_sec * NANOS + remaining.tv_nsec,
+                        real_remaining,
                         speed_clock::current_factor(),
                     ));
                     // SAFETY: non-null rem pointer supplied by the caller.
@@ -105,33 +119,27 @@ mod imp {
         }
     }
 
-    /// `int usleep(useconds_t usec)`: like glibc, restarts after a signal and
-    /// never returns early; `usec >= 1_000_000` is `EINVAL`.
+    /// `int usleep(useconds_t usec)`: waits `usec / factor` of real time. Like
+    /// glibc, any `usec` a `useconds_t` can hold is accepted (a second and more
+    /// included) and a signal that interrupts the wait makes it answer `-1` with
+    /// `EINTR` at once: no restart, no remainder.
     ///
-    /// mutate: M4 (an out-of-range usleep is slept instead of refused).
+    /// mutate: M4 (an interrupted usleep restarts instead of answering EINTR).
     pub(crate) extern "C" fn usleep_hook(usec: libc::useconds_t) -> libc::c_int {
-        if usec >= 1_000_000 {
-            speed_clock::set_errno(libc::EINVAL);
-            return -1;
-        }
-        let mut left = speed_clock::real_wait_ns(i64::from(usec) * 1000);
+        let requested = i64::from(usec) * 1000;
         let mut remaining = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        loop {
-            match sleep_round(left, &mut remaining) {
-                Ok(()) => return 0,
-                Err(libc::EINTR) => {
-                    left = remaining.tv_sec * NANOS + remaining.tv_nsec;
-                }
-                Err(errno) => {
-                    speed_clock::set_errno(errno);
-                    return -1;
-                }
+        match sleep_round(speed_clock::real_wait_ns(requested), &mut remaining) {
+            Ok(()) => 0,
+            Err(errno) => {
+                speed_clock::set_errno(errno);
+                -1
             }
         }
     }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -238,7 +246,7 @@ mod imp {
         }
 
         #[test]
-        fn usleep_sleeps_the_scaled_time_and_refuses_a_second_or_more() {
+        fn usleep_sleeps_the_scaled_time_and_accepts_a_second_or_more() {
             let _state = speed_clock::TEST_STATE_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -251,12 +259,108 @@ mod imp {
                 (10_000_000..120_000_000).contains(&elapsed),
                 "a 200 ms usleep at factor 10 took {elapsed} ns"
             );
-            speed_clock::set_errno(0);
-            assert_eq!(usleep_hook(1_000_000), -1);
-            assert_eq!(errno(), libc::EINVAL);
+            // Like glibc, a second and more is a valid request: 1.5 s of virtual
+            // time is about 150 ms of wall time at factor 10.
+            let elapsed = elapsed_ns(|| {
+                speed_clock::set_errno(0);
+                assert_eq!(usleep_hook(1_500_000), 0);
+            });
+            assert_eq!(errno(), 0);
+            assert!(
+                (100_000_000..400_000_000).contains(&elapsed),
+                "a 1.5 s usleep at factor 10 took {elapsed} ns"
+            );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+        #[test]
+        fn a_huge_request_saturates_instead_of_overflowing() {
+            // mutate: M8 (the request overflows instead of saturating).
+            let centuries = libc::timespec {
+                tv_sec: i64::MAX,
+                tv_nsec: 999_999_999,
+            };
+            assert_eq!(request_ns(&centuries), Some(i64::MAX));
+            assert_eq!(request_ns(&request(1_500_000_000)), Some(1_500_000_000));
+            for malformed in [(0, 1_000_000_000), (2, -1), (-1, 0), (0, 2_000_000_005)] {
+                let bad = libc::timespec {
+                    tv_sec: malformed.0,
+                    tv_nsec: malformed.1,
+                };
+                assert_eq!(request_ns(&bad), None, "{bad:?}");
+            }
+        }
+
+        /// Arms a one-shot `SIGALRM` in `after_ns`, aimed at the calling thread only
+        /// (`pthread_kill` from a helper thread, so the signal cannot land in another
+        /// test's wait) with a handler that does not ask for a restart: the wait under
+        /// test is interrupted the way glibc documents it.
+        fn arm_alarm(after_ns: i64) {
+            extern "C" fn on_alarm(_: libc::c_int) {}
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = on_alarm as *const () as usize;
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+            };
+            action.sa_flags = 0;
+            // SAFETY: a plain handler; the previous disposition is not needed back.
+            unsafe {
+                libc::sigaction(libc::SIGALRM, &action, std::ptr::null_mut());
+            }
+            // SAFETY: pthread_self is always valid while this thread lives.
+            let target = unsafe { libc::pthread_self() };
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_nanos(after_ns as u64));
+                // SAFETY: the captured pthread_t is this test thread, still inside
+                // the wait it armed the alarm for.
+                unsafe {
+                    libc::pthread_kill(target, libc::SIGALRM);
+                }
+            });
+        }
+        #[test]
+        fn an_interrupted_nanosleep_answers_eintr_with_the_virtual_remainder() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            speed_clock::configure(2.0f64.to_bits()).expect("factor 2");
+            arm_alarm(100_000_000);
+            let mut rem = request(0);
+            let elapsed = elapsed_ns(|| {
+                speed_clock::set_errno(0);
+                assert_eq!(nanosleep_hook(&request(500_000_000), &mut rem), -1);
+            });
+            assert_eq!(errno(), libc::EINTR);
+            assert!(
+                (50_000_000..220_000_000).contains(&elapsed),
+                "interrupted after about 100 ms: {elapsed}"
+            );
+            // 500 ms of virtual time is 250 ms of real time at factor 2; after the
+            // 100 ms alarm about 150 ms remain, which is 300 ms of virtual time.
+            let rem_ns = rem.tv_sec * NANOS + rem.tv_nsec;
+            assert!(
+                (200_000_000..400_000_000).contains(&rem_ns),
+                "remainder in virtual time: {rem_ns}"
+            );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
+        #[test]
+        fn an_interrupted_usleep_answers_eintr_at_once() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            arm_alarm(100_000_000);
+            let elapsed = elapsed_ns(|| {
+                speed_clock::set_errno(0);
+                assert_eq!(usleep_hook(500_000), -1);
+            });
+            assert_eq!(errno(), libc::EINTR);
+            assert!(
+                (50_000_000..300_000_000).contains(&elapsed),
+                "interrupted after about 100 ms, not restarted: {elapsed}"
+            );
+        }
         #[test]
         fn an_interrupted_wait_reports_the_remainder_in_virtual_time() {
             assert_eq!(remaining_virtual_ns(10_000_000, 2.5), 25_000_000);
