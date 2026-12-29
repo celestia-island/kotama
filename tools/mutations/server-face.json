@@ -10,7 +10,8 @@
     "f": "crates/server/src/face.rs",
     "p": "crates/proto/src/lib.rs",
     "c": "crates/server/src/mcp_call.rs",
-    "m": "crates/server/src/mcp_face.rs"
+    "m": "crates/server/src/mcp_face.rs",
+    "h": "crates/server/src/http.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -28,7 +29,7 @@
     },
     {
       "name": "M3 the bind happens before the policy is consulted",
-      "file": "f",
+      "file": "h",
       "find": "    let address = policy.resolve(requested).map_err(ServeError::Refused)?;",
       "repl": "    let address = requested;\n    let _ = policy;"
     },
@@ -47,8 +48,8 @@
     {
       "name": "M7 a connection answers only its first line",
       "file": "f",
-      "find": "    for line in reader.lines() {",
-      "repl": "    for line in reader.lines().take(1) {"
+      "find": "    while let Some(line) = next_line(&mut transport).await? {",
+      "repl": "    let mut seen = 0usize;\n    while let Some(line) = next_line(&mut transport).await? {\n        if seen > 0 {\n            break;\n        }\n        seen += 1;"
     },
     {
       "name": "M9 the grant is reported under a renamed variant",
@@ -59,14 +60,14 @@
     {
       "name": "M10 dropping the server leaves the listener serving",
       "file": "f",
-      "find": "impl Drop for Server {\n    fn drop(&mut self) {\n        self.stop.store(true, Ordering::SeqCst);\n        // mutate: M11 (drop stops the loop without waiting for it)\n        if let Some(accept) = self.accept.take() {\n            let _ = accept.join();\n        }\n    }\n}",
-      "repl": "impl Drop for Server {\n    fn drop(&mut self) {\n        self.accept.take();\n    }\n}"
+      "find": "impl Drop for LocalServer {\n    fn drop(&mut self) {\n        self.stop.notify_one();\n        if let Some(accept) = self.accept.take() {\n            accept.abort();\n        }\n    }\n}",
+      "repl": "impl Drop for LocalServer {\n    fn drop(&mut self) {\n        self.accept.take();\n    }\n}"
     },
     {
-      "name": "M11 drop stops the loop without waiting for it",
+      "name": "M11 the listener uses the platform constructor instead of the interprocess one",
       "file": "f",
-      "find": "        if let Some(accept) = self.accept.take() {\n            let _ = accept.join();\n        }",
-      "repl": "        self.accept.take();"
+      "find": "JsonRpcServer::bind_local(path)",
+      "repl": "JsonRpcServer::bind(path).await"
     },
     {
       "name": "M12 the shipped PascalCase spelling is no longer accepted",

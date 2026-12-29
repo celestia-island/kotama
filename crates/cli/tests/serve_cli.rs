@@ -84,6 +84,9 @@ fn serve_refuses_bad_arguments_by_name() {
     for (args, word) in [
         (vec!["--http"], "needs an address"),
         (vec!["--http", "nope"], "not host:port"),
+        (vec!["--socket"], "needs a path"),
+        (vec!["--socket", ""], "needs a path"),
+        (vec!["--socket", "--stdio"], "needs a path"),
         (vec!["--tcp"], "unknown serve argument"),
     ] {
         let output = kotama().arg("serve").args(&args).output().expect("runs");
@@ -105,7 +108,7 @@ fn serve_help_is_the_usage() {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("--stdio") && stdout.contains("--http"),
+        stdout.contains("--stdio") && stdout.contains("--http") && stdout.contains("--socket"),
         "{stdout}"
     );
 }
@@ -115,7 +118,7 @@ fn serve_help_is_the_usage() {
 /// names the port, a POST reaches the MCP dispatch, and SIGINT stops it with
 /// exit 0 (sent for real with `kill -INT`, and the exit status asserted).
 ///
-/// MUT:http-arm-uncovered (dropping `stdio = false` makes `--http` run stdio
+/// MUT:http-arm-uncovered (making `--http` set `Target::Stdio` makes it run stdio
 /// instead, the serving line never comes, and the read reddens on its timeout)
 #[test]
 fn serve_http_refuses_a_public_address_and_serves_loopback() {
@@ -177,6 +180,68 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
         output.stdout.is_empty(),
         "stdout stays for stdio replies: {output:?}"
     );
+}
+
+/// `--socket` binds plana's local socket: the serving line names the path, a
+/// JSON-RPC line reaches the same dispatch, and SIGINT stops it with exit 0.
+#[test]
+fn serve_socket_answers_health_and_sigint_stops_it() {
+    let path =
+        std::env::temp_dir().join(format!("kotama-serve-socket-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut child = kotama()
+        .args(["serve", "--socket", path.to_str().expect("utf-8 temp path")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawns");
+    let stderr = child.stderr.take().expect("stderr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("serving MCP on ") {
+                let _ = tx.send(line);
+                break;
+            }
+        }
+    });
+    let serving = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("the serving line within 20 s");
+    assert!(serving.contains(&path.display().to_string()), "{serving}");
+    let stream = std::os::unix::net::UnixStream::connect(&path).expect("connects");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("read timeout");
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .expect("write timeout");
+    let mut writer = stream.try_clone().expect("clone");
+    writeln!(
+        writer,
+        "{{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"kotama.health\"}}"
+    )
+    .expect("writes");
+    writer.flush().expect("flushes");
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("reads a reply");
+    let reply: serde_json::Value = serde_json::from_str(&line).expect("a JSON-RPC reply");
+    assert_eq!(reply["id"], serde_json::json!(7), "{reply}");
+    assert_eq!(reply["result"]["sessions"], serde_json::json!(0), "{reply}");
+    sigint(&child).expect("interrupts");
+    let output = child.wait_with_output().expect("waits");
+    assert!(
+        output.status.success(),
+        "SIGINT ends the run cleanly: {output:?}"
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "stdout stays for stdio replies: {output:?}"
+    );
+    let _ = std::fs::remove_file(&path);
 }
 
 /// Send SIGINT to a child through the system's own `kill` command, so the

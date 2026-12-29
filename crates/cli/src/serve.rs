@@ -1,9 +1,9 @@
-//! `kotama serve`: start the service surface - the MCP face over stdio or
-//! HTTP - on a registry that starts empty. A session is opened through the
-//! face itself (`tools/call` `session_open`), never from the command line.
+//! `kotama serve`: start the service surface - the MCP face over stdio, HTTP or
+//! a local socket - on a registry that starts empty. A session is opened through
+//! the face itself (`tools/call` `session_open`), never from the command line.
 //!
 //! The deployment parameters come from the family config file (`KOTAMA_CONFIG`)
-//! for both transports: `registry.parse_cache.bytes` caps the parse cache the
+//! for all transports: `registry.parse_cache.bytes` caps the parse cache the
 //! registry starts with. A file that is there and wrong stops the command before
 //! anything is served.
 //!
@@ -16,33 +16,42 @@
 //! the family config file names more, #259): loopback and the private ranges
 //! are accepted, anything public is refused before the socket is opened.
 //!
-//! The two transports share the answers, not the plumbing: stdio runs the line
-//! loop to `face::handle`, HTTP runs plana's router over `http::method_map`, and
-//! both route `tools/list` / `tools/call` / the `kotama.*` methods to the same
-//! functions. What a method answers does not depend on how the request arrived. What neither face takes today is the MCP handshake's own
-//! methods - `initialize`, `notifications/initialized`, `ping` - which are
-//! answered `-32601` on both; a stock MCP client sends `initialize` first, so
-//! wiring that handshake is the next slice, not a property of either transport.
+//! `--socket <path>` binds plana's local socket: a Unix-domain socket on Unix and
+//! a named pipe on Windows, through the interprocess listener. It binds no TCP
+//! address, so the bind policy is not asked. On Unix the path must not already
+//! exist, the socket is left 0o600 and the parent directory's previous mode is
+//! restored after the bind (best effort if the parent is not ours to chmod).
+//!
+//! The transports share the answers, not the plumbing: stdio runs the line loop
+//! to `face::handle`, the local socket runs the same `handle` over plana's
+//! transport, HTTP runs plana's router over `http::method_map`, and all route
+//! `tools/list` / `tools/call` / the `kotama.*` methods (and the MCP handshake)
+//! to the same functions. What a method answers does not depend on how the
+//! request arrived.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use kotama_registry::Registry;
-use kotama_server::{serve_http, serve_stdio, service_config_from_config, ServiceConfig};
+use kotama_server::{
+    serve_http, serve_local, serve_stdio, service_config_from_config, BindPolicy, ServiceConfig,
+};
 
 pub const USAGE: &str = concat!(
-    "  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP).\n",
+    "  serve [--stdio] [--http <addr>] [--socket <path>]  Start the service surface (MCP over stdio, HTTP or a local socket).\n",
     "                           Default --stdio: JSON-RPC, one request per line until stdin\n",
     "                           ends. --http binds through the policy (lan_only unless the\n",
-    "                           config names more).",
+    "                           config names more). --socket binds plana's local socket.",
 );
 
-/// Run `serve`. The stdio transport returns when stdin ends; the HTTP one serves
-/// until Ctrl-C and then shuts down gracefully, returning only on a failed start.
+/// Run `serve`. The stdio transport returns when stdin ends; the HTTP and socket
+/// ones serve until Ctrl-C, returning only on a failed start. HTTP's shutdown
+/// drains in-flight requests; the socket stops accepting and does not join open
+/// connections.
 pub fn run(args: &[String]) -> ExitCode {
-    let mut stdio = true;
-    let mut http: Option<SocketAddr> = None;
+    let mut target = Target::Stdio;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -50,21 +59,32 @@ pub fn run(args: &[String]) -> ExitCode {
                 println!("{USAGE}");
                 return ExitCode::SUCCESS;
             }
-            "--stdio" => stdio = true,
+            "--stdio" => target = Target::Stdio,
             "--http" => {
                 let Some(next) = args.get(index + 1) else {
                     eprintln!("kotama: --http needs an address (host:port)");
                     return ExitCode::from(2);
                 };
                 match next.parse::<SocketAddr>() {
-                    Ok(address) => http = Some(address),
+                    Ok(address) => target = Target::Http(address),
                     Err(_) => {
                         eprintln!("kotama: --http address `{next}` is not host:port");
                         return ExitCode::from(2);
                     }
                 }
                 index += 1;
-                stdio = false;
+            }
+            "--socket" => {
+                let Some(next) = args.get(index + 1) else {
+                    eprintln!("kotama: --socket needs a path");
+                    return ExitCode::from(2);
+                };
+                if next.is_empty() || next.starts_with('-') {
+                    eprintln!("kotama: --socket needs a path");
+                    return ExitCode::from(2);
+                }
+                target = Target::Socket(PathBuf::from(next));
+                index += 1;
             }
             other => {
                 eprintln!("kotama: unknown serve argument `{other}`\n{USAGE}");
@@ -81,55 +101,94 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
     let registry = Arc::new(registry_from(&config));
-    if stdio {
-        return match serve_stdio(&registry) {
+    match target {
+        Target::Stdio => match serve_stdio(&registry) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("kotama: serve --stdio: {error}");
                 ExitCode::FAILURE
             }
-        };
+        },
+        Target::Http(address) => {
+            let runtime = match multi_thread_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("kotama: serve: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(serve_on_http(registry, address, &config.bind))
+        }
+        Target::Socket(path) => {
+            let runtime = match multi_thread_runtime() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    eprintln!("kotama: serve: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            runtime.block_on(serve_on_socket(registry, path))
+        }
     }
-    let Some(address) = http else {
-        eprintln!("kotama: serve needs --stdio or --http <addr>");
-        return ExitCode::from(2);
-    };
-    let policy = config.bind;
-    // A multi-thread runtime, belt and braces with the face's own offload: the
-    // handlers run on the blocking pool (`http.rs`'s `blocking`), so a slow
-    // call - an `xref_query` over a large image is 80 s - never holds a runtime
-    // worker; should one ever run inline again, the workers keep the stall to
-    // one of them instead of the whole runtime, as a current-thread one would.
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+}
+
+/// Which transport the command line picked.
+enum Target {
+    Stdio,
+    Http(SocketAddr),
+    Socket(PathBuf),
+}
+
+fn multi_thread_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-    {
-        Ok(runtime) => runtime,
+        .map_err(|error| error.to_string())
+}
+
+/// Serve HTTP until Ctrl-C; `shutdown` drains requests already in flight.
+async fn serve_on_http(
+    registry: Arc<Registry>,
+    address: SocketAddr,
+    policy: &BindPolicy,
+) -> ExitCode {
+    let server = match serve_http(registry, address, policy).await {
+        Ok(server) => server,
         Err(error) => {
-            eprintln!("kotama: serve: {error}");
+            eprintln!("kotama: serve --http {}: {error}", address);
             return ExitCode::FAILURE;
         }
     };
-    runtime.block_on(async move {
-        let server = match serve_http(registry, address, &policy).await {
-            Ok(server) => server,
-            Err(error) => {
-                eprintln!("kotama: serve --http {}: {error}", address);
-                return ExitCode::FAILURE;
-            }
-        };
-        eprintln!("kotama: serving MCP on http://{}", server.local_addr());
-        // Serve until the process is interrupted; then stop accepting and let
-        // the requests in flight finish. A signal that is not Ctrl-C (a kill)
-        // ends the process without reaching the graceful path, which is right:
-        // there is nothing the face owes a caller at that point.
-        if tokio::signal::ctrl_c().await.is_err() {
-            eprintln!("kotama: serve: cannot listen for Ctrl-C; serving until killed");
-            std::future::pending::<()>().await;
+    eprintln!("kotama: serving MCP on http://{}", server.local_addr());
+    wait_for_ctrl_c().await;
+    server.shutdown().await;
+    ExitCode::SUCCESS
+}
+
+/// Serve the local socket until Ctrl-C; `shutdown` stops the accept loop and open
+/// connection tasks end when the runtime drops.
+async fn serve_on_socket(registry: Arc<Registry>, path: PathBuf) -> ExitCode {
+    let server = match serve_local(registry, &path).await {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("kotama: serve --socket {}: {error}", path.display());
+            return ExitCode::FAILURE;
         }
-        server.shutdown().await;
-        ExitCode::SUCCESS
-    })
+    };
+    eprintln!("kotama: serving MCP on socket {}", server.path().display());
+    wait_for_ctrl_c().await;
+    server.shutdown().await;
+    ExitCode::SUCCESS
+}
+
+/// Wait for Ctrl-C; if the handler cannot be installed, serve until killed. What
+/// shutdown does to work in flight is the caller's: HTTP drains it, the local
+/// socket stops accepting and leaves open connections to the runtime drop.
+async fn wait_for_ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        eprintln!("kotama: serve: cannot listen for Ctrl-C; serving until killed");
+        std::future::pending::<()>().await;
+    }
 }
 
 /// The registry `serve` starts from: an empty one carrying the configured cap.

@@ -10,24 +10,30 @@
 //!   the face is allowed to listen (binding a listener is the moment a capability
 //!   surface becomes reachable, so the decision is a value that can be tested on
 //!   its own, not a line inside a bind call) and the parse cache's byte cap.
-//! - [`face`] — the local wire. JSON-RPC 2.0 over a TCP socket, one message per
-//!   line; the envelope is plana's (`JsonRpcRequest` / `JsonRpcResponse` /
-//!   `JsonRpcError`), not one written here. Every decision in it goes through the
-//!   registry, which records it in the audit.
+//! - [`face`] — the local wire. JSON-RPC 2.0 over plana's local socket, one
+//!   message per line: a Unix-domain socket on Unix and a named pipe on Windows,
+//!   through plana's interprocess listener (`JsonRpcServer::bind_local` /
+//!   `JsonRpcTransport::connect_local`). The envelope is plana's
+//!   (`JsonRpcRequest` / `JsonRpcResponse` / `JsonRpcError`), not one written
+//!   here. Every decision in it goes through the registry, which records it in
+//!   the audit.
 //!
 //! - [`http`] - the same methods behind plana's HTTP router: POST and WebSocket
 //!   on one route, mounted through `RpcMethodMap`. No router is written here. The
-//!   bind policy is the TCP face's, unchanged. Where plana's router differs from
-//!   the TCP face - a malformed body is an HTTP 400, a notification is answered -
-//!   that difference is inherited and documented in the module, not papered over.
+//!   bind policy is the network listener's: loopback and private ranges by
+//!   default, a public address only when the config names it. Where plana's router
+//!   differs from the line face - a malformed body is an HTTP 400, a notification
+//!   is answered - that difference is inherited and documented in the module, not
+//!   papered over.
 //!
 //! - [`mcp_face`] - `tools/list`: the catalog as the session's grant reaches it.
 //! - [`mcp_call`] - `tools/call`: `session_open`, `session_status`, `live_modules`, `live_read`, `module_overview`, `func_list`, `func_detail`, `xref_query`, `write_plan`, `write_apply`, `scan_start`, `scan_next`, `snapshot_diff`, `ptr_scan`, `live_stacks`, `live_trace`, `hook_plan`, `evidence_get` and `schema_get` run - each checked against the
 //!   catalogue's schema before it is dispatched; the other three are refused by name. Results are the protocol's
 //!   `CallToolResult` - one text block - not a bare object.
 //!
-//! Both are served by [`http`] and by [`face`] (the socket and `kotama serve`'s
-//! stdio) under their protocol names; the grant is the registry's record either way.
+//! Both are served by [`http`] and by [`face`] (the local socket and `kotama
+//! serve`'s stdio) under their protocol names; the grant is the registry's
+//! record either way.
 //!
 //! Not here yet: the two tools that need the host's
 //! writers (calling them is the work itself), and `session_close`, which #240
@@ -39,9 +45,10 @@
 //! the family config file (#259) - but nothing may *bind* one until that model
 //! exists: whatever next wires a listener to this policy has to refuse a public
 //! one while there is no authentication, because the naming is a deployment
-//! statement and the binding is the exposure. Both listeners here - `serve_http`
-//! and `face::serve` - refuse nothing beyond what the policy says, which is safe
-//! only because no binary in this repository starts either of them yet.
+//! statement and the binding is the exposure. The network listener here is
+//! `serve_http`, and it refuses nothing beyond what the bind policy says. The
+//! local socket face binds no network address at all - the socket path is its
+//! whole address. `kotama serve` wires both, plus stdio.
 
 #![forbid(unsafe_code)]
 
@@ -51,7 +58,7 @@ pub mod mcp_call;
 pub mod mcp_face;
 pub mod policy;
 
-pub use face::{serve, serve_stdio, ServeError, Server};
+pub use face::{serve_local, serve_stdio, LocalServer, ServeError};
 pub use http::{router, serve_http, HttpServer, ServeError as HttpServeError};
 pub use mcp_call::{tools_call, TOOLS_CALL};
 pub use mcp_face::{tools_list, TOOLS_LIST};

@@ -1,26 +1,26 @@
-//! The local wire: newline-delimited JSON over a socket the policy allows.
+//! The local wire: newline-delimited JSON over plana's local socket.
 //!
-//! Every method here asks the registry and reports what it said. None of them
-//! decides anything on its own — the registry is the only place that answers
+//! Every method here asks the registry and reports what it did. None of them
+//! decides anything on its own — the registry is the one place that decides
 //! "may this id do that", and the audit it keeps is the reason a refusal is
 //! visible rather than silent.
 //!
-//! The envelope is plana's JSON-RPC 2.0. The HTTP face that carries the MCP
-//! transport is [`crate::http`]; it routes through the same `dispatch`.
+//! The envelope is plana's JSON-RPC 2.0 and the socket is plana's local
+//! transport: a Unix-domain socket on Unix and a named pipe on Windows, through
+//! `interprocess` (plana's `JsonRpcServer::bind_local` /
+//! `JsonRpcTransport::connect_local`). Nothing here binds a TCP address — the
+//! HTTP face in [`crate::http`] is the network listener, and it routes through
+//! the same `dispatch`.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Duration;
 
 use kotama_proto::Capability;
 use kotama_registry::{Registry, Verdict};
+use plana::jsonrpc::unix_transport::{JsonRpcServer, JsonRpcTransport, ListenerBackend};
 use plana::jsonrpc::{Id, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
-
-use crate::policy::{BindPolicy, BindRefusal};
 
 /// Every capability the wire accepts, with the name it travels under.
 const CAPABILITIES: &[Capability] = Capability::ALL;
@@ -28,113 +28,240 @@ const CAPABILITIES: &[Capability] = Capability::ALL;
 /// Why a face could not be started.
 #[derive(Debug)]
 pub enum ServeError {
-    /// The policy refused the address.
-    Refused(BindRefusal),
-    /// The listener could not bind.
-    Io(std::io::Error),
+    /// The local socket could not be bound.
+    Socket(String),
 }
 
 impl std::fmt::Display for ServeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Refused(refusal) => write!(formatter, "refused: {refusal}"),
-            Self::Io(error) => write!(formatter, "bind: {error}"),
+            Self::Socket(error) => write!(formatter, "socket: {error}"),
         }
     }
 }
 
 impl std::error::Error for ServeError {}
 
-/// A running face.
+/// A running local face.
 #[derive(Debug)]
-pub struct Server {
-    address: SocketAddr,
-    stop: Arc<AtomicBool>,
-    accept: Option<JoinHandle<()>>,
+pub struct LocalServer {
+    path: PathBuf,
+    backend: ListenerBackend,
+    stop: Arc<tokio::sync::Notify>,
+    accept: Option<tokio::task::JoinHandle<()>>,
 }
 
-impl Server {
-    /// The address actually bound (port 0 resolves to the kernel's choice).
+impl LocalServer {
+    /// The socket path actually bound.
     #[must_use]
-    pub fn local_addr(&self) -> SocketAddr {
-        self.address
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Which backend plana's listener runs on: the interprocess one (the
+    /// constructor this face binds with), on both Unix and Windows.
+    #[must_use]
+    pub fn backend(&self) -> ListenerBackend {
+        self.backend
     }
 
     /// Ask the accept loop to stop and wait for it.
     ///
-    /// Dropping the handle does the same thing; this exists so a caller that wants
-    /// the join to happen at a known point can say so.
-    pub fn shutdown(self) {
-        drop(self);
+    /// Dropping the handle stops it without waiting: the accept task is aborted
+    /// (cancellation is cooperative, so the runtime needs a tick to apply it).
+    /// Connection tasks are detached in either case: an open connection ends when
+    /// its peer closes or the runtime drops.
+    pub async fn shutdown(mut self) {
+        self.stop.notify_one();
+        if let Some(accept) = self.accept.take() {
+            let _ = accept.await;
+        }
     }
 }
 
 // mutate: M10 (dropping the server leaves the listener serving)
-impl Drop for Server {
+impl Drop for LocalServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // mutate: M11 (drop stops the loop without waiting for it)
+        self.stop.notify_one();
         if let Some(accept) = self.accept.take() {
-            let _ = accept.join();
+            accept.abort();
         }
     }
 }
 
-/// Start the face on `requested`, if the policy allows that address.
+/// Bind the local socket at `path` through plana's interprocess listener and
+/// answer JSON-RPC on it, line by line.
+///
+/// Must be called from inside a Tokio runtime: the accept loop is spawned as a
+/// task.
+///
+/// On Unix the socket is left with 0o600 permissions and the parent directory's
+/// previous mode is restored after the bind (plana's binder chmods both to
+/// 0o777); a path that already exists is refused rather than unlinked. A named
+/// pipe on Windows has no file mode or filesystem path to refuse. The parent
+/// restore is best effort when the parent is not ours to chmod, 0o700 when
+/// plana created it, and it also runs when the bind fails.
 ///
 /// # Errors
-/// [`ServeError::Refused`] when the policy rejects the address, or
-/// [`ServeError::Io`] when the listener cannot bind.
-pub fn serve(
-    registry: Arc<Registry>,
-    requested: SocketAddr,
-    policy: &BindPolicy,
-) -> Result<Server, ServeError> {
-    // mutate: M3 (the bind happens before the policy is consulted)
-    let address = policy.resolve(requested).map_err(ServeError::Refused)?;
-    let listener = TcpListener::bind(address).map_err(ServeError::Io)?;
-    let address = listener.local_addr().map_err(ServeError::Io)?;
-    listener.set_nonblocking(true).map_err(ServeError::Io)?;
-
-    let stop = Arc::new(AtomicBool::new(false));
+/// [`ServeError::Socket`] when plana cannot create the listener (the directory
+/// cannot be created, an existing path is in the way, the path is unusable, or
+/// the platform refuses the bind).
+// mutate: M11 (the listener uses the platform constructor instead of the interprocess one)
+pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalServer, ServeError> {
+    #[cfg(unix)]
+    let parent_mode = {
+        refuse_existing_socket_path(path)?;
+        socket_parent_mode(path)
+    };
+    let listener = match JsonRpcServer::bind_local(path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            #[cfg(unix)]
+            let _ = restore_parent_mode(path, parent_mode);
+            return Err(ServeError::Socket(error.to_string()));
+        }
+    };
+    #[cfg(unix)]
+    tighten_socket_permissions(path, parent_mode)?;
+    let backend = listener.backend();
+    let stop = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&stop);
-    let accept = std::thread::spawn(move || {
-        while !signal.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _peer)) => {
-                    // mutate: M6 (connections are served one after another)
+    let accept = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = signal.notified() => break,
+                accepted = listener.accept() => {
+                    let Ok(transport) = accepted else { break };
                     let registry = Arc::clone(&registry);
-                    // One thread per connection: a client that holds its socket open
-                    // must not keep the next one from being answered.
-                    std::thread::spawn(move || {
-                        let _ = serve_stream(&registry, stream);
+                    // mutate: M6 (connections are served one after another)
+                    tokio::spawn(async move {
+                        let _ = serve_connection(registry, transport).await;
                     });
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
             }
         }
     });
-
-    Ok(Server {
-        address,
+    Ok(LocalServer {
+        path: path.to_path_buf(),
+        backend,
         stop,
         accept: Some(accept),
     })
 }
 
-/// Answer every line on one connection until the peer closes it.
-fn serve_stream(registry: &Registry, stream: TcpStream) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    let writer = stream.try_clone()?;
-    serve_lines(registry, BufReader::new(stream), writer)
+/// Read one line from a transport, as text.
+///
+/// plana's `read_line` reports a blank line and EOF both as `None`, so a blank
+/// line ends a connection; a newline after a request is its terminator.
+async fn next_line(transport: &mut JsonRpcTransport) -> Result<Option<String>, String> {
+    transport.read_line().await.map_err(|e| e.to_string())
+}
+
+/// The directory a socket path lives in; an empty parent means the current one.
+#[cfg(unix)]
+fn socket_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Refuse to bind over anything that already exists: plana's binder unlinks the
+/// path unconditionally, and a mistyped path must not delete a regular file.
+#[cfg(unix)]
+fn refuse_existing_socket_path(path: &Path) -> Result<(), ServeError> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(ServeError::Socket(format!(
+            "refusing to bind over the existing path {}; remove it first",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// plana's binder chmods the parent directory and the socket to 0o777; put the
+/// parent's captured mode back - best effort for a parent that is not ours to
+/// chmod (/tmp), 0o700 for a directory plana created.
+#[cfg(unix)]
+fn restore_parent_mode(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = socket_parent(path);
+    match parent_mode {
+        Some(mode) => {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
+            Ok(())
+        }
+        None if !parent.exists() => Ok(()),
+        None => std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
+            |error| {
+                ServeError::Socket(format!(
+                    "restricting {} permissions: {error}",
+                    parent.display()
+                ))
+            },
+        ),
+    }
+}
+
+/// Restore the parent directory first, then keep the socket owner-only.
+#[cfg(unix)]
+fn tighten_socket_permissions(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
+    use std::os::unix::fs::PermissionsExt;
+    restore_parent_mode(path, parent_mode)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
+        ServeError::Socket(format!("setting {} permissions: {error}", path.display()))
+    })
+}
+
+#[cfg(unix)]
+fn socket_parent_mode(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(socket_parent(path))
+        .ok()
+        .map(|metadata| metadata.permissions().mode() & 0o7777)
+}
+
+/// Run one blocking handler call off the runtime workers.
+async fn blocking<T, F>(work: F) -> Result<T, String>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// Answer every line on one local connection until the peer closes it.
+///
+/// Each line goes through [`handle`] on the blocking pool, so a slow tool call
+/// (a file read, `xref_query`) cannot hold the runtime worker that must keep
+/// accepting connections and listening for Ctrl-C. plana's `read_line` reports a
+/// blank line and EOF both as `None`, so a blank line ends this connection (the
+/// stdio loop skips blank lines).
+async fn serve_connection(
+    registry: Arc<Registry>,
+    mut transport: JsonRpcTransport,
+) -> Result<(), String> {
+    // mutate: M7 (a connection answers only its first line)
+    while let Some(line) = next_line(&mut transport).await? {
+        let registry = Arc::clone(&registry);
+        let reply = blocking(move || handle(&registry, &line)).await?;
+        if let Some(reply) = reply {
+            transport
+                .write_line(&reply)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Answer every line a reader yields until it ends, writing each reply as one
-/// line - the one loop both transports run: a socket ([`serve`]) and a pair of
-/// pipes ([`serve_stdio`]). Blank lines are skipped; a notification gets no reply.
+/// line - the stdio loop. Blank lines are skipped; a notification gets no reply.
+/// The local socket connection has its own async loop ([`serve_connection`]);
+/// it hands each line to the same [`handle`].
 fn serve_lines(
     registry: &Registry,
     reader: impl BufRead,
@@ -286,7 +413,7 @@ pub(crate) const METHOD_PREFIX: &str = "kotama.";
 /// The method names, without the prefix, in the order the face lists them.
 ///
 /// Every arm added to `dispatch` below needs its name here: the HTTP face builds its
-/// table from this list, so a route missing here is served over TCP and `-32601`
+/// table from this list, so a route missing here is served over the line face and `-32601`
 /// over HTTP. The reverse is not enforced - Rust has no reflectable arm table, so an
 /// arm added to `dispatch` without a name here compiles and passes every test. The
 /// test below pins this list exactly, in order, and nothing more.
@@ -403,27 +530,44 @@ mod tests {
     use kotama_host::control::Session;
     use kotama_proto::Grant;
 
-    /// 连一个带读写超时的客户端：没有超时的话，一个「服务端不再应答」的变异会让
+    /// 每个测试自己的临时套接字路径：进程 id + tag 分开并行运行，建前先清掉
+    /// 上一次留下的同名文件。
+    fn socket_path(tag: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "kotama-local-socket-{}-{tag}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    /// 连一个带超时的客户端：没有超时的话，一个「服务端不再应答」的变异会让
     /// 测试永远阻塞，而不是红。
-    fn connect(address: SocketAddr) -> TcpStream {
-        let stream = TcpStream::connect(address).expect("connects");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("write timeout");
-        stream
+    async fn connect(path: &std::path::Path) -> JsonRpcTransport {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            JsonRpcTransport::connect_local(path),
+        )
+        .await
+        .expect("connects within 5 s")
+        .expect("connects")
     }
 
     /// 发一行、读回一行、解成 `JsonRpcResponse`。
-    fn round_trip(stream: &mut TcpStream, line: &str) -> JsonRpcResponse {
-        use std::io::{BufRead, BufReader, Write};
-        writeln!(stream, "{line}").expect("writes");
-        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-        let mut text = String::new();
-        reader.read_line(&mut text).expect("reads a reply");
-        serde_json::from_str(&text).expect("reply is a JSON-RPC response")
+    async fn round_trip(transport: &mut JsonRpcTransport, line: &str) -> JsonRpcResponse {
+        transport.write_line(line).await.expect("writes");
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), transport.read_line())
+            .await
+            .expect("a reply within 5 s")
+            .expect("reads")
+            .expect("a reply line");
+        serde_json::from_str(&reply).expect("reply is a JSON-RPC response")
+    }
+
+    /// 关掉服务端并清掉它留下的套接字文件。
+    async fn cleanup(server: LocalServer, path: &std::path::Path) {
+        server.shutdown().await;
+        let _ = std::fs::remove_file(path);
     }
 
     fn call(id: &str, method: &str, params: Value) -> String {
@@ -544,39 +688,196 @@ mod tests {
         assert_eq!(reply.id, Id::Number(7));
     }
 
-    /// 活体往返：策略放行的回环上绑起来，问 health 再关掉。
-    #[test]
-    fn the_face_answers_health_on_loopback() {
+    /// 活体往返：本地套接字上绑起来，问 health 再关掉。
+    #[tokio::test]
+    async fn the_face_answers_health_on_its_local_socket() {
         let registry = Arc::new(Registry::new());
-        let server = serve(
-            Arc::clone(&registry),
-            "127.0.0.1:0".parse().expect("loopback"),
-            &BindPolicy::lan_only(),
-        )
-        .expect("binds loopback");
-        let mut stream = connect(server.local_addr());
+        let path = socket_path("health");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        let mut transport = connect(&path).await;
         let reply = round_trip(
-            &mut stream,
+            &mut transport,
             r#"{"jsonrpc":"2.0","id":"h1","method":"kotama.health"}"#,
-        );
+        )
+        .await;
         assert_eq!(reply.id, Id::String("h1".into()));
         assert_eq!(reply.result.unwrap()["sessions"], json!(0));
-        server.shutdown();
+        cleanup(server, &path).await;
     }
 
-    /// 策略拒绝时连监听器都不建：拒绝发生在 bind 之前。
+    /// 本地套接字用 plana 的 interprocess 后端绑：Unix 走 UDS、Windows 走命名管道，
+    /// 不是平台默认构造的那个通用本地套接字。
     ///
-    /// mutate: M3 (the bind happens before the policy is consulted).
-    #[test]
-    fn a_public_address_is_refused_before_any_bind() {
+    /// mutate: M11 (the listener uses the platform constructor instead of the interprocess one).
+    #[tokio::test]
+    async fn the_local_wire_listens_on_the_interprocess_backend() {
         let registry = Arc::new(Registry::new());
-        let error = serve(
-            registry,
-            "8.8.8.8:8080".parse().expect("public"),
-            &BindPolicy::lan_only(),
-        )
-        .expect_err("public address");
-        assert!(matches!(error, ServeError::Refused(_)), "{error}");
+        let path = socket_path("backend");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        assert_eq!(server.backend(), ListenerBackend::Interprocess);
+        cleanup(server, &path).await;
+    }
+
+    /// 慢 handler 走 blocking 池：一个慢调用不能占住 runtime worker，另一个调用
+    /// 不必等它（与 HTTP 面的 blocking 同一个理由：慢 tools/call 可达数百毫秒）。
+    #[tokio::test]
+    async fn a_slow_handler_runs_on_the_blocking_pool() {
+        let started = std::time::Instant::now();
+        let slow = tokio::spawn(async {
+            blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+            })
+            .await
+            .expect("the slow one finishes")
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        blocking(|| std::thread::sleep(std::time::Duration::from_millis(50)))
+            .await
+            .expect("the fast one finishes");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "the fast call waited for the slow one: {:?}",
+            started.elapsed()
+        );
+        slow.await.expect("the slow task finishes");
+    }
+
+    /// 已有文件不能被 plana 的绑定顺手删掉：路径存在就拒绝。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_refuses_an_existing_path_without_deleting_it() {
+        let registry = Arc::new(Registry::new());
+        let path = socket_path("existing");
+        std::fs::write(&path, b"keep").expect("writes the file");
+        let error = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect_err("an existing path is refused");
+        assert!(matches!(error, ServeError::Socket(_)), "{error}");
+        assert_eq!(std::fs::read(&path).expect("still there"), b"keep");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// bind 失败也要把父目录模式恢复：plana 在 bind 之前就 chmod 父目录到 0o777。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_restores_the_parent_mode_when_the_bind_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let parent = std::env::current_dir()
+            .expect("cwd")
+            .join(format!("kotama-local-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir(&parent).expect("creates the parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .expect("chmods the parent");
+        let path = parent.join(format!("{}.sock", "a".repeat(120)));
+        let error = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect_err("a path that long cannot bind");
+        assert!(matches!(error, ServeError::Socket(_)), "{error}");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// plana 的绑定会把父目录与 socket 都 chmod 0o777；本面恢复父目录原模式，
+    /// 把 socket 保持在 0o600。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_restores_the_parent_mode_and_restricts_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let parent = std::env::temp_dir().join(format!("kotama-local-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir(&parent).expect("creates the parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+            .expect("chmods the parent");
+        let path = parent.join("kotama.sock");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("socket")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        cleanup(server, &path).await;
+        let _ = std::fs::remove_dir(&parent);
+    }
+
+    /// 父目录由绑定新建时留 0o700，socket 仍 0o600。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_restricts_a_parent_directory_it_created() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let parent = std::env::temp_dir().join(format!("kotama-local-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let path = parent.join("kotama.sock");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path)
+                .expect("socket")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        cleanup(server, &path).await;
+        let _ = std::fs::remove_dir(&parent);
+    }
+
+    /// 空行在 plana 的 read_line 里读成 None，连接因此关闭（旧 TCP face 跳过空行；
+    /// 两边的空行处理不同已写进 next_line 文档）。
+    #[tokio::test]
+    async fn a_blank_line_ends_the_local_connection() {
+        let registry = Arc::new(Registry::new());
+        let path = socket_path("blank");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        let mut transport = connect(&path).await;
+        transport.write_line("").await.expect("writes a blank line");
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), transport.read_line())
+            .await
+            .expect("ends within 5 s")
+            .expect("reads");
+        assert!(
+            line.is_none(),
+            "connection closed after the blank line: {line:?}"
+        );
+        cleanup(server, &path).await;
     }
 
     /// 三条判定各有各的线上名字：互换任意两臂会让调用方读到相反结论。
@@ -613,71 +914,64 @@ mod tests {
     /// 一个连接上可以连问多次：只答第一行会让壳的第二次调用挂住。
     ///
     /// mutate: M7 (a connection answers only its first line).
-    #[test]
-    fn a_connection_answers_every_line() {
+    #[tokio::test]
+    async fn a_connection_answers_every_line() {
         let registry = Arc::new(Registry::new());
-        let server = serve(
-            Arc::clone(&registry),
-            "127.0.0.1:0".parse().expect("loopback"),
-            &BindPolicy::lan_only(),
-        )
-        .expect("binds loopback");
-        let mut stream = connect(server.local_addr());
+        let path = socket_path("every");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        let mut transport = connect(&path).await;
         for id in ["1", "2"] {
             let reply = round_trip(
-                &mut stream,
+                &mut transport,
                 &format!(r#"{{"jsonrpc":"2.0","id":"{id}","method":"kotama.health"}}"#),
-            );
+            )
+            .await;
             assert_eq!(reply.id, Id::String(id.into()));
         }
-        stream.shutdown(std::net::Shutdown::Both).ok();
-        server.shutdown();
+        drop(transport);
+        cleanup(server, &path).await;
     }
 
     /// 两个连接互不阻塞：一条占用中的连接不能让下一条等。
     ///
     /// mutate: M6 (connections are served one after another).
-    #[test]
-    fn two_connections_are_answered_independently() {
+    #[tokio::test]
+    async fn two_connections_are_answered_independently() {
         let registry = Arc::new(Registry::new());
-        let server = serve(
-            Arc::clone(&registry),
-            "127.0.0.1:0".parse().expect("loopback"),
-            &BindPolicy::lan_only(),
-        )
-        .expect("binds loopback");
-        let address = server.local_addr();
-        let first = connect(address);
-        let mut second = connect(address);
+        let path = socket_path("two");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        let first = connect(&path).await;
+        let mut second = connect(&path).await;
         // Keep `first` open and unanswered while `second` is served.
         let reply = round_trip(
             &mut second,
             r#"{"jsonrpc":"2.0","id":"s","method":"kotama.health"}"#,
-        );
+        )
+        .await;
         assert!(
             reply.result.is_some(),
             "second is served while the first is idle"
         );
-        first.shutdown(std::net::Shutdown::Both).ok();
-        second.shutdown(std::net::Shutdown::Both).ok();
-        server.shutdown();
+        drop(first);
+        drop(second);
+        cleanup(server, &path).await;
     }
 
     /// 关闭之后不再接受连接。
-    ///
-    /// mutate: M11 (drop stops the loop without waiting for it).
-    #[test]
-    fn shutdown_stops_accepting() {
+    #[tokio::test]
+    async fn shutdown_stops_accepting() {
         let registry = Arc::new(Registry::new());
-        let server = serve(
-            Arc::clone(&registry),
-            "127.0.0.1:0".parse().expect("loopback"),
-            &BindPolicy::lan_only(),
-        )
-        .expect("binds loopback");
-        let address = server.local_addr();
-        server.shutdown();
-        assert!(TcpStream::connect(address).is_err());
+        let path = socket_path("shutdown");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
+        server.shutdown().await;
+        assert!(JsonRpcTransport::connect_local(&path).await.is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 能力表的线上名字都能被自己解析回来，且表里没有重复。
@@ -693,19 +987,18 @@ mod tests {
     }
 
     /// 丢弃句柄就停止接受连接——一个仍然在服务的监听器，是调用方以为已经关掉的
-    /// 面。由 M10 / M11 钉住。
-    #[test]
-    fn dropping_the_server_stops_accepting() {
+    /// 面。由 M10 钉住。
+    #[tokio::test]
+    async fn dropping_the_server_stops_accepting() {
         let registry = Arc::new(Registry::new());
-        let server = serve(
-            Arc::clone(&registry),
-            "127.0.0.1:0".parse().expect("loopback"),
-            &BindPolicy::lan_only(),
-        )
-        .expect("binds loopback");
-        let address = server.local_addr();
+        let path = socket_path("drop");
+        let server = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect("binds the local socket");
         drop(server);
-        assert!(TcpStream::connect(address).is_err());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(JsonRpcTransport::connect_local(&path).await.is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// 一份授予过一遍 serde 再读回来还是同一份授予：serde 名与线上名字是同一套。
@@ -896,9 +1189,11 @@ mod tests {
         assert_eq!(result["target"]["pid"], json!(std::process::id() as i64));
     }
 
-    /// The stdio transport is the same loop as the socket one, over a pair of
-    /// pipes: every request line gets one reply line, a notification gets none,
-    /// a blank line is skipped, and EOF ends the run cleanly. Nothing is bound.
+    /// The stdio transport is its own loop over a pair of pipes (the local
+    /// socket runs `serve_connection` over plana's transport and hands the same
+    /// `handle` every line): every request line gets one reply line, a
+    /// notification gets none, a blank line is skipped, and EOF ends the run
+    /// cleanly. Nothing is bound.
     #[test]
     fn serve_lines_answers_each_request_and_skips_the_rest() {
         let registry = Registry::new();
@@ -939,8 +1234,8 @@ mod tests {
         }
     }
 
-    /// The MCP methods answer on the line face (stdio and the socket run the
-    /// same loop) under their protocol names - the same two functions the HTTP
+    /// The MCP methods answer on the line face (stdio and the local socket both
+    /// hand every line to `handle`) under their protocol names - the same two functions the HTTP
     /// face registers, so the transport does not decide what they say. An
     /// unknown name is still method-not-found, and an MCP notification, like
     /// every notification, gets no reply.

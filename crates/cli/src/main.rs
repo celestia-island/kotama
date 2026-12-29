@@ -1,7 +1,7 @@
 //! kotama 命令行入口。
 //!
 //! 已实现：`analyze <path> [--decompile] [--limit N]`（静态管线 P0）。
-//! `serve` 起 MCP 面（stdio / HTTP）；设计案 `_reports/reveng-toolkit-20261123/PLAN.md`。
+//! `serve` 起 MCP 面（stdio / HTTP / 本地 socket）；设计案 `_reports/reveng-toolkit-20261123/PLAN.md`。
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -88,8 +88,9 @@ Commands:
   resource info <path>     [--kind swf|vbs|dos-com] parsed metadata as JSON
   resource extract <path> --output <path> [--kind ...] [--max-output <bytes>]
                            Extract verbatim bytes or decoded text (feature-gated)
-  serve [--stdio] [--http <addr>]  Start the service surface (MCP over stdio or HTTP);
-                           default --stdio, one JSON-RPC request per line until stdin ends;
+  serve [--stdio] [--http <addr>] [--socket <path>]  Start the service surface (MCP over
+                           stdio, HTTP or a local socket); default --stdio, one JSON-RPC request
+                           per line until stdin ends;
 
 Options:
   -h, --help              Print this help
