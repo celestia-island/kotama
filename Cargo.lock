@@ -2159,10 +2159,12 @@ version = "0.1.0"
 dependencies = [
  "kotama-cfg",
  "kotama-contract",
+ "plana",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]

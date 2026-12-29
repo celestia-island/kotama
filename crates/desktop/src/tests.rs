@@ -667,3 +667,50 @@ fn invoke_reaches_the_hex_command() {
         "two hex chars per byte: {json}"
     );
 }
+
+/// The `server_health` command is on the wire under its own name: the handler
+/// runs and reaches the server link. Without the sibling binary built the link
+/// answers its spawn error; if the binary is present it answers a health object.
+/// Either way the error is the link's, never Tauri's "command not found".
+///
+/// mutate: server-health-command-unregistered (the handler list loses it) — the
+/// invoke test catches it.
+#[test]
+fn invoke_reaches_the_server_health_command() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = InvokeRequest {
+        cmd: "server_health".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(serde_json::json!({})),
+    };
+    match get_ipc_response(&webview, request) {
+        Ok(body) => {
+            let tauri::ipc::InvokeResponseBody::Json(text) = body else {
+                panic!("server_health should answer JSON");
+            };
+            let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+            assert!(json.get("sessions").is_some(), "{json}");
+        }
+        Err(error) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("kotama-server") || text.contains("spawn"),
+                "server_health is registered and reached the link: {text}"
+            );
+        }
+    }
+}

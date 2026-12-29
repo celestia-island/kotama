@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod params;
+mod server;
 
 #[cfg(test)]
 mod tests;
@@ -132,18 +133,35 @@ fn hex_command(path: String, rva: Option<String>, len: Option<usize>) -> Result<
     hex_for(&params::HexArgs { path, rva, len })
 }
 
+/// The server link's health check: drives `invoke("server_health")` and
+/// starts the child on first use.
+///
+/// Private for the same reason as [`cfg_command`]; the wire name is `server_health`.
+#[tauri::command(rename_all = "snake_case", rename = "server_health")]
+async fn server_health_command(
+    state: tauri::State<'_, server::ServerHost>,
+) -> Result<serde_json::Value, String> {
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.health())
+        .await
+        .map_err(|error| format!("server health task: {error}"))?
+}
+
 /// Register the commands on any builder. `run` hands it the real runtime's
 /// default builder; the tests hand it Tauri's `mock_builder` and drive
 /// `invoke` through the same handler — so the registration line itself is
 /// under test, not only the functions behind it.
 fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     // mutate: M6 (no command registered)
-    builder.invoke_handler(tauri::generate_handler![
-        cfg_command,
-        functions_command,
-        pseudo_command,
-        hex_command
-    ])
+    builder
+        .manage(server::ServerHost::default())
+        .invoke_handler(tauri::generate_handler![
+            cfg_command,
+            functions_command,
+            pseudo_command,
+            hex_command,
+            server_health_command
+        ])
 }
 
 /// The one place the binary enters; kept in the lib so mobile entry points
