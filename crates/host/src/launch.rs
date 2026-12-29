@@ -75,7 +75,7 @@ fn socket_path_for(serial: u64) -> std::path::PathBuf {
 /// # Errors
 /// socket 绑定 / 子进程拉起 / 握手超时或版本不匹配。
 pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    launch_with(payload, command, Stdio::null())
+    launch_with(payload, command, Stdio::null(), Stdio::null())
 }
 
 /// 同 [`launch`]，但目标的 stdout 接管为管道（[`Launched::stdout`]），给要看目标
@@ -84,10 +84,25 @@ pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> 
 /// # Errors
 /// 同 [`launch`]。
 pub fn launch_piped(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    launch_with(payload, command, Stdio::piped())
+    launch_with(payload, command, Stdio::piped(), Stdio::null())
 }
 
-fn launch_with(payload: &str, command: &[String], stdout: Stdio) -> Result<Launched, HostError> {
+/// 同 [`launch`]，但目标的 stdout / stderr **原样继承**给调用方的终端：给把目标
+/// 当前台程序跑的调用方（`kotama live speed`）用——目标自己的输出不该被丢掉，
+/// 也不该由宿主转发。[`Launched::stdout`] 为 `None`。
+///
+/// # Errors
+/// 同 [`launch`]。
+pub fn launch_inherit(payload: &str, command: &[String]) -> Result<Launched, HostError> {
+    launch_with(payload, command, Stdio::inherit(), Stdio::inherit())
+}
+
+fn launch_with(
+    payload: &str,
+    command: &[String],
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Result<Launched, HostError> {
     // One socket per *call*, not per process: the test binary runs its tests as
     // threads of one process, so a PID-only name makes two concurrent launches race
     // for the same path — one binds, the other gets `Address already in use` or an
@@ -103,7 +118,7 @@ fn launch_with(payload: &str, command: &[String], stdout: Stdio) -> Result<Launc
         .env("LD_PRELOAD", payload)
         .env("KOTAMA_PAYLOAD_SOCKET", &socket)
         .stdout(stdout)
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
         .map_err(|e| HostError::Process(format!("spawn {:?}: {e}", command[0])))?;
     let stdout = child.stdout.take();

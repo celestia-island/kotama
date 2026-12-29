@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-cli",
+    "--test",
+    "speed_cli"
+  ],
+  "files": {
+    "m": "crates/cli/src/main.rs"
+  },
+  "anchor_comments": false,
+  "mutations": [
+    {
+      "name": "M1 the factor is forwarded as 1",
+      "file": "m",
+      "find": "                &session,\n                factor,\n            )\n        })();",
+      "repl": "                &session,\n                f64::min(factor, 1.0),\n            )\n        })();"
+    },
+    {
+      "name": "M2 the report drops its hooks",
+      "file": "m",
+      "find": "        hooks: installed\n            .hooks()\n            .iter()\n            .map(|hook| HookJson {",
+      "repl": "        hooks: installed\n            .hooks()\n            .iter()\n            .take(0)\n            .map(|hook| HookJson {"
+    },
+    {
+      "name": "M3 factor positivity is not checked",
+      "file": "m",
+      "find": "    if !factor.is_finite() || factor <= 0.0 {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M4 a garbage factor parses as 1",
+      "file": "m",
+      "find": "    let factor: f64 = factor\n        .parse()\n        .map_err(|_| format!(\"--factor wants a number, got {factor:?}\"))?;",
+      "repl": "    let factor: f64 = factor.parse().unwrap_or(1.0);"
+    },
+    {
+      "name": "M5 unknown flags are ignored",
+      "file": "m",
+      "find": "            other => return Err(format!(\"unknown speed argument `{other}`\")),",
+      "repl": "            _other => index += 1,"
+    },
+    {
+      "name": "M6 an empty command launches",
+      "file": "m",
+      "find": "    if command.is_empty() {\n        return Err(\"speed wants a command after --\".into());\n    }",
+      "repl": "    let _ = &command;"
+    }
+  ]
+}

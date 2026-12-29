@@ -66,6 +66,10 @@ Commands:
   live write <pid> <addr> u32:N|... --write   Write memory (requires --write)
   live trace <pid> <addr-hex> [--seconds N]  INT3 breakpoint hit counting (Linux)
   live launch --preload <so> -- <cmd...>    Own-launch with the payload agent (Linux)
+  live speed --preload <so> --factor <f> -- <cmd...>
+                           Launch with the payload and scale the target's read-group clocks
+                           (clock_gettime / gettimeofday / time) by <f> (x86_64 Linux); the
+                           hooks live as long as the target; the install report goes to stderr
   live freeze <pid> <addr> u32:N --seconds N --write   Pin a value
   live inject --payload <dll> [--transport pipe|tcp] [--pid <pid> | -- <cmd...>] [--load-only]
                              Launch or attach, inject, handshake (Windows); --load-only skips the agent protocol
@@ -427,7 +431,7 @@ fn live(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
     // launch / inject 不带 pid（自己拉起目标）；其余子命令第一个参数是 pid。
-    let pid = if sub == "launch" || sub == "inject" {
+    let pid = if sub == "launch" || sub == "inject" || sub == "speed" {
         0
     } else {
         let Some(pid_raw) = iter.next() else {
@@ -493,6 +497,21 @@ fn live(args: &[String]) -> ExitCode {
             eprintln!(
                 "kotama: live launch is currently Linux-only; use the Windows injection lane"
             );
+            ExitCode::FAILURE
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        "speed" => {
+            let args: Vec<String> = iter.cloned().collect();
+            live_speed(&args)
+        }
+        #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+        "speed" => {
+            eprintln!("kotama: live speed is currently x86_64 Linux-only");
+            ExitCode::FAILURE
+        }
+        #[cfg(not(target_os = "linux"))]
+        "speed" => {
+            eprintln!("kotama: live speed is currently x86_64 Linux-only");
             ExitCode::FAILURE
         }
         #[cfg(target_os = "windows")]
@@ -711,6 +730,164 @@ fn live_launch(args: &[String]) -> ExitCode {
     }
 }
 
+/// `live speed --preload <so> --factor <f> -- <cmd...>`：own-launch 拉起目标，装上
+/// 载荷的读组时钟钩子并设置缩放因子，然后随目标运行。
+///
+/// 目标的 stdout / stderr 原样继承（它是前台程序）；安装报告以 JSON 打到 stderr，
+/// 不与目标输出混在 stdout。钩子随目标生命周期存在：本命令**不卸载**——目标退出
+/// 时钩子随进程消亡；Ctrl-C 由终端同组送达两者。退出码 = 目标的退出码；安装失败
+/// 则先杀掉目标再以 1 退出（不留一个没被缩放的目标在跑）。
+/// 用法错误（参数缺漏 / 因子非正 / 未知参数）退出码 2；拉起、握手或安装失败退出码 1。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn live_speed(args: &[String]) -> ExitCode {
+    let (payload, factor, command) = match parse_speed_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            eprintln!("kotama: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut launched = match kotama_host::launch::launch_inherit(&payload, &command) {
+        Ok(launched) => launched,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let handshake = match kotama_host::wire::handshake(&mut launched.stream) {
+        Ok(handshake) => handshake,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            let _ = launched.child.kill();
+            return ExitCode::FAILURE;
+        }
+    };
+    let pid = i32::try_from(launched.child.id()).expect("pid fits i32");
+    let installed =
+        (|| -> Result<kotama_host::speed::InstalledClockHooks, kotama_host::HostError> {
+            let process = TargetProcess::open(pid)?;
+            let session = kotama_host::control::Session::with_write(process)?;
+            kotama_host::speed::install_clock_speed(
+                &mut launched.stream,
+                &handshake,
+                &session,
+                factor,
+            )
+        })();
+    let installed = match installed {
+        Ok(installed) => installed,
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            let _ = launched.child.kill();
+            let _ = launched.child.wait();
+            return ExitCode::FAILURE;
+        }
+    };
+    #[derive(Serialize)]
+    struct HookJson {
+        api: String,
+        slot: String,
+        previous: String,
+        body: String,
+    }
+    #[derive(Serialize)]
+    struct SpeedJson {
+        pid: i32,
+        factor: f64,
+        hooks: Vec<HookJson>,
+    }
+    let report = SpeedJson {
+        pid,
+        factor: installed.factor(),
+        hooks: installed
+            .hooks()
+            .iter()
+            .map(|hook| HookJson {
+                api: hook.api.clone(),
+                slot: format!("0x{:x}", hook.slot),
+                previous: format!("0x{:x}", hook.previous),
+                body: format!("0x{:x}", hook.body),
+            })
+            .collect(),
+    };
+    match serde_json::to_string(&report) {
+        Ok(text) => eprintln!("{text}"),
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            let _ = launched.child.kill();
+            let _ = launched.child.wait();
+            return ExitCode::FAILURE;
+        }
+    }
+    // The hooks outlive this handle on purpose: dropping it here is the contract
+    // (`InstalledClockHooks` does not uninstall), the target keeps running scaled.
+    drop(installed);
+    match launched.child.wait() {
+        Ok(status) => status
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(err) => {
+            eprintln!("kotama: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// 解析 `live speed` 的参数：`--preload <so>`、`--factor <f>`（正有限数）与 `--`
+/// 之后的目标命令；`--` 之前的任何其它参数都是用法错误。
+///
+/// # Errors
+/// 缺参数、因子不是正有限数、`--` 之后没有命令，或出现未知参数。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), String> {
+    let split = args
+        .iter()
+        .position(|arg| arg == "--")
+        .ok_or("speed wants -- before the command")?;
+    let flags = &args[..split];
+    let command = args[split + 1..].to_vec();
+    if command.is_empty() {
+        return Err("speed wants a command after --".into());
+    }
+    let mut payload = None;
+    let mut factor = None;
+    let mut index = 0;
+    while index < flags.len() {
+        match flags[index].as_str() {
+            "--preload" => {
+                payload = Some(
+                    flags
+                        .get(index + 1)
+                        .ok_or("--preload wants a path")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--factor" => {
+                factor = Some(
+                    flags
+                        .get(index + 1)
+                        .ok_or("--factor wants a number")?
+                        .clone(),
+                );
+                index += 2;
+            }
+            other => return Err(format!("unknown speed argument `{other}`")),
+        }
+    }
+    let payload = payload.ok_or("speed wants --preload <payload.so>")?;
+    let factor = factor.ok_or("speed wants --factor <f>")?;
+    let factor: f64 = factor
+        .parse()
+        .map_err(|_| format!("--factor wants a number, got {factor:?}"))?;
+    if !factor.is_finite() || factor <= 0.0 {
+        return Err(format!(
+            "--factor must be positive and finite, got {factor}"
+        ));
+    }
+    Ok((payload, factor, command))
+}
 /// `live inject`：拉起目标 → 显式授权注入 → 载荷回连 → 握手/巡检（Windows）。
 #[cfg(target_os = "windows")]
 fn live_inject(args: &[String]) -> ExitCode {
