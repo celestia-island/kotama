@@ -75,7 +75,7 @@ fn socket_path_for(serial: u64) -> std::path::PathBuf {
 /// # Errors
 /// socket 绑定 / 子进程拉起 / 握手超时或版本不匹配。
 pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    launch_with(payload, command, Stdio::null())
+    launch_with(payload, command, Stdio::null(), Stdio::null())
 }
 
 /// 同 [`launch`]，但目标的 stdout 接管为管道（[`Launched::stdout`]），给要看目标
@@ -84,10 +84,25 @@ pub fn launch(payload: &str, command: &[String]) -> Result<Launched, HostError> 
 /// # Errors
 /// 同 [`launch`]。
 pub fn launch_piped(payload: &str, command: &[String]) -> Result<Launched, HostError> {
-    launch_with(payload, command, Stdio::piped())
+    launch_with(payload, command, Stdio::piped(), Stdio::null())
 }
 
-fn launch_with(payload: &str, command: &[String], stdout: Stdio) -> Result<Launched, HostError> {
+/// 同 [`launch`]，但目标的 stdout / stderr **原样继承**给调用方的终端：给把目标
+/// 当前台程序跑的调用方（`kotama live speed`）用——目标自己的输出不该被丢掉，
+/// 也不该由宿主转发。[`Launched::stdout`] 为 `None`。
+///
+/// # Errors
+/// 同 [`launch`]。
+pub fn launch_inherit(payload: &str, command: &[String]) -> Result<Launched, HostError> {
+    launch_with(payload, command, Stdio::inherit(), Stdio::inherit())
+}
+
+fn launch_with(
+    payload: &str,
+    command: &[String],
+    stdout: Stdio,
+    stderr: Stdio,
+) -> Result<Launched, HostError> {
     // One socket per *call*, not per process: the test binary runs its tests as
     // threads of one process, so a PID-only name makes two concurrent launches race
     // for the same path — one binds, the other gets `Address already in use` or an
@@ -103,18 +118,33 @@ fn launch_with(payload: &str, command: &[String], stdout: Stdio) -> Result<Launc
         .env("LD_PRELOAD", payload)
         .env("KOTAMA_PAYLOAD_SOCKET", &socket)
         .stdout(stdout)
-        .stderr(Stdio::null())
+        .stderr(stderr)
         .spawn()
-        .map_err(|e| HostError::Process(format!("spawn {:?}: {e}", command[0])))?;
+        .map_err(|e| {
+            // No `Launched` exists yet to drop the socket: this branch owns it.
+            let _ = std::fs::remove_file(&socket);
+            HostError::Process(format!("spawn {:?}: {e}", command[0]))
+        })?;
     let stdout = child.stdout.take();
     let _pid = child.id() as i32;
 
     // 接线窗口：载荷 25ms×200 重试连接，这里给 15s 上限。
-    let (stream, _) =
-        accept_with_timeout(&listener, std::time::Duration::from_secs(15)).map_err(|e| {
+    let (stream, _) = match accept_with_timeout(&listener, std::time::Duration::from_secs(15)) {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            // The target goes with the attempt: kill AND reap (a kill alone leaves a
+            // zombie until this process exits), and the socket file goes too — no
+            // `Launched` exists yet to drop it. A target that exits before the payload
+            // thread connects lands here as well, which is why the error names the
+            // connect window rather than the target.
             let _ = child.kill();
-            HostError::Proc(format!("payload did not connect: {e}"))
-        })?;
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&socket);
+            return Err(HostError::Proc(format!(
+                "payload did not connect within 15s (a target that exits too quickly does the same): {e}"
+            )));
+        }
+    };
 
     let mut launched = Launched {
         child,

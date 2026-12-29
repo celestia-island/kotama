@@ -45,6 +45,7 @@ WINDOWS_SYSTEM_LIBRARY = re.compile(
 # regular expression that has to match the whole reason.
 ALLOWED = (
     ("KOTAMA_LIVE_E2E", "KOTAMA_LIVE_E2E"),         # a live target process to inject into
+    ("KOTAMA_PAYLOAD_SO", re.compile(r"^set KOTAMA_PAYLOAD_SO=")),  # a built libkotama_payload.so (the CLI live speed e2e)
     ("KOTAMA_GHIDRA_E2E", "KOTAMA_GHIDRA_E2E"),     # the Ghidra install
     ("KOTAMA_PACK_E2E", "KOTAMA_PACK_E2E"),         # the packaging lane's toolchain
     ("KOTAMA_WINE_E2E", "KOTAMA_WINE_E2E"),         # a wine prefix to launch the payload in
@@ -98,6 +99,7 @@ def selftest() -> int:
 
     for reason in (
         "set KOTAMA_LIVE_E2E=1 to run the live e2e",
+        "set KOTAMA_PAYLOAD_SO=<libkotama_payload.so> to run the live speed e2e",
         "set KOTAMA_WINE_E2E=1 to run the wine payload e2e",
         "kernel32.dll not on this machine",
         'none of ["kernel32.dll", "msvcrt.dll"] on this machine',
@@ -119,6 +121,7 @@ def selftest() -> int:
         'none of ["fixtures"] on this machine',
         "no standalone ld64 on this machine",
         "no llvm-strip binary on this machine",
+        "KOTAMA_PAYLOAD_SO is a directory not a file",
     ):
         check(f"refused: {reason}", accounted(reason) is None)
 
