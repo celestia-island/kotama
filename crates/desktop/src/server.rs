@@ -231,7 +231,11 @@ fn child_is_running(child: &mut Child, binary: &Path) -> Result<(), String> {
             let stderr = read_stderr(child);
             Err(exit_message(binary, status, &stderr))
         }
-        Err(error) => Err(format!("waiting for {}: {error}", binary.display())),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(format!("waiting for {}: {error}", binary.display()))
+        }
     }
 }
 
@@ -622,7 +626,7 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o700, "the socket directory is private");
         }
-        #[cfg(not(unix))]
+        #[cfg(not(target_os = "linux"))]
         let _ = child_id;
         let result = link
             .client()
