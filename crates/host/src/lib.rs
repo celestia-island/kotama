@@ -1870,7 +1870,7 @@ pub(crate) mod test_support {
 
     /// 编译一个时间 API 探针。`fake` 为真时另编 `libfakeclock.so` 并让主程序
     /// 链接它（调用会解析到那个库）；否则主程序只导入 glibc 的三只 API，且在
-    /// 调用之前睡住（懒绑定）。
+    /// 调用之前阻塞（懒绑定）。
     ///
     /// 只在无 `cc` 时返回 `None`；编译失败由 `cc` panic。目录留给调用方，
     /// [`Spawned`] 的 `probe_dir` 负责在 drop 时删掉。
