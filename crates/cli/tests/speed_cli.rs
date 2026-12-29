@@ -202,9 +202,11 @@ fn speed(
         .expect("run kotama live speed")
 }
 /// The end-to-end proof: under `live speed --factor 10` the virtual monotonic
-/// clock advances more than 3 s across ~1 s of wall time, the stderr report
+/// clock still reads about 1 s across its twenty 50 ms sleeps while only about a
+/// tenth of that really passes (the wait group divides each sleep by the factor), the stderr report
 /// names the target's pid (printed by the target itself), the factor and the
-/// three redirected slots, and the exit code is the target's own.
+/// four redirected slots (three clocks and usleep), and the exit code is the
+/// target's own.
 ///
 /// mutate: M1 (the factor is forwarded as 1) / M2 (the report drops its hooks).
 #[test]
@@ -235,13 +237,20 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         "the report carries the factor: {report}"
     );
     let hooks = report["hooks"].as_array().expect("hooks array");
-    assert_eq!(hooks.len(), 3, "three clock APIs redirected: {report}");
+    assert_eq!(
+        hooks.len(),
+        4,
+        "three clock APIs and usleep redirected: {report}"
+    );
     let mut apis: Vec<&str> = hooks
         .iter()
         .map(|hook| hook["api"].as_str().unwrap())
         .collect();
     apis.sort();
-    assert_eq!(apis, vec!["clock_gettime", "gettimeofday", "time"]);
+    assert_eq!(
+        apis,
+        vec!["clock_gettime", "gettimeofday", "time", "usleep"]
+    );
     for hook in hooks {
         assert!(hook["slot"].as_str().unwrap().starts_with("0x"), "{hook}");
         assert_ne!(hook["slot"], hook["body"], "{hook}");
@@ -275,9 +284,17 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         .collect();
     assert_eq!(stamps.len(), 20, "{stdout}");
     let virtual_elapsed = stamps[19] - stamps[0];
+    // Nineteen 50 ms sleeps read as about 0.95 s on the target's own clock; the
+    // target's own overhead between sleeps is scaled too, so the band is wide.
     assert!(
-        virtual_elapsed > 3_000_000_000,
-        "factor 10 over ~1 s: virtual={virtual_elapsed}ns wall={wall:?}"
+        (800_000_000..2_500_000_000).contains(&virtual_elapsed),
+        "nineteen 50 ms waits read as about 0.95 s: virtual={virtual_elapsed}ns"
+    );
+    // ... while at most a quarter of that really passed.
+    assert!(
+        (wall.as_nanos() as i128 * 4) < virtual_elapsed
+            && wall < std::time::Duration::from_millis(600),
+        "factor 10 makes 0.95 s of waits take about 0.1 s of wall time: {wall:?}"
     );
 }
 

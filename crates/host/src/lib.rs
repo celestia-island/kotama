@@ -1782,7 +1782,8 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
-        /// 导入 `clock_gettime` / `gettimeofday` / `time`，但先睡够再调用——
+        /// 导入 `clock_gettime` / `gettimeofday` / `time`，但先阻塞（`while (!go) pause()`，
+        /// 不导入任何可缩放 API）再调用——
         /// 侦察看到的是懒绑定 PLT 桩。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn lazy_clock() -> Option<Self> {
@@ -1792,11 +1793,20 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
-        /// 链接到本地 `libfakeclock.so`，启动即调用三只时钟 API——侦察看到的是
+        /// 链接到本地 `libfakeclock.so`，启动即调用三只时钟 API 然后 pause 阻塞——侦察看到的是
         /// 已解析到共享库实现（`other`）的入口，供安装器验证已解析槽的 GOT 改写。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn fake_clock() -> Option<Self> {
             let path = clock_probe_path(true)?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
+
+        /// 一个只忙等、不导入任何时间 API 的目标：安装器对它应按名拒绝。
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn busy_loop() -> Option<Self> {
+            let path = busy_loop_path()?;
             let mut spawned = Self::new(&path, &[]);
             spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
             Some(spawned)
@@ -1860,7 +1870,7 @@ pub(crate) mod test_support {
 
     /// 编译一个时间 API 探针。`fake` 为真时另编 `libfakeclock.so` 并让主程序
     /// 链接它（调用会解析到那个库）；否则主程序只导入 glibc 的三只 API，且在
-    /// 调用之前睡住（懒绑定）。
+    /// 调用之前阻塞（懒绑定）。
     ///
     /// 只在无 `cc` 时返回 `None`；编译失败由 `cc` panic。目录留给调用方，
     /// [`Spawned`] 的 `probe_dir` 负责在 drop 时删掉。
@@ -1877,9 +1887,9 @@ pub(crate) mod test_support {
         let source = dir.join("clock_probe.c");
         let binary = dir.join("clock_probe");
         let target_source: &[u8] = if fake {
-            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink;\nint main(void) { struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec; sink = tv.tv_sec; sink = time(0); usleep(60000000); return 0; }\n"
+            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink;\nint main(void) { struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec; sink = tv.tv_sec; sink = time(0); for(;;)pause(); return 0; }\n"
         } else {
-            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink;\nint main(void) { usleep(60000000); struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec + tv.tv_sec + time(0); return 0; }\n"
+            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink; volatile int go;\nint main(void) { while (!go) pause(); struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec + tv.tv_sec + time(0); return 0; }\n"
         };
         std::fs::write(&source, target_source).unwrap_or_else(|error| {
             panic!("write the clock probe source {}: {error}", source.display())
@@ -2017,6 +2027,39 @@ pub(crate) mod test_support {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => panic!("{program} could not be run: {err}"),
         }
+    }
+
+    /// 编一个忙等目标（`for(;;){}`）：无 `cc` 时返回 `None`。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn busy_loop_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-busy-loop-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the busy-loop dir {}: {error}", dir.display()));
+        let source = dir.join("busy_loop.c");
+        let binary = dir.join("busy_loop");
+        std::fs::write(
+            &source,
+            b"int main(void){for(;;){}return 0;}
+",
+        )
+        .unwrap_or_else(|error| panic!("write the busy-loop source {}: {error}", source.display()));
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
     }
 
     /// Dropping the handle reaps the child: nothing is left looping. A test
