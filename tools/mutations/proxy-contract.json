@@ -6,7 +6,8 @@
     "kotama",
     "--",
     "hook_body",
-    "dllmain_only"
+    "dllmain_only",
+    "each_side_effect"
   ],
   "files": {
     "p": "crates/cli/src/proxy.rs"
@@ -27,8 +28,8 @@
     {
       "name": "M3 DllMain touches the ring",
       "file": "p",
-      "find": "        log_handle = CreateFileA(path, FILE_APPEND_DATA,",
-      "repl": "        ring[0].seq = 1;\n        log_handle = CreateFileA(path, FILE_APPEND_DATA,"
+      "find": "        InterlockedExchange(&stopping, 1);",
+      "repl": "        ring[0].seq = 1;\n        InterlockedExchange(&stopping, 1);"
     },
     {
       "name": "M4 worker stops writing (the file writer disappears)",

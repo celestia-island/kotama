@@ -25,8 +25,8 @@
     {
       "name": "M1 live path loses riscv routing",
       "file": "plan",
-      "find": "    if view.arch.is_riscv64() {\n        return riscv::discover_riscv(&view, space);\n    }\n    if view.arch.is_arm32() {\n        return arm::discover_arm(&view, space);\n    }\n    // The x86 decoder",
-      "repl": "    if view.arch.is_arm32() {\n        return arm::discover_arm(&view, space);\n    }\n    // The x86 decoder"
+      "find": "    if view.arch.is_riscv64() || view.arch.is_riscv32() {\n        return riscv::discover_riscv(&view, space);\n    }\n",
+      "repl": ""
     },
     {
       "name": "M2 riscv call targets not seeded (expected MISSED: redundancy)",

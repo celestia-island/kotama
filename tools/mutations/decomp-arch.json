@@ -13,7 +13,7 @@
     {
       "name": "M1 gate removed (lifter archs reach iced-x86 and unwind)",
       "file": "d",
-      "find": "    if !matches!(arch, Arch::X86_64 | Arch::X86) {\n        return lifter_listing(space, module_id, arch, function);\n    }\n",
+      "find": "    if !matches!(arch, Arch::X86_64 | Arch::X86) {\n        return None;\n    }\n",
       "repl": ""
     },
     {
