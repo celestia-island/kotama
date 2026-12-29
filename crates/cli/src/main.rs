@@ -751,14 +751,14 @@ fn live_speed(args: &[String]) -> ExitCode {
     let mut launched = match kotama_host::launch::launch_inherit(&payload, &command) {
         Ok(launched) => launched,
         Err(err) => {
-            eprintln!("kotama: {err}");
+            report_failure(&err.to_string());
             return ExitCode::FAILURE;
         }
     };
     let handshake = match kotama_host::wire::handshake(&mut launched.stream) {
         Ok(handshake) => handshake,
         Err(err) => {
-            eprintln!("kotama: {err}");
+            report_failure(&err.to_string());
             let _ = launched.child.kill();
             return ExitCode::FAILURE;
         }
@@ -778,7 +778,7 @@ fn live_speed(args: &[String]) -> ExitCode {
     let installed = match installed {
         Ok(installed) => installed,
         Err(err) => {
-            eprintln!("kotama: {err}");
+            report_failure(&err.to_string());
             let _ = launched.child.kill();
             let _ = launched.child.wait();
             return ExitCode::FAILURE;
@@ -828,10 +828,16 @@ fn live_speed(args: &[String]) -> ExitCode {
     match launched.child.wait() {
         Ok(status) => exit_code_like_the_target(status),
         Err(err) => {
-            eprintln!("kotama: {err}");
+            report_failure(&err.to_string());
             ExitCode::FAILURE
         }
     }
+}
+
+/// 失败文案写 stderr；stderr 已关（EPIPE）也不 panic——命令的失败退出码由调用处给。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn report_failure(message: &str) {
+    let _ = writeln!(std::io::stderr(), "kotama: {message}");
 }
 
 /// 目标的退出状态按 shell 惯例映射：正常退出码原样透传（u8）；被信号终止时

@@ -6,7 +6,8 @@
     "speed_cli"
   ],
   "files": {
-    "m": "crates/cli/src/main.rs"
+    "m": "crates/cli/src/main.rs",
+    "h": "crates/host/src/launch.rs"
   },
   "anchor_comments": false,
   "mutations": [
@@ -57,6 +58,12 @@
       "file": "m",
       "find": "    let code = status\n        .code()\n        .or_else(|| status.signal().map(|signal| 128 + signal));",
       "repl": "    let code = status.code();"
+    },
+    {
+      "name": "M9 the connect-timeout branch leaves the target running",
+      "file": "h",
+      "find": "            let _ = child.kill();\n            let _ = child.wait();\n            let _ = std::fs::remove_file(&socket);\n            return Err(HostError::Proc(format!(",
+      "repl": "            let _ = std::fs::remove_file(&socket);\n            return Err(HostError::Proc(format!("
     }
   ]
 }

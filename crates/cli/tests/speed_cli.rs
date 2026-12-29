@@ -119,9 +119,8 @@ fn speed_refuses_malformed_arguments_before_launching() {
 
 /// A target built here: it imports the three read-group clock APIs. With no
 /// argument it prints its pid and then `CLOCK_MONOTONIC` twenty times 50 ms
-/// apart and exits 0; `exit7` calls the clocks once and exits 7; `term` calls
-/// them for about a second (long enough for the install to land) and then exit 7
-/// / raise SIGTERM.
+/// apart and exits 0; `exit7` and `term` keep calling the clocks for about a
+/// second (long enough for the install to land) and then exit 7 / raise SIGTERM.
 struct Ticker {
     binary: PathBuf,
     dir: PathBuf,
@@ -230,6 +229,11 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         .find(|line| line.starts_with('{'))
         .unwrap_or_else(|| panic!("no JSON report on stderr: {stderr}"));
     let report: serde_json::Value = serde_json::from_str(report_line).expect("report is JSON");
+    assert_eq!(
+        report["factor"].as_f64(),
+        Some(10.0),
+        "the report carries the factor: {report}"
+    );
     let hooks = report["hooks"].as_array().expect("hooks array");
     assert_eq!(hooks.len(), 3, "three clock APIs redirected: {report}");
     let mut apis: Vec<&str> = hooks
@@ -306,8 +310,12 @@ fn speed_propagates_the_targets_exit_status() {
 }
 
 /// When the payload never connects (a `--preload` that does not exist), the
-/// command gives up after the connect window with rc 1 and the target it
-/// launched is gone. Gated by `KOTAMA_LIVE_E2E` because the window is 15 s.
+/// command gives up after the connect window with rc 1, the target it launched
+/// is gone and the launch socket is not left in the temp directory. The target
+/// is found through an environment variable of its own (`env` execs `sleep` with
+/// it), which every shell can do. Gated by `KOTAMA_LIVE_E2E`: the window is 15 s.
+///
+/// mutate: M9 (the connect-timeout branch leaves the target running).
 #[test]
 fn speed_kills_the_target_when_the_payload_never_connects() {
     if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
@@ -315,7 +323,8 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         return;
     }
     let marker = format!("kotama-speed-cli-never-{}", std::process::id());
-    let target = format!("exec -a {marker} sleep 60");
+    let probe = format!("KOTAMA_SPEED_PROBE={marker}");
+    let started = std::time::SystemTime::now();
     let output = kotama()
         .args([
             "live",
@@ -325,9 +334,14 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
             "--factor",
             "2",
             "--",
+            "env",
+            &probe,
             "sh",
             "-c",
-            &target,
+            // The target detaches its own stdio: an orphan that kept our pipes
+            // open would hold `output()` until it exited on its own, which is
+            // exactly the survivor this test must see.
+            "exec sleep 60 >/dev/null 2>&1",
         ])
         .output()
         .expect("run kotama live speed");
@@ -337,23 +351,58 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let survivors = surviving_markers(&marker);
+    let survivors = processes_carrying(&marker);
     assert!(
         survivors.is_empty(),
-        "the target outlived the failure: {survivors:?}"
+        "the target outlived the failure: pids {survivors:?}"
+    );
+    let stale = stale_launch_sockets(started, std::time::Duration::from_secs(10));
+    assert!(
+        stale.is_empty(),
+        "the failed launch left its socket behind: {stale:?}"
     );
 }
 
-/// Pids whose cmdline carries `marker` (the target sets it as argv[0]), read
-/// straight off /proc.
-fn surviving_markers(marker: &str) -> Vec<u32> {
+/// Pids whose environment carries `marker` (the probe variable), read straight
+/// off /proc; kotama itself never has it, the variable is only the target's.
+fn processes_carrying(marker: &str) -> Vec<u32> {
     std::fs::read_dir("/proc")
         .expect("read /proc")
         .flatten()
         .filter_map(|entry| {
             let pid = entry.file_name().to_string_lossy().parse::<u32>().ok()?;
-            let cmdline = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
-            (cmdline.split('\0').next() == Some(marker)).then_some(pid)
+            let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+            environ
+                .windows(marker.len())
+                .any(|w| w == marker.as_bytes())
+                .then_some(pid)
+        })
+        .collect()
+}
+
+/// `kotama-launch-*.sock` files modified since `since` that are at least `age`
+/// old: a socket a concurrent test is using right now is younger than that, a
+/// leaked one from this test's 15 s window is not.
+fn stale_launch_sockets(
+    since: std::time::SystemTime,
+    age: std::time::Duration,
+) -> Vec<std::path::PathBuf> {
+    let now = std::time::SystemTime::now();
+    std::fs::read_dir(std::env::temp_dir())
+        .expect("read the temp directory")
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("kotama-launch-")
+        })
+        .filter(|entry| entry.path().to_string_lossy().ends_with(".sock"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            let born_after = modified >= since;
+            let old_enough = now.duration_since(modified).ok()? >= age;
+            (born_after && old_enough).then_some(entry.path())
         })
         .collect()
 }
