@@ -115,7 +115,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
 /// `stream` 是与目标内载荷的连接，握手须声明 `Hook`（发 `ScaleClock`）与
 /// `InstallHook`（解析钩子体）。`AllocExec` 不需要：本安装器不分配 trampoline。
 ///
-/// 目标须是 64 位 x86_64 ELF 主映像；只改写**主映像**对这三个 API 的导入 GOT 槽，
+/// 目标须是 64 位 x86_64 ELF 主映像；只改写**主映像**对表内 API 的导入 GOT 槽，
 /// 不改共享库自己的槽或 libc/vDSO 实现入口（其它 DSO 与 libc 内部直达调用不在
 /// 覆盖内）。`stream` 必须连接到 `session` 所属目标内的载荷（协议握手不携带 pid，
 /// 本函数不校验流与目标的对应关系，调用方负责配对）。先解析全部钩子体并刷新每个
