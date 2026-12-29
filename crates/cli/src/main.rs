@@ -430,7 +430,7 @@ fn live(args: &[String]) -> ExitCode {
         eprintln!("kotama: live wants a subcommand\n\n{USAGE}");
         return ExitCode::from(2);
     };
-    // launch / inject 不带 pid（自己拉起目标）；其余子命令第一个参数是 pid。
+    // launch / inject / speed 不带 pid（自己拉起目标）；其余子命令第一个参数是 pid。
     let pid = if sub == "launch" || sub == "inject" || sub == "speed" {
         0
     } else {
@@ -446,7 +446,7 @@ fn live(args: &[String]) -> ExitCode {
             }
         }
     };
-    // launch 自己拉起目标，不开既有 pid 的句柄；其余子命令按 pid 开。
+    // launch / speed 自己拉起目标，不开既有 pid 的句柄；其余子命令按 pid 开。
     let open_process = || match TargetProcess::open(pid) {
         Ok(process) => process,
         Err(_) => {
@@ -738,6 +738,7 @@ fn live_launch(args: &[String]) -> ExitCode {
 /// 时钩子随进程消亡；Ctrl-C 由终端同组送达两者。退出码 = 目标的退出码；安装失败
 /// 则先杀掉目标再以 1 退出（不留一个没被缩放的目标在跑）。
 /// 用法错误（参数缺漏 / 因子非正 / 未知参数）退出码 2；拉起、握手或安装失败退出码 1。
+/// 退出码 = 目标的正常退出码；目标被信号终止时按 shell 惯例给 `128 + 信号号`（SIGTERM → 143）。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn live_speed(args: &[String]) -> ExitCode {
     let (payload, factor, command) = match parse_speed_args(args) {
@@ -810,23 +811,22 @@ fn live_speed(args: &[String]) -> ExitCode {
             })
             .collect(),
     };
-    match serde_json::to_string(&report) {
-        Ok(text) => eprintln!("{text}"),
-        Err(err) => {
-            eprintln!("kotama: {err}");
-            let _ = launched.child.kill();
-            let _ = launched.child.wait();
-            return ExitCode::FAILURE;
-        }
+    // `eprintln!` would panic (rc 101) if stderr is gone; a failed report is a
+    // runtime failure like any other, and the target must not outlive it unscaled.
+    let reported = serde_json::to_string(&report)
+        .map_err(|err| err.to_string())
+        .and_then(|text| writeln!(std::io::stderr(), "{text}").map_err(|err| err.to_string()));
+    if let Err(err) = reported {
+        let _ = writeln!(std::io::stderr(), "kotama: {err}");
+        let _ = launched.child.kill();
+        let _ = launched.child.wait();
+        return ExitCode::FAILURE;
     }
     // The hooks outlive this handle on purpose: dropping it here is the contract
     // (`InstalledClockHooks` does not uninstall), the target keeps running scaled.
     drop(installed);
     match launched.child.wait() {
-        Ok(status) => status
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .map_or(ExitCode::FAILURE, ExitCode::from),
+        Ok(status) => exit_code_like_the_target(status),
         Err(err) => {
             eprintln!("kotama: {err}");
             ExitCode::FAILURE
@@ -834,11 +834,24 @@ fn live_speed(args: &[String]) -> ExitCode {
     }
 }
 
+/// 目标的退出状态按 shell 惯例映射：正常退出码原样透传（u8）；被信号终止时
+/// `128 + 信号号`（SIGTERM → 143）；两者都取不到（理论不可达）按失败。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn exit_code_like_the_target(status: std::process::ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt as _;
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal));
+    code.and_then(|code| u8::try_from(code).ok())
+        .map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
 /// 解析 `live speed` 的参数：`--preload <so>`、`--factor <f>`（正有限数）与 `--`
-/// 之后的目标命令；`--` 之前的任何其它参数都是用法错误。
+/// 之后的目标命令；`--` 之前的任何其它参数、以及重复给出的 `--preload` / `--factor`
+/// 都是用法错误（不静默 last-wins）。
 ///
 /// # Errors
-/// 缺参数、因子不是正有限数、`--` 之后没有命令，或出现未知参数。
+/// 缺参数、参数重复、因子不是正有限数、`--` 之后没有命令，或出现未知参数。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), String> {
     let split = args
@@ -856,6 +869,9 @@ fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), Strin
     while index < flags.len() {
         match flags[index].as_str() {
             "--preload" => {
+                if payload.is_some() {
+                    return Err("--preload is given twice".into());
+                }
                 payload = Some(
                     flags
                         .get(index + 1)
@@ -865,6 +881,9 @@ fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), Strin
                 index += 2;
             }
             "--factor" => {
+                if factor.is_some() {
+                    return Err("--factor is given twice".into());
+                }
                 factor = Some(
                     flags
                         .get(index + 1)

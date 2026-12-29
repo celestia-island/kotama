@@ -99,6 +99,7 @@ def selftest() -> int:
 
     for reason in (
         "set KOTAMA_LIVE_E2E=1 to run the live e2e",
+        "set KOTAMA_PAYLOAD_SO=<libkotama_payload.so> to run the live speed e2e",
         "set KOTAMA_WINE_E2E=1 to run the wine payload e2e",
         "kernel32.dll not on this machine",
         'none of ["kernel32.dll", "msvcrt.dll"] on this machine',

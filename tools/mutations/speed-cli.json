@@ -45,6 +45,18 @@
       "file": "m",
       "find": "    if command.is_empty() {\n        return Err(\"speed wants a command after --\".into());\n    }",
       "repl": "    let _ = &command;"
+    },
+    {
+      "name": "M7 a repeated flag is accepted",
+      "file": "m",
+      "find": "                if payload.is_some() {\n                    return Err(\"--preload is given twice\".into());\n                }\n",
+      "repl": ""
+    },
+    {
+      "name": "M8 a signal death maps to plain failure",
+      "file": "m",
+      "find": "    let code = status\n        .code()\n        .or_else(|| status.signal().map(|signal| 128 + signal));",
+      "repl": "    let code = status.code();"
     }
   ]
 }

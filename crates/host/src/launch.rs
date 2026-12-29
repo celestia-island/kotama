@@ -120,16 +120,31 @@ fn launch_with(
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
-        .map_err(|e| HostError::Process(format!("spawn {:?}: {e}", command[0])))?;
+        .map_err(|e| {
+            // No `Launched` exists yet to drop the socket: this branch owns it.
+            let _ = std::fs::remove_file(&socket);
+            HostError::Process(format!("spawn {:?}: {e}", command[0]))
+        })?;
     let stdout = child.stdout.take();
     let _pid = child.id() as i32;
 
     // 接线窗口：载荷 25ms×200 重试连接，这里给 15s 上限。
-    let (stream, _) =
-        accept_with_timeout(&listener, std::time::Duration::from_secs(15)).map_err(|e| {
+    let (stream, _) = match accept_with_timeout(&listener, std::time::Duration::from_secs(15)) {
+        Ok(accepted) => accepted,
+        Err(e) => {
+            // The target goes with the attempt: kill AND reap (a kill alone leaves a
+            // zombie until this process exits), and the socket file goes too — no
+            // `Launched` exists yet to drop it. A target that exits before the payload
+            // thread connects lands here as well, which is why the error names the
+            // connect window rather than the target.
             let _ = child.kill();
-            HostError::Proc(format!("payload did not connect: {e}"))
-        })?;
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&socket);
+            return Err(HostError::Proc(format!(
+                "payload did not connect within 15s (a target that exits too quickly does the same): {e}"
+            )));
+        }
+    };
 
     let mut launched = Launched {
         child,
