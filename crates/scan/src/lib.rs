@@ -5313,14 +5313,11 @@ mod tests {
             ("loongarch64", "loongarch64-elf", "elf", 1),
         ];
         for (name, lane, stem, want) in liftable {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/generated/cross")
-                .join(lane)
-                .join(stem);
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(path) = cross(lane, stem) else {
                 eprintln!("skip: {lane} not built");
                 continue;
             };
+            let bytes = std::fs::read(&path).unwrap();
             let module = LoadedModule::parse(&bytes).unwrap();
             assert_eq!(module.arch, Arch::Other(name), "{name}");
             let found = crate::discover(&module);
@@ -5392,12 +5389,11 @@ mod tests {
     /// injected start absent and the existing one without its evidence).
     #[test]
     fn function_starts_merge_into_the_lifter_result() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/cross/aarch64-macho/macho");
-        let Ok(data) = std::fs::read(&path) else {
+        let Some(path) = cross("aarch64-macho", "macho") else {
             eprintln!("skip: Mach-O fixture not built");
             return;
         };
+        let data = std::fs::read(&path).unwrap();
         let mut module = LoadedModule::parse(&data).unwrap();
         assert!(
             module.macho_function_starts.is_empty(),
@@ -5512,11 +5508,11 @@ mod tests {
     /// on a lld-linked executable: nothing changes.
     #[test]
     fn an_empty_start_list_leaves_the_result_alone() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/generated/cross/aarch64-macho/macho");
-        let Ok(data) = std::fs::read(&path) else {
+        let Some(path) = cross("aarch64-macho", "macho") else {
+            eprintln!("skip: Mach-O fixture not built");
             return;
         };
+        let data = std::fs::read(&path).unwrap();
         let module = LoadedModule::parse(&data).unwrap();
         let found = crate::discover(&module);
         assert!(found

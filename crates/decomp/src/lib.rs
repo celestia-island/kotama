@@ -3146,14 +3146,11 @@ mod tests {
             ("riscv32-c", "rvc", "riscv32"),
             ("arm-thumb", "thumb", "arm"),
         ] {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../fixtures/generated/cross")
-                .join(lane)
-                .join(stem);
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(path) = fixture(&format!("cross/{lane}/{stem}")) else {
                 eprintln!("skip: {lane} not built");
                 continue;
             };
+            let bytes = std::fs::read(&path).unwrap();
             let module = kotama_image::LoadedModule::parse(&bytes).unwrap();
             assert_eq!(module.arch.short(), arch, "{lane}");
             let functions = kotama_scan::discover(&module);
