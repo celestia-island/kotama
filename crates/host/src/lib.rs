@@ -29,6 +29,8 @@ pub mod live_elf;
 pub mod pipe;
 pub mod pointer;
 pub mod scanner;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod speed;
 #[cfg(target_os = "windows")]
 pub mod stack;
 #[cfg(target_os = "linux")]
@@ -1779,6 +1781,26 @@ pub(crate) mod test_support {
             spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
             Some(spawned)
         }
+
+        /// 导入 `clock_gettime` / `gettimeofday` / `time`，但先睡够再调用——
+        /// 侦察看到的是懒绑定 PLT 桩。
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn lazy_clock() -> Option<Self> {
+            let path = clock_probe_path(false)?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
+
+        /// 链接到本地 `libfakeclock.so`，启动即调用三只时钟 API——侦察看到的是
+        /// 已解析到共享库实现（`other`）的入口，供安装器走入口 trampoline 路径。
+        #[cfg(target_arch = "x86_64")]
+        pub(crate) fn fake_clock() -> Option<Self> {
+            let path = clock_probe_path(true)?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
     }
 
     /// Build the nanosleep probe and return its path; `None` when there is no `cc`.
@@ -1817,6 +1839,91 @@ pub(crate) mod test_support {
             std::ffi::OsStr::new("-o"),
             binary.as_os_str(),
             source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
+    }
+
+    /// 编译一个时间 API 探针。`fake` 为真时另编 `libfakeclock.so` 并让主程序
+    /// 链接它（调用会解析到那个库）；否则主程序只导入 glibc 的三只 API，且在
+    /// 调用之前睡住（懒绑定）。
+    ///
+    /// 只在无 `cc` 时返回 `None`；编译失败由 `cc` panic。目录留给调用方，
+    /// [`Spawned`] 的 `probe_dir` 负责在 drop 时删掉。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn clock_probe_path(fake: bool) -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-clock-probe-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the clock probe dir {}: {error}", dir.display()));
+        let source = dir.join("clock_probe.c");
+        let binary = dir.join("clock_probe");
+        let target_source: &[u8] = if fake {
+            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink;\nint main(void) { struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec; sink = tv.tv_sec; sink = time(0); usleep(60000000); return 0; }\n"
+        } else {
+            b"#include <time.h>\n#include <sys/time.h>\n#include <unistd.h>\nvolatile long sink;\nint main(void) { usleep(60000000); struct timespec ts; struct timeval tv; clock_gettime(CLOCK_MONOTONIC, &ts); gettimeofday(&tv, 0); sink = ts.tv_sec + tv.tv_sec + time(0); return 0; }\n"
+        };
+        std::fs::write(&source, target_source).unwrap_or_else(|error| {
+            panic!("write the clock probe source {}: {error}", source.display())
+        });
+        if !fake {
+            if cc(&[
+                std::ffi::OsStr::new("-O0"),
+                std::ffi::OsStr::new("-o"),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ])
+            .is_none()
+            {
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+            return Some(binary);
+        }
+        let library_source = dir.join("fakeclock.c");
+        let library = dir.join("libfakeclock.so");
+        std::fs::write(
+            &library_source,
+            b"#include <time.h>\n#include <sys/time.h>\n__attribute__((noinline, used)) void kotama_trampoline_block(void) { __asm__ volatile(\".fill 512,1,0x90\"); }\nvoid kotama_hook_body(void) {}\nint clock_gettime(clockid_t id, struct timespec *ts) { (void)id; ts->tv_sec = 11; ts->tv_nsec = 0; return 0; }\nint gettimeofday(struct timeval *tv, void *tz) { (void)tz; tv->tv_sec = 22; tv->tv_usec = 0; return 0; }\ntime_t time(time_t *out) { time_t t = 33; if (out) *out = t; return t; }\n",
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "write the fake clock library source {}: {error}",
+                library_source.display()
+            )
+        });
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-shared"),
+            std::ffi::OsStr::new("-fPIC"),
+            std::ffi::OsStr::new("-o"),
+            library.as_os_str(),
+            library_source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        let link_dir = format!("-L{}", dir.display());
+        let rpath = format!("-Wl,-rpath,{}", dir.display());
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+            std::ffi::OsStr::new(&link_dir),
+            std::ffi::OsStr::new(&rpath),
+            std::ffi::OsStr::new("-Wl,--no-as-needed"),
+            std::ffi::OsStr::new("-lfakeclock"),
         ])
         .is_none()
         {

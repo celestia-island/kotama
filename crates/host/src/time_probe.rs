@@ -136,6 +136,18 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
             .map_err(|error| slot_unreadable(error, name, slot, process.pid()))?;
         let value = decode_slot(&raw);
         let (where_, region) = classify(value, &entries, &image.path, libc_path.as_deref());
+        // A lazy binding slot still holds the address of the PLT tail (the
+        // `push imm32; jmp plt0` that asks the loader to resolve it), which
+        // lies in the main image. Recognise that tail so a caller can tell an
+        // unresolved import from a symbol the executable really defines.
+        let where_ = if where_ == "main"
+            && image.arch == kotama_image::Arch::X86_64
+            && is_lazy_plt_stub(process, value)
+        {
+            "plt-stub"
+        } else {
+            where_
+        };
         found.push(TimeApi {
             name: (*name).to_string(),
             got_slot: slot,
@@ -174,6 +186,34 @@ fn decode_slot(raw: &[u8]) -> u64 {
     } else {
         u64::from_le_bytes(raw.try_into().unwrap_or([0; 8]))
     }
+}
+
+/// A lazy PLT stub leaves the `push imm32; jmp rel32` sequence as its slot's
+/// initial value: the PLT entry's first `jmp *slot` is before it (plain
+/// x86-64) or `value` itself is the IBT entry starting with `endbr64` before
+/// the push. The optional `bnd` prefix and the IBT prefix are both recognised;
+/// the push and the following jump to the resolver are required.
+fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    if bytes.starts_with(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+        index = 4;
+    }
+    if bytes.get(index) == Some(&0xf2) {
+        index += 1;
+    }
+    bytes.len() >= index + 10
+        && bytes.get(index) == Some(&0x68)
+        && bytes.get(index + 5) == Some(&0xe9)
+}
+
+/// Read the bytes a lazy slot can point at and classify the PLT tail. A read
+/// failure is "not a known lazy stub", never a panic: a symbol that happens to
+/// point at an unmapped address is still an unmapped target.
+fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
+    process
+        .read_absolute(value, 16)
+        .map(|bytes| lazy_plt_stub_bytes(&bytes))
+        .unwrap_or(false)
 }
 
 /// 值落在哪张映射里。
@@ -295,6 +335,26 @@ mod tests {
         let empty = time_probe(&process, &[]).expect("probe");
         assert!(empty.apis.is_empty());
         let _ = count;
+    }
+
+    /// 懒绑定槽指向 PLT 尾部的 `push imm32; jmp rel32`，不是实现入口；主映像里
+    /// 自带的函数序言不能被误认成 PLT 桩。
+    ///
+    /// mutate: lazy-stub-not-recognised (the slot stays classified as main).
+    #[test]
+    fn a_lazy_plt_tail_is_recognised_and_a_function_prologue_is_not() {
+        let plain = [0x68, 0, 0, 0, 0, 0xe9, 0xde, 0xff, 0xff, 0xff];
+        assert!(lazy_plt_stub_bytes(&plain));
+        let bnd = [0xf2, 0x68, 0, 0, 0, 0, 0xe9, 0xde, 0xff, 0xff, 0xff];
+        assert!(lazy_plt_stub_bytes(&bnd));
+        let ibt = [
+            0xf3, 0x0f, 0x1e, 0xfa, 0x68, 0, 0, 0, 0, 0xe9, 0xde, 0xff, 0xff, 0xff, 0x66, 0x90,
+        ];
+        assert!(lazy_plt_stub_bytes(&ibt));
+        let prologue = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10];
+        assert!(!lazy_plt_stub_bytes(&prologue));
+        let truncated = [0x68, 0, 0, 0, 0, 0xe9];
+        assert!(!lazy_plt_stub_bytes(&truncated));
     }
 
     fn which(program: &str) -> Option<String> {
