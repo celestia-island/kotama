@@ -43,7 +43,7 @@
     {
       "name": "M6 no command registered",
       "file": "l",
-      "find": "    builder\n        .manage(server::ServerHost::default())\n        .invoke_handler(tauri::generate_handler![\n            cfg_command,\n            functions_command,\n            pseudo_command,\n            hex_command,\n            server_health_command\n        ])",
+      "find": "    builder\n        .manage(server::ServerHost::default())\n        .invoke_handler(tauri::generate_handler![\n            cfg_command,\n            functions_command,\n            pseudo_command,\n            hex_command,\n            server_health_command,\n            scan_start_command,\n            scan_next_command\n        ])",
       "repl": "    builder\n        .manage(server::ServerHost::default())\n        .invoke_handler(tauri::generate_handler![])"
     },
     {

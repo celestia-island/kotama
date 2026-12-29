@@ -1,12 +1,13 @@
-//! The `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1` and `kotama.hex/1`
-//! wire contracts: one Rust definition each, and the TypeScript generated from them.
+//! The `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1`, `kotama.hex/1` and
+//! `kotama.scan/1` wire contracts: one Rust definition each, and the TypeScript
+//! generated from them.
 //!
 //! These DTOs were moved here from `crates/cli/src/cfg.rs` so that the CLI's
 //! emitter and the frontend's `.ts` come from the same structs. The semantic
-//! homes are `docs/kotama.cfg.md`, `docs/kotama.functions.md` and `docs/kotama.pseudo.md`
-//! (fields, enum meanings, ordering); [`cfg`], [`functions`] and [`pseudo`] carry the
-//! shape and this crate
-//! writes the TypeScript.
+//! homes are `docs/kotama.cfg.md`, `docs/kotama.functions.md`, `docs/kotama.pseudo.md`,
+//! `docs/kotama.hex.md` and `docs/kotama.scan.md` (fields, enum meanings, ordering);
+//! [`cfg`], [`functions`], [`pseudo`], [`hex`] and [`scan`] carry the shape and this
+//! crate writes the TypeScript.
 //!
 //! Why the addresses are `String` and not `bigint`: on the wire they are JSON
 //! strings in lower-case `0x%x` (`docs/kotama.cfg.md`), because a 64-bit
@@ -24,6 +25,7 @@ pub mod cfg;
 pub mod functions;
 pub mod hex;
 pub mod pseudo;
+pub mod scan;
 
 // A dropped re-export here fails the build: the tests import these names from
 // the crate root. That is the check, and it needs no mutant.
@@ -34,6 +36,7 @@ pub use cfg::{
 pub use functions::{FunctionRowJson, FunctionsJson};
 pub use hex::{HexJson, SegmentJson};
 pub use pseudo::PseudoJson;
+pub use scan::ScanJson;
 
 use std::path::Path;
 use ts_rs::TS;
@@ -59,6 +62,10 @@ pub const CONTRACT_FIELD_NAMES: &[&str] = &[
     "len",
     "bytes",
     "segment",
+    "scan_id",
+    "hits",
+    "truncated",
+    "unreadable_pages",
 ];
 /// The contracts `schema_get` can answer for, by wire name.
 pub const CONTRACT_NAMES: &[&str] = &[
@@ -66,6 +73,7 @@ pub const CONTRACT_NAMES: &[&str] = &[
     "kotama.functions/1",
     "kotama.pseudo/1",
     "kotama.hex/1",
+    "kotama.scan/1",
 ];
 
 /// What `schema_get` answers for one contract: its JSON Schema, the version
@@ -123,6 +131,10 @@ pub fn schema_of(name: &str) -> Result<Option<ContractSchema>, serde_json::Error
             "kotama.hex/1",
             serde_json::to_value(generator.into_root_schema_for::<HexJson>())?,
         ),
+        "kotama.scan/1" => (
+            "kotama.scan/1",
+            serde_json::to_value(generator.into_root_schema_for::<ScanJson>())?,
+        ),
         _ => return Ok(None),
     };
     // The field list is read off the derived schema, never written beside it:
@@ -150,8 +162,8 @@ pub fn default_out_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings")
 }
 
-/// Export the `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1` and
-/// `kotama.hex/1` closures
+/// Export the `kotama.cfg/1`, `kotama.functions/1`, `kotama.pseudo/1`,
+/// `kotama.hex/1` and `kotama.scan/1` closures
 /// to `out_dir`.
 ///
 /// The one function both the generator (`examples/regen.rs`) and the drift
@@ -165,7 +177,8 @@ pub fn export_bindings(out_dir: &Path) -> Result<(), ts_rs::ExportError> {
     CfgJson::export_all(&config)?;
     FunctionsJson::export_all(&config)?;
     PseudoJson::export_all(&config)?;
-    HexJson::export_all(&config)
+    HexJson::export_all(&config)?;
+    ScanJson::export_all(&config)
 }
 
 #[cfg(test)]

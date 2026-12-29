@@ -11,7 +11,7 @@ use crate::{
     LayoutJson, ModuleJson, NodeJson, PageJson, SymbolJson, TableSlotJson, TerminatorJson,
 };
 use crate::{schema_of, CONTRACT_NAMES};
-use crate::{FunctionRowJson, FunctionsJson, HexJson, PseudoJson, SegmentJson};
+use crate::{FunctionRowJson, FunctionsJson, HexJson, PseudoJson, ScanJson, SegmentJson};
 use std::collections::BTreeMap;
 use std::path::Path;
 use ts_rs::TS;
@@ -125,14 +125,16 @@ fn the_crate_root_names_every_type() {
         std::any::type_name::<PseudoJson>(),
         std::any::type_name::<HexJson>(),
         std::any::type_name::<SegmentJson>(),
+        std::any::type_name::<ScanJson>(),
     ];
     for name in names {
         assert!(
             name.starts_with("kotama_contract::cfg::")
                 || name.starts_with("kotama_contract::functions::")
                 || name.starts_with("kotama_contract::pseudo::")
-                || name.starts_with("kotama_contract::hex::"),
-            "{name}: the DTOs live in this crate's cfg / functions / pseudo / hex module"
+                || name.starts_with("kotama_contract::hex::")
+                || name.starts_with("kotama_contract::scan::"),
+            "{name}: the DTOs live in this crate's cfg / functions / pseudo / hex / scan module"
         );
     }
 }
@@ -318,7 +320,7 @@ fn the_committed_dir_is_the_default_out_dir() {
 /// mutate: M1 / M2 / M3 / M4 (each changes one of these declarations).
 #[test]
 fn every_field_has_the_documented_type() {
-    let expected: [(&str, &[&str]); 17] = [
+    let expected: [(&str, &[&str]); 18] = [
         (
             "CfgJson.ts",
             &[
@@ -474,6 +476,17 @@ fn every_field_has_the_documented_type() {
                 "read: boolean,",
                 "write: boolean,",
                 "execute: boolean,",
+            ],
+        ),
+        (
+            "ScanJson.ts",
+            &[
+                "schema: string,",
+                "scan_id: string,",
+                "hits: Array<string>,",
+                "count: number,",
+                "truncated: boolean,",
+                "unreadable_pages: number,",
             ],
         ),
     ];
@@ -696,7 +709,21 @@ fn schema_of_answers_each_contract_from_its_dto() {
     );
 }
 
-/// The four schemas are four different shapes: a swap of any two is caught by
+#[test]
+fn the_contract_names_are_the_known_set() {
+    assert_eq!(
+        CONTRACT_NAMES,
+        &[
+            "kotama.cfg/1",
+            "kotama.functions/1",
+            "kotama.pseudo/1",
+            "kotama.hex/1",
+            "kotama.scan/1",
+        ]
+    );
+}
+
+/// The wire schemas have different shapes: a swap of any two is caught by
 /// the property sets above, and this pins that they are not all one schema.
 #[test]
 fn the_four_schemas_are_distinct() {
@@ -749,6 +776,7 @@ fn each_schema_carries_a_field_only_it_has() {
         ("kotama.functions/1", "functions"),
         ("kotama.pseudo/1", "text"),
         ("kotama.hex/1", "bytes"),
+        ("kotama.scan/1", "hits"),
     ];
     for (name, field) in only {
         let got = schema_of(name).expect("derives").expect("a contract");
@@ -757,7 +785,7 @@ fn each_schema_carries_a_field_only_it_has() {
             "{name} carries {field}: {}",
             got.schema["properties"]
         );
-        // ...and the other three do not.
+        // ...and the others do not.
         for (other, _) in only.iter().filter(|(n, _)| *n != name) {
             let theirs = schema_of(other).expect("derives").expect("a contract");
             assert!(
@@ -805,6 +833,7 @@ fn the_schema_optional_set_matches_the_typescript_one() {
         ("kotama.functions/1", FunctionsJson::decl(&config)),
         ("kotama.pseudo/1", PseudoJson::decl(&config)),
         ("kotama.hex/1", HexJson::decl(&config)),
+        ("kotama.scan/1", ScanJson::decl(&config)),
     ] {
         let got = schema_of(name).expect("derives").expect("a contract");
         assert_optional_sets_agree(name, &got.schema, &top);

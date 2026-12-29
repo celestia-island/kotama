@@ -7,7 +7,8 @@
   "files": {
     "lib": "crates/contract/src/lib.rs",
     "cfg": "crates/contract/src/cfg.rs",
-    "hex": "crates/contract/src/hex.rs"
+    "hex": "crates/contract/src/hex.rs",
+    "scan": "crates/contract/src/scan.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -82,6 +83,12 @@
       "file": "hex",
       "find": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    pub rva: String,",
       "repl": "    // mutate: M13 (an address declared as a number: JSON.parse has no bigint)\n    #[schemars(with = \"u64\")]\n    pub rva: String,"
+    },
+    {
+      "name": "M14 scan hits typed as numbers",
+      "file": "scan",
+      "find": "    /// 命中地址（小写 `0x%x` 字符串数组）。\n    // mutate: M14 (scan hits typed as numbers)\n    pub hits: Vec<String>,",
+      "repl": "    /// 命中地址（小写 `0x%x` 字符串数组）。\n    // mutate: M14 (scan hits typed as numbers)\n    #[ts(type = \"Array<number>\")]\n    pub hits: Vec<String>,"
     }
   ],
   "note": "No compilable wrong shape the tests could see: a dropped name fails the build, and a `pub(crate)` re-export or an extra alias compiles but shows up only downstream or nowhere."
