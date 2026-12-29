@@ -268,6 +268,40 @@ where
         ))),
     }
 }
+
+/// 设置载荷的读组时钟缩放因子（`Request::ScaleClock`）。
+///
+/// 三个变速钩子体共享一份状态：载荷配置成功后返回 [`Response::ClockScaled`]。
+/// 与其它写类请求同一条门禁：握手没声明 [`Capability::Hook`] 就不发。因子是否
+/// 合法（正有限）由载荷判断；失败走 `Response::Error`，这里原样上报。
+///
+/// # Errors
+/// 载荷未声明 `Hook`、请求失败、载荷回 `Error`（例如因子非正或非有限）或回包形状
+/// 不是 [`Response::ClockScaled`]。
+pub fn scale_clock<S>(stream: &mut S, handshake: &Handshake, factor: f64) -> Result<(), HostError>
+where
+    S: Read + Write,
+{
+    if !handshake.supports(Capability::Hook) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability hook in the handshake; refusing to send a request it cannot serve",
+        ));
+    }
+    match request(
+        stream,
+        &Request::ScaleClock {
+            factor_bits: factor.to_bits(),
+        },
+    )? {
+        Response::ClockScaled => Ok(()),
+        Response::Error { code, message } => {
+            Err(HostError::Proc(format!("scale clock: {code} {message}")))
+        }
+        other => Err(HostError::Proc(format!(
+            "unexpected scale clock reply: {other:?}"
+        ))),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,5 +566,66 @@ mod tests {
         let mut cursor = Cursor::new(length.to_le_bytes().to_vec());
         let error = recv_frame(&mut cursor).expect_err("oversized frame accepted");
         assert!(error.to_string().contains("frame too large"), "{error}");
+    }
+
+    /// `ScaleClock` 必须把因子按位原样送出（`to_bits`，不是字符串或截断的整数），
+    /// 并且只在载荷声明了 `Hook` 时发送；成功回包是 `ClockScaled`。
+    ///
+    /// mutate: scale-clock-requires-no-capability / scale-clock-drops-factor /
+    /// scale-clock-swallows-error.
+    #[test]
+    fn scale_clock_sends_the_factor_bits_behind_the_hook_capability() {
+        let declared = handshake_with(&[Capability::Hook]);
+        let reply = kotama_proto::encode(&Frame::Response(Response::ClockScaled))
+            .expect("response encodes");
+        let mut bytes = u32::try_from(reply.len())
+            .expect("small")
+            .to_le_bytes()
+            .to_vec();
+        bytes.extend_from_slice(&reply);
+        let mut stream = Capturing {
+            replies: std::io::Cursor::new(bytes),
+            written: Vec::new(),
+        };
+        scale_clock(&mut stream, &declared, 2.5).expect("the payload accepts the factor");
+        let (len, body) = stream.written.split_at(4);
+        let len = u32::from_le_bytes([len[0], len[1], len[2], len[3]]) as usize;
+        assert_eq!(body.len(), len, "the length prefix must match the body");
+        assert_eq!(
+            kotama_proto::decode(body).expect("decodes"),
+            Frame::Request(Request::ScaleClock {
+                factor_bits: 2.5f64.to_bits(),
+            })
+        );
+
+        let silent = handshake_with(&[]);
+        let mut refused = framed(Frame::Response(Response::ClockScaled));
+        let error = scale_clock(&mut refused, &silent, 2.5)
+            .expect_err("an undeclared Hook capability is refused");
+        assert!(matches!(error, HostError::CapabilityDenied(_)), "{error}");
+        assert_eq!(refused.sent, 0, "nothing is sent without Hook");
+    }
+
+    /// 载荷拒绝非正/非有限因子时，错误码与消息要上报，回包形状不对也要拒绝。
+    #[test]
+    fn scale_clock_surfaces_a_payload_error_and_refuses_an_unexpected_reply() {
+        let declared = handshake_with(&[Capability::Hook]);
+        let mut stream = framed(Frame::Response(Response::Error {
+            code: -32008,
+            message: "scale-clock factor must be positive and finite, got 0".into(),
+        }));
+        let error = scale_clock(&mut stream, &declared, 0.0).expect_err("a refusal is an error");
+        assert!(
+            error.to_string().contains("-32008")
+                && error.to_string().contains("must be positive and finite"),
+            "{error}"
+        );
+
+        let mut stream = framed(Frame::Response(Response::Wrote(8)));
+        let error = scale_clock(&mut stream, &declared, 2.0).expect_err("wrong reply shape");
+        assert!(
+            error.to_string().contains("unexpected scale clock reply"),
+            "{error}"
+        );
     }
 }
