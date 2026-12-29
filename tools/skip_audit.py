@@ -121,6 +121,7 @@ def selftest() -> int:
         'none of ["fixtures"] on this machine',
         "no standalone ld64 on this machine",
         "no llvm-strip binary on this machine",
+        "KOTAMA_PAYLOAD_SO is a directory not a file",
     ):
         check(f"refused: {reason}", accounted(reason) is None)
 

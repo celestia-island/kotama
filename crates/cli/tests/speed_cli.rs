@@ -311,9 +311,12 @@ fn speed_propagates_the_targets_exit_status() {
 
 /// When the payload never connects (a `--preload` that does not exist), the
 /// command gives up after the connect window with rc 1, the target it launched
-/// is gone and the launch socket is not left in the temp directory. The target
-/// is found through an environment variable of its own (`env` execs `sleep` with
-/// it), which every shell can do. Gated by `KOTAMA_LIVE_E2E`: the window is 15 s.
+/// is gone and its launch socket is not left behind. The target is found
+/// through an environment variable of its own (`env` hands it to the shell,
+/// which execs `sleep`), which every shell can do. kotama gets a private
+/// `TMPDIR`, so the socket check reads this test's directory alone: nothing
+/// another test or another kotama leaves in the shared /tmp can be mistaken for
+/// this launch. Gated by `KOTAMA_LIVE_E2E`: the window is 15 s.
 ///
 /// mutate: M9 (the connect-timeout branch leaves the target running).
 #[test]
@@ -324,12 +327,18 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
     }
     let marker = format!("kotama-speed-cli-never-{}", std::process::id());
     let probe = format!("KOTAMA_SPEED_PROBE={marker}");
-    // The socket file is created a moment before kotama reports anything, and a
-    // filesystem timestamp can land a little before `now()` was read: start the
-    // window a little early so the leaked socket is inside it.
-    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(30);
+    let scratch = std::env::temp_dir().join(format!("kotama-speed-cli-tmp-{marker}"));
+    std::fs::create_dir(&scratch).expect("make the private TMPDIR");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch = Scratch(scratch.clone());
     let begun = Instant::now();
     let output = kotama()
+        .env("TMPDIR", &scratch)
         .args([
             "live",
             "speed",
@@ -350,8 +359,10 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         .output()
         .expect("run kotama live speed");
     assert_eq!(output.status.code(), Some(1), "{:?}", output.status);
-    // kill without wait (or neither) shows up as a survivor; wait without kill
-    // shows up as a command that only returns once the orphan expires.
+    // Neither kill nor wait shows up as a survivor below; wait without kill
+    // shows up as a command that only returns once the orphan expires. (Kill
+    // without wait leaves a zombie whose environ is empty: not seen here, and
+    // not a leak that outlives kotama.)
     assert!(
         begun.elapsed() < std::time::Duration::from_secs(40),
         "the connect window is 15 s; a wait without kill ran {:?}",
@@ -367,10 +378,14 @@ fn speed_kills_the_target_when_the_payload_never_connects() {
         survivors.is_empty(),
         "the target outlived the failure: pids {survivors:?}"
     );
-    let stale = stale_launch_sockets(started, std::time::Duration::from_secs(10));
+    let left: Vec<String> = std::fs::read_dir(&scratch)
+        .expect("read the private TMPDIR")
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
     assert!(
-        stale.is_empty(),
-        "the failed launch left its socket behind: {stale:?}"
+        left.is_empty(),
+        "the failed launch left files behind: {left:?}"
     );
 }
 
@@ -387,33 +402,6 @@ fn processes_carrying(marker: &str) -> Vec<u32> {
                 .windows(marker.len())
                 .any(|w| w == marker.as_bytes())
                 .then_some(pid)
-        })
-        .collect()
-}
-
-/// `kotama-launch-*.sock` files modified since `since` that are at least `age`
-/// old: a socket a concurrent test is using right now is younger than that, a
-/// leaked one from this test's 15 s window is not.
-fn stale_launch_sockets(
-    since: std::time::SystemTime,
-    age: std::time::Duration,
-) -> Vec<std::path::PathBuf> {
-    let now = std::time::SystemTime::now();
-    std::fs::read_dir(std::env::temp_dir())
-        .expect("read the temp directory")
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("kotama-launch-")
-        })
-        .filter(|entry| entry.path().to_string_lossy().ends_with(".sock"))
-        .filter_map(|entry| {
-            let modified = entry.metadata().ok()?.modified().ok()?;
-            let born_after = modified >= since;
-            let old_enough = now.duration_since(modified).ok()? >= age;
-            (born_after && old_enough).then_some(entry.path())
         })
         .collect()
 }
