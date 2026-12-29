@@ -1,8 +1,9 @@
 //! Integration test for the `kotama-server` child binary: it starts, binds the
-//! socket it was given, answers `kotama.health` on it, and refuses bad arguments.
+//! socket it was given, answers `kotama.health` on it, stops gracefully on Ctrl-C
+//! and refuses bad arguments.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plana::jsonrpc::unix_transport::JsonRpcTransport;
@@ -52,6 +53,33 @@ fn health(path: &Path) -> Option<Value> {
     })
 }
 
+fn spawn_serving(binary: &str, socket: &Path) -> Child {
+    let _ = std::fs::remove_file(socket);
+    Command::new(binary)
+        .arg("--socket")
+        .arg(socket)
+        .env_remove("KOTAMA_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn kotama-server")
+}
+
+fn wait_for_health(child: &mut Child, socket: &Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!("kotama-server exited before its socket was ready: {status}");
+        }
+        if let Some(result) = health(socket) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("kotama.health did not answer within 10 s");
+}
+
 #[test]
 fn the_binary_refuses_bad_arguments_and_serves_health_on_its_socket() {
     let binary = env!("CARGO_BIN_EXE_kotama-server");
@@ -64,32 +92,43 @@ fn the_binary_refuses_bad_arguments_and_serves_health_on_its_socket() {
     assert!(stderr.contains("--socket <path> is required"), "{stderr}");
 
     let socket = temporary_socket();
-    let _ = std::fs::remove_file(&socket);
-    let mut child = Command::new(binary)
-        .arg("--socket")
-        .arg(&socket)
-        .env_remove("KOTAMA_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn kotama-server");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut answer = None;
-    while Instant::now() < deadline {
-        if let Ok(Some(status)) = child.try_wait() {
-            let _ = std::fs::remove_file(&socket);
-            panic!("kotama-server exited before its socket was ready: {status}");
-        }
-        if let Some(result) = health(&socket) {
-            answer = Some(result);
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(25));
-    }
+    let mut child = spawn_serving(binary, &socket);
+    let answer = wait_for_health(&mut child, &socket);
+    assert_eq!(answer, json!({"sessions": 0}));
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(&socket);
-    let answer = answer.expect("kotama.health answered on the child's socket");
-    assert_eq!(answer, json!({"sessions": 0}));
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_stops_the_binary_and_removes_the_socket() {
+    let binary = env!("CARGO_BIN_EXE_kotama-server");
+    let socket = temporary_socket();
+    let mut child = spawn_serving(binary, &socket);
+    assert_eq!(wait_for_health(&mut child, &socket), json!({"sessions": 0}));
+    let sent = Command::new("sh")
+        .arg("-c")
+        .arg(format!("kill -INT {}", child.id()))
+        .status()
+        .expect("send SIGINT");
+    assert!(sent.success(), "kill -INT succeeded");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for kotama-server") {
+            assert_eq!(
+                status.code(),
+                Some(0),
+                "a handled Ctrl-C exits successfully"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("kotama-server did not exit after SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!socket.exists(), "a graceful stop removes its socket");
 }

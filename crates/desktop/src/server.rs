@@ -8,19 +8,21 @@
 //!
 //! The child is started on first use and killed when the state drops. A failed
 //! start is not cached: the next call tries again, so a missing sidecar binary is
-//! a command error rather than a poison pill.
+//! a command error rather than a poison pill. A child that died after it was ready
+//! is dropped on the first failed request, so the next call spawns a fresh one.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use plana::jsonrpc::unix_transport::JsonRpcTransport;
 use plana::jsonrpc::{Id, JsonRpcRequest, JsonRpcResponse};
 use serde_json::Value;
 
-/// How long one request may take before the view gets an error.
+/// How long one request may take, end to end, before the view gets an error.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the child gets to bind its socket and answer the first health call.
 const READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -49,9 +51,14 @@ impl FaceClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = Id::String(format!(
+            "desktop-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
         let request = JsonRpcRequest {
             jsonrpc: plana::jsonrpc::JSONRPC_VERSION.to_string(),
-            id: Some(Id::String("desktop".to_string())),
+            id: Some(id.clone()),
             method: method.to_string(),
             params: Some(params),
         };
@@ -61,35 +68,54 @@ impl FaceClient {
         // A fresh current-thread runtime per request keeps this call usable from a
         // Tauri command handler and from a synchronous test alike, with no runtime
         // nesting and no shared reactor.
-        let handle = std::thread::spawn(move || round_trip(&socket, &line, timeout));
+        let handle = std::thread::spawn(move || round_trip(&socket, &line, timeout, &id));
         handle
             .join()
             .map_err(|_| "the server request thread panicked".to_string())?
     }
 }
 
-fn round_trip(socket: &Path, line: &str, timeout: Duration) -> Result<Value, String> {
+fn round_trip(
+    socket: &Path,
+    line: &str,
+    timeout: Duration,
+    expected_id: &Id,
+) -> Result<Value, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("server request runtime: {error}"))?;
     runtime.block_on(async move {
-        let transport = tokio::time::timeout(timeout, JsonRpcTransport::connect_local(socket))
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut transport =
+            tokio::time::timeout_at(deadline, JsonRpcTransport::connect_local(socket))
+                .await
+                .map_err(|_| format!("connecting to {} timed out", socket.display()))?
+                .map_err(|error| format!("connect {}: {error}", socket.display()))?;
+        tokio::time::timeout_at(deadline, transport.write_line(line))
             .await
-            .map_err(|_| format!("connecting to {} timed out", socket.display()))?
-            .map_err(|error| format!("connect {}: {error}", socket.display()))?;
-        let mut transport = transport;
-        transport
-            .write_line(line)
-            .await
+            .map_err(|_| "writing the request timed out".to_string())?
             .map_err(|error| format!("write request: {error}"))?;
-        let reply = tokio::time::timeout(timeout, transport.read_line())
+        let reply = tokio::time::timeout_at(deadline, transport.read_line())
             .await
             .map_err(|_| "waiting for the server reply timed out".to_string())?
             .map_err(|error| format!("read reply: {error}"))?
             .ok_or_else(|| "the server closed the connection without a reply".to_string())?;
         let response: JsonRpcResponse = serde_json::from_str(&reply)
             .map_err(|error| format!("decode reply: {error} ({reply})"))?;
+        if response.jsonrpc != plana::jsonrpc::JSONRPC_VERSION {
+            return Err(format!(
+                "reply jsonrpc version {:?} is not {:?}",
+                response.jsonrpc,
+                plana::jsonrpc::JSONRPC_VERSION
+            ));
+        }
+        if &response.id != expected_id {
+            return Err(format!(
+                "reply id {:?} does not match request id {:?}",
+                response.id, expected_id
+            ));
+        }
         match (response.result, response.error) {
             (Some(result), None) => Ok(result),
             (None, Some(error)) => Err(error.message),
@@ -103,6 +129,7 @@ fn round_trip(socket: &Path, line: &str, timeout: Duration) -> Result<Value, Str
 pub(crate) struct ServerLink {
     child: Child,
     socket: PathBuf,
+    directory: PathBuf,
     client: FaceClient,
 }
 
@@ -110,15 +137,22 @@ impl ServerLink {
     /// Start `binary` with `--socket <path>` and wait until it answers a health
     /// call on that socket.
     fn spawn(binary: &Path) -> Result<Self, String> {
-        let socket = temporary_socket_path();
-        let mut child = Command::new(binary)
+        let directory = create_socket_directory()?;
+        let socket = directory.join("server.sock");
+        let mut child = match Command::new(binary)
             .arg("--socket")
             .arg(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|error| format!("spawn {}: {error}", binary.display()))?;
+        {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&directory);
+                return Err(format!("spawn {}: {error}", binary.display()));
+            }
+        };
         let client = FaceClient::new(socket.clone());
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -127,30 +161,47 @@ impl ServerLink {
                 Value::Object(Default::default()),
                 PROBE_TIMEOUT,
             ) {
-                Ok(_) => {
-                    return Ok(Self {
-                        child,
-                        socket,
-                        client,
-                    });
-                }
+                Ok(_) => match child.try_wait() {
+                    Ok(None) => {
+                        // The child logged its startup line before answering; no
+                        // further stderr is expected, so the pipe can be closed.
+                        let _ = child.stderr.take();
+                        return Ok(Self {
+                            child,
+                            socket,
+                            directory,
+                            client,
+                        });
+                    }
+                    Ok(Some(status)) => {
+                        let stderr = read_stderr(&mut child);
+                        clean_up_socket(&socket, &directory);
+                        return Err(exit_message(binary, status, &stderr));
+                    }
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        clean_up_socket(&socket, &directory);
+                        return Err(format!("waiting for {}: {error}", binary.display()));
+                    }
+                },
                 Err(error) => {
                     if let Ok(Some(status)) = child.try_wait() {
-                        let _ = std::fs::remove_file(&socket);
-                        return Err(format!(
-                            "{} exited before its socket was ready ({status})",
-                            binary.display()
-                        ));
+                        let stderr = read_stderr(&mut child);
+                        clean_up_socket(&socket, &directory);
+                        return Err(exit_message(binary, status, &stderr));
                     }
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
-                        let _ = std::fs::remove_file(&socket);
+                        let stderr = read_stderr(&mut child);
+                        clean_up_socket(&socket, &directory);
                         return Err(format!(
-                            "{} did not answer on {} within {}s: {error}",
+                            "{} did not answer on {} within {}s: {error}{}",
                             binary.display(),
                             socket.display(),
-                            READY_TIMEOUT.as_secs()
+                            READY_TIMEOUT.as_secs(),
+                            stderr_suffix(&stderr)
                         ));
                     }
                     std::thread::sleep(Duration::from_millis(25));
@@ -168,12 +219,37 @@ impl Drop for ServerLink {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket);
+        clean_up_socket(&self.socket, &self.directory);
     }
 }
 
-/// A socket path unique to this desktop process, its call and the clock.
-fn temporary_socket_path() -> PathBuf {
+/// Read what the dead child wrote to stderr before it exited.
+fn read_stderr(child: &mut Child) -> String {
+    let mut text = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut text);
+    }
+    text.trim().to_string()
+}
+
+fn exit_message(binary: &Path, status: ExitStatus, stderr: &str) -> String {
+    format!(
+        "{} exited before its socket was ready ({status}){}",
+        binary.display(),
+        stderr_suffix(stderr)
+    )
+}
+
+fn stderr_suffix(stderr: &str) -> String {
+    if stderr.is_empty() {
+        String::new()
+    } else {
+        format!(": {stderr}")
+    }
+}
+
+/// A directory unique to this desktop process, its call and the clock.
+fn temporary_socket_directory() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let serial = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -181,9 +257,44 @@ fn temporary_socket_path() -> PathBuf {
         .map(|elapsed| elapsed.subsec_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!(
-        "kotama-desktop-{}-{nanos}-{serial}.sock",
+        "kotama-desktop-{}-{nanos}-{serial}",
         std::process::id()
     ))
+}
+
+/// Create the directory the child's socket lives in, private on Unix so another
+/// user cannot bind the path first.
+fn create_socket_directory() -> Result<PathBuf, String> {
+    let directory = temporary_socket_directory();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+            .create(&directory)
+            .map_err(|error| format!("socket directory {}: {error}", directory.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(&directory)
+            .map_err(|error| format!("socket directory {}: {error}", directory.display()))?;
+    }
+    Ok(directory)
+}
+
+/// Remove the socket (a named pipe has no filesystem entry on Windows) and its
+/// directory.
+fn clean_up_socket(socket: &Path, directory: &Path) {
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(socket);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = socket;
+    }
+    let _ = std::fs::remove_dir(directory);
 }
 
 /// The sibling `kotama-server` built next to the shell binary.
@@ -197,27 +308,45 @@ fn server_binary() -> Result<PathBuf, String> {
 }
 
 /// The shell's lazy server link: one child for the lifetime of the state.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ServerHost {
-    link: Mutex<Option<ServerLink>>,
+    link: Arc<Mutex<Option<ServerLink>>>,
 }
 
 impl ServerHost {
     /// Ask the child's `kotama.health` and return its result.
     pub(crate) fn health(&self) -> Result<Value, String> {
+        self.health_with(server_binary)
+    }
+
+    fn health_with<I>(&self, locate: I) -> Result<Value, String>
+    where
+        I: Fn() -> Result<PathBuf, String>,
+    {
         let mut guard = self
             .link
             .lock()
             .map_err(|_| "the server link lock is poisoned".to_string())?;
         if guard.is_none() {
-            let binary = server_binary()?;
+            let binary = locate()?;
             *guard = Some(ServerLink::spawn(&binary)?);
         }
-        let link = guard
-            .as_ref()
-            .ok_or_else(|| "the server link is missing".to_string())?;
-        link.client()
-            .request("kotama.health", Value::Object(Default::default()))
+        let result = {
+            let link = guard
+                .as_ref()
+                .ok_or_else(|| "the server link is missing".to_string())?;
+            link.client()
+                .request("kotama.health", Value::Object(Default::default()))
+        };
+        if result.is_err() {
+            let dead = guard
+                .as_mut()
+                .is_some_and(|link| matches!(link.child.try_wait(), Ok(Some(_)) | Err(_)));
+            if dead {
+                guard.take();
+            }
+        }
+        result
     }
 }
 
@@ -227,8 +356,17 @@ mod tests {
     use plana::jsonrpc::unix_transport::JsonRpcServer;
     use serde_json::json;
 
-    /// A one-connection local server that answers each accepted line with `reply`.
+    /// A local server that answers each accepted line with one prepared reply.
     fn mock_server(path: PathBuf, replies: Vec<Value>) -> std::thread::JoinHandle<()> {
+        mock_server_echo(path, replies, true)
+    }
+
+    /// As [`mock_server`], with `echo_id` letting a reply keep its own id.
+    fn mock_server_echo(
+        path: PathBuf,
+        replies: Vec<Value>,
+        echo_id: bool,
+    ) -> std::thread::JoinHandle<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -248,7 +386,9 @@ mod tests {
                     let request: JsonRpcRequest =
                         serde_json::from_str(&line).expect("request JSON");
                     let mut response = reply;
-                    response["id"] = json!(request.id);
+                    if echo_id {
+                        response["id"] = json!(request.id);
+                    }
                     transport
                         .write_line(&response.to_string())
                         .await
@@ -259,12 +399,29 @@ mod tests {
     }
 
     fn socket_path(name: &str) -> PathBuf {
-        let path = temporary_socket_path().with_file_name(format!(
+        let path = temporary_socket_directory().with_file_name(format!(
             "kotama-desktop-test-{}-{name}.sock",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    /// The `kotama-server` binary built into the same target directory, when the
+    /// test runs under a target where it was built (the desktop gate builds it).
+    fn built_server_binary() -> Option<PathBuf> {
+        let executable = std::env::current_exe().ok()?;
+        let name = format!("kotama-server{}", std::env::consts::EXE_SUFFIX);
+        executable
+            .ancestors()
+            .filter(|ancestor| {
+                matches!(
+                    ancestor.file_name().and_then(|name| name.to_str()),
+                    Some("debug") | Some("release")
+                )
+            })
+            .map(|ancestor| ancestor.join(&name))
+            .find(|candidate| candidate.is_file())
     }
 
     #[test]
@@ -302,6 +459,62 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_with_both_result_and_error_or_neither_is_refused() {
+        let path = socket_path("shape");
+        let server = mock_server(
+            path.clone(),
+            vec![
+                json!({"jsonrpc": "2.0", "result": {"sessions": 0}, "error": {"code": -1, "message": "bad"}}),
+                json!({"jsonrpc": "2.0"}),
+            ],
+        );
+        let client = FaceClient::new(path.clone());
+        let both = client
+            .request("kotama.health", json!({}))
+            .expect_err("both cannot be accepted");
+        assert!(both.contains("both a result and an error"), "{both}");
+        let neither = client
+            .request("kotama.health", json!({}))
+            .expect_err("neither cannot be accepted");
+        assert!(
+            neither.contains("neither a result nor an error"),
+            "{neither}"
+        );
+        server.join().expect("mock server joins");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_reply_with_another_json_rpc_version_or_id_is_refused() {
+        let path = socket_path("version");
+        let server = mock_server(
+            path.clone(),
+            vec![json!({"jsonrpc": "1.0", "result": {"sessions": 0}})],
+        );
+        let client = FaceClient::new(path.clone());
+        let version = client
+            .request("kotama.health", json!({}))
+            .expect_err("a wrong version is refused");
+        assert!(version.contains("version"), "{version}");
+        server.join().expect("mock server joins");
+        let _ = std::fs::remove_file(&path);
+
+        let path = socket_path("id");
+        let server = mock_server_echo(
+            path.clone(),
+            vec![json!({"jsonrpc": "2.0", "id": "other", "result": {"sessions": 0}})],
+            false,
+        );
+        let client = FaceClient::new(path.clone());
+        let id = client
+            .request("kotama.health", json!({}))
+            .expect_err("a wrong id is refused");
+        assert!(id.contains("does not match request id"), "{id}");
+        server.join().expect("mock server joins");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn a_missing_socket_is_an_error_not_a_hang() {
         let path = socket_path("missing");
         let client = FaceClient::new(path);
@@ -332,20 +545,47 @@ mod tests {
         assert!(error.contains("exited"), "{error}");
     }
 
-    /// When the sibling server binary was built too (the workspace build does),
-    /// the whole link runs: spawn, wait for health, request, drop and clean up.
+    #[cfg(unix)]
+    #[test]
+    fn an_early_exit_reports_the_childs_stderr() {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo boom >&2; exit 3"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run a noisy child");
+        let status = child.wait().expect("wait for the noisy child");
+        let stderr = read_stderr(&mut child);
+        let message = exit_message(Path::new("fake-server"), status, &stderr);
+        assert!(message.contains("exited"), "{message}");
+        assert!(message.contains("boom"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_early_exit_without_stderr_does_not_add_a_colon() {
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 3"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run a silent child");
+        let status = child.wait().expect("wait for the silent child");
+        let stderr = read_stderr(&mut child);
+        let message = exit_message(Path::new("fake-server"), status, &stderr);
+        assert!(message.contains("exited"), "{message}");
+        assert!(message.ends_with("(exit status: 3)"), "{message}");
+    }
+
+    /// When the sibling server binary was built too, the whole link runs: spawn,
+    /// wait for health, request, drop and clean up.
     #[test]
     fn the_link_spawns_the_real_server_and_reads_health_when_it_is_built() {
-        let executable = std::env::current_exe().expect("current executable");
-        let Some(debug_dir) = executable.parent().and_then(Path::parent) else {
+        let Some(binary) = built_server_binary() else {
             return;
         };
-        let binary = debug_dir.join(format!("kotama-server{}", std::env::consts::EXE_SUFFIX));
-        if !binary.is_file() {
-            return;
-        }
+        println!("server link test: using {}", binary.display());
         let link = ServerLink::spawn(&binary).expect("the server answers on its socket");
         let socket = link.socket.clone();
+        let directory = link.directory.clone();
         let result = link
             .client()
             .request("kotama.health", json!({}))
@@ -353,6 +593,52 @@ mod tests {
         assert_eq!(result, json!({"sessions": 0}));
         drop(link);
         assert!(!socket.exists(), "the dropped link removes its socket");
+        assert!(
+            !directory.exists(),
+            "the dropped link removes its directory"
+        );
+    }
+
+    /// A child that dies after it was ready is cleared on the next request, so
+    /// the call after that starts a fresh child instead of failing forever.
+    #[test]
+    fn a_dead_child_is_replaced_on_the_next_call_when_the_server_is_built() {
+        let Some(binary) = built_server_binary() else {
+            return;
+        };
+        let host = ServerHost::default();
+        let first = host
+            .health_with(|| Ok(binary.clone()))
+            .expect("the first child answers");
+        assert_eq!(first, json!({"sessions": 0}));
+        {
+            let mut guard = host.link.lock().expect("link lock");
+            let link = guard.as_mut().expect("a live child");
+            let _ = link.child.kill();
+            let _ = link.child.wait();
+        }
+        let failed = host
+            .health_with(|| Ok(binary.clone()))
+            .expect_err("the dead child cannot answer");
+        assert!(failed.contains("connect"), "{failed}");
+        assert!(
+            host.link.lock().expect("link lock").is_none(),
+            "the dead link is dropped, not cached"
+        );
+        let second = host
+            .health_with(|| Ok(binary.clone()))
+            .expect("the next call spawns a fresh child");
+        assert_eq!(second, json!({"sessions": 0}));
+    }
+
+    #[test]
+    fn a_missing_binary_is_not_cached_as_a_poison_pill() {
+        let host = ServerHost::default();
+        let error = host
+            .health_with(|| Err("no server binary here".to_string()))
+            .expect_err("a missing binary is an error");
+        assert!(error.contains("no server binary here"), "{error}");
+        assert!(host.link.lock().expect("link lock").is_none());
     }
 
     #[test]

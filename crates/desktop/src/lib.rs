@@ -138,10 +138,13 @@ fn hex_command(path: String, rva: Option<String>, len: Option<usize>) -> Result<
 ///
 /// Private for the same reason as [`cfg_command`]; the wire name is `server_health`.
 #[tauri::command(rename_all = "snake_case", rename = "server_health")]
-fn server_health_command(
+async fn server_health_command(
     state: tauri::State<'_, server::ServerHost>,
 ) -> Result<serde_json::Value, String> {
-    state.health()
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || host.health())
+        .await
+        .map_err(|error| format!("server health task: {error}"))?
 }
 
 /// Register the commands on any builder. `run` hands it the real runtime's

@@ -158,6 +158,19 @@ mod tests {
     }
 
     #[test]
+    fn a_second_socket_flag_is_refused() {
+        let args = vec![
+            "--socket".to_string(),
+            "/tmp/a.sock".to_string(),
+            "--socket".to_string(),
+            "/tmp/b.sock".to_string(),
+        ];
+        assert!(parse_args(&args)
+            .unwrap_err()
+            .contains("--socket given twice"));
+    }
+
+    #[test]
     fn help_and_unknown_arguments() {
         assert_eq!(parse_args(&["--help".to_string()]), Ok(Command::Help));
         assert!(parse_args(&["--bogus".to_string()])
