@@ -767,9 +767,7 @@ mod tests {
     async fn serve_local_restores_the_parent_mode_when_the_bind_fails() {
         use std::os::unix::fs::PermissionsExt;
         let registry = Arc::new(Registry::new());
-        let parent = std::env::current_dir()
-            .expect("cwd")
-            .join(format!("kotama-local-fail-{}", std::process::id()));
+        let parent = std::env::temp_dir().join(format!("kotama-local-fail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir(&parent).expect("creates the parent");
         std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
@@ -788,6 +786,35 @@ mod tests {
             0o700
         );
         let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// bind 失败且父目录是新建的：plana 建出 0o777 的目录后 bind 失败，本面把它收紧到 0o700。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_restricts_a_new_parent_directory_when_the_bind_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let base =
+            std::env::temp_dir().join(format!("kotama-local-newfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(&base).expect("creates the base");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700))
+            .expect("chmods the base");
+        let parent = base.join("nested");
+        let path = parent.join(format!("{}.sock", "a".repeat(120)));
+        let error = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect_err("a path that long cannot bind");
+        assert!(matches!(error, ServeError::Socket(_)), "{error}");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("nested parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// plana 的绑定会把父目录与 socket 都 chmod 0o777；本面恢复父目录原模式，
