@@ -7,10 +7,11 @@
 //! here, the MCP methods - the `initialize` / `ping` handshake and `tools/list`
 //! from [`crate::mcp_face`], `tools/call` from [`crate::mcp_call`] - are
 //! registered under their protocol names beside the `kotama.` ones; the line face
-//! (`face`, which both the socket and stdio run) routes the same names to the
-//! same functions. No router is written here. The bind policy is the line face's,
-//! unchanged: loopback and private ranges by default, a public address only when
-//! named.
+//! (`face` - the stdio loop and the local socket both call its `handle`) routes
+//! the same names to the same functions. No router is written here. The bind
+//! policy is this HTTP listener's: loopback and private ranges by default, a
+//! public address only when named; the local socket face binds no network address
+//! and does not consult it.
 //!
 //! What differs from the line face is plana's router, not this crate: a malformed
 //! body is an HTTP 400 rather than a `-32700` envelope, and a notification is
@@ -241,7 +242,7 @@ mod tests {
     /// and called it the HTTP face.) This goes over a socket, so it is the route
     /// that is pinned, not a helper beside it.
     #[tokio::test]
-    async fn a_notification_is_answered_with_a_null_id_unlike_the_tcp_face() {
+    async fn a_notification_is_answered_with_a_null_id_unlike_the_line_face() {
         let registry = Arc::new(Registry::new());
         let server = serve_http(
             Arc::clone(&registry),
@@ -377,8 +378,8 @@ mod tests {
         server.shutdown().await;
     }
 
-    /// Dropping the server stops it, and `shutdown` waits for it - the line face's
-    /// two guarantees, on this face too.
+    /// Dropping the server stops it, and `shutdown` waits for it - on this face
+    /// `shutdown` also drains in-flight HTTP requests.
     #[tokio::test]
     async fn dropping_stops_and_shutdown_waits() {
         let registry = Arc::new(Registry::new());
@@ -416,7 +417,7 @@ mod tests {
     /// face itself, so a method dropped from the list fails here instead of only
     /// in review. The face is asked through `handle`, which never reads `METHODS`.
     #[tokio::test]
-    async fn the_table_covers_every_method_the_tcp_face_routes() {
+    async fn the_table_covers_every_method_the_line_face_routes() {
         // Exact, in order: a name added here that `dispatch` does not route, or a
         // route added to `dispatch` without a name here passes every test: Rust
         // has no reflectable arm table, so that direction is kept by the note on
@@ -432,11 +433,11 @@ mod tests {
         for method in ["health", "audit", "reference", "authorize"] {
             let name = format!("kotama.{method}");
             // The line face knows it: anything but -32601.
-            let tcp =
+            let answer =
                 crate::face::handle(&registry, &line.replace("HEALTH", method)).expect("answered");
-            let tcp: Value = serde_json::from_str(&tcp).expect("json");
+            let answer: Value = serde_json::from_str(&answer).expect("json");
             assert_ne!(
-                tcp["error"]["code"],
+                answer["error"]["code"],
                 json!(-32601),
                 "{name}: the line face routes it"
             );
@@ -487,6 +488,8 @@ mod tests {
     }
 
     /// The policy gates the HTTP face before anything is bound.
+    ///
+    /// mutate: M3 (the bind happens before the policy is consulted).
     #[tokio::test]
     async fn a_public_address_is_refused_before_any_bind() {
         let error = serve_http(

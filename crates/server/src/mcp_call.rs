@@ -3390,22 +3390,24 @@ mod tests {
         // The body bound is the next discovered function's start - the live
         // rule; the file path uses section_at for the same "where does this
         // function end" question.
-        let full = tool_json(
+        let rva_num = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
+        // `func_list` pages at 256 rows; ask past the chosen rva instead of
+        // assuming the whole table fits on one page (it does not once the
+        // module grows past it).
+        let after = tool_json(
             &tools_call(
                 &registry,
-                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id } }),
+                &json!({ "name": "func_list", "arguments": { "session_id": id, "module_id": module_id, "next": rva } }),
             )
             .expect("lists"),
         );
-        let rva_num = u64::from_str_radix(rva.trim_start_matches("0x"), 16).expect("an rva");
-        let bound = full["functions"]
+        let bound = after["functions"]
             .as_array()
             .expect("rows")
-            .iter()
-            .filter_map(|row| {
+            .first()
+            .and_then(|row| {
                 u64::from_str_radix(row["rva"].as_str()?.trim_start_matches("0x"), 16).ok()
             })
-            .find(|next| *next > rva_num)
             .expect("a later function");
         let limit = u64::from_str_radix(
             page["function"]["bounds"]["limit"]

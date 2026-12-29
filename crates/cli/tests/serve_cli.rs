@@ -85,6 +85,8 @@ fn serve_refuses_bad_arguments_by_name() {
         (vec!["--http"], "needs an address"),
         (vec!["--http", "nope"], "not host:port"),
         (vec!["--socket"], "needs a path"),
+        (vec!["--socket", ""], "needs a path"),
+        (vec!["--socket", "--stdio"], "needs a path"),
         (vec!["--tcp"], "unknown serve argument"),
     ] {
         let output = kotama().arg("serve").args(&args).output().expect("runs");
@@ -116,7 +118,7 @@ fn serve_help_is_the_usage() {
 /// names the port, a POST reaches the MCP dispatch, and SIGINT stops it with
 /// exit 0 (sent for real with `kill -INT`, and the exit status asserted).
 ///
-/// MUT:http-arm-uncovered (dropping `stdio = false` makes `--http` run stdio
+/// MUT:http-arm-uncovered (making `--http` set `Target::Stdio` makes it run stdio
 /// instead, the serving line never comes, and the read reddens on its timeout)
 #[test]
 fn serve_http_refuses_a_public_address_and_serves_loopback() {

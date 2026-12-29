@@ -18,7 +18,9 @@
 //!
 //! `--socket <path>` binds plana's local socket: a Unix-domain socket on Unix and
 //! a named pipe on Windows, through the interprocess listener. It binds no TCP
-//! address, so the bind policy is not asked.
+//! address, so the bind policy is not asked. The path must not already exist; on
+//! Unix the socket is left 0o600 and the parent directory's previous mode is
+//! restored after the bind.
 //!
 //! The transports share the answers, not the plumbing: stdio runs the line loop
 //! to `face::handle`, the local socket runs the same `handle` over plana's
@@ -45,8 +47,9 @@ pub const USAGE: &str = concat!(
 );
 
 /// Run `serve`. The stdio transport returns when stdin ends; the HTTP and socket
-/// ones serve until Ctrl-C and then shut down gracefully, returning only on a
-/// failed start.
+/// ones serve until Ctrl-C, returning only on a failed start. HTTP's shutdown
+/// drains in-flight requests; the socket stops accepting and does not join open
+/// connections.
 pub fn run(args: &[String]) -> ExitCode {
     let mut target = Target::Stdio;
     let mut index = 0;
@@ -76,7 +79,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     eprintln!("kotama: --socket needs a path");
                     return ExitCode::from(2);
                 };
-                if next.is_empty() {
+                if next.is_empty() || next.starts_with('-') {
                     eprintln!("kotama: --socket needs a path");
                     return ExitCode::from(2);
                 }
@@ -143,6 +146,7 @@ fn multi_thread_runtime() -> Result<tokio::runtime::Runtime, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Serve HTTP until Ctrl-C; `shutdown` drains requests already in flight.
 async fn serve_on_http(
     registry: Arc<Registry>,
     address: SocketAddr,
@@ -161,6 +165,8 @@ async fn serve_on_http(
     ExitCode::SUCCESS
 }
 
+/// Serve the local socket until Ctrl-C; `shutdown` stops the accept loop and open
+/// connection tasks end when the runtime drops.
 async fn serve_on_socket(registry: Arc<Registry>, path: PathBuf) -> ExitCode {
     let server = match serve_local(registry, &path).await {
         Ok(server) => server,
@@ -175,16 +181,16 @@ async fn serve_on_socket(registry: Arc<Registry>, path: PathBuf) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Serve until the process is interrupted; then stop accepting and let requests
-/// in flight finish. A signal that is not Ctrl-C (a kill) ends the process
-/// without reaching the graceful path, which is right: there is nothing the
-/// face owes a caller at that point.
+/// Wait for Ctrl-C; if the handler cannot be installed, serve until killed. What
+/// shutdown does to work in flight is the caller's: HTTP drains it, the local
+/// socket stops accepting and leaves open connections to the runtime drop.
 async fn wait_for_ctrl_c() {
     if tokio::signal::ctrl_c().await.is_err() {
         eprintln!("kotama: serve: cannot listen for Ctrl-C; serving until killed");
         std::future::pending::<()>().await;
     }
 }
+
 /// The registry `serve` starts from: an empty one carrying the configured cap.
 fn registry_from(config: &ServiceConfig) -> Registry {
     Registry::with_parse_cache_cap(config.parse_cache_bytes)
