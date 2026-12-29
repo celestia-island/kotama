@@ -3,8 +3,9 @@
 //! request `kotama cfg` would build, and that the wiring reaches the CLI.
 
 use crate::params::{
-    functions_path, hex_request, pseudo_request, request_from, ArgError, CfgArgs, FunctionsArgs,
-    HexArgs, PseudoArgs,
+    functions_path, hex_request, pseudo_request, request_from, scan_next_request,
+    scan_start_request, ArgError, CfgArgs, FunctionsArgs, HexArgs, PseudoArgs, ScanNextArgs,
+    ScanStartArgs,
 };
 use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
@@ -713,4 +714,148 @@ fn invoke_reaches_the_server_health_command() {
             );
         }
     }
+}
+
+#[test]
+fn scan_start_maps_each_kind_to_its_wire_value() {
+    let parse = |kind: &str, value: &str| {
+        scan_start_request(&ScanStartArgs {
+            pid: " 42 ".to_string(),
+            kind: kind.to_string(),
+            value: value.to_string(),
+        })
+        .expect("parses")
+    };
+    assert_eq!(parse("u32", "0x10").pid, 42);
+    assert_eq!(parse("u32", "0x10").value, serde_json::json!(16));
+    assert_eq!(parse("u32", "7").value, serde_json::json!(7));
+    assert_eq!(parse("i32", "-24").value, serde_json::json!(-24));
+    assert_eq!(
+        parse("u64", "0xffffffffffffffff").value,
+        serde_json::json!("0xffffffffffffffff")
+    );
+    assert_eq!(parse("f32", "1.5").value, serde_json::json!(1.5));
+    assert_eq!(parse("bytes", "0a0b").value, serde_json::json!("0a0b"));
+}
+
+#[test]
+fn scan_start_refuses_bad_pid_kind_and_values() {
+    let request = |pid: &str, kind: &str, value: &str| {
+        scan_start_request(&ScanStartArgs {
+            pid: pid.to_string(),
+            kind: kind.to_string(),
+            value: value.to_string(),
+        })
+    };
+    for pid in ["", "0", "-1", "abc"] {
+        assert!(
+            matches!(request(pid, "u32", "1"), Err(ArgError::BadPid(_))),
+            "pid {pid:?} is refused"
+        );
+    }
+    assert!(matches!(
+        request("42", "i64", "1"),
+        Err(ArgError::BadScanKind(_))
+    ));
+    for (kind, value) in [
+        ("u32", "4294967296"),
+        ("i32", "-2147483649"),
+        ("u64", "0x"),
+        ("f32", "inf"),
+        ("bytes", ""),
+    ] {
+        assert!(
+            matches!(
+                request("42", kind, value),
+                Err(ArgError::BadScanValue { .. })
+            ),
+            "{kind} {value:?} is refused"
+        );
+    }
+}
+
+#[test]
+fn scan_next_parses_and_refuses() {
+    let request = |scan_id: &str, kind: &str, times: Option<u32>| {
+        scan_next_request(&ScanNextArgs {
+            scan_id: scan_id.to_string(),
+            kind: kind.to_string(),
+            times,
+        })
+    };
+    let parsed = request(" scan-1 ", "changed", Some(3)).expect("parses");
+    assert_eq!(parsed.scan_id, "scan-1");
+    assert_eq!(parsed.kind, "changed");
+    assert_eq!(parsed.times, Some(3));
+    assert_eq!(
+        request("scan-1", "unchanged", None).expect("parses").times,
+        None
+    );
+    assert!(matches!(
+        request(" ", "changed", None),
+        Err(ArgError::EmptyScanId)
+    ));
+    assert!(matches!(
+        request("scan-1", "same", None),
+        Err(ArgError::BadNarrowKind(_))
+    ));
+    for times in [0, 17] {
+        assert!(
+            matches!(
+                request("scan-1", "changed", Some(times)),
+                Err(ArgError::BadTimes(_))
+            ),
+            "times {times} is refused"
+        );
+    }
+}
+
+/// The `scan_start` and `scan_next` commands are on the wire under their own
+/// names and reach argument validation before touching the server.
+#[test]
+fn invoke_reaches_the_scan_commands() {
+    use tauri::ipc::InvokeBody;
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::WebviewWindowBuilder;
+
+    let app = crate::register(mock_builder())
+        .build(mock_context(noop_assets()))
+        .expect("mock app should build");
+    let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .expect("mock webview should build");
+    let request = |cmd: &str, body: serde_json::Value| InvokeRequest {
+        cmd: cmd.into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        url: "tauri://localhost".parse().unwrap(),
+        headers: Default::default(),
+        body: InvokeBody::Json(body),
+    };
+    let start_error = get_ipc_response(
+        &webview,
+        request(
+            "scan_start",
+            serde_json::json!({ "pid": "0", "kind": "u32", "value": "1" }),
+        ),
+    )
+    .expect_err("pid 0 is refused before the server");
+    assert!(
+        start_error.to_string().contains("pid wants"),
+        "scan_start is registered: {start_error}"
+    );
+    let next_error = get_ipc_response(
+        &webview,
+        request(
+            "scan_next",
+            serde_json::json!({ "scan_id": "", "kind": "changed" }),
+        ),
+    )
+    .expect_err("an empty scan_id is refused before the server");
+    assert!(
+        next_error.to_string().contains("scan_id is required"),
+        "scan_next is registered: {next_error}"
+    );
 }

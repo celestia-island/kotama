@@ -273,7 +273,7 @@ pub fn tools() -> Vec<Tool> {
             "schema_get",
             Group::Contract,
             None,
-            "Fetch one wire contract's JSON Schema by name: kotama.cfg/1, kotama.functions/1, kotama.pseudo/1 or kotama.hex/1. Answers {schema, version, fields, json_schema} from the contract crate, so schemas need not be inlined into every tool. No session needed.",
+            "Fetch one wire contract's JSON Schema by name: kotama.cfg/1, kotama.functions/1, kotama.pseudo/1, kotama.hex/1 or kotama.scan/1. Answers {schema, version, fields, json_schema} from the contract crate, so schemas need not be inlined into every tool. No session needed.",
             json!({"name": {"type": "string", "description": "contract name, e.g. kotama.cfg/1"}}),
             &["name"],
             false,

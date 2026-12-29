@@ -14,13 +14,14 @@
 #![forbid(unsafe_code)]
 
 pub mod params;
+mod scan;
 mod server;
 
 #[cfg(test)]
 mod tests;
 
 use kotama_cfg::{load_module, project, PageRequest};
-use kotama_contract::{CfgJson, FunctionsJson, HexJson, PseudoJson};
+use kotama_contract::{CfgJson, FunctionsJson, HexJson, PseudoJson, ScanJson};
 use params::request_from;
 
 /// Project one function's control-flow graph as a `kotama.cfg/1` document.
@@ -147,6 +148,48 @@ async fn server_health_command(
         .map_err(|error| format!("server health task: {error}"))?
 }
 
+/// Start a scan on one target pid through the server child.
+///
+/// The frontend calls `invoke("scan_start", { pid, kind, value })`; both
+/// scans and the session open run in the blocking pool. Private like the
+/// other commands; the wire name keeps snake_case.
+#[tauri::command(rename_all = "snake_case", rename = "scan_start")]
+async fn scan_start_command(
+    state: tauri::State<'_, server::ServerHost>,
+    pid: String,
+    kind: String,
+    value: String,
+) -> Result<ScanJson, String> {
+    let request = params::scan_start_request(&params::ScanStartArgs { pid, kind, value })
+        .map_err(|error| error.to_string())?;
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || scan::start(&host, &request))
+        .await
+        .map_err(|error| format!("scan start task: {error}"))?
+}
+
+/// Narrow an existing scan through the server child.
+///
+/// The frontend calls `invoke("scan_next", { scan_id, kind, times? })`.
+#[tauri::command(rename_all = "snake_case", rename = "scan_next")]
+async fn scan_next_command(
+    state: tauri::State<'_, server::ServerHost>,
+    scan_id: String,
+    kind: String,
+    times: Option<u32>,
+) -> Result<ScanJson, String> {
+    let request = params::scan_next_request(&params::ScanNextArgs {
+        scan_id,
+        kind,
+        times,
+    })
+    .map_err(|error| error.to_string())?;
+    let host = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || scan::next(&host, &request))
+        .await
+        .map_err(|error| format!("scan next task: {error}"))?
+}
+
 /// Register the commands on any builder. `run` hands it the real runtime's
 /// default builder; the tests hand it Tauri's `mock_builder` and drive
 /// `invoke` through the same handler — so the registration line itself is
@@ -160,7 +203,9 @@ fn register<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> 
             functions_command,
             pseudo_command,
             hex_command,
-            server_health_command
+            server_health_command,
+            scan_start_command,
+            scan_next_command
         ])
 }
 

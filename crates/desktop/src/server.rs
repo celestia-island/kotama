@@ -330,6 +330,30 @@ impl ServerHost {
     where
         I: Fn() -> Result<PathBuf, String>,
     {
+        self.request_with(locate, "kotama.health", Value::Object(Default::default()))
+    }
+
+    /// Call one `tools/call` tool and return the JSON carried in its text block.
+    pub(crate) fn call_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
+        self.call_tool_with(server_binary, name, arguments)
+    }
+
+    fn call_tool_with<I>(&self, locate: I, name: &str, arguments: Value) -> Result<Value, String>
+    where
+        I: Fn() -> Result<PathBuf, String>,
+    {
+        let raw = self.request_with(
+            locate,
+            "tools/call",
+            serde_json::json!({ "name": name, "arguments": arguments }),
+        )?;
+        unwrap_tool_result(name, &raw)
+    }
+
+    fn request_with<I>(&self, locate: I, method: &str, params: Value) -> Result<Value, String>
+    where
+        I: Fn() -> Result<PathBuf, String>,
+    {
         let mut guard = self
             .link
             .lock()
@@ -342,8 +366,7 @@ impl ServerHost {
             let link = guard
                 .as_ref()
                 .ok_or_else(|| "the server link is missing".to_string())?;
-            link.client()
-                .request("kotama.health", Value::Object(Default::default()))
+            link.client().request(method, params)
         };
         if result.is_err() {
             let dead = guard
@@ -355,6 +378,33 @@ impl ServerHost {
         }
         result
     }
+}
+
+/// The protocol's `CallToolResult` carries the tool's JSON as one text block.
+fn unwrap_tool_result(name: &str, result: &Value) -> Result<Value, String> {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let Some(text) = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|blocks| blocks.first())
+        .and_then(|block| block.get("text"))
+        .and_then(Value::as_str)
+    else {
+        return Err(format!("{name}: the tool result has no text content"));
+    };
+    let parsed: Value = serde_json::from_str(text)
+        .map_err(|error| format!("{name}: the tool result text is not JSON: {error}"))?;
+    if is_error {
+        let message = parsed
+            .get("message")
+            .and_then(Value::as_str)
+            .map_or_else(|| text.to_string(), str::to_string);
+        return Err(message);
+    }
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -693,6 +743,55 @@ mod tests {
             .expect_err("a missing binary is an error");
         assert!(error.contains("no server binary here"), "{error}");
         assert!(host.link.lock().expect("link lock").is_none());
+    }
+
+    #[test]
+    fn a_tool_result_unwraps_its_text_block() {
+        let result = json!({
+            "content": [{ "type": "text", "text": "{\"scan_id\":\"s-1\",\"hits\":[],\"count\":0,\"truncated\":false,\"unreadable_pages\":0}" }],
+            "isError": false
+        });
+        let parsed = unwrap_tool_result("scan_start", &result).expect("unwraps");
+        assert_eq!(parsed["scan_id"], "s-1");
+        assert_eq!(parsed["hits"], json!([]));
+    }
+
+    #[test]
+    fn a_tool_result_flagging_error_is_an_error() {
+        let result = json!({
+            "content": [{ "type": "text", "text": "{\"message\":\"scan failed\"}" }],
+            "isError": true
+        });
+        let error = unwrap_tool_result("scan_start", &result).expect_err("isError is an error");
+        assert_eq!(error, "scan failed");
+    }
+
+    #[test]
+    fn a_tool_result_without_text_or_json_is_refused() {
+        let missing = json!({ "content": [], "isError": false });
+        let error = unwrap_tool_result("scan_start", &missing).expect_err("no text block");
+        assert!(error.contains("no text content"), "{error}");
+        let not_json =
+            json!({ "content": [{ "type": "text", "text": "not json" }], "isError": false });
+        let error = unwrap_tool_result("scan_start", &not_json).expect_err("text is JSON");
+        assert!(error.contains("not JSON"), "{error}");
+    }
+
+    #[test]
+    fn call_tool_with_reaches_the_real_server_when_it_is_built() {
+        let Some(binary) = built_server_binary() else {
+            return;
+        };
+        let host = ServerHost::default();
+        let result = host
+            .call_tool_with(
+                || Ok(binary.clone()),
+                "schema_get",
+                json!({ "name": "kotama.hex/1" }),
+            )
+            .expect("schema_get answers");
+        assert_eq!(result["schema"], "kotama.hex/1");
+        assert_eq!(result["version"], "kotama.hex/1");
     }
 
     #[test]
