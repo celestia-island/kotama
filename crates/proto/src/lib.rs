@@ -78,6 +78,10 @@ pub enum Capability {
     /// 裁决 A）。要 `live_stacks` / `live_trace` 就显式授予这一项。
     #[serde(alias = "Trace")]
     Trace,
+    /// 安装时钟/API 钩子（变速读组）：写类能力，默认不注册；载荷在提供 C ABI 变速体时
+    /// 在握手里声明它，宿主还要在授予里带上它才会调用。
+    #[serde(alias = "Hook")]
+    Hook,
 }
 
 impl Capability {
@@ -95,6 +99,7 @@ impl Capability {
         Self::Inject,
         Self::AllocExec,
         Self::Trace,
+        Self::Hook,
     ];
 }
 
@@ -113,6 +118,7 @@ impl Capability {
             // mutate: M2 (inject named as install-hook)
             Self::Inject => "inject",
             Self::Trace => "trace",
+            Self::Hook => "hook",
         }
     }
 }
@@ -244,6 +250,12 @@ pub enum Request {
         /// 选址提示：想靠近的目标地址。
         near: u64,
     },
+    /// 配置载荷里的单一变速率（读组时钟）：`factor_bits` 是 IEEE-754 f64 的位模式。
+    /// 载荷同时用单调钟与实时钟取锚点，hook 体按单一变速率换算；需要 `Hook` 能力。
+    ScaleClock {
+        /// IEEE-754 f64 的位模式（例如 2.0f64.to_bits()）。
+        factor_bits: u64,
+    },
 }
 
 /// 目标侧 → 宿主的应答。
@@ -276,6 +288,8 @@ pub enum Response {
         /// 基址。
         address: u64,
     },
+    /// 变速率已设置（载荷已取锚点）。
+    ClockScaled,
 }
 
 /// 单帧：请求或应答。
@@ -383,6 +397,20 @@ mod tests {
         let bytes = encode(&answered).expect("encodes");
         assert_eq!(decode(&bytes).expect("decodes"), answered);
     }
+    /// `ScaleClock` / `ClockScaled` 也要原样过线：factor_bits 的 u64 位模式不能被
+    /// 截断/改型（线上名字编码下类型漂移不可见）。
+    #[test]
+    fn the_scale_clock_variants_round_trip_with_their_payload() {
+        let asked = Frame::Request(Request::ScaleClock {
+            factor_bits: 2.0f64.to_bits(),
+        });
+        let bytes = encode(&asked).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), asked);
+        let answered = Frame::Response(Response::ClockScaled);
+        let bytes = encode(&answered).expect("encodes");
+        assert_eq!(decode(&bytes).expect("decodes"), answered);
+    }
+
     /// 已出货的 Windows C agent 在握手里硬编码 PascalCase 能力名；它的真实字节
     /// （msgpack：`81 a8 "Response" 81 a8 "HelloAck" 93 03 01 92 ab "ListModules" aa "ReadMemory"`）
     /// 必须仍然解得开。这条 fixture 是手抄的字节，不是用当前编码器现造的——
@@ -438,6 +466,7 @@ mod tests {
         // read-only set, but it is on the wire and must not drift.
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
         assert_eq!(Capability::AllocExec.as_str(), "alloc-exec");
+        assert_eq!(Capability::Hook.as_str(), "hook");
         // Not read-only: stopping the target's threads is its own grant (2026-12-23).
         assert_eq!(Capability::Trace.as_str(), "trace");
     }
@@ -456,6 +485,7 @@ mod tests {
             Capability::Freeze,
             Capability::Inject,
             Capability::Trace,
+            Capability::Hook,
         ] {
             assert!(
                 !READ_ONLY_CAPABILITIES.contains(&capability),
@@ -561,6 +591,7 @@ mod tests {
             Capability::Inject,
             Capability::AllocExec,
             Capability::Trace,
+            Capability::Hook,
         ];
         for capability in every {
             assert!(
