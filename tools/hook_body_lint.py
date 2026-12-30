@@ -44,11 +44,13 @@ HOOK_BODIES = [
 # The crate rule for a hook body (AGENTS.md, payload section): no allocation,
 # no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
 HOOK_BODY_FORBIDDEN = [
-    "String", "Vec", "Box", "format!", "to_string", "to_owned", "collect", "malloc", "realloc", "free",
-    "Mutex", "RwLock", "lock(", "AtomicBool", "pthread_mutex",
-    "read(", "write(", "open(", "printf", "fprintf", "File", "std::io",
+    "String", "Vec", "vec!", "Box", "format!", "to_string", "to_owned", "to_vec", "collect",
+    "malloc", "realloc", "free",
+    "Mutex", "RwLock", "Condvar", "mpsc", "lock(", "AtomicBool", "pthread_mutex",
+    "read(", "write(", "write!", "writeln!", "open(", "printf", "fprintf", "println!", "eprintln!", "dbg!",
+    "File", "std::io", "thread::", "spawn(",
     "sleep(", "pause(", "nanosleep(", "wait(", "join(", "recv(", "send(",
-    "panic!", "unwrap(", "expect(", "assert",
+    "panic!", "unreachable!", "todo!", "unimplemented!", "unwrap(", "expect(", "assert",
 ]
 
 SPEED_HOOKS = [
@@ -75,6 +77,15 @@ def slice_body(text: str, signature: str) -> str | None:
     return None if end == -1 else text[start:end]
 
 
+def forbidden_pattern(call: str) -> str:
+    # `\\b<call>\\b` never bit on a call written with its punctuation: `format!(`
+    # has no word boundary between `!` and `(`, and `lock(x)` has none between
+    # `(` and `x`. A call that ends in `(` or `!` is already a whole token; any
+    # other call must simply not run on into a longer identifier (`Strings`).
+    tail = "" if call.endswith(("(", "!")) else r"(?![A-Za-z0-9_])"
+    return r"\b" + re.escape(call) + tail
+
+
 def main() -> int:
     violations = 0
     for rel, signature, forbidden in HOOK_BODIES:
@@ -85,7 +96,7 @@ def main() -> int:
             print(f"FAIL {rel}: cannot slice {signature!r} — the row is stale")
             violations += 1
             continue
-        hits = [call for call in forbidden if re.search(r"\b" + re.escape(call) + r"\b", body)]
+        hits = [call for call in forbidden if re.search(forbidden_pattern(call), body)]
         if hits:
             print(f"FAIL {rel} {signature!r}: forbidden {hits}")
             violations += 1
