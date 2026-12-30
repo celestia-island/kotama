@@ -74,7 +74,7 @@
     {
       "name": "M11 a bad line is silently accepted",
       "file": "m",
-      "find": "            // mutate: M11 (a bad line is silently accepted)\n            Err(_) => {\n                let _ = writeln!(\n                    std::io::stderr(),\n                    \"kotama: not a factor: {text:?} (one positive number per line)\"\n                );\n            }",
+      "find": "            Err(_) => {\n                let _ = writeln!(\n                    std::io::stderr(),\n                    \"kotama: not a factor: {text:?} (one positive number per line)\"\n                );\n            }",
       "repl": "            _ => {}"
     }
   ]
