@@ -35,14 +35,12 @@ HOOK_BODIES = [
     ),
 ]
 
-# The payload's speed hook bodies (#330 read group, #336 wait group) run on
-# the target's own threads inside the hooked call: the crate rule forbids
-# allocation, locking, I/O and blocking there, and the bodies are written
-# against raw syscalls and statics only. The list below spells that rule out
-# so a `String`, a `Mutex` or a `panic!` sneaking in is a red row, not a
-# review memory. Shared by all five rows.
 # The crate rule for a hook body (AGENTS.md, payload section): no allocation,
 # no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
+# The payload's speed hook bodies (#330 read group, #336 wait group) run on the
+# target's own threads inside the hooked call, so the list below spells that
+# rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the five
+# rows is a red row, not a review memory.
 HOOK_BODY_FORBIDDEN = [
     "String", "Vec", "vec!", "Box", "format!", "to_string", "to_owned", "to_vec", "collect",
     "malloc", "realloc", "free",

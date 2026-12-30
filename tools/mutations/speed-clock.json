@@ -32,7 +32,7 @@
       "name": "M23 a foreign clock id is scaled like the monotonic one",
       "file": "c",
       "find": "            other => real_ns(other),",
-      "repl": "            other => virtual_monotonic_ns(snap).map(|_| real_ns(other).unwrap_or(0)),"
+      "repl": "            other => virtual_monotonic_ns(snap),"
     },
     {
       "name": "M24 the remainder is dropped instead of carried",

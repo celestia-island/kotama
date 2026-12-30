@@ -117,9 +117,9 @@ mod imp {
         if snap.factor == 1.0 {
             return Ok(current);
         }
-        let anchor = snap.mono0 as f64;
         // mutate: M20 (the monotonic reading is not scaled) / M21 (the monotonic
         // reading is scaled from the realtime anchor).
+        let anchor = snap.mono0 as f64;
         Ok((anchor + snap.factor * (current as f64 - anchor)) as i64)
     }
 
