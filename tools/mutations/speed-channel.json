@@ -17,6 +17,12 @@
       "repl": "        if false {"
     },
     {
+      "name": "M31 the boot token is not compared",
+      "file": "s",
+      "find": "        if hooks.pid != pid || hooks.boot_token != boot_token {",
+      "repl": "        if hooks.pid != pid {"
+    },
+    {
       "name": "M32 a payload in another process is bound anyway",
       "file": "s",
       "find": "        if reported != expected {",

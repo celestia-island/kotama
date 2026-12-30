@@ -1785,7 +1785,6 @@ mod tests {
     }
 
     /// 并发改 factor 不会把帧写坏：每条 `ScaleClock` 都得到自己的 `ClockScaled`。
-    /// 并发改 factor 不会把帧写坏：每条 `ScaleClock` 都得到自己的 `ClockScaled`。
     #[test]
     fn concurrent_rescales_keep_the_frames_whole() {
         let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
@@ -1826,6 +1825,36 @@ mod tests {
         let mut expected: Vec<f64> = (0..32u32).map(|i| 1.0 + f64::from(i) * 0.25).collect();
         expected.sort_by(f64::total_cmp);
         assert_eq!(answered, expected, "every factor went out exactly once");
+    }
+
+    /// The boot token is compared too: hooks recorded under the same pid but
+    /// another boot token (the pid was reused) are refused before the stream
+    /// is touched.
+    ///
+    /// mutate: M31 (the boot token is not compared)
+    #[test]
+    fn a_channel_refuses_hooks_recorded_under_another_boot_token() {
+        let session = std::sync::Arc::new(
+            Session::with_write(TargetProcess::open(std::process::id() as i32).expect("open self"))
+                .expect("with_write self"),
+        );
+        let boot_token = session.process().boot_token().to_string();
+        let hooks = InstalledClockHooks {
+            hooks: Vec::new(),
+            restores: Vec::new(),
+            factor: 1.0,
+            pid: std::process::id() as i32,
+            boot_token: format!("{boot_token}-reused"),
+        };
+        let stream = Duplex::framed(&[Response::Identity {
+            pid: std::process::id(),
+        }]);
+        let error = SpeedChannel::adopt(stream, identifying_handshake(), session, hooks)
+            .expect_err("a reused pid's hooks are refused");
+        assert!(
+            error.to_string().contains("refusing to adopt them"),
+            "{error}"
+        );
     }
 
     /// A `Send` stream with pre-framed replies: reads come from the prepared

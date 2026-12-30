@@ -14,8 +14,8 @@
     {
       "name": "M1 the factor is forwarded as 1",
       "file": "m",
-      "find": "                &session,\n                factor,\n            )\n        })();",
-      "repl": "                &session,\n                f64::min(factor, 1.0),\n            )\n        })();"
+      "find": "        kotama_host::speed::install_clock_speed(&mut launched.stream, &handshake, &session, factor);",
+      "repl": "        kotama_host::speed::install_clock_speed(&mut launched.stream, &handshake, &session, 1.0);"
     },
     {
       "name": "M2 the report drops its hooks",
@@ -64,6 +64,18 @@
       "file": "h",
       "find": "            let _ = child.kill();\n            let _ = child.wait();\n            let _ = std::fs::remove_file(&socket);\n            return Err(HostError::Proc(format!(",
       "repl": "            let _ = std::fs::remove_file(&socket);\n            return Err(HostError::Proc(format!("
+    },
+    {
+      "name": "M10 the rescaled factor is not echoed",
+      "file": "m",
+      "find": "                    let _ = writeln!(std::io::stderr(), \"kotama: factor {factor}\");",
+      "repl": "                    let _ = factor;"
+    },
+    {
+      "name": "M11 a bad line is silently accepted",
+      "file": "m",
+      "find": "            // mutate: M11 (a bad line is silently accepted)\n            Err(_) => {\n                let _ = writeln!(\n                    std::io::stderr(),\n                    \"kotama: not a factor: {text:?} (one positive number per line)\"\n                );\n            }",
+      "repl": "            _ => {}"
     }
   ]
 }
