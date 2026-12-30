@@ -42,6 +42,7 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("gettimeofday", "scale-gettimeofday"),
     ("time", "scale-time"),
     ("nanosleep", "scale-nanosleep"),
+    // mutate: M9 (the table drops the wait group's usleep row).
     ("usleep", "scale-usleep"),
 ];
 
@@ -100,6 +101,7 @@ fn hook_body_for(api: &str) -> Option<&'static str> {
 }
 
 fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), HostError> {
+    // mutate: M1 (a non-ELF x86_64 target passes) / M2 (a 32-bit ELF64 target passes).
     if arch == Arch::X86_64 && container == Container::Elf64 {
         Ok(())
     } else {
@@ -193,6 +195,7 @@ where
             )));
         };
         let body = wire::resolve_hook_body(stream, handshake, body_name)?;
+        // mutate: M3 (an empty hook body is written into its slot instead of being refused).
         if body == 0 {
             return Err(HostError::Proc(format!(
                 "payload resolved an empty hook body for {}",
@@ -222,6 +225,7 @@ where
             ))
         })?;
         let previous = u64::from_le_bytes(original);
+        // mutate: M10 (an already-redirected slot is accepted and overwritten).
         if previous == body {
             return Err(HostError::Proc(format!(
                 "clock API {} already points at its hook body at {slot:#x}; remove the installed hooks before reinstalling",
@@ -240,6 +244,7 @@ where
     let boot_token = session.process().boot_token().to_owned();
     let mut installed_hooks = Vec::with_capacity(hooks.len());
     let mut installed_restores = Vec::with_capacity(restores.len());
+    // mutate: M4 (the factor is sent before the slots are written).
     for (info, restore) in hooks.into_iter().zip(restores) {
         if let Err(error) = session.write_bytes(info.slot, &info.body.to_le_bytes()) {
             let rollback = restore_all(session, &installed_restores);
@@ -252,6 +257,7 @@ where
         installed_hooks.push(info);
         installed_restores.push(restore);
     }
+    // mutate: M5 (a refused factor leaves the redirected slots in place).
     if let Err(error) = wire::scale_clock(stream, handshake, factor) {
         let rollback = restore_all(session, &installed_restores);
         return Err(with_rollback("scale clock", error, rollback));
@@ -293,6 +299,7 @@ pub fn remove_clock_speed(
 }
 
 fn same_target(installed_pid: i32, installed_token: &str, pid: i32, boot_token: &str) -> bool {
+    // mutate: M7 (the boot token is not checked) / M8 (the pid is not checked).
     installed_pid == pid && installed_token == boot_token
 }
 
@@ -314,6 +321,7 @@ fn restore_all(session: &Session, restores: &[Restore]) -> Result<(), HostError>
 fn with_rollback(context: &str, error: HostError, rollback: Result<(), HostError>) -> HostError {
     match rollback {
         Ok(()) => error,
+        // mutate: M6 (a failed rollback is swallowed; the original error is reported alone).
         Err(rollback_error) => HostError::Proc(format!(
             "{context}: {error}; rolling back installed hooks failed: {rollback_error}"
         )),
@@ -467,6 +475,22 @@ mod tests {
                 "{arch:?} {container:?}: {error}"
             );
         }
+    }
+
+    /// The table is the one source for both the probe's request names and the
+    /// body each API maps to: a row lost here silently shrinks the coverage.
+    #[test]
+    fn the_table_covers_the_read_and_wait_groups_in_probe_order() {
+        assert_eq!(
+            SPEED_HOOK_APIS,
+            [
+                ("clock_gettime", "scale-clock-gettime"),
+                ("gettimeofday", "scale-gettimeofday"),
+                ("time", "scale-time"),
+                ("nanosleep", "scale-nanosleep"),
+                ("usleep", "scale-usleep"),
+            ]
+        );
     }
 
     /// 架构门不能只测纯函数：真实 32 位 x86 目标必须在 `time_probe`/请求之前
@@ -972,9 +996,12 @@ mod tests {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let observer_handle = Rc::clone(&observer);
         let observed_handle = Rc::clone(&observed);
+        // A spare ClockScaled: a mutant that sends the factor before the slot
+        // writes must fail on what the observer saw, not on a script that ran
+        // dry at the second request.
         let responses: Vec<Response> = (0..3)
             .map(|_| Response::HookBody { entry: body })
-            .chain(std::iter::once(Response::ClockScaled))
+            .chain([Response::ClockScaled, Response::ClockScaled])
             .collect();
         let mut stream = Script::new(&responses).with_observer(move |request| {
             if matches!(request, Request::ScaleClock { .. }) {
@@ -1319,7 +1346,7 @@ mod tests {
                     > 0,
                 "target exited before the measured lines"
             );
-            let parse = |line: &str| -> (u128, u128) {
+            let parse = |line: &str| -> (u128, u128, i64) {
                 let mut fields = line.split_whitespace();
                 let mono = fields
                     .next()
@@ -1331,9 +1358,15 @@ mod tests {
                     .expect("real field")
                     .parse::<u128>()
                     .expect("real parses");
-                (mono, real)
+                let secs = fields
+                    .next()
+                    .expect("time field")
+                    .parse::<i64>()
+                    .expect("time parses");
+                assert!(fields.next().is_none(), "exactly three fields: {line}");
+                (mono, real, secs)
             };
-            let (first_mono, first_real) = parse(&line);
+            let (first_mono, first_real, first_secs) = parse(&line);
             let mut last_line = String::new();
             let wall_started = std::time::Instant::now();
             for _ in 0..4 {
@@ -1343,7 +1376,7 @@ mod tests {
                 assert_ne!(read, 0, "target exited while measuring");
             }
             let wall = wall_started.elapsed();
-            let (last_mono, last_real) = parse(&last_line);
+            let (last_mono, last_real, last_secs) = parse(&last_line);
             let virtual_mono = last_mono - first_mono;
             let virtual_real_ns = (last_real - first_real) * 1000;
             // Four sleeps of 50 ms of virtual time: the program sees them as 200 ms.
@@ -1357,6 +1390,15 @@ mod tests {
                 (120_000_000..700_000_000).contains(&virtual_real_ns),
                 "warm={warm}: realtime agrees with monotonic: virtual={virtual_real_ns}ns"
             );
+            // `time()` shares the scaled state with `gettimeofday`: the target
+            // samples the two back to back in one loop iteration, so they agree
+            // on the second unless the boundary falls between the calls.
+            for (real, secs) in [(first_real, first_secs), (last_real, last_secs)] {
+                assert!(
+                    (secs as i128 - (real / 1_000_000) as i128).abs() <= 1,
+                    "warm={warm}: time() agrees with gettimeofday on the second: {secs}s vs {real}us"
+                );
+            }
             // ... while at most a quarter of that really passed.
             let wall_ns = wall.as_nanos();
             assert!(

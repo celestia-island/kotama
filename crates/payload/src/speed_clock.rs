@@ -63,6 +63,9 @@ mod imp {
         }
     }
 
+    /// Split nanoseconds into whole seconds and the remainder below a second.
+    ///
+    /// mutate: M24 (the remainder is dropped instead of carried).
     pub(crate) fn split_ns(ns: i64) -> (i64, i64) {
         (ns.div_euclid(NANOS), ns.rem_euclid(NANOS))
     }
@@ -98,6 +101,7 @@ mod imp {
             let mono0 = ANCHOR_MONO_NS.load(Ordering::Relaxed);
             let real0 = ANCHOR_REAL_NS.load(Ordering::Relaxed);
             fence(Ordering::Acquire);
+            // mutate: M25 (a snapshot torn by a concurrent reconfigure is returned).
             if SEQ.load(Ordering::SeqCst) == seq {
                 return Snapshot {
                     factor,
@@ -113,6 +117,8 @@ mod imp {
         if snap.factor == 1.0 {
             return Ok(current);
         }
+        // mutate: M20 (the monotonic reading is not scaled) / M21 (the monotonic
+        // reading is scaled from the realtime anchor).
         let anchor = snap.mono0 as f64;
         Ok((anchor + snap.factor * (current as f64 - anchor)) as i64)
     }
@@ -122,6 +128,7 @@ mod imp {
             return real_ns(libc::CLOCK_REALTIME);
         }
         let current = real_ns(libc::CLOCK_MONOTONIC)?;
+        // mutate: M22 (the realtime reading is scaled from the monotonic anchor).
         let mono0 = snap.mono0 as f64;
         let real0 = snap.real0 as f64;
         Ok((real0 + snap.factor * (current as f64 - mono0)) as i64)
@@ -172,6 +179,7 @@ mod imp {
         }
         let snap = snapshot();
         let ns = match clockid {
+            // mutate: M23 (a foreign clock id is scaled like the monotonic one).
             libc::CLOCK_REALTIME => virtual_realtime_ns(snap),
             libc::CLOCK_MONOTONIC => virtual_monotonic_ns(snap),
             other => real_ns(other),
@@ -374,6 +382,132 @@ mod imp {
             assert!((ns(clock(libc::CLOCK_REALTIME)) - raw_restore).abs() <= 5_000_000);
             let raw_mono_restore = real_ns(libc::CLOCK_MONOTONIC).expect("raw monotonic");
             assert!((ns(clock(libc::CLOCK_MONOTONIC)) - raw_mono_restore).abs() <= 5_000_000);
+        }
+
+        #[test]
+        fn the_hook_bodies_take_only_scaled_clocks_and_split_cleanly() {
+            let _state = TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            configure(3.0f64.to_bits()).expect("factor 3");
+            // Let the scaled clocks run ahead of the real ones first: right after
+            // a configure the two agree to within microseconds, so a foreign
+            // clock scaled by mistake would still pass the band below. After
+            // 20 ms of real time under factor 3 they differ by about 40 ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // A clock id outside the read group passes through unscaled.
+            let raw = real_ns(libc::CLOCK_BOOTTIME).expect("raw boottime");
+            let mut boot = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(clock_gettime_hook(libc::CLOCK_BOOTTIME, &mut boot), 0);
+            assert!(
+                (ns(boot) - raw).abs() <= 5_000_000,
+                "CLOCK_BOOTTIME passes through: {} vs {raw}",
+                ns(boot)
+            );
+            // A null out pointer is EFAULT before any clock is read.
+            set_errno(0);
+            assert_eq!(
+                clock_gettime_hook(libc::CLOCK_REALTIME, std::ptr::null_mut()),
+                -1
+            );
+            assert_eq!(unsafe { *libc::__errno_location() }, libc::EFAULT);
+            // The timeval split keeps microseconds below one second.
+            let mut tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            assert_eq!(gettimeofday_hook(&mut tv, std::ptr::null_mut()), 0);
+            assert!(tv.tv_usec >= 0 && tv.tv_usec < 1_000_000, "{}", tv.tv_usec);
+            let real = real_ns(libc::CLOCK_REALTIME).expect("raw realtime");
+            assert!(
+                ((tv.tv_sec * NANOS + tv.tv_usec * 1000) as i128 - real as i128).abs()
+                    < 120_000_000,
+                "gettimeofday stays near the wall clock under factor 3"
+            );
+            configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        #[test]
+        fn a_reconfigure_never_leaks_a_mixed_generation() {
+            let _state = TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A reader that races a writer sees the old (factor, anchors) or the
+            // new one; the seq-lock retry is what keeps the pair whole. Readers
+            // only record what they saw. The writer brackets every configure
+            // with the monotonic and realtime values read just before and just
+            // after it, so each published generation owns one interval on both
+            // clocks, and consecutive intervals do not overlap. The check runs
+            // once the writer has stopped, when every generation a reader can
+            // have seen is on record: a snapshot is whole when its factor names
+            // a generation whose intervals contain both of its anchors.
+            fn publish(factor: f64, out: &mut Vec<(f64, i64, i64, i64, i64)>) {
+                let mono_lo = real_ns(libc::CLOCK_MONOTONIC).expect("mono before");
+                let real_lo = real_ns(libc::CLOCK_REALTIME).expect("real before");
+                configure(factor.to_bits()).expect("configure");
+                let mono_hi = real_ns(libc::CLOCK_MONOTONIC).expect("mono after");
+                let real_hi = real_ns(libc::CLOCK_REALTIME).expect("real after");
+                out.push((factor, mono_lo, mono_hi, real_lo, real_hi));
+            }
+            type Seen = std::collections::HashSet<(u64, i64, i64)>;
+            let mut published = Vec::new();
+            publish(2.0, &mut published);
+            let done = std::sync::atomic::AtomicBool::new(false);
+            let seen: Vec<Seen> = std::thread::scope(|scope| {
+                // Readers stop when `done` rises. The guard borrows `done` and
+                // lives inside the scope: a panicking writer drops it on the
+                // way out, before the scope joins the readers and re-raises, so
+                // a failed writer is a failed test and not a hang. (A guard that
+                // *owned* the flag would not do: the readers' borrow lives for
+                // the whole `scope` call, so the owner could never drop inside.)
+                struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _stop = Stop(&done);
+                let readers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut seen = Seen::new();
+                            while !done.load(Ordering::Relaxed) {
+                                let s = snapshot();
+                                seen.insert((s.factor.to_bits(), s.mono0, s.real0));
+                            }
+                            seen
+                        })
+                    })
+                    .collect();
+                for _ in 0..1500 {
+                    publish(4.0, &mut published);
+                    publish(2.0, &mut published);
+                }
+                done.store(true, Ordering::Relaxed);
+                readers
+                    .into_iter()
+                    .map(|handle| handle.join().expect("reader"))
+                    .collect()
+            });
+            configure(1.0f64.to_bits()).expect("restore");
+            for (bits, mono0, real0) in seen.into_iter().flatten() {
+                let factor = f64::from_bits(bits);
+                assert!(
+                    published
+                        .iter()
+                        .any(|&(f, mono_lo, mono_hi, real_lo, real_hi)| {
+                            f == factor
+                                && mono_lo <= mono0
+                                && mono0 <= mono_hi
+                                && real_lo <= real0
+                                && real0 <= real_hi
+                        }),
+                    "a snapshot mixed two generations: ({factor}, {mono0}, {real0})"
+                );
+            }
         }
     }
 }

@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_clock"
+  ],
+  "files": {
+    "c": "crates/payload/src/speed_clock.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M20 the monotonic reading is not scaled",
+      "file": "c",
+      "find": "        Ok((anchor + snap.factor * (current as f64 - anchor)) as i64)",
+      "repl": "        let _ = anchor;\n        Ok(current)"
+    },
+    {
+      "name": "M21 the monotonic reading is scaled from the realtime anchor",
+      "file": "c",
+      "find": "        let anchor = snap.mono0 as f64;",
+      "repl": "        let anchor = snap.real0 as f64;"
+    },
+    {
+      "name": "M22 the realtime reading is scaled from the monotonic anchor",
+      "file": "c",
+      "find": "        let mono0 = snap.mono0 as f64;\n        let real0 = snap.real0 as f64;",
+      "repl": "        let mono0 = snap.real0 as f64;\n        let real0 = snap.mono0 as f64;"
+    },
+    {
+      "name": "M23 a foreign clock id is scaled like the monotonic one",
+      "file": "c",
+      "find": "            other => real_ns(other),",
+      "repl": "            other => virtual_monotonic_ns(snap),"
+    },
+    {
+      "name": "M24 the remainder is dropped instead of carried",
+      "file": "c",
+      "find": "        (ns.div_euclid(NANOS), ns.rem_euclid(NANOS))",
+      "repl": "        (ns.div_euclid(NANOS), 0)"
+    },
+    {
+      "name": "M25 a snapshot torn by a concurrent reconfigure is returned",
+      "file": "c",
+      "find": "            if SEQ.load(Ordering::SeqCst) == seq {\n                return Snapshot {\n                    factor,\n                    mono0,\n                    real0,\n                };\n            }",
+      "repl": "            if SEQ.load(Ordering::SeqCst) == seq || true {\n                return Snapshot {\n                    factor,\n                    mono0,\n                    real0,\n                };\n            }"
+    }
+  ]
+}

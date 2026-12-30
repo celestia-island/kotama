@@ -35,14 +35,55 @@ HOOK_BODIES = [
     ),
 ]
 
+# The crate rule for a hook body (AGENTS.md, payload section): no allocation,
+# no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
+# The payload's speed hook bodies (#330 read group, #336 wait group) run on the
+# target's own threads inside the hooked call, so the list below spells that
+# rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the five
+# rows is a red row, not a review memory.
+HOOK_BODY_FORBIDDEN = [
+    "String", "Vec", "vec!", "Box", "format!", "to_string", "to_owned", "to_vec", "collect",
+    "malloc", "realloc", "free",
+    "Mutex", "RwLock", "Condvar", "mpsc", "lock(", "AtomicBool", "pthread_mutex",
+    "read(", "write(", "write!", "writeln!", "open(", "printf", "fprintf", "println!", "eprintln!", "dbg!",
+    "File", "std::io", "thread::", "spawn(",
+    "sleep(", "pause(", "nanosleep(", "wait(", "join(", "recv(", "send(",
+    "panic!", "unreachable!", "todo!", "unimplemented!", "unwrap(", "expect(",
+    "assert", "assert_eq!", "assert_ne!", "debug_assert", "debug_assert_eq!", "debug_assert_ne!",
+]
+
+SPEED_HOOKS = [
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn clock_gettime_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn gettimeofday_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn time_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn nanosleep_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn usleep_hook('),
+]
+HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
+
 
 def slice_body(text: str, signature: str) -> str | None:
     start = text.find(signature)
     if start == -1:
         return None
-    # The body ends at the first "\n}" or "\n}" followed by a blank line.
-    end = text.find("\n}\n", start)
+    # The body ends at the first closing brace that sits at the signature's own
+    # indentation (a module-level C body closes at column 0, a Rust `impl` or
+    # `mod` body at its indent); a nested `}` at a deeper indent does not end it.
+    line_start = text.rfind("\n", 0, start) + 1
+    indent = text[line_start:start]
+    closer = "\n" + indent + "}\n"
+    end = text.find(closer, start)
     return None if end == -1 else text[start:end]
+
+
+def forbidden_pattern(call: str) -> str:
+    # `\\b<call>\\b` never bit on a call written with its punctuation: `format!(`
+    # has no word boundary between `!` and `(`. A call that ends in `(`, `!` or
+    # `::` is already a whole token (`thread::` must match `thread::spawn`, and
+    # an identifier lookahead would refuse it); any other call must simply not
+    # run on into a longer identifier (`Strings`).
+    tail = "" if call.endswith(("(", "!", "::")) else r"(?![A-Za-z0-9_])"
+    return r"\b" + re.escape(call) + tail
 
 
 def main() -> int:
@@ -55,7 +96,7 @@ def main() -> int:
             print(f"FAIL {rel}: cannot slice {signature!r} — the row is stale")
             violations += 1
             continue
-        hits = [call for call in forbidden if re.search(r"\b" + re.escape(call) + r"\b", body)]
+        hits = [call for call in forbidden if re.search(forbidden_pattern(call), body)]
         if hits:
             print(f"FAIL {rel} {signature!r}: forbidden {hits}")
             violations += 1
