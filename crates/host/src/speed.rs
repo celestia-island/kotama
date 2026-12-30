@@ -996,9 +996,12 @@ mod tests {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let observer_handle = Rc::clone(&observer);
         let observed_handle = Rc::clone(&observed);
+        // A spare ClockScaled: a mutant that sends the factor before the slot
+        // writes must fail on what the observer saw, not on a script that ran
+        // dry at the second request.
         let responses: Vec<Response> = (0..3)
             .map(|_| Response::HookBody { entry: body })
-            .chain(std::iter::once(Response::ClockScaled))
+            .chain([Response::ClockScaled, Response::ClockScaled])
             .collect();
         let mut stream = Script::new(&responses).with_observer(move |request| {
             if matches!(request, Request::ScaleClock { .. }) {

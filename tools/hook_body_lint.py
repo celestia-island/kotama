@@ -48,7 +48,8 @@ HOOK_BODY_FORBIDDEN = [
     "read(", "write(", "write!", "writeln!", "open(", "printf", "fprintf", "println!", "eprintln!", "dbg!",
     "File", "std::io", "thread::", "spawn(",
     "sleep(", "pause(", "nanosleep(", "wait(", "join(", "recv(", "send(",
-    "panic!", "unreachable!", "todo!", "unimplemented!", "unwrap(", "expect(", "assert",
+    "panic!", "unreachable!", "todo!", "unimplemented!", "unwrap(", "expect(",
+    "assert", "assert_eq!", "assert_ne!", "debug_assert", "debug_assert_eq!", "debug_assert_ne!",
 ]
 
 SPEED_HOOKS = [
@@ -77,10 +78,11 @@ def slice_body(text: str, signature: str) -> str | None:
 
 def forbidden_pattern(call: str) -> str:
     # `\\b<call>\\b` never bit on a call written with its punctuation: `format!(`
-    # has no word boundary between `!` and `(`, and `lock(x)` has none between
-    # `(` and `x`. A call that ends in `(` or `!` is already a whole token; any
-    # other call must simply not run on into a longer identifier (`Strings`).
-    tail = "" if call.endswith(("(", "!")) else r"(?![A-Za-z0-9_])"
+    # has no word boundary between `!` and `(`. A call that ends in `(`, `!` or
+    # `::` is already a whole token (`thread::` must match `thread::spawn`, and
+    # an identifier lookahead would refuse it); any other call must simply not
+    # run on into a longer identifier (`Strings`).
+    tail = "" if call.endswith(("(", "!", "::")) else r"(?![A-Za-z0-9_])"
     return r"\b" + re.escape(call) + tail
 
 

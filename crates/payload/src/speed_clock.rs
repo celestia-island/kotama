@@ -390,6 +390,11 @@ mod imp {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             configure(3.0f64.to_bits()).expect("factor 3");
+            // Let the scaled clocks run ahead of the real ones first: right after
+            // a configure the two agree to within microseconds, so a foreign
+            // clock scaled by mistake would still pass the band below. After
+            // 20 ms of real time under factor 3 they differ by about 40 ms.
+            std::thread::sleep(std::time::Duration::from_millis(20));
             // A clock id outside the read group passes through unscaled.
             let raw = real_ns(libc::CLOCK_BOOTTIME).expect("raw boottime");
             let mut boot = libc::timespec {
@@ -450,18 +455,21 @@ mod imp {
             type Seen = std::collections::HashSet<(u64, i64, i64)>;
             let mut published = Vec::new();
             publish(2.0, &mut published);
-            // Readers stop when `done` rises; the guard raises it on the way
-            // out even if the writer panics, so a failed writer is a failed
-            // test and not a hang.
-            struct Stop(std::sync::atomic::AtomicBool);
-            impl Drop for Stop {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::Relaxed);
-                }
-            }
-            let stop = Stop(std::sync::atomic::AtomicBool::new(false));
-            let done = &stop.0;
+            let done = std::sync::atomic::AtomicBool::new(false);
             let seen: Vec<Seen> = std::thread::scope(|scope| {
+                // Readers stop when `done` rises. The guard borrows `done` and
+                // lives inside the scope: a panicking writer drops it on the
+                // way out, before the scope joins the readers and re-raises, so
+                // a failed writer is a failed test and not a hang. (A guard that
+                // *owned* the flag would not do: the readers' borrow lives for
+                // the whole `scope` call, so the owner could never drop inside.)
+                struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                }
+                let _stop = Stop(&done);
                 let readers: Vec<_> = (0..4)
                     .map(|_| {
                         scope.spawn(|| {
