@@ -895,11 +895,9 @@ where
                         return;
                     }
                 } else {
-                    // mutate: M10 (the rescaled factor is not echoed)
                     let _ = writeln!(std::io::stderr(), "kotama: factor {factor}");
                 }
             }
-            // mutate: M11 (a bad line is silently accepted)
             Err(_) => {
                 let _ = writeln!(
                     std::io::stderr(),
