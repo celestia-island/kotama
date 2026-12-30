@@ -35,13 +35,43 @@ HOOK_BODIES = [
     ),
 ]
 
+# The payload's speed hook bodies (#330 read group, #336 wait group) run on
+# the target's own threads inside the hooked call: the crate rule forbids
+# allocation, locking, I/O and blocking there, and the bodies are written
+# against raw syscalls and statics only. The list below spells that rule out
+# so a `String`, a `Mutex` or a `panic!` sneaking in is a red row, not a
+# review memory. Shared by all five rows.
+# The crate rule for a hook body (AGENTS.md, payload section): no allocation,
+# no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
+HOOK_BODY_FORBIDDEN = [
+    "String", "Vec", "Box", "format!", "to_string", "to_owned", "collect", "malloc", "realloc", "free",
+    "Mutex", "RwLock", "lock(", "AtomicBool", "pthread_mutex",
+    "read(", "write(", "open(", "printf", "fprintf", "File", "std::io",
+    "sleep(", "pause(", "nanosleep(", "wait(", "join(", "recv(", "send(",
+    "panic!", "unwrap(", "expect(", "assert",
+]
+
+SPEED_HOOKS = [
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn clock_gettime_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn gettimeofday_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn time_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn nanosleep_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn usleep_hook('),
+]
+HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
+
 
 def slice_body(text: str, signature: str) -> str | None:
     start = text.find(signature)
     if start == -1:
         return None
-    # The body ends at the first "\n}" or "\n}" followed by a blank line.
-    end = text.find("\n}\n", start)
+    # The body ends at the first closing brace that sits at the signature's own
+    # indentation (a module-level C body closes at column 0, a Rust `impl` or
+    # `mod` body at its indent); a nested `}` at a deeper indent does not end it.
+    line_start = text.rfind("\n", 0, start) + 1
+    indent = text[line_start:start]
+    closer = "\n" + indent + "}\n"
+    end = text.find(closer, start)
     return None if end == -1 else text[start:end]
 
 

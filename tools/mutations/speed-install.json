@@ -1,0 +1,74 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "speed::"
+  ],
+  "files": {
+    "s": "crates/host/src/speed.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 a non-ELF x86_64 target passes the arch gate",
+      "file": "s",
+      "find": "    if arch == Arch::X86_64 && container == Container::Elf64 {",
+      "repl": "    if arch == Arch::X86_64 {"
+    },
+    {
+      "name": "M2 a 32-bit ELF64 target passes the arch gate",
+      "file": "s",
+      "find": "    if arch == Arch::X86_64 && container == Container::Elf64 {",
+      "repl": "    if arch == Arch::X86_64 || container == Container::Elf64 {"
+    },
+    {
+      "name": "M3 an empty hook body is written into its slot instead of being refused",
+      "file": "s",
+      "find": "        if body == 0 {",
+      "repl": "        if body == 0 && body != 0 {"
+    },
+    {
+      "name": "M4 the factor is sent before the slots are written",
+      "file": "s",
+      "find": "    for (info, restore) in hooks.into_iter().zip(restores) {\n        if let Err(error) = session.write_bytes(info.slot, &info.body.to_le_bytes()) {",
+      "repl": "    let _ = wire::scale_clock(stream, handshake, factor);\n    for (info, restore) in hooks.into_iter().zip(restores) {\n        if let Err(error) = session.write_bytes(info.slot, &info.body.to_le_bytes()) {"
+    },
+    {
+      "name": "M5 a refused factor leaves the redirected slots in place",
+      "file": "s",
+      "find": "    if let Err(error) = wire::scale_clock(stream, handshake, factor) {\n        let rollback = restore_all(session, &installed_restores);",
+      "repl": "    if let Err(error) = wire::scale_clock(stream, handshake, factor) {\n        let rollback = Ok(());"
+    },
+    {
+      "name": "M6 a failed rollback is swallowed and the original error reported alone",
+      "file": "s",
+      "find": "        Err(rollback_error) => HostError::Proc(format!(\n            \"{context}: {error}; rolling back installed hooks failed: {rollback_error}\"\n        )),",
+      "repl": "        Err(_rollback_error) => error,"
+    },
+    {
+      "name": "M7 remove does not check the boot token",
+      "file": "s",
+      "find": "    installed_pid == pid && installed_token == boot_token",
+      "repl": "    installed_pid == pid"
+    },
+    {
+      "name": "M8 remove does not check the pid",
+      "file": "s",
+      "find": "    installed_pid == pid && installed_token == boot_token",
+      "repl": "    installed_token == boot_token"
+    },
+    {
+      "name": "M9 the table drops the wait group's usleep row",
+      "file": "s",
+      "find": "\n    (\"usleep\", \"scale-usleep\"),\n",
+      "repl": "\n"
+    },
+    {
+      "name": "M10 an already-redirected slot is accepted and overwritten",
+      "file": "s",
+      "find": "        if previous == body {",
+      "repl": "        if previous == body && previous != body {"
+    }
+  ]
+}
