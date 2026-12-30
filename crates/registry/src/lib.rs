@@ -387,6 +387,24 @@ impl std::fmt::Display for RegisterError {
 
 impl std::error::Error for RegisterError {}
 
+/// Why a resident speed channel could not be bound.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SpeedError {
+    /// The session is unknown, or its grant does not name `Hook`. Audited.
+    Denied(Verdict),
+}
+
+impl std::fmt::Display for SpeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Denied(Verdict::Unknown) => write!(f, "no session by that id"),
+            Self::Denied(_) => write!(f, "the session's grant does not name Hook"),
+        }
+    }
+}
+
+impl std::error::Error for SpeedError {}
+
 /// Why a module table could not be produced.
 #[derive(Debug)]
 pub enum TableError {
@@ -1226,6 +1244,43 @@ impl Registry {
             Grant::read_only().with(Capability::WriteMemory),
         )
         .map_err(OpenError::Register)
+    }
+
+    /// Open a live process for **hook control**: [`open_write`](Self::open_write)
+    /// plus `Hook` in the grant. This is the D0 door (2026-12-30 ruling): a
+    /// resident speed channel rescales through `Capability::Hook`, decided and
+    /// audited here like every other capability, so no face is opened for it.
+    /// The grant is still a fixed shape the caller asks for by name.
+    ///
+    /// # Errors
+    /// As [`open_write`](Self::open_write).
+    pub fn open_hook(&self, id: impl Into<String>, pid: i32) -> Result<SessionRef, OpenError> {
+        let process = kotama_host::TargetProcess::open(pid).map_err(OpenError::Host)?;
+        let session = crate::Session::with_write(process).map_err(OpenError::Host)?;
+        self.register(
+            id,
+            session,
+            Grant::read_only()
+                .with(Capability::WriteMemory)
+                .with(Capability::Hook),
+        )
+        .map_err(OpenError::Register)
+    }
+
+    /// The `Hook` door for a resident speed channel: the decision is audited
+    /// here like every capability, and only an allowed one hands the session
+    /// handle out. The caller then builds the channel with
+    /// [`kotama_host::speed::SpeedChannel::adopt`], which checks that the payload
+    /// identifies itself as the session's own target. A session without `Hook`
+    /// never gets as far as the stream.
+    ///
+    /// # Errors
+    /// [`SpeedError::Denied`] when the session is unknown or lacks `Hook` (the
+    /// refusal is audited).
+    pub fn authorize_speed(&self, id: &str) -> Result<Arc<Session>, SpeedError> {
+        // mutate: M170 (the handle is handed out without an allowed Hook decision)
+        let (verdict, handle) = self.authorize_handle(id, Capability::Hook);
+        handle.ok_or(SpeedError::Denied(verdict))
     }
 
     /// Open a **file** session: `path` on disk, read-only, no process handle.

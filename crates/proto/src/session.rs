@@ -190,6 +190,7 @@ impl CapabilityIndex {
             Capability::AllocExec => 7,
             Capability::Trace => 8,
             Capability::Hook => 9,
+            Capability::Identify => 10,
         }
     }
 }

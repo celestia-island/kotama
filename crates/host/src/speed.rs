@@ -20,6 +20,7 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::io::{Read, Write};
+use std::sync::Mutex;
 
 use kotama_image::{Arch, Container};
 use kotama_proto::{Capability, Handshake};
@@ -92,6 +93,204 @@ impl InstalledClockHooks {
 struct Restore {
     slot: u64,
     original: [u8; 8],
+}
+
+/// 一个常驻的变速通道：目标写会话、载荷帧流、握手与已装钩子放在一起，让目标
+/// 跑着的时候还能改 factor（重发 [`wire::scale_clock`]）。
+///
+/// - **句柄**：持 registry 交出的 `Arc<Session>`（registry 是唯一开口处），所以通道
+///   可以经注册表建、不另开进程。
+/// - **绑定**：[`SpeedChannel::adopt`] 先经 `Request::Identify` 问载荷自己的 pid
+///   （握手必须声明 [`Capability::Identify`]），与 `session` 的目标 pid 和已装钩子
+///   记录的目标比对；对不上就拒绝——流与目标错配时写槽会写进别的进程。
+/// - **串行**：所有对流的写都经通道内部的一把锁（方法取 `&self`），并发改 factor
+///   不会把帧写坏；`Session` 的写路径不串行化，由持有者串行化。
+/// - **自动失效**：`ScaleClock` 失败（目标退出 → 流 EOF / 断开）后通道标为 dead，
+///   之后的调用直接报错、不再碰流；此时帧边界可能已错位，重连要新建通道。
+/// - **不卸载**：丢弃通道不卸载钩子（与 [`InstalledClockHooks`] 同一契约）；
+///   `hooks` 保留着是为后续的卸钩。
+pub struct SpeedChannel<S> {
+    session: std::sync::Arc<Session>,
+    handshake: Handshake,
+    hooks: InstalledClockHooks,
+    inner: Mutex<ChannelInner<S>>,
+}
+
+struct ChannelInner<S> {
+    stream: S,
+    alive: bool,
+    factor: f64,
+    /// Every factor this channel put on the wire, in order: what a test reads
+    /// back instead of the stream, which the channel owns.
+    sent: Vec<u64>,
+}
+
+/// What a channel has put on the wire so far, for tests and for a status line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelStatus {
+    /// Whether the last write was answered.
+    pub alive: bool,
+    /// The factor in effect after the last successful write.
+    pub factor: f64,
+    /// The `ScaleClock` factor bits sent so far, oldest first (none from the install).
+    pub sent_factors: Vec<f64>,
+}
+
+/// The channel's pid, factor and alive flag - never the stream, which has no
+/// useful printed form and may not be `Debug` at all.
+impl<S> std::fmt::Debug for SpeedChannel<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self.status();
+        f.debug_struct("SpeedChannel")
+            .field("pid", &self.pid())
+            .field("factor", &status.factor)
+            .field("alive", &status.alive)
+            .field("hooks", &self.hooks.hooks())
+            .finish()
+    }
+}
+
+impl<S> SpeedChannel<S> {
+    /// 已装钩子的摘要（安装顺序）。
+    #[must_use]
+    pub fn hooks(&self) -> &[InstalledClockHook] {
+        self.hooks.hooks()
+    }
+
+    /// 通道绑定的目标进程 pid。
+    #[must_use]
+    pub fn pid(&self) -> i32 {
+        self.session.process().pid()
+    }
+
+    /// 通道是否仍可用（建立时为真；一次失败的改 factor 之后为假）。
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.inner.lock().map(|inner| inner.alive).unwrap_or(false)
+    }
+
+    /// 最近一次成功设置的因子。
+    #[must_use]
+    pub fn factor(&self) -> f64 {
+        self.inner
+            .lock()
+            .map(|inner| inner.factor)
+            .unwrap_or_else(|_| self.hooks.factor())
+    }
+
+    /// Alive flag, current factor and the factors sent so far, in one read.
+    #[must_use]
+    pub fn status(&self) -> ChannelStatus {
+        self.inner
+            .lock()
+            .map(|inner| ChannelStatus {
+                alive: inner.alive,
+                factor: inner.factor,
+                sent_factors: inner
+                    .sent
+                    .iter()
+                    .map(|bits| f64::from_bits(*bits))
+                    .collect(),
+            })
+            .unwrap_or_else(|poisoned| ChannelStatus {
+                alive: false,
+                factor: self.hooks.factor(),
+                sent_factors: poisoned
+                    .into_inner()
+                    .sent
+                    .iter()
+                    .map(|bits| f64::from_bits(*bits))
+                    .collect(),
+            })
+    }
+}
+
+impl<S: Read + Write> SpeedChannel<S> {
+    /// 从已装钩子的组合接管一条通道。
+    ///
+    /// 载荷必须在握手声明 [`Capability::Identify`] 并回答与目标相同的 pid：这条绑定
+    /// 拒绝「流接在别的目标上的载荷、session 却是这个目标」的错配。
+    ///
+    /// # Errors
+    /// 握手未声明 `Identify`、`Identify` 请求失败、载荷报告的 pid 与目标 pid 不同，
+    /// 或已装钩子的目标记录与 session 不一致。
+    pub fn adopt(
+        mut stream: S,
+        handshake: Handshake,
+        session: std::sync::Arc<Session>,
+        hooks: InstalledClockHooks,
+    ) -> Result<Self, HostError> {
+        let pid = session.process().pid();
+        let boot_token = session.process().boot_token();
+        // mutate: M30 (hooks from another target are adopted) / M31 (the boot token is not compared)
+        if hooks.pid != pid || hooks.boot_token != boot_token {
+            return Err(HostError::Proc(format!(
+                "installed clock hooks belong to pid {} / another boot token, not to this session's pid {pid}; refusing to adopt them",
+                hooks.pid
+            )));
+        }
+        let reported = wire::identify(&mut stream, &handshake)?;
+        let expected = u32::try_from(pid).unwrap_or(u32::MAX);
+        // mutate: M32 (a payload in another process is bound anyway)
+        if reported != expected {
+            return Err(HostError::Proc(format!(
+                "payload identified itself as pid {reported}, but the session targets pid {pid}; refusing to bind the channel to a different process"
+            )));
+        }
+        let factor = hooks.factor();
+        Ok(Self {
+            session,
+            handshake,
+            hooks,
+            inner: Mutex::new(ChannelInner {
+                stream,
+                alive: true,
+                factor,
+                sent: Vec::new(),
+            }),
+        })
+    }
+
+    /// 运行期改 factor：重发 `ScaleClock`（载荷会重新取锚点，虚拟时钟跳回真实时钟）；
+    /// 不改槽、不重装钩子。因子须为正有限，与安装时同一判据。
+    ///
+    /// 失败后通道标为 dead（帧边界可能错位）——再要改 factor 就重新装通道。
+    ///
+    /// # Errors
+    /// 因子非正/非有限（不碰流，通道仍 alive）；通道已 dead；`ScaleClock` 失败。
+    pub fn set_factor(&self, factor: f64) -> Result<(), HostError> {
+        // mutate: M33 (an invalid factor goes on the wire)
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(HostError::Proc(format!(
+                "scale-clock factor must be positive and finite, got {factor}"
+            )));
+        }
+        // Serialisation is the Mutex itself: no compilable single-point mutant
+        // removes it, so `concurrent_rescales_keep_the_frames_whole` is the
+        // behavioural pin rather than a spec row.
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // mutate: M35 (a dead channel keeps writing)
+        if !inner.alive {
+            return Err(HostError::Proc(
+                "the speed channel is dead: an earlier write failed and the stream may be out of frame; build a new channel".to_string(),
+            ));
+        }
+        match wire::scale_clock(&mut inner.stream, &self.handshake, factor) {
+            Ok(()) => {
+                inner.factor = factor;
+                inner.sent.push(factor.to_bits());
+                Ok(())
+            }
+            Err(error) => {
+                // mutate: M36 (a failed write leaves the channel alive)
+                inner.alive = false;
+                Err(error)
+            }
+        }
+    }
 }
 
 fn hook_body_for(api: &str) -> Option<&'static str> {
@@ -1405,6 +1604,269 @@ mod tests {
                 wall_ns * 4 < virtual_mono && wall < std::time::Duration::from_millis(250),
                 "warm={warm}: factor 10 makes 200 ms of waits take about 20 ms of wall time: {wall:?}"
             );
+        }
+    }
+
+    /// 一个声明 `Identify` 的握手：通道的绑定要问载荷它是谁。
+    fn identifying_handshake() -> Handshake {
+        let mut handshake = handshake();
+        handshake.capabilities.push(Capability::Identify);
+        handshake
+    }
+
+    /// 把 `lazy_clock` 目标装上钩子，再备一次 `Identify` 回答：通道的夹具。
+    /// 回答里 `Identify` 在三个 `HookBody` 与一个 `ClockScaled` 之后——安装先于绑定。
+    fn installed_with_identity(
+        spawned: &crate::test_support::Spawned,
+        reported_pid: u32,
+    ) -> (
+        std::sync::Arc<Session>,
+        Handshake,
+        Script,
+        InstalledClockHooks,
+    ) {
+        let process = TargetProcess::open(spawned.pid()).expect("open lazy clock target");
+        let body = exports::remote_symbol(&process, "libc.so.6!getpid")
+            .expect("resolve getpid")
+            .into_iter()
+            .next()
+            .expect("libc exports getpid")
+            .address;
+        let responses: Vec<Response> = (0..3)
+            .map(|_| Response::HookBody { entry: body })
+            .chain([
+                Response::ClockScaled,
+                Response::Identity { pid: reported_pid },
+            ])
+            .collect();
+        let mut stream = Script::new(&responses);
+        let session = std::sync::Arc::new(Session::with_write(process).expect("with_write"));
+        let handshake = identifying_handshake();
+        let installed = install_clock_speed(&mut stream, &handshake, &session, 2.0)
+            .expect("install the lazy clock hooks");
+        (session, handshake, stream, installed)
+    }
+
+    /// 通道的 `Identify` 绑定：载荷报的 pid 与会话目标一致才建得起来。
+    #[test]
+    fn a_channel_binds_only_to_the_process_the_payload_identifies_as() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        // Another process's number: the session targets the spawned process.
+        let (session, handshake, stream, installed) =
+            installed_with_identity(&spawned, pid.wrapping_add(1));
+        let error = SpeedChannel::adopt(stream, handshake.clone(), session, installed)
+            .expect_err("a payload in another process is refused");
+        assert!(
+            error.to_string().contains("refusing to bind the channel"),
+            "{error}"
+        );
+        // The same process: the channel stands. A fresh target, because the
+        // installer refuses to install over slots it already redirected.
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        let (session, handshake, stream, installed) = installed_with_identity(&spawned, pid);
+        let channel = SpeedChannel::adopt(stream, handshake, session, installed).expect("adopts");
+        assert_eq!(channel.pid(), spawned.pid());
+        assert_eq!(channel.factor(), 2.0);
+        assert!(channel.is_alive());
+        assert_eq!(channel.hooks().len(), 3);
+    }
+
+    /// 通道拒绝接手别的会话装的钩子（pid 或 boot token 不同）。
+    #[test]
+    fn a_channel_refuses_hooks_installed_on_another_target() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        let (session, handshake, stream, installed) = installed_with_identity(&spawned, pid);
+        // The host's own process is not the target the hooks went into.
+        let other = TargetProcess::open(std::process::id() as i32).expect("open self");
+        let other_session =
+            std::sync::Arc::new(Session::with_write(other).expect("with_write self"));
+        let error = SpeedChannel::adopt(stream, handshake, other_session, installed)
+            .expect_err("hooks from another target are refused");
+        assert!(
+            error.to_string().contains("refusing to adopt them"),
+            "{error}"
+        );
+        drop(session);
+    }
+
+    /// 运行期改 factor 只重发 `ScaleClock`，不动槽；因子非法时不碰流。
+    #[test]
+    fn a_live_channel_rescales_without_touching_the_slots() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        let (session, handshake, mut stream, installed) = installed_with_identity(&spawned, pid);
+        // Two more rescales answer after the Identity the adopt will read.
+        let extra = Script::new(&[Response::ClockScaled, Response::ClockScaled])
+            .responses
+            .into_inner();
+        stream.responses.get_mut().extend_from_slice(&extra);
+        let slots: Vec<(u64, Vec<u8>)> = installed
+            .hooks()
+            .iter()
+            .map(|hook| {
+                let value = session
+                    .process()
+                    .read_absolute(hook.slot, 8)
+                    .expect("read slot");
+                (hook.slot, value)
+            })
+            .collect();
+        let channel = SpeedChannel::adopt(stream, handshake, session, installed).expect("adopts");
+        // An invalid factor is refused before any byte goes out.
+        let error = channel.set_factor(0.0).expect_err("zero is not a factor");
+        assert!(error.to_string().contains("positive and finite"), "{error}");
+        assert!(
+            channel.status().sent_factors.is_empty(),
+            "nothing sent for 0.0"
+        );
+        assert!(channel.is_alive());
+        channel.set_factor(5.0).expect("rescale");
+        assert_eq!(channel.factor(), 5.0);
+        channel.set_factor(0.5).expect("rescale again");
+        assert_eq!(channel.factor(), 0.5);
+        assert_eq!(
+            channel.status().sent_factors,
+            vec![5.0, 0.5],
+            "the two rescales, in order; the install's own ScaleClock predates the channel"
+        );
+        for (slot, value) in slots {
+            let now = TargetProcess::open(spawned.pid())
+                .expect("reopen the target")
+                .read_absolute(slot, 8)
+                .expect("read slot");
+            assert_eq!(now, value, "slot {slot:#x} untouched by a rescale");
+        }
+    }
+
+    /// 目标退出 / 流断开后通道标为 dead：之后再改 factor 直接报错，不碰流。
+    #[test]
+    fn a_dead_channel_refuses_further_rescales() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let mut spawned = spawned;
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        let (session, handshake, stream, installed) = installed_with_identity(&spawned, pid);
+        let channel = SpeedChannel::adopt(stream, handshake, session, installed).expect("adopts");
+        let _ = spawned.child.kill();
+        let _ = spawned.child.wait();
+        // The script is dry: the write goes out, the read hits EOF.
+        let error = channel.set_factor(3.0).expect_err("no reply");
+        assert!(error.to_string().contains("recv"), "{error}");
+        assert!(!channel.is_alive());
+        assert!(
+            channel.status().sent_factors.is_empty(),
+            "a failed write records no factor"
+        );
+        let error = channel
+            .set_factor(4.0)
+            .expect_err("dead channel answers nothing");
+        assert!(error.to_string().contains("dead"), "{error}");
+        assert!(
+            channel.status().sent_factors.is_empty(),
+            "a dead channel sends nothing"
+        );
+    }
+
+    /// 并发改 factor 不会把帧写坏：每条 `ScaleClock` 都得到自己的 `ClockScaled`。
+    /// 并发改 factor 不会把帧写坏：每条 `ScaleClock` 都得到自己的 `ClockScaled`。
+    #[test]
+    fn concurrent_rescales_keep_the_frames_whole() {
+        let Some(spawned) = crate::test_support::Spawned::lazy_clock() else {
+            eprintln!("skip: no cc to build the lazy clock probe");
+            return;
+        };
+        let pid = u32::try_from(spawned.pid()).expect("pid fits u32");
+        // Install through the `Script`, then adopt over a `Duplex`: the channel
+        // must be `Send` to be shared across scoped threads, and the script's
+        // observer is an `Rc`. A bare `Cursor` would not do either - it writes
+        // into the same buffer it reads from.
+        let (session, handshake, _script, installed) = installed_with_identity(&spawned, pid);
+        let mut replies = vec![Response::Identity { pid }];
+        replies.extend(std::iter::repeat_n(Response::ClockScaled, 32));
+        let stream = Duplex::framed(&replies);
+        let channel = SpeedChannel::adopt(stream, handshake, session, installed).expect("adopts");
+        std::thread::scope(|scope| {
+            for index in 0..4u32 {
+                let channel = &channel;
+                scope.spawn(move || {
+                    for step in 0..8u32 {
+                        channel
+                            .set_factor(1.0 + f64::from(index * 8 + step) * 0.25)
+                            .expect("every rescale finds its own reply");
+                    }
+                });
+            }
+        });
+        assert!(channel.is_alive());
+        let status = channel.status();
+        assert_eq!(
+            status.sent_factors.len(),
+            32,
+            "32 rescales, every one answered"
+        );
+        let mut answered = status.sent_factors.clone();
+        answered.sort_by(f64::total_cmp);
+        let mut expected: Vec<f64> = (0..32u32).map(|i| 1.0 + f64::from(i) * 0.25).collect();
+        expected.sort_by(f64::total_cmp);
+        assert_eq!(answered, expected, "every factor went out exactly once");
+    }
+
+    /// A `Send` stream with pre-framed replies: reads come from the prepared
+    /// buffer, writes go to a separate sink. `Script` cannot be shared across
+    /// threads (its observer is an `Rc`), and a bare `Cursor` writes into the
+    /// buffer it reads from.
+    struct Duplex {
+        replies: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+
+    impl Duplex {
+        fn framed(responses: &[Response]) -> Self {
+            let mut bytes = Vec::new();
+            for response in responses {
+                let frame = kotama_proto::encode(&Frame::Response(response.clone()))
+                    .expect("response encodes");
+                let length = u32::try_from(frame.len()).expect("small response");
+                bytes.extend_from_slice(&length.to_le_bytes());
+                bytes.extend_from_slice(&frame);
+            }
+            Self {
+                replies: Cursor::new(bytes),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Write for Duplex {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Duplex {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.replies.read(buf)
         }
     }
 }

@@ -302,6 +302,35 @@ where
         ))),
     }
 }
+/// 问对端它是谁：载荷回答自己的进程号（[`Capability::Identify`] 能力）。
+///
+/// 与 [`stack_snapshot`] 同一条纪律：握手没声明 `identify` 就不发——旧载荷没有这个
+/// 请求。宿主拿这个号与目标会话的 pid 比对（[`crate::speed::SpeedChannel::adopt`]），
+/// 对不上就拒绝：把流与目标错配的通道接上会把槽地址写进另一个进程。
+///
+/// # Errors
+/// 载荷未声明该能力、请求失败或回包不是 [`Response::Identity`]。
+pub fn identify<S>(stream: &mut S, handshake: &Handshake) -> Result<u32, HostError>
+where
+    S: Read + Write,
+{
+    // mutate: M21 (sends identify without checking the handshake)
+    if !handshake.supports(Capability::Identify) {
+        return Err(HostError::CapabilityDenied(
+            "payload did not declare capability identify in the handshake; refusing to send a request it cannot serve",
+        ));
+    }
+    match request(stream, &Request::Identify)? {
+        Response::Identity { pid } => Ok(pid),
+        // mutate: M22 (an identify refusal is turned into pid 0)
+        Response::Error { code, message } => {
+            Err(HostError::Proc(format!("identify: {code} {message}")))
+        }
+        other => Err(HostError::Proc(format!(
+            "unexpected identify reply: {other:?}"
+        ))),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +483,44 @@ mod tests {
             .expect_err("a memory reply is not an allocation");
         assert!(
             error.to_string().contains("unexpected alloc exec reply"),
+            "{error}"
+        );
+    }
+    /// `identify` answers the number the payload reported and nothing else.
+    #[test]
+    fn identify_answers_the_payload_pid() {
+        let declared = handshake_with(&[Capability::Identify]);
+        let mut stream = framed(Frame::Response(Response::Identity { pid: 4242 }));
+        assert_eq!(identify(&mut stream, &declared).expect("pid"), 4242);
+    }
+
+    /// No capability in the handshake means the request is never sent.
+    #[test]
+    fn identify_requires_the_capability() {
+        let absent = handshake_with(&[Capability::ListModules]);
+        let mut stream = framed(Frame::Response(Response::Identity { pid: 1 }));
+        let error = identify(&mut stream, &absent).expect_err("capability denied");
+        assert!(error.to_string().contains("capability identify"), "{error}");
+        assert_eq!(
+            stream.sent, 0,
+            "nothing goes on the wire without the capability"
+        );
+    }
+
+    /// A payload error and an unexpected reply are errors, not pid zero.
+    #[test]
+    fn identify_surfaces_an_error_and_refuses_other_replies() {
+        let declared = handshake_with(&[Capability::Identify]);
+        let mut stream = framed(Frame::Response(Response::Error {
+            code: -32001,
+            message: "no identity".into(),
+        }));
+        let error = identify(&mut stream, &declared).expect_err("payload refusal");
+        assert!(error.to_string().contains("no identity"), "{error}");
+        let mut stream = framed(Frame::Response(Response::ClockScaled));
+        let error = identify(&mut stream, &declared).expect_err("unexpected reply");
+        assert!(
+            error.to_string().contains("unexpected identify reply"),
             "{error}"
         );
     }

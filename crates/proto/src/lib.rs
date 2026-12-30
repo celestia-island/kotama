@@ -82,6 +82,11 @@ pub enum Capability {
     /// 在握手里声明它，宿主还要在授予里带上它才会调用。
     #[serde(alias = "Hook")]
     Hook,
+    /// 回答「你是谁」：载荷在 [`Request::Identify`] 下报告自己的进程号（加法能力）。
+    /// 宿主在把手上的载荷流与一个目标会话绑定之前问一次，对不上就拒绝——流与目标
+    /// 错配时写内存会写进别的进程。旧载荷不声明它，宿主因此不发这个请求。
+    #[serde(alias = "Identify")]
+    Identify,
 }
 
 impl Capability {
@@ -100,6 +105,7 @@ impl Capability {
         Self::AllocExec,
         Self::Trace,
         Self::Hook,
+        Self::Identify,
     ];
 }
 
@@ -119,6 +125,7 @@ impl Capability {
             Self::Inject => "inject",
             Self::Trace => "trace",
             Self::Hook => "hook",
+            Self::Identify => "identify",
         }
     }
 }
@@ -256,6 +263,9 @@ pub enum Request {
         /// IEEE-754 f64 的位模式（例如 2.0f64.to_bits()）。
         factor_bits: u64,
     },
+    /// 问对端它是谁（需 [`Capability::Identify`] 能力）：载荷回答自己的进程号。
+    /// 加法变体，不递增 `PROTO_VERSION`——旧载荷不声明该能力，宿主据握手不发。
+    Identify,
 }
 
 /// 目标侧 → 宿主的应答。
@@ -290,6 +300,11 @@ pub enum Response {
     },
     /// 变速率已设置（载荷已取锚点）。
     ClockScaled,
+    /// 对端身份：载荷所运行的进程号（与它的目标进程相同）。
+    Identity {
+        /// 载荷自己的进程号。
+        pid: u32,
+    },
 }
 
 /// 单帧：请求或应答。
@@ -467,6 +482,7 @@ mod tests {
         assert_eq!(Capability::InstallHook.as_str(), "install-hook");
         assert_eq!(Capability::AllocExec.as_str(), "alloc-exec");
         assert_eq!(Capability::Hook.as_str(), "hook");
+        assert_eq!(Capability::Identify.as_str(), "identify");
         // Not read-only: stopping the target's threads is its own grant (2026-12-23).
         assert_eq!(Capability::Trace.as_str(), "trace");
     }
@@ -592,6 +608,7 @@ mod tests {
             Capability::AllocExec,
             Capability::Trace,
             Capability::Hook,
+            Capability::Identify,
         ];
         for capability in every {
             assert!(

@@ -1,0 +1,26 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "wire::tests::identify_"
+  ],
+  "files": {
+    "w": "crates/host/src/wire.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M21 identify is sent without checking the handshake",
+      "file": "w",
+      "find": "    if !handshake.supports(Capability::Identify) {",
+      "repl": "    if false {"
+    },
+    {
+      "name": "M22 an identify refusal is turned into pid 0",
+      "file": "w",
+      "find": "        Response::Error { code, message } => {\n            Err(HostError::Proc(format!(\"identify: {code} {message}\")))\n        }",
+      "repl": "        Response::Error { code: _, message: _ } => Ok(0),"
+    }
+  ]
+}

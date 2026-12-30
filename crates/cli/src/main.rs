@@ -764,17 +764,20 @@ fn live_speed(args: &[String]) -> ExitCode {
         }
     };
     let pid = i32::try_from(launched.child.id()).expect("pid fits i32");
+    // The session lives as long as the command: the channel that rescales the
+    // running target holds the same handle the slots were written through.
+    let session = open_speed_session(pid);
+    let session = match session {
+        Ok(session) => session,
+        Err(err) => {
+            report_failure(&err.to_string());
+            let _ = launched.child.kill();
+            let _ = launched.child.wait();
+            return ExitCode::FAILURE;
+        }
+    };
     let installed =
-        (|| -> Result<kotama_host::speed::InstalledClockHooks, kotama_host::HostError> {
-            let process = TargetProcess::open(pid)?;
-            let session = kotama_host::control::Session::with_write(process)?;
-            kotama_host::speed::install_clock_speed(
-                &mut launched.stream,
-                &handshake,
-                &session,
-                factor,
-            )
-        })();
+        kotama_host::speed::install_clock_speed(&mut launched.stream, &handshake, &session, factor);
     let installed = match installed {
         Ok(installed) => installed,
         Err(err) => {
@@ -822,14 +825,85 @@ fn live_speed(args: &[String]) -> ExitCode {
         let _ = launched.child.wait();
         return ExitCode::FAILURE;
     }
-    // The hooks outlive this handle on purpose: dropping it here is the contract
-    // (`InstalledClockHooks` does not uninstall), the target keeps running scaled.
-    drop(installed);
+    // D1: the channel takes the stream and the installed hooks, binds the payload
+    // to this target by its `Identify` answer, and rescales on stdin. A payload
+    // that cannot identify itself is a mismatched build, not a degraded mode.
+    let (placeholder, _keepalive) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let stream = std::mem::replace(&mut launched.stream, placeholder);
+    let channel = kotama_host::speed::SpeedChannel::adopt(stream, handshake, session, installed);
+    let channel = match channel {
+        Ok(channel) => std::sync::Arc::new(channel),
+        Err(err) => {
+            report_failure(&format!("bind the speed channel: {err}"));
+            let _ = launched.child.kill();
+            let _ = launched.child.wait();
+            return ExitCode::FAILURE;
+        }
+    };
+    // stdin drives the factor: one number per line, every line rescales the
+    // running target; EOF leaves it running at the last factor. The hooks
+    // outlive the handle on purpose (`InstalledClockHooks` does not uninstall).
+    let rescaler = {
+        let channel = std::sync::Arc::clone(&channel);
+        std::thread::spawn(move || rescale_from_stdin(&channel))
+    };
+    // The rescaler thread is detached: it ends with the process once the
+    // target has exited and stdin has nothing more to say.
+    drop(rescaler);
     match launched.child.wait() {
         Ok(status) => exit_code_like_the_target(status),
         Err(err) => {
             report_failure(&err.to_string());
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// 打开目标的一个写会话并包进 `Arc`：安装与常驻通道共用同一把句柄。
+///
+/// # Errors
+/// 目标打不开，或写句柄建不出（权限不满足 / 进程已消失）。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn open_speed_session(
+    pid: i32,
+) -> Result<std::sync::Arc<kotama_host::control::Session>, kotama_host::HostError> {
+    let process = TargetProcess::open(pid)?;
+    Ok(std::sync::Arc::new(
+        kotama_host::control::Session::with_write(process)?,
+    ))
+}
+
+/// D1 的热改入口：stdin 每行一个因子，每行让常驻通道重发 `ScaleClock`。
+/// 非数 / 非正的行打到 stderr、通道不动；通道 dead（目标退出、流断开）即停。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn rescale_from_stdin<S>(channel: &kotama_host::speed::SpeedChannel<S>)
+where
+    S: std::io::Read + std::io::Write,
+{
+    use std::io::BufRead;
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { return };
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        match text.parse::<f64>() {
+            Ok(factor) => {
+                if let Err(err) = channel.set_factor(factor) {
+                    let _ = writeln!(std::io::stderr(), "kotama: factor {text}: {err}");
+                    if !channel.is_alive() {
+                        return;
+                    }
+                } else {
+                    let _ = writeln!(std::io::stderr(), "kotama: factor {factor}");
+                }
+            }
+            Err(_) => {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "kotama: not a factor: {text:?} (one positive number per line)"
+                );
+            }
         }
     }
 }
