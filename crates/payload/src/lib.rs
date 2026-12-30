@@ -156,6 +156,11 @@ pub(crate) fn dispatch(request: Request) -> Response {
                 message,
             },
         },
+        // The payload reports the process it runs in; the host matches that number
+        // against the session before it binds a channel (and any write) to it.
+        Request::Identify => Response::Identity {
+            pid: std::process::id(),
+        },
     }
 }
 
@@ -174,7 +179,10 @@ fn capabilities() -> Vec<kotama_proto::Capability> {
 /// 由编译期选择——在任何宿主上，错误的那个分支都**不可达**，而不是「可达但没人测」。
 #[cfg(target_os = "windows")]
 fn platform_extras() -> &'static [kotama_proto::Capability] {
-    &[kotama_proto::Capability::StackSnapshot]
+    &[
+        kotama_proto::Capability::StackSnapshot,
+        kotama_proto::Capability::Identify,
+    ]
 }
 
 /// 见 [`platform_extras`] 的平台说明：Linux 载荷没有自抓栈的实现，不声明。
@@ -185,11 +193,15 @@ fn platform_extras() -> &'static [kotama_proto::Capability] {
         &[
             kotama_proto::Capability::AllocExec,
             kotama_proto::Capability::Hook,
+            kotama_proto::Capability::Identify,
         ]
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        &[kotama_proto::Capability::AllocExec]
+        &[
+            kotama_proto::Capability::AllocExec,
+            kotama_proto::Capability::Identify,
+        ]
     }
 }
 
@@ -613,13 +625,22 @@ mod tests {
                 &[
                     kotama_proto::Capability::AllocExec,
                     kotama_proto::Capability::Hook,
+                    kotama_proto::Capability::Identify,
                 ]
             } else {
-                &[kotama_proto::Capability::AllocExec]
+                &[
+                    kotama_proto::Capability::AllocExec,
+                    kotama_proto::Capability::Identify,
+                ]
             };
         let linux = declared_capabilities(linux_extras, &HOOK_TABLE);
-        let windows =
-            declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &HOOK_TABLE);
+        let windows = declared_capabilities(
+            &[
+                kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::Identify,
+            ],
+            &HOOK_TABLE,
+        );
         for (name, set) in [("linux", &linux), ("windows", &windows)] {
             assert!(
                 set.contains(&kotama_proto::Capability::InstallHook),
@@ -640,6 +661,7 @@ mod tests {
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             expected_linux.push(kotama_proto::Capability::Hook);
         }
+        expected_linux.push(kotama_proto::Capability::Identify);
         expected_linux.push(kotama_proto::Capability::InstallHook);
         assert_eq!(linux, expected_linux);
         // The platform's own extra, and only its own.
@@ -651,6 +673,7 @@ mod tests {
                 kotama_proto::Capability::ListModules,
                 kotama_proto::Capability::ReadMemory,
                 kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::Identify,
                 kotama_proto::Capability::InstallHook,
             ]
         );
@@ -668,28 +691,39 @@ mod tests {
             platform_extras(),
             &[
                 kotama_proto::Capability::AllocExec,
-                kotama_proto::Capability::Hook
+                kotama_proto::Capability::Hook,
+                kotama_proto::Capability::Identify,
             ],
-            "the Linux x86_64 payload declares AllocExec plus Hook for the speed-clock bodies"
+            "the Linux x86_64 payload declares AllocExec, Hook for the speed-clock bodies and Identify"
         );
         #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
         assert_eq!(
             platform_extras(),
-            &[kotama_proto::Capability::AllocExec],
-            "non-x86_64 Linux has no speed-clock bodies, so only AllocExec"
+            &[
+                kotama_proto::Capability::AllocExec,
+                kotama_proto::Capability::Identify,
+            ],
+            "non-x86_64 Linux has no speed-clock bodies, so only AllocExec plus Identify"
         );
         #[cfg(target_os = "windows")]
         assert_eq!(
             platform_extras(),
-            &[kotama_proto::Capability::StackSnapshot],
-            "the Windows payload declares exactly StackSnapshot on top"
+            &[
+                kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::Identify,
+            ],
+            "the Windows payload declares StackSnapshot and Identify on top"
         );
         // An empty table declares no hook on either platform.
         let empty: [HookEntry<u64>; 0] = [];
-        assert!(
-            !declared_capabilities(&[kotama_proto::Capability::StackSnapshot], &empty)
-                .contains(&kotama_proto::Capability::InstallHook)
-        );
+        assert!(!declared_capabilities(
+            &[
+                kotama_proto::Capability::StackSnapshot,
+                kotama_proto::Capability::Identify,
+            ],
+            &empty,
+        )
+        .contains(&kotama_proto::Capability::InstallHook));
     }
 
     /// Install is not a read-only capability: it is declared only because this payload

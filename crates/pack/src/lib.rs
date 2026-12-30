@@ -244,6 +244,9 @@ fn payload_capabilities(target: &str) -> Vec<&'static str> {
     // Windows GNU targets are the C agent and have none.
     if !target.ends_with("-pc-windows-gnu") {
         capabilities.push(kotama_proto::Capability::InstallHook.as_str());
+        // Both Rust cdylib targets answer Identify with their pid; the C agent has
+        // no such request and does not promise it.
+        capabilities.push(kotama_proto::Capability::Identify.as_str());
     }
     capabilities
 }
@@ -436,15 +439,28 @@ mod tests {
                 "alloc-exec",
                 "hook",
                 "install-hook",
+                "identify",
             ]
         );
         assert_eq!(
             payload_capabilities("aarch64-unknown-linux-gnu"),
-            ["list-modules", "read-memory", "alloc-exec", "install-hook"]
+            [
+                "list-modules",
+                "read-memory",
+                "alloc-exec",
+                "install-hook",
+                "identify"
+            ]
         );
         assert_eq!(
             payload_capabilities("i686-unknown-linux-gnu"),
-            ["list-modules", "read-memory", "alloc-exec", "install-hook"]
+            [
+                "list-modules",
+                "read-memory",
+                "alloc-exec",
+                "install-hook",
+                "identify"
+            ]
         );
         for target in ["x86_64-pc-windows-gnu", "i686-pc-windows-gnu"] {
             assert_eq!(
@@ -461,6 +477,7 @@ mod tests {
                     "read-memory",
                     "stack-snapshot",
                     "install-hook",
+                    "identify",
                 ],
                 "{target}"
             );

@@ -437,3 +437,77 @@ fn processes_carrying(marker: &str) -> Vec<u32> {
         })
         .collect()
 }
+
+/// D1: the channel rescales a running target from stdin. Three lines go in
+/// while the ticker is still looping (`exit7` keeps it about a second): a
+/// valid factor is echoed, a non-number and a negative one are refused on
+/// stderr without touching the channel, and the exit code is still the
+/// target's own.
+///
+/// mutate: M10 (the rescaled factor is not echoed) / M11 (a bad line is
+/// silently accepted).
+#[test]
+fn speed_rescales_a_running_target_from_stdin() {
+    let Some(payload) = payload() else {
+        return;
+    };
+    let ticker = Ticker::build();
+    let mut child = kotama()
+        .args([
+            "live",
+            "speed",
+            "--preload",
+            &payload.to_string_lossy(),
+            "--factor",
+            "10",
+            "--",
+        ])
+        .arg(ticker.path())
+        .arg("exit7")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn kotama live speed");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(b"5\nabc\n-1\n").expect("write the factors");
+    }
+    let output = child.wait_with_output().expect("kotama exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "the target's own exit code survives the rescales: {stderr}"
+    );
+    assert!(
+        stderr.lines().any(|line| line == "kotama: factor 5"),
+        "the valid factor is echoed: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("not a factor") && line.contains("abc")),
+        "a non-number is named on stderr: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("factor -1") && line.contains("positive and finite")),
+        "a negative factor is refused by the channel's own check: {stderr}"
+    );
+    // The three answers arrive in the order asked.
+    let positions: Vec<usize> = ["kotama: factor 5", "not a factor", "positive and finite"]
+        .iter()
+        .map(|needle| {
+            stderr
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing from {stderr}"))
+        })
+        .collect();
+    assert!(
+        positions[0] < positions[1] && positions[1] < positions[2],
+        "{stderr}"
+    );
+}

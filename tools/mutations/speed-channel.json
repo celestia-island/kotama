@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "speed::tests::a_"
+  ],
+  "files": {
+    "s": "crates/host/src/speed.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M30 hooks installed on another target are adopted",
+      "file": "s",
+      "find": "        if hooks.pid != pid || hooks.boot_token != boot_token {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M31 the boot token is not compared",
+      "file": "s",
+      "find": "        if hooks.pid != pid || hooks.boot_token != boot_token {",
+      "repl": "        if hooks.pid != pid {"
+    },
+    {
+      "name": "M32 a payload in another process is bound anyway",
+      "file": "s",
+      "find": "        if reported != expected {",
+      "repl": "        if reported != expected && false {"
+    },
+    {
+      "name": "M33 an invalid factor goes on the wire",
+      "file": "s",
+      "find": "        if !factor.is_finite() || factor <= 0.0 {\n            return Err(HostError::Proc(format!(\n                \"scale-clock factor must be positive and finite, got {factor}\"\n            )));\n        }\n        // Serialisation",
+      "repl": "        // Serialisation"
+    },
+    {
+      "name": "M35 a dead channel keeps writing",
+      "file": "s",
+      "find": "        if !inner.alive {",
+      "repl": "        if !inner.alive && false {"
+    },
+    {
+      "name": "M36 a failed write leaves the channel alive",
+      "file": "s",
+      "find": "                inner.alive = false;\n                Err(error)",
+      "repl": "                Err(error)"
+    }
+  ]
+}

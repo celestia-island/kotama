@@ -3291,3 +3291,92 @@ fn an_oversized_companion_is_not_opened_and_the_image_stays_admitted() {
         "the size was judged without reading"
     );
 }
+
+/// D0 的 `Hook` 门：`open_hook` 是 `open_write` 加 `Hook`——不多不少（`Inject` / `Freeze`
+/// 仍不授），`open_read_only` / `open_write` 都不授 `Hook`。
+#[test]
+fn open_hook_grants_hook_and_nothing_beyond_write() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    let ro = registry.open_read_only("ro", pid).expect("opens read-only");
+    let w = registry.open_write("w", pid).expect("opens for writing");
+    let h = registry
+        .open_hook("h", pid)
+        .expect("opens for hook control");
+    for (name, reference) in [("read-only", &ro), ("write", &w)] {
+        assert!(
+            !reference.grant.has(Capability::Hook),
+            "{name} must not carry Hook"
+        );
+    }
+    assert!(h.grant.has(Capability::Hook));
+    assert!(
+        h.grant.has(Capability::WriteMemory),
+        "hook control writes slots"
+    );
+    assert!(!h.grant.has(Capability::Inject), "Hook is not Inject");
+    assert!(!h.grant.has(Capability::Freeze));
+    assert!(!h.grant.has(Capability::Trace));
+    // The same pid keeps all three sessions open side by side.
+    assert_eq!(registry.len(), 3);
+}
+
+/// `authorize_speed` 是常驻变速通道的门：只对带 `Hook` 的会话交出句柄，拒绝与未知
+/// 都留审计行；交出的是注册表里那把句柄，不是另开的。
+#[test]
+fn authorize_speed_hands_the_handle_only_to_a_hook_session() {
+    let registry = Registry::new();
+    let pid = i32::try_from(std::process::id()).unwrap();
+    registry.open_read_only("ro", pid).expect("opens");
+    registry.open_write("w", pid).expect("opens");
+    let h = registry.open_hook("h", pid).expect("opens");
+    let before = registry.audit().len();
+    assert_eq!(
+        registry
+            .authorize_speed("ro")
+            .err()
+            .expect("read-only has no Hook"),
+        SpeedError::Denied(Verdict::Refused)
+    );
+    assert_eq!(
+        registry
+            .authorize_speed("w")
+            .err()
+            .expect("write alone has no Hook"),
+        SpeedError::Denied(Verdict::Refused)
+    );
+    assert_eq!(
+        registry.authorize_speed("nope").err().expect("unknown"),
+        SpeedError::Denied(Verdict::Unknown)
+    );
+    let audit = registry.audit();
+    let rows: Vec<_> = audit[before..]
+        .iter()
+        .filter(|d| d.capability == Capability::Hook)
+        .collect();
+    assert_eq!(
+        rows.iter().map(|d| d.verdict).collect::<Vec<_>>(),
+        vec![Verdict::Refused, Verdict::Refused, Verdict::Unknown],
+        "every refusal is on the audit, in order"
+    );
+    let handle = registry.authorize_speed(&h.id).expect("allowed");
+    assert_eq!(handle.process().pid(), pid);
+    assert!(handle.write_allowed(), "the handle is the write one");
+    assert_eq!(
+        registry.audit().last().map(|d| d.verdict),
+        Some(Verdict::Allowed),
+        "the allowed decision is audited too"
+    );
+    assert!(
+        std::ptr::eq(
+            Arc::as_ptr(&handle),
+            Arc::as_ptr(
+                &registry
+                    .authorize_handle(&h.id, Capability::Hook)
+                    .1
+                    .expect("handle")
+            )
+        ),
+        "the same handle the registry holds"
+    );
+}

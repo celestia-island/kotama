@@ -1,0 +1,20 @@
+{
+  "test": [
+    "-p",
+    "kotama-registry",
+    "--lib",
+    "tests::authorize_speed"
+  ],
+  "files": {
+    "r": "crates/registry/src/lib.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M170 the handle is handed out without an allowed Hook decision",
+      "file": "r",
+      "find": "        let (verdict, handle) = self.authorize_handle(id, Capability::Hook);\n        handle.ok_or(SpeedError::Denied(verdict))",
+      "repl": "        let (_verdict, _handle) = self.authorize_handle(id, Capability::Hook);\n        self.lock().sessions.get(id).map(|r| std::sync::Arc::clone(&r.session)).ok_or(SpeedError::Denied(Verdict::Refused))"
+    }
+  ]
+}
