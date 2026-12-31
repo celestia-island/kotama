@@ -81,6 +81,18 @@
       "file": "r",
       "find": "                        && (thread_is_dead(seized.tid) || reaped_or_gone(seized.tid));",
       "repl": "                        && false;"
+    },
+    {
+      "name": "M13 an unknown tid is handed the frame's scratch address",
+      "file": "r",
+      "find": "            // mutate: M13 (an unknown tid is handed the frame's scratch address).\n            if !self.threads.iter().any(|s| s.tid == tid) {",
+      "repl": "            if false {"
+    },
+    {
+      "name": "M14 a scratch longer than the frame is accepted",
+      "file": "r",
+      "find": "            // mutate: M14 (a scratch longer than the frame is accepted).\n            if frame.scratch_len > frame.scratch.len() {",
+      "repl": "            if false {"
     }
   ]
 }

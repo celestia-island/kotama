@@ -530,6 +530,7 @@ mod imp {
         /// # Errors
         /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
         pub fn scratch_address(&self, tid: i32) -> Result<u64, HostError> {
+            // mutate: M13 (an unknown tid is handed the frame's scratch address).
             if !self.threads.iter().any(|s| s.tid == tid) {
                 return Err(HostError::Inject(format!(
                     "tid {tid} is not one of the stopped threads"
@@ -569,6 +570,7 @@ mod imp {
                     "tid {tid} is not one of the stopped threads"
                 )));
             }
+            // mutate: M14 (a scratch longer than the frame is accepted).
             if frame.scratch_len > frame.scratch.len() {
                 return Err(HostError::Inject(format!(
                     "scratch_len {} exceeds {}",
@@ -1380,6 +1382,46 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
                 "SIGUSR1 ended the target"
             );
         }
+
+        /// Asking for the scratch address of a thread we did not stop is refused, not answered
+        /// with another thread's frame layout.
+        #[test]
+        fn remote_scratch_address_refuses_a_thread_that_was_not_stopped() {
+            let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the target");
+                return;
+            };
+            let pid = spawned.pid();
+            let stopped = Stopped::seize(pid).expect("seize");
+            let err = match stopped.scratch_address(i32::MAX) {
+                Err(err) => err,
+                Ok(address) => panic!("an unknown tid got scratch address {address:#x}"),
+            };
+            assert!(
+                err.to_string().contains("not one of the stopped threads"),
+                "{err}"
+            );
+            stopped.release().expect("release");
+        }
+
+        /// A scratch longer than the 256-byte frame is refused before any stack is written.
+        #[test]
+        fn remote_call_refuses_a_scratch_longer_than_the_frame() {
+            let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the target");
+                return;
+            };
+            let pid = spawned.pid();
+            let mut stopped = Stopped::seize(pid).expect("seize");
+            let mut frame = CallFrame::default();
+            frame.scratch_len = frame.scratch.len() + 1;
+            let err = match stopped.call(pid, 1, &frame, Duration::from_secs(1)) {
+                Err(err) => err,
+                Ok(result) => panic!("an over-long scratch was accepted: {result:?}"),
+            };
+            assert!(err.to_string().contains("scratch_len"), "{err}");
+            stopped.release().expect("release");
+        }
     }
 }
 
@@ -1387,9 +1429,11 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
 mod imp {
     use crate::HostError;
 
+    /// 非 x86_64 平台上的占位类型。
     pub struct Stopped;
 
     impl Stopped {
+        /// 非 x86_64 平台：恒返回 `Unsupported`。
         pub fn seize(_pid: i32) -> Result<Self, HostError> {
             Err(HostError::Unsupported(
                 "remote calls are an x86_64 payload capability",

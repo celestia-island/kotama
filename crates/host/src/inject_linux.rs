@@ -1,15 +1,19 @@
-//! Linux 注入器（B 路线 B3，2026-12-31）：对已有 pid 停全线程 → 远程调 `libc.so.6!dlopen`
+//! Linux 注入器（B 路线 B3，2026-12-31）：对已有 pid 停全线程 → 远程调 `dlopen`
 //! 把载荷 `.so` 送进目标（载荷的 `.init_array` 回连）→ 接手回连流并握手。
 //!
 //! 边界照裁决：只对**显式 pid** 动作（没有自动扫描 / 批量）；只支持 64 位 x86_64 的
-//! glibc-dynamic ELF 目标（静态 / musl 没有 `libc.so.6!dlopen`，按名拒）；同 uid 门与
-//! ptrace 权限在 [`remote::Stopped::seize`] 里（跨用户 / Yama 被拒按名报，不提权不绕）。
-//! 路径经目标栈上的 scratch 区传入 `dlopen`（`CallFrame::scratch` 256 字节，含结尾 NUL）。
+//! glibc-dynamic ELF 目标；`dlopen` 先找 `libc.so.6!dlopen`（glibc ≥ 2.34 合并进 libc），
+//! 找不到再回退 `libdl.so.2!dlopen`（glibc < 2.34 的 dlopen 在 libdl），静态 / musl /
+//! 非 glibc 目标按名拒；同 uid 门与 ptrace 权限在 [`remote::Stopped::seize`] 里（跨用户 /
+//! Yama 被拒按名报，不提权不绕）。`payload` 必须是**绝对路径**（目标内 `dlopen` 按目标
+//! 自己的 cwd 解析相对路径，宿主的校验与目标实际装入的文件便可能不是同一个；Windows 孪生
+//! 同样拒相对路径）。路径经目标栈上的 scratch 区传入 `dlopen`（`CallFrame::scratch` 256 字节，
+//! 含结尾 NUL）。
 //!
-//! 已知边界：`dlopen` 会拿目标自己的动态装载锁——若另一线程被停在装载锁 / malloc 锁里，
-//! 远程 `dlopen` 会等到调用超时（`call` 的 deadline）后按名失败、目标线程随后被 detach 继续。
-
-#![allow(unsafe_code)] // libc 常量。
+//! 已知边界：`dlopen` 会拿目标自己的动态装载锁——若另一线程被停在装载锁 / 分配器锁里，
+//! 远程 `dlopen` 会等到调用超时（`call` 的 deadline）后按名失败、目标线程随后被 detach 继续；
+//! 此时该线程可能已持有 `_dl_load_lock` 或停在半装载态，目标后续 `dlopen` 可能卡死（外部无法
+//! 安全解锁，只报错）。
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -46,20 +50,59 @@ mod imp {
 
     /// 判目标主映像是不是 64 位 x86_64 ELF（B3 的边界）。
     ///
-    /// mutate: M1 (a non-ELF or non-x86_64 target passes the gate).
+    /// mutate: M1 (a non-ELF64 x86_64 target passes the gate).
     fn is_supported_elf(arch: Arch, container: Container) -> bool {
         arch == Arch::X86_64 && container == Container::Elf64
+    }
+
+    /// 解析目标里的 `dlopen` 地址：先 `libc.so.6!dlopen`（glibc ≥ 2.34），再回退
+    /// `libdl.so.2!dlopen`（glibc < 2.34 的 dlopen 在 libdl）；取第一个非 ifunc 实现。
+    fn resolve_dlopen(process: &crate::TargetProcess) -> Result<u64, HostError> {
+        let main = live_main_elf(process)?;
+        if !is_supported_elf(main.arch, main.container) {
+            return Err(HostError::Inject(format!(
+                "injection needs a 64-bit x86_64 ELF target, got {:?} {:?} ({})",
+                main.arch, main.container, main.path
+            )));
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for spec in ["libc.so.6!dlopen", "libdl.so.2!dlopen"] {
+            match remote_symbol(process, spec) {
+                Ok(symbols) => {
+                    if let Some(symbol) =
+                        symbols.into_iter().find(|symbol| !symbol.is_ifunc_resolver)
+                    {
+                        return Ok(symbol.address);
+                    }
+                    failures.push(format!("{spec}: only an IFUNC resolver"));
+                }
+                Err(e) => failures.push(format!("{spec}: {e}")),
+            }
+        }
+        Err(HostError::Inject(format!(
+            "dlopen is not available ({}); static or non-glibc targets are not supported",
+            failures.join("; ")
+        )))
     }
 
     /// 把 `payload` 注入已有 pid：建回连监听 → 停全线程 → 远程 `dlopen(payload, RTLD_NOW)`
     /// → 放开线程 → 等载荷回连 → 握手。
     ///
     /// # Errors
-    /// pid 非正 / 不是 64 位 x86_64 glibc 动态 ELF；载荷路径不存在或过长；回连 socket
-    /// 已存在；ptrace 被拒；`dlopen` 超时或返回空；载荷不连接或握手失败。
+    /// pid 非正 / 不是 64 位 x86_64 glibc 动态 ELF；载荷路径不是绝对路径 / 非 UTF-8 / 过长 /
+    /// 不存在 / 不是普通文件；目标打不开；回连 socket 已存在；ptrace 被拒；`dlopen` 超时或
+    /// 返回空；载荷不连接或握手失败。
     pub fn inject(payload: &Path, pid: i32) -> Result<Injected, HostError> {
+        // mutate: M4 (a non-positive pid is accepted).
         if pid <= 0 {
             return Err(HostError::Inject(format!("pid must be positive: {pid}")));
+        }
+        // mutate: M6 (a relative payload path is passed to dlopen).
+        if !payload.is_absolute() {
+            return Err(HostError::Inject(format!(
+                "payload {} must be an absolute path (dlopen resolves a relative path against the target's cwd)",
+                payload.display()
+            )));
         }
         let path = payload.to_str().ok_or_else(|| {
             HostError::Inject(format!(
@@ -83,28 +126,15 @@ mod imp {
             )));
         }
         let process = crate::TargetProcess::open(pid)?;
-        let main = live_main_elf(&process)?;
-        if !is_supported_elf(main.arch, main.container) {
-            return Err(HostError::Inject(format!(
-                "injection needs a 64-bit x86_64 ELF target, got {:?} {:?} ({})",
-                main.arch, main.container, main.path
-            )));
-        }
-        let dlopen = remote_symbol(&process, "libc.so.6!dlopen")
-            .map_err(|e| {
-                HostError::Inject(format!(
-                    "libc.so.6!dlopen is not available: {e} (static or non-glibc targets are not supported)"
-                ))
-            })?
-            .into_iter()
-            .find(|symbol| !symbol.is_ifunc_resolver)
-            .ok_or_else(|| {
-                HostError::Inject(
-                    "libc.so.6!dlopen resolved only to an IFUNC resolver, not an implementation".into(),
-                )
-            })?;
+        // 先不停机做一遍：明显不支持的目标按名拒绝，不去动它的线程。
+        resolve_dlopen(&process)?;
         let mut server = UnixSocketServer::for_pid(pid)?;
         let mut stopped = Stopped::seize(pid)?;
+        // 停住后复核：open 与 seize 之间目标可能 exec / 被同 uid 回收（exec 不改 start time，
+        // boot token 查不出），旧映像上解析出的 dlopen 地址不能再用——在冻结的目标上重新
+        // 读映像、重解析。
+        let frozen = crate::TargetProcess::open(pid)?;
+        let dlopen = resolve_dlopen(&frozen)?;
         let tids = stopped.threads();
         let tid = if tids.contains(&pid) {
             pid
@@ -125,8 +155,9 @@ mod imp {
             scratch_len: bytes.len() + 1,
             ..CallFrame::default()
         };
-        let result = stopped.call(tid, dlopen.address, &frame, DLOPEN_TIMEOUT)?;
+        let result = stopped.call(tid, dlopen, &frame, DLOPEN_TIMEOUT)?;
         stopped.release()?;
+        // mutate: M5 (a null dlopen result is taken as success).
         if result.rax == 0 {
             return Err(HostError::Inject(
                 "dlopen returned null in the target (see the target's loader diagnostics)".into(),
@@ -169,13 +200,75 @@ mod imp {
         }
 
         #[test]
-        fn inject_refuses_a_payload_path_longer_than_the_scratch() {
-            let long = format!("/tmp/{}.so", "a".repeat(260));
-            let err = match inject(Path::new(&long), 1) {
+        fn inject_enforces_the_255_byte_path_bound() {
+            let at_bound = format!("/tmp/{}.so", "a".repeat(255 - 8));
+            assert_eq!(at_bound.len(), 255);
+            let err = match inject(Path::new(&at_bound), 1) {
+                Err(err) => err,
+                Ok(_) => panic!("a 255-byte payload path was rejected as too long"),
+            };
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+            let over = format!("/tmp/{}.so", "a".repeat(256 - 8));
+            assert_eq!(over.len(), 256);
+            let err = match inject(Path::new(&over), 1) {
                 Err(err) => err,
                 Ok(_) => panic!("an over-long payload path was accepted"),
             };
             assert!(err.to_string().contains("at most 255"), "{err}");
+        }
+
+        #[test]
+        fn inject_refuses_a_relative_payload_path() {
+            let err = match inject(Path::new("payload.so"), 1) {
+                Err(err) => err,
+                Ok(_) => panic!("a relative payload path was accepted"),
+            };
+            assert!(
+                err.to_string().contains("must be an absolute path"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn inject_refuses_a_non_utf8_payload_path() {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"/tmp/\xff.so");
+            let err = match inject(Path::new(raw), 1) {
+                Err(err) => err,
+                Ok(_) => panic!("a non-UTF-8 payload path was accepted"),
+            };
+            assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+        }
+
+        #[test]
+        fn inject_refuses_a_directory_as_payload() {
+            let err = match inject(Path::new("/"), 1) {
+                Err(err) => err,
+                Ok(_) => panic!("a directory was accepted as a payload"),
+            };
+            assert!(err.to_string().contains("not a regular file"), "{err}");
+        }
+
+        /// 一个能打开的普通文件但不是可装载 DSO（`/bin/sh` 是 PIE 可执行文件）：
+        /// `dlopen` 返回空，注入在放开目标后按名报出，目标仍活着。
+        #[test]
+        fn inject_reports_a_dlopen_null_without_a_loadable_payload() {
+            let payload = Path::new("/bin/sh");
+            if !payload.is_file() {
+                eprintln!("skip: /bin/sh is missing");
+                return;
+            }
+            let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the target");
+                return;
+            };
+            let pid = spawned.pid();
+            let err = match inject(payload, pid) {
+                Err(err) => err,
+                Ok(_) => panic!("dlopen of /bin/sh did not fail"),
+            };
+            assert!(err.to_string().contains("dlopen returned null"), "{err}");
+            assert!(target_is_alive(pid), "the target survives a failed dlopen");
         }
 
         /// 真跑 e2e（宿主机 + KOTAMA_LIVE_E2E=1 + KOTAMA_PAYLOAD_SO 指向已构建的 .so）：
@@ -209,10 +302,17 @@ mod imp {
             let reported = wire::identify(&mut stream, &injected.handshake).expect("identify");
             assert_eq!(reported, pid as u32, "the payload reports the target pid");
             drop(stream);
-            assert!(
-                std::path::Path::new(&format!("/proc/{pid}")).exists(),
-                "the injected target stays alive"
-            );
+            assert!(target_is_alive(pid), "the injected target stays alive");
+        }
+
+        /// `/proc/<pid>/stat` 的状态位不是 Z（僵尸也还在 /proc 里，存在不等于活着）。
+        fn target_is_alive(pid: i32) -> bool {
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                return false;
+            };
+            stat.rfind(')')
+                .and_then(|close| stat[close + 1..].trim_start().chars().next())
+                .is_some_and(|state| state != 'Z')
         }
     }
 }
@@ -229,6 +329,7 @@ pub fn inject(payload: &std::path::Path, pid: i32) -> Result<Injected, crate::Ho
     imp::inject(payload, pid)
 }
 
+/// 非 x86_64 Linux 上的占位返回值（`inject` 恒返回 Unsupported）。
 #[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
 pub struct Injected {
     /// 被注入的目标。
