@@ -25,8 +25,8 @@
     {
       "name": "M3 the entry rsp is not 16-byte aligned",
       "file": "r",
-      "find": "        let top = rsp.saturating_sub(FRAME) & !0xF;",
-      "repl": "        let top = rsp.saturating_sub(FRAME) & !0x7;"
+      "find": "        let top = rsp.saturating_sub(FRAME + RED_ZONE) & !0xF;",
+      "repl": "        let top = rsp.saturating_sub(FRAME + RED_ZONE) & !0x7;"
     },
     {
       "name": "M4 a non-positive pid is accepted",
@@ -57,6 +57,30 @@
       "file": "r",
       "find": "                if signal != libc::SIGSEGV {",
       "repl": "                if false {"
+    },
+    {
+      "name": "M9 a signal-delivery stop is taken as the interrupt stop",
+      "file": "r",
+      "find": "            if event == libc::PTRACE_EVENT_STOP {\n                return Ok(());\n            }\n            ptrace(libc::PTRACE_CONT, tid, 0, signal as libc::c_ulong)?;",
+      "repl": "            let _ = signal;\n            return Ok(());"
+    },
+    {
+      "name": "M10 the frame is laid over the red zone",
+      "file": "r",
+      "find": "        let top = rsp.saturating_sub(FRAME + RED_ZONE) & !0xF;",
+      "repl": "        let top = rsp.saturating_sub(FRAME) & !0xF;"
+    },
+    {
+      "name": "M11 the thread list is seized once",
+      "file": "r",
+      "find": "            // mutate: M11 (the thread list is seized once: a thread cloned during the sweep is left running)\n            loop {",
+      "repl": "            for _ in 0..1 {"
+    },
+    {
+      "name": "M12 a dead thread's ESRCH is reported as a detach failure",
+      "file": "r",
+      "find": "                    let gone = e.errno.raw_os_error() == Some(libc::ESRCH);",
+      "repl": "                    let gone = false;"
     }
   ]
 }

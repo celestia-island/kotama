@@ -2,18 +2,23 @@
 //! 一条线程上以它自己的栈调用一个函数，读回返回值，再把一切放回去。
 //!
 //! 口径：
-//! - **同 uid 才动**：`seize` 先核 `/proc/<pid>` 的属主等于本进程 uid，跨用户按名拒；
+//! - **同 uid 才动**：`seize` 先核 `/proc/<pid>` 的属主（进程的有效 uid）等于本进程 uid，跨用户按名拒；
 //!   `PTRACE_SEIZE` 被拒（Yama `ptrace_scope`、非 dumpable、容器 seccomp）同样按名拒，
-//!   不提权、不绕。
+//!   不提权、不绕。内核的 ptrace 权限检查才是最终的门，这道只是前置滤镜。
 //! - **`PTRACE_SEIZE` 而不是 `PTRACE_ATTACH`**：attach 会发 SIGSTOP 且不能中断正在跑的
-//!   线程；seize 不打断、`PTRACE_INTERRUPT` 随时可停，失败清理（Drop）只做 detach。
+//!   线程；seize 不打断、`PTRACE_INTERRUPT` 随时可停。
+//! - **停住全部线程**：循环「重扫 `/proc/<pid>/task` → seize 新出现的 tid → 把还没停的线程
+//!   `PTRACE_INTERRUPT` 到 `PTRACE_EVENT_STOP`」直到重扫为空——快照与 seize 之间克隆出来的
+//!   线程也停住（全部已知线程停住后就不可能再克隆）。失败清理对每条已 seize 的线程先
+//!   INTERRUPT 停住再 `DETACH`——对还在跑的线程 DETACH 会 ESRCH。
 //! - **调用在目标自己的栈上**：返回地址写成一个不可映射的哨兵地址（`1`），函数返回
 //!   时在那里取到 SIGSEGV——这就是「调用结束」的信号；参数走寄存器（SysV：rdi/rsi/rdx/
 //!   rcx/r8/r9），需要落地的字节（如路径串）写在返回地址之下的 scratch 区。线程停着，
-//!   这段红区以下的栈没人用；调用完寄存器原样放回，哨兵 SIGSEGV 被吞掉不下发。
+//!   这段红区（128 字节）以下没人用；调用完寄存器原样放回，哨兵 SIGSEGV 被吞掉不下发。
 //! - **超时**：到期 `PTRACE_INTERRUPT` 把线程停住再放回寄存器；目标进程本身不受影响。
-//! - **tracer 线程归属**：内核只认 seize 的那条线程发来的 ptrace 请求与 `waitpid`——`call` /
-//!   `release` 必须与 `seize` 在同一线程上调用（在别的线程上会按 ESRCH 拒，实测）。
+//! - **tracer 线程归属**：内核只认 seize 的那条线程发来的 ptrace 请求与 `waitpid`——`Stopped`
+//!   带 `PhantomData<*mut ()>`，类型上就 `!Send + !Sync`：`call` / `release` 只能与 `seize` 在同
+//!   一线程（别的线程会被内核按 ESRCH 拒，实测）。
 //!
 //! 与 Windows 侧 `inject.rs`（`CreateRemoteThread`）同属「宿主在目标里执行一段代码」的
 //! 原语，但 Linux 侧复用被停住的线程而不是造新线程——目标线程数不变。
@@ -28,21 +33,26 @@ mod imp {
 
     /// 返回哨兵：不可映射的地址，函数返回时在那里触发 SIGSEGV。
     const SENTINEL: u64 = 1;
-    /// 调用帧在原 rsp 之下留出的栈区大小（返回地址 8 字节 + scratch 等）。
+    /// 调用帧在红区之下留出的栈区大小（返回地址 8 字节 + scratch 等）。
     const FRAME: u64 = 0x800;
+    /// SysV x86_64 红区：`[rsp - 128, rsp)` 属于被打断的函数，不能碰。
+    const RED_ZONE: u64 = 128;
     /// 等待线程停住的轮询间隔。
     const POLL: Duration = Duration::from_millis(2);
 
-    /// 一条被 seize 的线程。
+    /// 一条被 seize 的线程：`stopped` 为真时它正停在 `PTRACE_EVENT_STOP`。
     struct Seized {
         tid: i32,
+        stopped: bool,
     }
 
-    /// 目标被停住期间的句柄：drop 时对全部线程 `PTRACE_DETACH`。
+    /// 目标被停住期间的句柄：drop 时对全部线程 `PTRACE_DETACH`。`PhantomData<*mut ()>`
+    /// 让它 `!Send + !Sync`——ptrace 请求与 `waitpid` 只认 seize 的那条线程。
     pub struct Stopped {
         pid: i32,
         threads: Vec<Seized>,
         released: bool,
+        _tracer: std::marker::PhantomData<*mut ()>,
     }
 
     /// 同 uid 门：`/proc/<pid>` 的属主必须等于本进程 uid。
@@ -78,13 +88,37 @@ mod imp {
         Ok(tids)
     }
 
-    /// ptrace 一个请求；-1 → 带请求名的 OS 错误。
+    /// 一次 ptrace 的失败：带 OS 错误码，供按码分类（不靠 locale 敏感的文案）。
+    #[derive(Debug)]
+    struct PtraceFailure {
+        request: libc::c_uint,
+        tid: i32,
+        errno: std::io::Error,
+    }
+
+    impl std::fmt::Display for PtraceFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "ptrace({:#x}) on tid {}: {}",
+                self.request, self.tid, self.errno
+            )
+        }
+    }
+
+    impl From<PtraceFailure> for HostError {
+        fn from(failure: PtraceFailure) -> Self {
+            HostError::Inject(failure.to_string())
+        }
+    }
+
+    /// ptrace 一个请求；-1 → 带错误码的失败。
     fn ptrace(
         request: libc::c_uint,
         tid: i32,
         addr: libc::c_ulong,
         data: libc::c_ulong,
-    ) -> Result<(), HostError> {
+    ) -> Result<(), PtraceFailure> {
         // SAFETY: request/tid are the tracer's own; addr/data are scalar arguments.
         let rc = unsafe {
             libc::ptrace(
@@ -95,12 +129,43 @@ mod imp {
             )
         };
         if rc == -1 {
-            return Err(HostError::Inject(format!(
-                "ptrace({request:#x}) on tid {tid}: {}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(PtraceFailure {
+                request,
+                tid,
+                errno: std::io::Error::last_os_error(),
+            });
         }
         Ok(())
+    }
+
+    /// 线程是否还在我们的掌控下：`/proc/<tid>/status` 的 TracerPid 非零即仍在被 traced
+    /// （僵尸进程的 `/proc/<pid>` 还在，但 TracerPid 已清零——它不再需要 detach）。
+    fn still_traced(tid: i32) -> bool {
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{tid}/status")) else {
+            return false;
+        };
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("TracerPid:"))
+            .is_some_and(|rest| rest.trim() != "0")
+    }
+
+    /// 线程是否已是僵尸（`/proc/<tid>/stat` 的状态位 Z）或已不在——对它 SEIZE 会 EPERM/ESRCH。
+    fn thread_is_dead(tid: i32) -> bool {
+        if thread_is_gone(tid) {
+            return true;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{tid}/stat")) else {
+            return false;
+        };
+        // comm 可能含空格与括号：状态位是最后一个 ')' 之后的那个字符。
+        stat.rfind(')')
+            .is_some_and(|close| stat[close + 1..].trim_start().starts_with('Z'))
+    }
+
+    /// 线程是否已经不在了（`/proc/<tid>` 消失）。
+    fn thread_is_gone(tid: i32) -> bool {
+        !std::path::Path::new(&format!("/proc/{tid}")).exists()
     }
 
     /// 全寄存器。
@@ -116,10 +181,12 @@ mod imp {
             )
         };
         if rc == -1 {
-            return Err(HostError::Inject(format!(
-                "GETREGS tid {tid}: {}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(PtraceFailure {
+                request: libc::PTRACE_GETREGS,
+                tid,
+                errno: std::io::Error::last_os_error(),
+            }
+            .into());
         }
         Ok(regs)
     }
@@ -135,10 +202,12 @@ mod imp {
             )
         };
         if rc == -1 {
-            return Err(HostError::Inject(format!(
-                "SETREGS tid {tid}: {}",
-                std::io::Error::last_os_error()
-            )));
+            return Err(PtraceFailure {
+                request: libc::PTRACE_SETREGS,
+                tid,
+                errno: std::io::Error::last_os_error(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -192,10 +261,11 @@ mod imp {
                 return stop_of(status);
             }
             if rc == -1 {
-                return Err(HostError::Inject(format!(
-                    "waitpid tid {tid}: {}",
-                    std::io::Error::last_os_error()
-                )));
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(HostError::Inject(format!("waitpid tid {tid}: {errno}")));
             }
             if Instant::now() >= deadline {
                 return Err(HostError::Inject(format!(
@@ -203,6 +273,30 @@ mod imp {
                 )));
             }
             std::thread::sleep(POLL);
+        }
+    }
+
+    /// 线程退出的错误（waitpid 看到退出 / 被杀）。
+    fn is_exit_error(e: &HostError) -> bool {
+        matches!(e, HostError::Inject(msg) if msg.starts_with("thread exited or was killed"))
+    }
+
+    /// 超时错误（`wait_stop_until` 到期）。
+    fn is_deadline(e: &HostError) -> bool {
+        matches!(e, HostError::Inject(msg) if msg.contains("did not stop before the deadline"))
+    }
+
+    /// 等线程进入 `PTRACE_EVENT_STOP`（我们自己的 INTERRUPT 造成的那种停）。别的停因
+    /// （信号投递停）不是停好——把信号原样下发继续等，不替目标吞信号。
+    ///
+    /// mutate: M9 (a signal-delivery stop is taken as the interrupt stop and the signal is swallowed)
+    fn wait_interrupted(tid: i32, deadline: Instant) -> Result<(), HostError> {
+        loop {
+            let (signal, event) = wait_stop_until(tid, deadline)?;
+            if event == libc::PTRACE_EVENT_STOP {
+                return Ok(());
+            }
+            ptrace(libc::PTRACE_CONT, tid, 0, signal as libc::c_ulong)?;
         }
     }
 
@@ -248,10 +342,13 @@ mod imp {
         scratch_address: u64,
     }
 
-    /// mutate: M3 (the entry rsp is not 16-byte aligned: a call into SSE code faults).
+    /// mutate: M10 (the frame is laid over the 128-byte red zone: a leaf function's live locals are overwritten) /
+    /// M3 (the entry rsp is not 16-byte aligned: a call into SSE code faults) /
+    /// M10 (the frame is laid over the 128-byte red zone: a leaf function's live locals are overwritten).
     fn frame_layout(rsp: u64) -> FrameLayout {
-        // 留出 FRAME 字节，按 16 对齐；顶部 8 字节是返回地址 → entry_rsp = base + FRAME - 8。
-        let top = rsp.saturating_sub(FRAME) & !0xF;
+        // 红区（rsp 之下 128 字节）留给目标自己的叶子函数，再留 FRAME 字节，按 16 对齐；
+        // 顶部 8 字节是返回地址 → entry_rsp = base + FRAME - 8。
+        let top = rsp.saturating_sub(FRAME + RED_ZONE) & !0xF;
         let scratch_offset = 0x10;
         FrameLayout {
             stack_base: top,
@@ -262,71 +359,110 @@ mod imp {
     }
 
     impl Stopped {
-        /// 停住 `pid` 的全部线程。同 uid、可 ptrace 才动；失败时已 seize 的线程全部 detach。
+        /// 停住 `pid` 的全部线程。同 uid、可 ptrace 才动；任何一步失败都对已 seize 的
+        /// 线程先 INTERRUPT 停住再 detach。
         pub fn seize(pid: i32) -> Result<Self, HostError> {
             // mutate: M4 (a non-positive pid is accepted)
             if pid <= 0 {
                 return Err(HostError::Inject(format!("pid must be positive: {pid}")));
             }
-            // `/proc/<pid>` 的属主是进程的 real uid（setuid 目标为 root）。
+            // `/proc/<pid>` 的属主是进程的有效 uid（非 dumpable / setuid 目标为 root）。
             let meta = std::fs::metadata(format!("/proc/{pid}"))
                 .map_err(|e| HostError::Inject(format!("pid {pid}: {e} (no such process?)")))?;
             use std::os::unix::fs::MetadataExt;
-            // SAFETY: getuid is always valid.
-            let own_uid = unsafe { libc::getuid() };
+            // SAFETY: geteuid is always valid.
+            let own_uid = unsafe { libc::geteuid() };
             if !same_owner(meta.uid(), own_uid) {
                 return Err(HostError::Inject(format!(
                     "pid {pid} runs as uid {}, not {own_uid}: cross-user attach is refused",
                     meta.uid()
                 )));
             }
-            let tids = thread_ids(pid)?;
-            let mut threads: Vec<Seized> = Vec::with_capacity(tids.len());
-            for tid in tids {
-                if let Err(e) = ptrace(libc::PTRACE_SEIZE, tid, 0, 0) {
-                    for seized in threads {
-                        let _ = ptrace(libc::PTRACE_DETACH, seized.tid, 0, 0);
-                    }
-                    return Err(match e {
-                        HostError::Inject(msg)
-                            if msg.contains("EPERM") || msg.contains("Operation not permitted") =>
+            let mut this = Stopped {
+                pid,
+                threads: Vec::new(),
+                released: false,
+                _tracer: std::marker::PhantomData,
+            };
+            // 快照与 seize 之间克隆出来的线程：重扫直到没有新 tid。每轮：seize 新出现的
+            // 线程 → 把还没停的线程 INTERRUPT 到 PTRACE_EVENT_STOP → 重扫。全部已知线程
+            // 停住之后就不可能再克隆，所以最后一次重扫为空即「全部停住」。不用
+            // PTRACE_O_TRACECLONE：自动 attach 的克隆子线程再 SEIZE 会 EPERM，与真拒绝分不开。
+            // mutate: M11 (the thread list is seized once: a thread cloned during the sweep is left running)
+            loop {
+                let tids = thread_ids(pid)?;
+                let fresh: Vec<i32> = tids
+                    .into_iter()
+                    .filter(|tid| !this.threads.iter().any(|s| s.tid == *tid))
+                    .collect();
+                if fresh.is_empty() {
+                    break;
+                }
+                for tid in fresh {
+                    match ptrace(libc::PTRACE_SEIZE, tid, 0, 0) {
+                        Ok(()) => {}
+                        Err(e)
+                            if e.errno.raw_os_error() == Some(libc::ESRCH)
+                                && thread_is_gone(tid) =>
                         {
-                            HostError::Inject(format!(
-                                "PTRACE_SEIZE tid {tid}: ptrace refused (Yama ptrace_scope, a non-dumpable target, or a seccomp profile) — kotama does not escalate"
-                            ))
+                            // 快照后退出：不算我们的。
+                            continue;
                         }
-                        other => other,
+                        // 正在退出的线程对 SEIZE 答 EPERM（僵尸），不算拒绝。
+                        Err(e)
+                            if e.errno.raw_os_error() == Some(libc::EPERM)
+                                && thread_is_dead(tid) =>
+                        {
+                            continue;
+                        }
+                        Err(e) if e.errno.raw_os_error() == Some(libc::EPERM) => {
+                            let _ = this.release_inner();
+                            return Err(HostError::Inject(format!(
+                                "PTRACE_SEIZE tid {tid}: ptrace refused (Yama ptrace_scope, a non-dumpable target, or a seccomp profile) — kotama does not escalate"
+                            )));
+                        }
+                        Err(e) => {
+                            let _ = this.release_inner();
+                            return Err(e.into());
+                        }
+                    }
+                    this.threads.push(Seized {
+                        tid,
+                        stopped: false,
                     });
                 }
-                threads.push(Seized { tid });
-            }
-            // 每条线程 INTERRUPT 到 group-stop。
-            for seized in &threads {
-                if let Err(e) = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0) {
-                    let mut this = Stopped {
-                        pid,
-                        threads,
-                        released: false,
-                    };
-                    let _ = this.release_inner();
-                    return Err(e);
+                let mut exited = Vec::new();
+                for seized in &mut this.threads {
+                    if seized.stopped {
+                        continue;
+                    }
+                    if let Err(e) = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0) {
+                        if e.errno.raw_os_error() == Some(libc::ESRCH) && !still_traced(seized.tid)
+                        {
+                            exited.push(seized.tid);
+                            continue;
+                        }
+                        let _ = this.release_inner();
+                        return Err(e.into());
+                    }
+                    if let Err(e) =
+                        wait_interrupted(seized.tid, Instant::now() + Duration::from_secs(5))
+                    {
+                        // 短命线程在停住前就退出了：不再是我们的，从名单里拿掉。
+                        // waitpid 已经看到退出就是权威（僵尸在被 reap 前 TracerPid 仍是
+                        // 我们，按 still_traced 判会漏）。
+                        if is_exit_error(&e) || !still_traced(seized.tid) {
+                            exited.push(seized.tid);
+                            continue;
+                        }
+                        let _ = this.release_inner();
+                        return Err(e);
+                    }
+                    seized.stopped = true;
                 }
-                if let Err(e) = wait_stop_until(seized.tid, Instant::now() + Duration::from_secs(5))
-                {
-                    let mut this = Stopped {
-                        pid,
-                        threads,
-                        released: false,
-                    };
-                    let _ = this.release_inner();
-                    return Err(e);
-                }
+                this.threads.retain(|s| !exited.contains(&s.tid));
             }
-            Ok(Stopped {
-                pid,
-                threads,
-                released: false,
-            })
+            Ok(this)
         }
 
         /// 被停住的进程 pid。
@@ -348,7 +484,7 @@ mod imp {
         /// `tid` 不在被停住的线程里、scratch 超长、写目标栈失败、超时、线程在调用中
         /// 退出、函数在哨兵之前崩掉。
         pub fn call(
-            &self,
+            &mut self,
             tid: i32,
             address: u64,
             frame: &CallFrame,
@@ -397,15 +533,39 @@ mod imp {
             regs.orig_rax = u64::MAX;
             set_regs(tid, &regs)?;
             ptrace(libc::PTRACE_CONT, tid, 0, 0)?;
+            self.mark_running(tid);
             // wait_return 把线程放回原状（哨兵 SIGSEGV 处恢复寄存器；超时则先
             // INTERRUPT 再恢复；线程已退出就没什么可恢复）。
-            let rax = self.wait_return(tid, timeout, &saved)?;
+            let rax = match self.wait_return(tid, timeout, &saved) {
+                Ok(rax) => rax,
+                Err(e) => {
+                    // 超时与崩溃两条路都已把线程停住并放回寄存器；只有线程退出时它不在了。
+                    if !thread_is_gone(tid) {
+                        self.mark_stopped(tid);
+                    }
+                    return Err(e);
+                }
+            };
+            self.mark_stopped(tid);
             // mutate: M6 (the saved registers are not restored: the thread is left inside the call frame)
             set_regs(tid, &saved)?;
             Ok(CallResult {
                 rax,
                 scratch: layout.scratch_address,
             })
+        }
+
+        fn mark_running(&mut self, tid: i32) {
+            if let Some(seized) = self.threads.iter_mut().find(|s| s.tid == tid) {
+                seized.stopped = false;
+            }
+        }
+
+        /// 线程停住了（哨兵处 / 超时停）：之后的清理不必再 INTERRUPT。
+        fn mark_stopped(&mut self, tid: i32) {
+            if let Some(seized) = self.threads.iter_mut().find(|s| s.tid == tid) {
+                seized.stopped = true;
+            }
         }
 
         /// 等函数返回：哨兵处的 SIGSEGV，rip 必须正是哨兵。线程停着（哨兵 / 超时）时
@@ -420,11 +580,15 @@ mod imp {
             loop {
                 let (signal, event) = match wait_stop_until(tid, deadline) {
                     Ok(stop) => stop,
-                    Err(e) if e.to_string().contains("deadline") => {
+                    Err(e) if is_deadline(&e) => {
                         // 超时：把线程停住再放回寄存器；放不回去（退出）就原样报。
                         let _ = ptrace(libc::PTRACE_INTERRUPT, tid, 0, 0);
-                        if wait_stop_until(tid, Instant::now() + Duration::from_secs(2)).is_ok() {
-                            let _ = set_regs(tid, saved);
+                        match wait_interrupted(tid, Instant::now() + Duration::from_secs(2)) {
+                            Ok(()) => {
+                                set_regs(tid, saved)?;
+                            }
+                            Err(_) if thread_is_gone(tid) => {}
+                            Err(stop_err) => return Err(stop_err),
                         }
                         return Err(e);
                     }
@@ -466,13 +630,26 @@ mod imp {
             }
             self.released = true;
             let mut first = None;
-            for seized in &self.threads {
+            for seized in &mut self.threads {
+                // 对还在跑的已 seize 线程 DETACH 会 ESRCH：先停住再放。
+                if !seized.stopped && thread_is_gone(seized.tid) {
+                    continue;
+                }
+                if !seized.stopped {
+                    let _ = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0);
+                    let _ = wait_interrupted(seized.tid, Instant::now() + Duration::from_secs(2));
+                }
+                // ESRCH = 内核那边已经没有这个 tracee 了（退出、或已被别的路 detach）。
+                // `Stopped` 不是 `Send`，DETACH 不可能从别的线程发来，所以 ESRCH 只会
+                // 是「目标已退出」；僵尸在被 reap 前 TracerPid 仍是我们，按它判会误报。
+                // mutate: M12 (a dead thread's ESRCH is reported as a detach failure)
                 if let Err(e) = ptrace(libc::PTRACE_DETACH, seized.tid, 0, 0) {
-                    // 目标已退出（ESRCH）不算错。
-                    if !e.to_string().contains("No such process") {
-                        first = first.or(Some(e));
+                    let gone = e.errno.raw_os_error() == Some(libc::ESRCH);
+                    if !gone {
+                        first = first.or(Some(e.into()));
                     }
                 }
+                seized.stopped = false;
             }
             first.map_or(Ok(()), Err)
         }
@@ -522,7 +699,7 @@ mod imp {
                 return;
             };
             let pid = spawned.pid();
-            let stopped = Stopped::seize(pid).expect("seize the sleeper");
+            let mut stopped = Stopped::seize(pid).expect("seize the sleeper");
             let tids = stopped.threads();
             assert_eq!(tids, vec![pid], "the sleeper is single-threaded");
             let process = crate::TargetProcess::open(pid).expect("open");
@@ -614,7 +791,7 @@ mod imp {
                 return;
             };
             let pid = spawned.pid();
-            let stopped = Stopped::seize(pid).expect("seize the sleeper");
+            let mut stopped = Stopped::seize(pid).expect("seize the sleeper");
             let process = crate::TargetProcess::open(pid).expect("open");
             let pause = crate::exports::remote_symbol(&process, "libc.so.6!pause")
                 .expect("resolve pause")
@@ -656,6 +833,307 @@ mod imp {
             again.release().expect("detach");
         }
 
+        /// A signal that arrives during seize (between SEIZE and INTERRUPT) surfaces as a
+        /// signal-delivery stop, not as our interrupt stop: seize must deliver it on and
+        /// keep waiting, so the target's handler runs as it would have without us.
+        #[test]
+        fn remote_a_signal_landing_during_seize_is_delivered_not_swallowed() {
+            let dir =
+                std::env::temp_dir().join(format!("kotama-remote-sig-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let source = dir.join("sig.c");
+            let binary = dir.join("sig");
+            // The handler drops a byte into a file named by the environment; the test
+            // reads the file afterwards, so no symbol resolution is involved.
+            std::fs::write(
+                &source,
+                r#"#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+static void h(int s) {
+    (void)s;
+    int fd = open("/tmp/kotama-remote-sig-hits", O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) { write(fd, "1", 1); close(fd); }
+}
+int main(void) { signal(SIGUSR1, h); for (;;) usleep(1000); return 0; }
+"#,
+            )
+            .expect("source");
+            let hits_path = "/tmp/kotama-remote-sig-hits";
+            let _ = std::fs::remove_file(hits_path);
+            let compiled = crate::test_support::cc(&[
+                "-O0".as_ref(),
+                "-o".as_ref(),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ]);
+            if compiled.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: no cc to build the signal fixture");
+                return;
+            }
+            let spawned = crate::test_support::Spawned::new(&binary, &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = spawned.pid();
+            // SAFETY: kill(2) on a pid we spawned; the handler is installed by now.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+            let stopped = Stopped::seize(pid).expect("seize while a signal is pending");
+            stopped.release().expect("detach");
+            std::thread::sleep(Duration::from_millis(100));
+            let hits = std::fs::read_to_string(hits_path).unwrap_or_default();
+            assert_eq!(hits, "1", "the SIGUSR1 handler ran exactly once");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The interrupt wait must not mistake a signal-delivery stop for its own stop:
+        /// SEIZE, a signal, then INTERRUPT — the first stop is the signal's, the wait
+        /// delivers it on (the handler runs) and keeps waiting for PTRACE_EVENT_STOP.
+        #[test]
+        fn remote_wait_interrupted_delivers_a_signal_stop_and_keeps_waiting() {
+            let dir =
+                std::env::temp_dir().join(format!("kotama-remote-sigwait-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let source = dir.join("sig.c");
+            let binary = dir.join("sig");
+            std::fs::write(
+                &source,
+                r#"#include <signal.h>
+#include <unistd.h>
+#include <fcntl.h>
+static void h(int s) {
+    (void)s;
+    int fd = open("/tmp/kotama-remote-sigwait-hits", O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0) { write(fd, "1", 1); close(fd); }
+}
+int main(void) { signal(SIGUSR1, h); for (;;) pause(); return 0; }
+"#,
+            )
+            .expect("source");
+            let hits_path = "/tmp/kotama-remote-sigwait-hits";
+            let _ = std::fs::remove_file(hits_path);
+            let compiled = crate::test_support::cc(&[
+                "-O0".as_ref(),
+                "-o".as_ref(),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ]);
+            if compiled.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: no cc to build the signal fixture");
+                return;
+            }
+            let spawned = crate::test_support::Spawned::new(&binary, &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = spawned.pid();
+            // Seize first: once traced, a signal delivery stops the thread before the
+            // handler runs — so the first stop the wait sees is the signal's, not ours.
+            ptrace(libc::PTRACE_SEIZE, pid, 0, 0).expect("seize");
+            // SAFETY: kill(2) on a pid we spawned.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGUSR1) }, 0);
+            std::thread::sleep(Duration::from_millis(50));
+            ptrace(libc::PTRACE_INTERRUPT, pid, 0, 0).expect("interrupt");
+            wait_interrupted(pid, Instant::now() + Duration::from_secs(5)).expect("interrupted");
+            ptrace(libc::PTRACE_DETACH, pid, 0, 0).expect("detach");
+            std::thread::sleep(Duration::from_millis(100));
+            let hits = std::fs::read_to_string(hits_path).unwrap_or_default();
+            assert_eq!(
+                hits, "1",
+                "the SIGUSR1 stop was delivered on, then the interrupt stop arrived"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A target that keeps cloning: every thread alive when seize returns is one we
+        /// stopped — a single snapshot would miss the threads cloned during the sweep.
+        #[test]
+        fn remote_seize_catches_threads_cloned_during_the_sweep() {
+            let dir =
+                std::env::temp_dir().join(format!("kotama-remote-cloning-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let source = dir.join("clone.c");
+            let binary = dir.join("clone");
+            std::fs::write(
+                &source,
+                r#"#include <pthread.h>
+#include <unistd.h>
+static void *shortlived(void *p) { (void)p; usleep(10000); return 0; }
+static void *cloner(void *p) {
+    (void)p;
+    pthread_t t;
+    for (;;) { if (pthread_create(&t, 0, shortlived, 0) == 0) pthread_detach(t); usleep(100); }
+    return 0;
+}
+int main(void) {
+    pthread_t t;
+    for (int i = 0; i < 2; i++) pthread_create(&t, 0, cloner, 0);
+    for (;;) pause();
+    return 0;
+}
+"#,
+            )
+            .expect("source");
+            let compiled = crate::test_support::cc(&[
+                "-O0".as_ref(),
+                "-pthread".as_ref(),
+                "-o".as_ref(),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ]);
+            if compiled.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: no cc to build the cloning fixture");
+                return;
+            }
+            let spawned = crate::test_support::Spawned::new(&binary, &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = spawned.pid();
+            let stopped = Stopped::seize(pid).expect("seize a cloning target");
+            let seized = stopped.threads();
+            assert!(
+                seized.len() >= 2,
+                "the cloner and some children: {seized:?}"
+            );
+            // Every thread the kernel lists now must be one we hold.
+            let live = thread_ids(pid).expect("task list after seize");
+            for tid in &live {
+                assert!(
+                    seized.contains(tid),
+                    "tid {tid} is alive but was not seized (seized {seized:?})"
+                );
+            }
+            stopped.release().expect("detach");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// A target that died while held: release still succeeds — a dead thread's ESRCH
+        /// is not a detach failure.
+        #[test]
+        fn remote_release_after_the_target_died_is_ok() {
+            let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the target");
+                return;
+            };
+            let pid = spawned.pid();
+            let stopped = Stopped::seize(pid).expect("seize");
+            // SAFETY: kill(2) on a pid we spawned.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
+            // The child stays a zombie until Spawned reaps it; what matters is that the
+            // thread is gone from the kernel's side, which SIGKILL settles in microseconds.
+            std::thread::sleep(Duration::from_millis(200));
+            stopped.release().expect("a dead target releases cleanly");
+        }
+
+        /// A thread interrupted in user mode (a busy loop, not a syscall) keeps its red
+        /// zone: the frame lands below the 128 bytes a leaf function owns.
+        #[test]
+        fn remote_frame_leaves_the_red_zone_of_a_user_mode_thread() {
+            let layout = frame_layout(0x7fff_0000_5678);
+            assert!(
+                layout.stack_base + FRAME <= 0x7fff_0000_5678 - 128,
+                "the frame must end at or below the red zone"
+            );
+            assert!(layout.stack_base.is_multiple_of(16));
+        }
+
+        /// A two-thread target: every thread is seized and stopped, and the call can run
+        /// on either. The clone sweep and TRACECLONE keep threads created during seize.
+        #[test]
+        fn remote_seizes_every_thread_of_a_two_thread_target() {
+            // Build the two-thread fixture the same way lib.rs does.
+            let dir = std::env::temp_dir().join(format!("kotama-remote-mt-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let source = dir.join("mt.c");
+            let binary = dir.join("mt");
+            std::fs::write(
+                &source,
+                "#include <pthread.h>
+#include <unistd.h>
+static void *spin(void *p) { (void)p; for (;;) usleep(1000); return 0; }
+int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(1000); }
+",
+            )
+            .expect("source");
+            let compiled = crate::test_support::cc(&[
+                "-O0".as_ref(),
+                "-pthread".as_ref(),
+                "-o".as_ref(),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ]);
+            if compiled.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: no cc to build the two-thread fixture");
+                return;
+            }
+            let spawned = crate::test_support::Spawned::new(&binary, &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = spawned.pid();
+            let mut stopped = Stopped::seize(pid).expect("seize both threads");
+            let tids = stopped.threads();
+            assert_eq!(tids.len(), 2, "both threads seized: {tids:?}");
+            assert!(tids.contains(&pid));
+            let process = crate::TargetProcess::open(pid).expect("open");
+            let getpid = crate::exports::remote_symbol(&process, "libc.so.6!getpid")
+                .expect("resolve")
+                .into_iter()
+                .find(|s| !s.is_ifunc_resolver)
+                .expect("non-ifunc")
+                .address;
+            // Call on the non-main thread: getpid is per process, the answer is the same.
+            let worker = *tids.iter().find(|t| **t != pid).expect("a worker tid");
+            let result = stopped
+                .call(
+                    worker,
+                    getpid,
+                    &CallFrame::default(),
+                    Duration::from_secs(5),
+                )
+                .expect("call on the worker");
+            assert_eq!(result.rax, pid as u64);
+            stopped.release().expect("detach");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        /// The scratch bytes really land on the target's stack: getenv reads them.
+        #[test]
+        fn remote_scratch_bytes_are_readable_by_the_callee() {
+            let Some(spawned) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the target");
+                return;
+            };
+            let pid = spawned.pid();
+            let mut stopped = Stopped::seize(pid).expect("seize");
+            let process = crate::TargetProcess::open(pid).expect("open");
+            let resolve = |name: &str| {
+                crate::exports::remote_symbol(&process, &format!("libc.so.6!{name}"))
+                    .expect("resolve")
+                    .into_iter()
+                    .find(|s| !s.is_ifunc_resolver)
+                    .expect("non-ifunc")
+                    .address
+            };
+            let getenv = resolve("getenv");
+            let getpid = resolve("getpid");
+            let mut frame = CallFrame::default();
+            frame.scratch[..5].copy_from_slice(b"PATH\0");
+            frame.scratch_len = 5;
+            // A no-arg call first, to learn where the scratch area lands (getenv with
+            // rdi = 0 would fault before we could read anything back).
+            let probe = stopped
+                .call(pid, getpid, &frame, Duration::from_secs(5))
+                .expect("probe");
+            frame.rdi = probe.scratch;
+            let result = stopped
+                .call(pid, getenv, &frame, Duration::from_secs(5))
+                .expect("getenv on the scratch string");
+            assert_ne!(result.rax, 0, "getenv read PATH from the scratch area");
+            stopped.release().expect("detach");
+        }
+
         #[test]
         fn remote_refuses_a_non_positive_or_unknown_pid() {
             for pid in [0, -1] {
@@ -684,7 +1162,7 @@ mod imp {
                 return;
             };
             let pid = spawned.pid();
-            let stopped = Stopped::seize(pid).expect("seize the sleeper");
+            let mut stopped = Stopped::seize(pid).expect("seize the sleeper");
             let before = get_regs(pid).expect("regs before").rip;
             let err = match stopped.call(pid, 2, &CallFrame::default(), Duration::from_secs(5)) {
                 Err(err) => err,
@@ -705,7 +1183,7 @@ mod imp {
                 return;
             };
             let pid = spawned.pid();
-            let stopped = Stopped::seize(pid).expect("seize the sleeper");
+            let mut stopped = Stopped::seize(pid).expect("seize the sleeper");
             let process = crate::TargetProcess::open(pid).expect("open");
             let pause = crate::exports::remote_symbol(&process, "libc.so.6!pause")
                 .expect("resolve pause")
