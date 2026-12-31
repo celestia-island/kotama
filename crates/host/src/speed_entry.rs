@@ -186,7 +186,15 @@ fn plan_entry(
     let relay_page = match jump_bytes(entry, hook) {
         Ok(_) => 0,
         Err(InstallError::OutOfRange) => {
-            // mutate: M9 (a far hook gets no relay page and is planned against zero)
+            // The prefix is validated before the payload is asked for a page: a
+            // refused entry must not leave a relay page behind (AllocExec has no
+            // unmap). Any address within rel32 plans the same prefix.
+            if let Err(error) =
+                plan_replace(code, &relative, entry, hook, entry.wrapping_add(0x1000))
+            {
+                return Err(plan_error(error));
+            }
+            // mutate: M9 (a far hook gets no relay page and is refused for a zero relay)
             let relay_page = allocate(entry)?;
             if relay_page == 0 {
                 return Err(HostError::Inject(format!(
@@ -492,15 +500,13 @@ where
             body,
         ));
     }
-    let mut writes: Vec<PatchWrite> = Vec::new();
-    let mut hooks: Vec<InstalledEntryHook> = Vec::new();
-    let mut restores: Vec<EntryRestore> = Vec::new();
-    for (target, body) in resolved {
-        let entries = if target.vdso {
-            &resolution.vdso_entries
-        } else {
-            &resolution.libc_entries
-        };
+    // The reinstall guard runs over every entry before any planning: an entry
+    // that already jumps to its body (directly or through a relay) means the
+    // hooks are still installed, and refusing first leaves no freshly
+    // allocated relay page behind.
+    let mut codes: Vec<Vec<u8>> = Vec::with_capacity(resolved.len());
+    for (target, body) in &resolved {
+        let body = *body;
         let code = process.read_absolute(target.entry, 16).map_err(|error| {
             HostError::Proc(format!(
                 "read the entry of {} at {:#x}: {error}",
@@ -516,6 +522,17 @@ where
                 target.api, target.entry
             )));
         }
+        codes.push(code);
+    }
+    let mut writes: Vec<PatchWrite> = Vec::new();
+    let mut hooks: Vec<InstalledEntryHook> = Vec::new();
+    let mut restores: Vec<EntryRestore> = Vec::new();
+    for ((target, body), code) in resolved.into_iter().zip(codes) {
+        let entries = if target.vdso {
+            &resolution.vdso_entries
+        } else {
+            &resolution.libc_entries
+        };
         let plan = plan_entry(&code, entries, target.entry, body, |near| {
             wire::alloc_exec(stream, handshake, 64, near)
         })?;
@@ -1425,6 +1442,70 @@ mod tests {
         })
         .expect("a near hook needs no relay");
         assert!(near.relay.is_none());
+        // A far hook whose entry cannot take the jump is refused before the
+        // payload is asked for a page: no relay page is left behind.
+        let undecodable = [0x06u8; 16];
+        let mut asked = 0;
+        let error = plan_entry(&undecodable, &[], entry, hook, |_| {
+            asked += 1;
+            Ok(entry + 0x1000)
+        })
+        .expect_err("an undecodable entry is refused");
+        assert!(
+            error.to_string().contains("planning the entry hook"),
+            "{error}"
+        );
+        assert_eq!(asked, 0, "no relay page is requested for a refused entry");
+    }
+
+    /// Reinstalling the Both scope over an earlier Libc-only install is refused
+    /// at the first hooked entry, before any of the unhooked vDSO entries asks
+    /// the payload for a relay page.
+    #[test]
+    fn reinstalling_both_over_a_libc_install_is_refused_before_any_allocation() {
+        let Some(fixture) = Fixture::new() else {
+            eprintln!("skip: no cc to build the lazy clock target");
+            return;
+        };
+        let process = fixture.session.process();
+        let body = libc_entry(process, "getpid");
+        let vdso_time = vdso_entry(&fixture.image, "__vdso_time");
+        let vdso_before = process.read_absolute(vdso_time, 8).expect("read vdso_time");
+        let mut stream = Script::new(&responses(LIBC_HOOKS.len(), body));
+        let installed = install_clock_speed_entries(
+            &mut stream,
+            &handshake_ok(),
+            &fixture.session,
+            2.0,
+            EntryScope::Libc,
+        )
+        .expect("install the libc entries");
+        assert!(installed.hooks().iter().all(|hook| hook.relay.is_none()));
+        let count = VDSO_HOOKS.len() + LIBC_HOOKS.len();
+        let mut again = Script::new(&responses(count, body));
+        let error = install_clock_speed_entries(
+            &mut again,
+            &handshake_ok(),
+            &fixture.session,
+            3.0,
+            EntryScope::Both,
+        )
+        .expect_err("reinstalling over the libc install is refused");
+        assert!(error.to_string().contains("already jumps"), "{error}");
+        let requests = again.requests();
+        assert_eq!(request_body_names(&requests).len(), count);
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, Request::AllocExec { .. })),
+            "no relay page is requested before the reinstall is refused: {requests:?}"
+        );
+        assert_eq!(
+            process.read_absolute(vdso_time, 8).expect("read vdso_time"),
+            vdso_before,
+            "the vDSO entry is untouched"
+        );
+        remove_clock_speed_entries(&fixture.session, &installed).expect("remove the libc install");
     }
 
     struct ProbeDir(std::path::PathBuf);

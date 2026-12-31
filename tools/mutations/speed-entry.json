@@ -59,7 +59,7 @@
       "repl": "        if false && body == 0 {"
     },
     {
-      "name": "M9 a far hook gets no relay page and is planned against zero",
+      "name": "M9 a far hook gets no relay page and is refused for a zero relay",
       "file": "e",
       "find": "            let relay_page = allocate(entry)?;",
       "repl": "            let relay_page = 0u64;"
