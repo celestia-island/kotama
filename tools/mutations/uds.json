@@ -1,0 +1,98 @@
+{
+  "test": [
+    "-p",
+    "kotama-proto",
+    "-p",
+    "kotama-payload",
+    "-p",
+    "kotama-host",
+    "--lib",
+    "uds"
+  ],
+  "files": {
+    "t": "crates/proto/src/transport.rs",
+    "u": "crates/host/src/uds.rs",
+    "a": "crates/payload/src/linux_agent.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the pid is dropped from the socket file name",
+      "file": "t",
+      "find": "format!(\"kotama-payload-{pid}.sock\")",
+      "repl": "\"kotama-payload.sock\".to_string()"
+    },
+    {
+      "name": "M2 the uid is dropped from the fallback path",
+      "file": "t",
+      "find": "format!(\"kotama-payload-{uid}-{pid}.sock\")",
+      "repl": "format!(\"kotama-payload-{pid}.sock\")"
+    },
+    {
+      "name": "M3 a relative runtime dir is honoured instead of refused",
+      "file": "t",
+      "find": "Some(dir) if Path::new(dir).is_absolute() => {",
+      "repl": "Some(dir) => {"
+    },
+    {
+      "name": "M4 the peer uid is not checked",
+      "file": "u",
+      "find": "cred.uid == expected_uid && cred.pid == expected_pid",
+      "repl": "cred.pid == expected_pid"
+    },
+    {
+      "name": "M5 the peer pid is not checked",
+      "file": "u",
+      "find": "cred.uid == expected_uid && cred.pid == expected_pid",
+      "repl": "cred.uid == expected_uid"
+    },
+    {
+      "name": "M6 the socket keeps default permissions instead of 0600",
+      "file": "u",
+      "find": "        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {",
+      "repl": "        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)) {"
+    },
+    {
+      "name": "M7 a connection from another pid or uid is accepted",
+      "file": "u",
+      "find": "                    if peer_creds(&stream).is_some_and(|cred| {\n                        is_expected_peer(cred, self.expected_uid, self.expected_pid)\n                    }) {",
+      "repl": "                    if true {"
+    },
+    {
+      "name": "M8 the host-named socket is ignored in favour of the default path",
+      "file": "a",
+      "find": "        Some(path) if !path.is_empty() => PathBuf::from(path),",
+      "repl": "        Some(_path) => kotama_proto::payload_socket_path(runtime_dir, pid, uid),"
+    },
+    {
+      "name": "M9 a server of another uid is served",
+      "file": "a",
+      "find": "    peer_uid == own_uid",
+      "repl": "    true"
+    },
+    {
+      "name": "M10 the dev/ino guard on drop is dropped",
+      "file": "u",
+      "find": "if (meta.dev(), meta.ino()) == self.bound {",
+      "repl": "if true {"
+    },
+    {
+      "name": "M11 a non-positive pid is accepted",
+      "file": "u",
+      "find": "        // mutate: M11 (a non-positive pid is accepted)\n        if pid <= 0 {\n            return Err(HostError::Proc(format!(\"pid must be positive: {pid}\")));\n        }",
+      "repl": "        if false {\n            return Err(HostError::Proc(format!(\"pid must be positive: {pid}\")));\n        }"
+    },
+    {
+      "name": "M12 the target environ does not name the runtime dir",
+      "file": "u",
+      "find": "        if let Some(value) = entry.strip_prefix(b\"XDG_RUNTIME_DIR=\") {",
+      "repl": "        if let Some(value) = entry.strip_prefix(b\"XDG_RUNTIME_OTHER=\") {"
+    },
+    {
+      "name": "M13 an empty named socket is honoured",
+      "file": "a",
+      "find": "        Some(path) if !path.is_empty() => PathBuf::from(path),",
+      "repl": "        Some(path) => PathBuf::from(path),"
+    }
+  ]
+}
