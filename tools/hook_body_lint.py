@@ -37,9 +37,9 @@ HOOK_BODIES = [
 
 # The crate rule for a hook body (AGENTS.md, payload section): no allocation,
 # no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
-# The payload's speed hook bodies (#330 read group, #336 wait group) run on the
-# target's own threads inside the hooked call, so the list below spells that
-# rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the five
+# The payload's speed hook bodies (#330 read group, #336 / #340 wait groups) run
+# on the target's own threads inside the hooked call, so the list below spells
+# that rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the
 # rows is a red row, not a review memory.
 HOOK_BODY_FORBIDDEN = [
     "String", "Vec", "vec!", "Box", "format!", "to_string", "to_owned", "to_vec", "collect",
@@ -58,6 +58,10 @@ SPEED_HOOKS = [
     ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn time_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn nanosleep_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn usleep_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn sleep_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_nanosleep_hook('),
+    ("crates/payload/src/speed_wait.rs", 'fn clock_nanosleep_scaled('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_getres_hook('),
 ]
 HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
 

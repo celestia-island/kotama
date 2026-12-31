@@ -31,8 +31,8 @@ mod imp {
     #[derive(Clone, Copy)]
     pub(crate) struct Snapshot {
         pub(crate) factor: f64,
-        mono0: i64,
-        real0: i64,
+        pub(crate) mono0: i64,
+        pub(crate) real0: i64,
     }
 
     pub(crate) fn set_errno(errno: libc::c_int) {
@@ -85,6 +85,35 @@ mod imp {
         }
         let scaled = (requested_ns.max(0) as f64 / factor) as i64;
         scaled.max(1_000_000)
+    }
+
+    /// The real absolute time that corresponds to a virtual absolute time
+    /// `virtual_ns` on `clockid`: the inverse of the read group's mapping, for
+    /// `clock_nanosleep(..., TIMER_ABSTIME, ...)`. Only CLOCK_REALTIME and
+    /// CLOCK_MONOTONIC are mapped (a realtime deadline is anchored on `real0`,
+    /// a monotonic one on `mono0`; a foreign clock id never reaches it); factor 1
+    /// returns the time untouched.
+    /// The answer is never negative: under a factor below 1 a virtual deadline
+    /// older than the anchor maps before the clock's origin, which is a
+    /// deadline already past — 0 is the origin, always in the past, so the
+    /// kernel answers at once instead of refusing a negative `tv_sec`.
+    ///
+    /// mutate: M40 (the absolute deadline is not inverted: the factor is applied
+    /// the same way round as the read group instead of divided out) / M41 (the
+    /// floor is dropped).
+    pub(crate) fn real_deadline_ns(clockid: libc::clockid_t, virtual_ns: i64) -> i64 {
+        let snap = snapshot();
+        if snap.factor == 1.0 {
+            return virtual_ns;
+        }
+        let anchor = if clockid == libc::CLOCK_REALTIME {
+            snap.real0
+        } else {
+            snap.mono0
+        };
+        let delta = (virtual_ns.saturating_sub(anchor) as f64) / snap.factor;
+        // mutate: M41 (the floor is dropped)
+        anchor.saturating_add(delta as i64).max(0)
     }
 
     /// One consistent (factor, anchors) generation. The writer holds `STATE_LOCK`
@@ -528,6 +557,17 @@ pub(crate) fn lookup(_name: &str) -> Option<u64> {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn real_wait_ns(requested_ns: i64) -> i64 {
     imp::real_wait_ns(requested_ns)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn real_deadline_ns(clockid: libc::clockid_t, virtual_ns: i64) -> i64 {
+    imp::real_deadline_ns(clockid, virtual_ns)
+}
+
+/// One consistent (factor, anchors) generation, for the wait group's tests.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn snapshot() -> imp::Snapshot {
+    imp::snapshot()
 }
 
 /// The factor the one speed state currently holds (1.0 until configured).
