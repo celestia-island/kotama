@@ -24,6 +24,14 @@
 //! prefix containing one is `Unsupported`, not silently mis-executed. Most
 //! function prologues are stack-relative and relocate fine; the ones that are
 //! not are refused by name.
+//!
+//! `plan_replace` is the second shape: a replacement hook whose target is a
+//! complete substitute rather than a wrapper that calls the original. The
+//! displaced instructions are never re-executed, so nothing is relocated and a
+//! RIP-relative prologue — the common shape at libc and vDSO entry points — is
+//! accepted. The entry gets `E9 rel32` padded with `NOP`s to the end of the
+//! overwritten instructions, and the relay (when the hook is out of rel32 reach)
+//! is its own write rather than the tail of a trampoline.
 
 use crate::patchable::{x86_prefix, Prefix, PrefixError};
 use iced_x86::Decoder;
@@ -70,6 +78,33 @@ impl From<PrefixError> for InstallError {
     fn from(e: PrefixError) -> Self {
         Self::Prefix(e)
     }
+}
+
+/// Everything a replacement install writes: the relay first, when one is needed,
+/// then the jump over the entry. The displaced instructions are discarded — they
+/// are never executed again — so unlike [`Install`] there is no trampoline to
+/// hold them and no jump back.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReplaceInstall {
+    /// The relay when the hook is farther than rel32 reaches from the entry:
+    /// `jmp [rip+0]` then the hook's absolute address. Present only when the
+    /// entry jump lands on a relay.
+    pub relay: Option<InstallWrite>,
+    /// `E9 rel32` over the entry, followed by `NOP` bytes up to the end of the
+    /// last overwritten instruction.
+    pub jump: InstallWrite,
+    /// What was overwritten, for an uninstall.
+    pub original: Vec<u8>,
+}
+
+/// `jmp [rip+0]` followed by the absolute target: the entry jump lands on the
+/// first byte, and rel32 then only has to reach the relay.
+fn relay_bytes(target: u64) -> [u8; 14] {
+    let mut relay = [0u8; 14];
+    relay[..6].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    // mutate: M4 (the relay names address zero instead of its target).
+    relay[6..].copy_from_slice(&target.to_le_bytes());
+    relay
 }
 
 /// Encode `E9 rel32` from `from` to `to`.
@@ -202,8 +237,7 @@ pub fn plan_for(
             // the middle of the relay displacement; the unit test had pinned that
             // landing spot as the expected value.)
             let relay = trampoline.wrapping_add(trampoline_bytes.len() as u64);
-            trampoline_bytes.extend_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
-            trampoline_bytes.extend_from_slice(&hook.to_le_bytes());
+            trampoline_bytes.extend_from_slice(&relay_bytes(hook));
             jump_bytes(entry, relay)?
         }
         // At 32 bits the relay would decode as `jmp dword ptr [0]` - the eight
@@ -219,6 +253,83 @@ pub fn plan_for(
         jump: InstallWrite {
             address: entry,
             bytes: jump.to_vec(),
+        },
+        original: code[..prefix.overwrite].to_vec(),
+    })
+}
+
+/// Plan a replacement hook: the whole instruction prefix at `entry` becomes a
+/// jump to `hook`, and `NOP` bytes pad the five-byte jump through the end of the
+/// last overwritten instruction.
+///
+/// No trampoline is built. The prefix's instructions are never re-executed, so
+/// they are not relocated: a RIP-relative prologue plans here even though
+/// [`plan`] refuses it. `entries` and the prefix checks are the same as
+/// [`plan`]'s — the jump still replaces whole instructions and must not strand
+/// another entry inside them. When `hook` is out of rel32 reach and the target
+/// is 64-bit, the entry jumps to a relay at `relay_page`.
+///
+/// # Errors
+/// [`InstallError::Prefix`] if the entry cannot take the jump;
+/// [`InstallError::OutOfRange`] if the relay page or, at 32 bits, the hook, is
+/// out of rel32 reach.
+pub fn plan_replace(
+    code: &[u8],
+    entries: &[u64],
+    entry: u64,
+    hook: u64,
+    relay_page: u64,
+) -> Result<ReplaceInstall, InstallError> {
+    plan_replace_for(code, entries, 64, entry, hook, relay_page)
+}
+
+/// [`plan_replace`] at an explicit bitness: 32 and 64 write the same `E9 rel32`
+/// and decode the prefix at the target's bitness; 16 is refused because the
+/// jump would be `E9 rel16`. A far hook is relayed at 64 bits only, as in
+/// [`plan_for`].
+///
+/// # Errors
+/// As [`plan_replace`], with [`InstallError::Prefix`] carrying
+/// [`PrefixError::Unsupported`] for any bitness other than 32 or 64.
+pub fn plan_replace_for(
+    code: &[u8],
+    entries: &[u64],
+    bitness: u32,
+    entry: u64,
+    hook: u64,
+    relay_page: u64,
+) -> Result<ReplaceInstall, InstallError> {
+    // mutate: M5 (the replacement planner drops its bitness guard).
+    if bitness != 32 && bitness != 64 {
+        return Err(InstallError::Prefix(PrefixError::Unsupported));
+    }
+    let prefix: Prefix = x86_prefix(code, entries, bitness, JUMP_SIZE)?;
+    // mutate: M7 (a replacement jump stranded over another entry is still planned).
+    if !prefix.is_patchable() {
+        return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));
+    }
+    let (relay, target) = match jump_bytes(entry, hook) {
+        // mutate: M6 (a hook in rel32 reach is jumped to at the entry itself).
+        Ok(_) => (None, hook),
+        Err(InstallError::OutOfRange) if bitness == 64 => {
+            let relay = InstallWrite {
+                address: relay_page,
+                bytes: relay_bytes(hook).to_vec(),
+            };
+            (Some(relay), relay_page)
+        }
+        Err(error) => return Err(error),
+    };
+    let jump = jump_bytes(entry, target)?;
+    let mut bytes = jump.to_vec();
+    debug_assert!(bytes.len() <= prefix.overwrite);
+    // mutate: M3 (the jump is not padded to the whole overwritten instructions).
+    bytes.resize(prefix.overwrite, 0x90);
+    Ok(ReplaceInstall {
+        relay,
+        jump: InstallWrite {
+            address: entry,
+            bytes,
         },
         original: code[..prefix.overwrite].to_vec(),
     })
@@ -463,5 +574,107 @@ mod tests {
             }
         }
         assert!(planned >= 3, "planned {planned}, refused {refused}");
+    }
+
+    /// A replacement hook may sit on a RIP-relative prologue: the instructions
+    /// are replaced, never moved, so `mov rax, [rip+0x10]` is legal here even
+    /// though `plan` refuses it. The jump is padded with NOPs to the end of the
+    /// overwritten instructions.
+    ///
+    /// mutate: M3 (the jump is not padded to the whole overwritten instructions).
+    #[test]
+    fn a_replace_plan_accepts_a_rip_relative_prologue_and_pads_with_nops() {
+        let code = [0x48u8, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0x90, 0xC3];
+        let entry = 0x1000u64;
+        let hook = 0x8000u64;
+        assert_eq!(
+            plan(&code, &[], entry, hook, 0x9000),
+            Err(InstallError::RipRelative { at: 0 })
+        );
+        let replace = plan_replace(&code, &[], entry, hook, 0x9000).expect("a replacement plans");
+        assert_eq!(replace.original, code[..7]);
+        assert!(replace.relay.is_none(), "a near hook needs no relay");
+        assert_eq!(replace.jump.address, entry);
+        assert_eq!(replace.jump.bytes.len(), 7);
+        assert_eq!(replace.jump.bytes[0], 0xE9);
+        assert_eq!(replace.jump.bytes[5..], [0x90, 0x90]);
+        let jump = &replace.jump.bytes;
+        let displacement = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        assert_eq!(lands_at, hook);
+        // A stack prologue that ends mid-jump gets three NOPs.
+        let stack = [0x55u8, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0x90];
+        let padded = plan_replace(&stack, &[], entry, hook, 0x9000).expect("stack prologue");
+        assert_eq!(padded.jump.bytes.len(), 8);
+        assert_eq!(padded.jump.bytes[5..], [0x90, 0x90, 0x90]);
+    }
+
+    /// A far replacement hook goes through a relay at the relay page. The entry
+    /// jump lands on the relay's `jmp [rip+0]`, whose embedded absolute address
+    /// is the hook.
+    ///
+    /// mutate: M4 (the relay names address zero) / M6 (a near hook jumps to the
+    /// entry itself).
+    #[test]
+    fn a_far_replace_hook_is_reached_through_its_relay() {
+        let code = [0x48u8, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        let entry = 0x5572_7B6B_7159u64;
+        let hook = 0x7FBF_EDCE_CCE0u64;
+        let relay_page = 0x5572_7B6B_5000u64;
+        assert!(hook.abs_diff(entry) > 0x8000_0000);
+        let replace = plan_replace(&code, &[], entry, hook, relay_page).expect("via relay");
+        let relay = replace.relay.expect("relay present");
+        assert_eq!(relay.address, relay_page);
+        assert_eq!(relay.bytes.len(), 14);
+        assert_eq!(&relay.bytes[..6], &[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(&relay.bytes[6..], &hook.to_le_bytes());
+        let jump = &replace.jump.bytes;
+        assert_eq!(jump.len(), 7);
+        assert_eq!(jump[0], 0xE9);
+        let displacement = i32::from_le_bytes([jump[1], jump[2], jump[3], jump[4]]);
+        let lands_at = entry
+            .wrapping_add(5)
+            .wrapping_add(displacement as i64 as u64);
+        assert_eq!(lands_at, relay_page);
+        // Near: no relay and the jump lands at the hook.
+        let near = plan_replace(&code, &[], entry, entry + 0x1000, relay_page).unwrap();
+        assert!(near.relay.is_none());
+        let j = &near.jump.bytes;
+        let disp = i32::from_le_bytes([j[1], j[2], j[3], j[4]]);
+        assert_eq!(
+            entry.wrapping_add(5).wrapping_add(disp as i64 as u64),
+            entry + 0x1000
+        );
+    }
+
+    /// The replacement planner keeps the prefix's refusals and the bitness
+    /// contract: too short, a stranded entry, 16-bit, and a far hook at 32 bits
+    /// (no relay there).
+    ///
+    /// mutate: M5 (the replacement planner drops its bitness guard) / M7 (a
+    /// replacement jump stranded over another entry is still planned).
+    #[test]
+    fn replace_plan_keeps_prefix_and_bitness_refusals() {
+        assert_eq!(
+            plan_replace(&[0xC3], &[], 0x1000, 0x8000, 0x9000),
+            Err(InstallError::Prefix(PrefixError::TooShort))
+        );
+        let code = [0x48u8, 0x89, 0x5C, 0x24, 0x08, 0x90];
+        assert_eq!(
+            plan_replace(&code, &[3], 0x1000, 0x8000, 0x9000),
+            Err(InstallError::Prefix(PrefixError::Stranded(vec![3])))
+        );
+        for refused in [8, 16] {
+            assert_eq!(
+                plan_replace_for(&code, &[], refused, 0x1000, 0x8000, 0x9000),
+                Err(InstallError::Prefix(PrefixError::Unsupported)),
+                "bitness {refused} cannot take a five-byte jump"
+            );
+        }
+        let far = plan_replace_for(&code, &[], 32, 0x1000, 0x7FBF_EDCE_CCE0, 0x9000);
+        assert_eq!(far, Err(InstallError::OutOfRange));
+        plan_replace_for(&code, &[], 32, 0x1000, 0x2000, 0x9000).expect("near 32-bit replaces");
     }
 }
