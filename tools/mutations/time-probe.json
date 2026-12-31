@@ -57,6 +57,12 @@
       "file": "t",
       "find": "    if libc_path == Some(entry.path.as_str()) {",
       "repl": "    if entry.path.contains(\"libc\") {"
+    },
+    {
+      "name": "M14 the slot width is always 8 bytes",
+      "file": "t",
+      "find": "    if container == kotama_image::Container::Elf32 {\n        4\n    } else {\n        8\n    }",
+      "repl": "    let _ = container;\n    8"
     }
   ]
 }

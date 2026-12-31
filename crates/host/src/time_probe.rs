@@ -31,7 +31,8 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
 pub struct TimeApi {
     /// 导入的符号名。
     pub name: String,
-    /// 主映像里该导入的 GOT 槽（绝对地址）。
+    /// 该导入所在模块里的 GOT 槽（绝对地址）——`time_probe` 为主映像，
+    /// `time_census` 为任一被普查的模块。
     pub got_slot: u64,
     /// 槽里此刻的值。
     pub value: u64,
@@ -75,11 +76,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
         .map_err(|error| HostError::Inject(format!("{} does not parse: {error}", image.path)))?;
     let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
-    let vdso = entries
-        .iter()
-        .filter(|entry| entry.path == "[vdso]")
-        .map(|entry| (entry.start, entry.end))
-        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)));
+    let vdso = crate::vdso_range(&entries);
     // Which mapped library is "libc" for this image: the one its DT_NEEDED names,
     // located in maps. Substring matching on a path would mistake an LD_PRELOAD
     // shim named `libcusttime.so` for it — and that shim exports nanosleep too.
@@ -125,13 +122,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
             continue;
         };
         let slot = image.base + rva;
-        // Slot width follows the container: an ELF32 GOT entry is 4 bytes, and
-        // reading 8 would splice the next slot into the value.
-        let width = if image.container == kotama_image::Container::Elf32 {
-            4
-        } else {
-            8
-        };
+        let width = slot_width(image.container);
         let raw = process
             .read_absolute(slot, width)
             .map_err(|error| slot_unreadable(error, name, slot, process.pid()))?;
@@ -178,10 +169,23 @@ fn slot_unreadable(error: HostError, name: &str, slot: u64, pid: i32) -> HostErr
     ))
 }
 
+/// 一个 GOT 槽的字节宽度：ELF32 槽是 4 字节，其它（ELF64）是 8。
+///
+/// `time_probe` 与 `time_census` 同一份：按 8 读一个 4 字节槽会把相邻槽拼进值里。
+///
+/// mutate: M14 (the width is always 8 bytes).
+pub(crate) fn slot_width(container: kotama_image::Container) -> usize {
+    if container == kotama_image::Container::Elf32 {
+        4
+    } else {
+        8
+    }
+}
+
 /// 把 GOT 槽的原始字节解成地址：4 字节（ELF32）按低 32 位，8 字节整体读。
 ///
 /// mutate: M9 (the slot is always read as 8 bytes).
-fn decode_slot(raw: &[u8]) -> u64 {
+pub(crate) fn decode_slot(raw: &[u8]) -> u64 {
     if raw.len() == 4 {
         u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     } else {
@@ -195,7 +199,8 @@ fn decode_slot(raw: &[u8]) -> u64 {
 /// the push. The optional `bnd` and IBT prefixes are recognised.
 ///
 /// This is an opcode-shape heuristic: it does not decode the `jmp rel32` target
-/// and does not prove the entry is a PLT stub. A main-image function that
+/// and does not prove the entry is a PLT stub. A function in the module's own
+/// image (the main image for `time_probe`, the library for `time_census`) that
 /// happens to start with `push imm32; jmp rel32` would be classified as lazy.
 fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
     let mut index = 0;
@@ -213,7 +218,7 @@ fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
 /// Read the bytes a lazy slot can point at and classify the PLT tail. A read
 /// failure is "not a known lazy stub", never a panic; the caller keeps its
 /// existing `where_` (a failed read cannot turn an `unmapped` target into one).
-fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
+pub(crate) fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
     process
         .read_absolute(value, 16)
         .map(|bytes| lazy_plt_stub_bytes(&bytes))
@@ -559,6 +564,15 @@ mod tests {
             "a dead target must not produce a report: {outcome:?}"
         );
     }
+    /// 槽宽随容器：ELF32 槽 4 字节、ELF64 槽 8 字节。
+    ///
+    /// mutate: M14 (the width is always 8 bytes).
+    #[test]
+    fn the_slot_width_follows_the_container() {
+        assert_eq!(slot_width(kotama_image::Container::Elf32), 4);
+        assert_eq!(slot_width(kotama_image::Container::Elf64), 8);
+    }
+
     /// 4 字节槽只取低 32 位：按 8 字节读会把相邻槽拼进来。
     ///
     /// mutate: M9 (the slot is always read as 8 bytes).
