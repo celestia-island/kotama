@@ -1,6 +1,6 @@
 //! Read-group clock hook bodies and the one scale state they share (Linux x86_64).
 //!
-//! Three C ABI bodies (`time`, `gettimeofday`, `clock_gettime`) read one state: a
+//! Three libc-ABI bodies (`time`, `gettimeofday`, `clock_gettime`) read one state: a
 //! positive finite factor and the anchors sampled when it is configured (the real
 //! monotonic value and the real realtime value). Virtual time is anchor + factor x
 //! (real monotonic - anchor); the realtime APIs and the monotonic API both derive
@@ -11,6 +11,13 @@
 //! nothing. Only CLOCK_REALTIME and CLOCK_MONOTONIC are scaled; any other clock id
 //! passes through to the real syscall. The state is read through a seq-lock so a body
 //! running during a reconfigure never mixes fields from two generations.
+//!
+//! Three more bodies speak the **vDSO ABI** for the vDSO entry hooks (K4 slice 4,
+//! `scale-vdso-clock-gettime` / `scale-vdso-gettimeofday` / `scale-vdso-time`): the
+//! kernel's vDSO answers 0 or a negative errno in the return and never touches
+//! errno (`__vdso_time` answers `time_t`, -1 on failure) — measured against the live
+//! vDSO, and different from the libc ABI of the three bodies above. They share the
+//! same state and scaling; the wait group's `scale-vdso-clock-getres` is the fourth.
 //!
 //! Only Linux x86_64 has these bodies; other targets declare no `Hook` capability.
 
@@ -40,6 +47,11 @@ mod imp {
         unsafe {
             *libc::__errno_location() = errno;
         }
+    }
+
+    pub(crate) fn current_errno() -> libc::c_int {
+        // SAFETY: libc's errno location is valid on the calling thread.
+        unsafe { *libc::__errno_location() }
     }
 
     pub(crate) fn real_ns(clockid: libc::clockid_t) -> Result<i64, libc::c_int> {
@@ -194,6 +206,11 @@ mod imp {
             "scale-clock-gettime" => Some(clock_gettime_hook as *const () as usize as u64),
             "scale-gettimeofday" => Some(gettimeofday_hook as *const () as usize as u64),
             "scale-time" => Some(time_hook as *const () as usize as u64),
+            "scale-vdso-clock-gettime" => {
+                Some(vdso_clock_gettime_hook as *const () as usize as u64)
+            }
+            "scale-vdso-gettimeofday" => Some(vdso_gettimeofday_hook as *const () as usize as u64),
+            "scale-vdso-time" => Some(vdso_time_hook as *const () as usize as u64),
             other => super::super::speed_wait::lookup(other),
         }
     }
@@ -277,6 +294,100 @@ mod imp {
                 *out = sec;
             }
         }
+        sec
+    }
+
+    /// vDSO clock_gettime ABI: returns 0 or a negative errno, never touches
+    /// errno. The shared scale state and the foreign-clock passthrough are the
+    /// same as the libc body.
+    // mutate: M26 (the vDSO clock_gettime body answers -1 instead of -errno) / M27 (the vDSO body leaves the caller's errno changed)
+    pub(crate) extern "C" fn vdso_clock_gettime_hook(
+        clockid: libc::clockid_t,
+        out: *mut libc::timespec,
+    ) -> libc::c_int {
+        let saved = current_errno();
+        if out.is_null() {
+            return -libc::EFAULT;
+        }
+        let snap = snapshot();
+        let ns = match clockid {
+            libc::CLOCK_REALTIME => virtual_realtime_ns(snap),
+            libc::CLOCK_MONOTONIC => virtual_monotonic_ns(snap),
+            other => real_ns(other),
+        };
+        match ns {
+            Ok(ns) => {
+                let (sec, nsec) = split_ns(ns);
+                // SAFETY: non-null out pointer supplied by the caller.
+                unsafe {
+                    (*out).tv_sec = sec;
+                    (*out).tv_nsec = nsec;
+                }
+                set_errno(saved);
+                0
+            }
+            Err(errno) => {
+                set_errno(saved);
+                -errno
+            }
+        }
+    }
+
+    /// vDSO gettimeofday ABI: returns 0 or a negative errno and leaves errno
+    /// alone. A null tv is accepted, and a non-null obsolete timezone is zeroed.
+    pub(crate) extern "C" fn vdso_gettimeofday_hook(
+        tv: *mut libc::timeval,
+        tz: *mut libc::c_void,
+    ) -> libc::c_int {
+        let saved = current_errno();
+        let snap = snapshot();
+        let ns = match virtual_realtime_ns(snap) {
+            Ok(ns) => ns,
+            Err(errno) => {
+                set_errno(saved);
+                return -errno;
+            }
+        };
+        if !tv.is_null() {
+            let (sec, nsec) = split_ns(ns);
+            // SAFETY: non-null timeval pointer supplied by the caller.
+            unsafe {
+                (*tv).tv_sec = sec;
+                (*tv).tv_usec = nsec / 1000;
+            }
+        }
+        if !tz.is_null() {
+            // SAFETY: pointer supplied by the caller; size_of two c_ints.
+            unsafe {
+                std::ptr::write_bytes(tz as *mut u8, 0, 8);
+            }
+        }
+        set_errno(saved);
+        0
+    }
+
+    /// vDSO time ABI: returns time_t; -1 when the clock cannot be read, with
+    /// errno left as the caller had it. A non-null out pointer receives the same
+    /// value as the return.
+    // mutate: M28 (the vDSO time body ignores the caller's out pointer)
+    pub(crate) extern "C" fn vdso_time_hook(out: *mut libc::time_t) -> libc::time_t {
+        let saved = current_errno();
+        let snap = snapshot();
+        let ns = match virtual_realtime_ns(snap) {
+            Ok(ns) => ns,
+            Err(_errno) => {
+                set_errno(saved);
+                return -1;
+            }
+        };
+        let sec = ns.div_euclid(NANOS);
+        if !out.is_null() {
+            // SAFETY: non-null time_t pointer supplied by the caller.
+            unsafe {
+                *out = sec;
+            }
+        }
+        set_errno(saved);
         sec
     }
 
@@ -538,6 +649,104 @@ mod imp {
                 );
             }
         }
+
+        #[test]
+        fn the_vdso_bodies_answer_the_vdso_abi() {
+            let _state = TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(
+                lookup("scale-vdso-clock-gettime"),
+                Some(vdso_clock_gettime_hook as *const () as usize as u64)
+            );
+            assert_eq!(
+                lookup("scale-vdso-gettimeofday"),
+                Some(vdso_gettimeofday_hook as *const () as usize as u64)
+            );
+            assert_eq!(
+                lookup("scale-vdso-time"),
+                Some(vdso_time_hook as *const () as usize as u64)
+            );
+            assert_ne!(
+                lookup("scale-vdso-clock-gettime"),
+                Some(clock_gettime_hook as *const () as usize as u64)
+            );
+            // Invalid clock id: negative errno, and errno itself untouched.
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            set_errno(123);
+            assert_eq!(vdso_clock_gettime_hook(99, &mut ts), -libc::EINVAL);
+            assert_eq!(current_errno(), 123);
+            // The libc body uses the other ABI on the same input.
+            set_errno(123);
+            assert_eq!(clock_gettime_hook(99, &mut ts), -1);
+            assert_eq!(current_errno(), libc::EINVAL);
+            // Null out pointer: -EFAULT without touching errno.
+            set_errno(77);
+            assert_eq!(
+                vdso_clock_gettime_hook(libc::CLOCK_MONOTONIC, std::ptr::null_mut()),
+                -libc::EFAULT
+            );
+            assert_eq!(current_errno(), 77);
+            // gettimeofday: scaled read, zeroed timezone, errno untouched.
+            let mut tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            let mut tz: [libc::c_int; 2] = [7, 8];
+            set_errno(55);
+            assert_eq!(
+                vdso_gettimeofday_hook(&mut tv, tz.as_mut_ptr() as *mut libc::c_void),
+                0
+            );
+            assert_eq!(current_errno(), 55);
+            assert_eq!(tz, [0, 0]);
+            assert_eq!(
+                vdso_gettimeofday_hook(std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
+            // time: return value and out pointer agree; errno untouched.
+            let mut out: libc::time_t = -9;
+            set_errno(91);
+            let answer = vdso_time_hook(&mut out);
+            assert_eq!(current_errno(), 91);
+            assert_eq!(answer, out);
+            assert_eq!(answer, tv.tv_sec);
+            // factor 3: monotonic and realtime read about 3x the wall step.
+            configure(3.0f64.to_bits()).expect("factor 3");
+            let before = real_ns(libc::CLOCK_MONOTONIC).expect("raw mono before");
+            let raw_ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let mut start = raw_ts;
+            assert_eq!(
+                vdso_clock_gettime_hook(libc::CLOCK_MONOTONIC, &mut start),
+                0
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut end = raw_ts;
+            assert_eq!(vdso_clock_gettime_hook(libc::CLOCK_MONOTONIC, &mut end), 0);
+            let scaled = ns(end) - ns(start);
+            let real = real_ns(libc::CLOCK_MONOTONIC).expect("raw mono after") - before;
+            assert!(
+                (scaled as i128 - 3 * real as i128).abs() < 30_000_000,
+                "vDSO monotonic is scaled 3x: {scaled} vs {real}"
+            );
+            let mut vt = raw_ts;
+            assert_eq!(vdso_clock_gettime_hook(libc::CLOCK_REALTIME, &mut vt), 0);
+            let mut gt = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 0,
+            };
+            assert_eq!(vdso_gettimeofday_hook(&mut gt, std::ptr::null_mut()), 0);
+            assert!((vt.tv_sec - gt.tv_sec).abs() <= 1);
+            let mut out2: libc::time_t = 0;
+            assert_eq!(vdso_time_hook(&mut out2), gt.tv_sec);
+            configure(1.0f64.to_bits()).expect("restore");
+        }
     }
 }
 
@@ -591,6 +800,11 @@ pub(crate) fn split_ns(ns: i64) -> (i64, i64) {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn set_errno(errno: libc::c_int) {
     imp::set_errno(errno)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn current_errno() -> libc::c_int {
+    imp::current_errno()
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

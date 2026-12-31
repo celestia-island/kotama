@@ -1,0 +1,45 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_"
+  ],
+  "files": {
+    "c": "crates/payload/src/speed_clock.rs",
+    "w": "crates/payload/src/speed_wait.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M26 the vDSO clock_gettime body answers -1 instead of -errno",
+      "file": "c",
+      "find": "            Err(errno) => {\n                set_errno(saved);\n                -errno\n            }",
+      "repl": "            Err(errno) => {\n                set_errno(saved);\n                -1\n            }"
+    },
+    {
+      "name": "M27 the vDSO clock_gettime body leaves the caller errno changed",
+      "file": "c",
+      "find": "            Err(errno) => {\n                set_errno(saved);\n                -errno\n            }",
+      "repl": "            Err(errno) => -errno,"
+    },
+    {
+      "name": "M28 the vDSO time body ignores the caller out pointer",
+      "file": "c",
+      "find": "        let sec = ns.div_euclid(NANOS);\n        if !out.is_null() {\n            // SAFETY: non-null time_t pointer supplied by the caller.\n            unsafe {\n                *out = sec;\n            }\n        }\n        set_errno(saved);\n        sec",
+      "repl": "        let sec = ns.div_euclid(NANOS);\n        set_errno(saved);\n        sec"
+    },
+    {
+      "name": "M42 the vDSO clock_getres body answers -1 with errno instead of -errno",
+      "file": "w",
+      "find": "            let errno = speed_clock::current_errno();\n            speed_clock::set_errno(saved);\n            -errno",
+      "repl": "            let errno = speed_clock::current_errno();\n            speed_clock::set_errno(saved);\n            -1"
+    },
+    {
+      "name": "M43 the vDSO clock_getres body leaves the caller errno changed",
+      "file": "w",
+      "find": "            let errno = speed_clock::current_errno();\n            speed_clock::set_errno(saved);\n            -errno",
+      "repl": "            let errno = speed_clock::current_errno();\n            -errno"
+    }
+  ]
+}

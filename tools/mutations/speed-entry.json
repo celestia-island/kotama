@@ -1,0 +1,104 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "speed_entry::"
+  ],
+  "files": {
+    "e": "crates/host/src/speed_entry.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 an invalid factor is not refused before touching the target",
+      "file": "e",
+      "find": "    if !factor.is_finite() || factor <= 0.0 {",
+      "repl": "    if factor.is_nan() {"
+    },
+    {
+      "name": "M2 a payload without Hook is not refused before any request",
+      "file": "e",
+      "find": "    if !handshake.supports(Capability::Hook) {",
+      "repl": "    if false && !handshake.supports(Capability::Hook) {"
+    },
+    {
+      "name": "M3 a payload without InstallHook is not refused before any request",
+      "file": "e",
+      "find": "    if !handshake.supports(Capability::InstallHook) {",
+      "repl": "    if false && !handshake.supports(Capability::InstallHook) {"
+    },
+    {
+      "name": "M4 a read-only session is not refused before touching the target",
+      "file": "e",
+      "find": "    if !session.write_allowed() {",
+      "repl": "    if false && !session.write_allowed() {"
+    },
+    {
+      "name": "M5 a non-ELF64 target passes the entry-hook arch gate",
+      "file": "e",
+      "find": "    if arch == Arch::X86_64 && container == Container::Elf64 {",
+      "repl": "    if arch == Arch::X86_64 {"
+    },
+    {
+      "name": "M6 the Vdso scope selects no vDSO entries",
+      "file": "e",
+      "find": "    let want_vdso = matches!(scope, EntryScope::Vdso | EntryScope::Both);",
+      "repl": "    let want_vdso = false;"
+    },
+    {
+      "name": "M7 the Libc scope selects no libc entries",
+      "file": "e",
+      "find": "    let want_libc = matches!(scope, EntryScope::Libc | EntryScope::Both);",
+      "repl": "    let want_libc = false;"
+    },
+    {
+      "name": "M8 a zero hook body is accepted instead of refused",
+      "file": "e",
+      "find": "        if body == 0 {",
+      "repl": "        if false && body == 0 {"
+    },
+    {
+      "name": "M9 a far hook gets no relay page and is refused for a zero relay",
+      "file": "e",
+      "find": "            let relay_page = allocate(entry)?;",
+      "repl": "            let relay_page = 0u64;"
+    },
+    {
+      "name": "M10 the pid check in remove is dropped",
+      "file": "e",
+      "find": "    if installed.pid != pid || installed.boot_token != boot_token {",
+      "repl": "    if installed.boot_token != boot_token {"
+    },
+    {
+      "name": "M11 the boot token check in remove is dropped",
+      "file": "e",
+      "find": "    if installed.pid != pid || installed.boot_token != boot_token {",
+      "repl": "    if installed.pid != pid {"
+    },
+    {
+      "name": "M12 a failed ScaleClock leaves the entry hooks installed",
+      "file": "e",
+      "find": "        return match patch_stopped(session, &rollback_writes) {\n            Ok(_) => Err(error),\n            Err(rollback_error) => Err(HostError::Proc(format!(\n                \"scale clock: {error}; rolling back the entry hooks failed: {rollback_error}\"\n            ))),\n        };",
+      "repl": "        let _ = rollback_writes;\n        return Err(error);"
+    },
+    {
+      "name": "M13 an entry already jumping to its hook body is patched again",
+      "file": "e",
+      "find": "        if entry_jumps_to_body(target.entry, &code, body, |at, len| {",
+      "repl": "        if false && entry_jumps_to_body(target.entry, &code, body, |at, len| {"
+    },
+    {
+      "name": "M14 the architecture check is dropped from the arch gate",
+      "file": "e",
+      "find": "    if arch == Arch::X86_64 && container == Container::Elf64 {",
+      "repl": "    if container == Container::Elf64 {"
+    },
+    {
+      "name": "M15 an IFUNC resolver is patched as if it were the implementation",
+      "file": "e",
+      "find": "    if candidate.is_ifunc_resolver {",
+      "repl": "    if false && candidate.is_ifunc_resolver {"
+    }
+  ]
+}
