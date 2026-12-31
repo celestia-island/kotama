@@ -1,0 +1,62 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_epoll"
+  ],
+  "files": {
+    "e": "crates/payload/src/speed_epoll.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M70 the epoll body names are swapped",
+      "file": "e",
+      "find": "\"scale-epoll-wait\" => Some(epoll_wait_hook",
+      "repl": "\"scale-epoll-wait\" => Some(epoll_pwait_hook"
+    },
+    {
+      "name": "M71 an infinite epoll_wait timeout is scaled instead of handed through",
+      "file": "e",
+      "find": "        let effective = if timeout < 0 {\n            timeout\n        } else {\n            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the event array",
+      "repl": "        let effective = if false && timeout < 0 {\n            timeout\n        } else {\n            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the event array"
+    },
+    {
+      "name": "M72 epoll_pwait's sigmask is handed with glibc's sigset size",
+      "file": "e",
+      "find": "                // mutate: M72 (epoll_pwait's sigmask is handed with glibc's sigset size)\n                KERNEL_SIGSET_BYTES,",
+      "repl": "                // mutate: M72 (epoll_pwait's sigmask is handed with glibc's sigset size)\n                128,"
+    },
+    {
+      "name": "M73 epoll_pwait2's timeout is handed over unscaled",
+      "file": "e",
+      "find": "        // mutate: M73 (epoll_pwait2's timeout is handed over unscaled)\n        let effective = scaled_timespec(timeout, &mut scaled);",
+      "repl": "        // mutate: M73 (epoll_pwait2's timeout is handed over unscaled)\n        let _ = &mut scaled;\n        let effective = timeout;"
+    },
+    {
+      "name": "M74 epoll_pwait2's sigmask is handed with glibc's sigset size",
+      "file": "e",
+      "find": "                // mutate: M74 (epoll_pwait2's sigmask is handed with glibc's sigset size)\n                KERNEL_SIGSET_BYTES,",
+      "repl": "                // mutate: M74 (epoll_pwait2's sigmask is handed with glibc's sigset size)\n                128,"
+    },
+    {
+      "name": "M75 an infinite epoll_pwait timeout is scaled instead of handed through",
+      "file": "e",
+      "find": "        let effective = if timeout < 0 {\n            timeout\n        } else {\n            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the pointers",
+      "repl": "        let effective = if false && timeout < 0 {\n            timeout\n        } else {\n            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the pointers"
+    },
+    {
+      "name": "M76 epoll_pwait's timeout is handed over unscaled",
+      "file": "e",
+      "find": "            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the pointers",
+      "repl": "            timeout\n        };\n        // SAFETY: the pointers"
+    },
+    {
+      "name": "M77 epoll_wait's timeout is handed over unscaled",
+      "file": "e",
+      "find": "            scaled_poll_ms(timeout, speed_clock::current_factor())\n        };\n        // SAFETY: the event array",
+      "repl": "            timeout\n        };\n        // SAFETY: the event array"
+    }
+  ]
+}

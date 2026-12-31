@@ -25,7 +25,8 @@
 //! and `pselect6` takes the sigmask through a two-word struct. glibc's four
 //! wrappers are cancellation points; the raw syscalls are not, so a thread
 //! cancelled while parked in a hooked call is cancelled when it returns
-//! instead of inside the call.
+//! instead of inside the call. The epoll group ([`super::speed_epoll`])
+//! reuses the timeout arithmetic and the sigset size from here.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -33,16 +34,17 @@ mod imp {
     use speed_clock::NANOS;
 
     /// The kernel's `sigset_t` size in bytes on this platform (`_NSIG / 8`).
-    const KERNEL_SIGSET_BYTES: usize = 8;
+    pub(crate) const KERNEL_SIGSET_BYTES: usize = 8;
 
-    /// Resolve one multiplex hook body name to its entry address, or `None`.
+    /// Resolve one multiplex hook body name to its entry address, or `None` for
+    /// a name the epoll group does not answer either.
     pub(crate) fn lookup(name: &str) -> Option<u64> {
         match name {
             "scale-select" => Some(select_hook as *const () as usize as u64),
             "scale-pselect" => Some(pselect_hook as *const () as usize as u64),
             "scale-poll" => Some(poll_hook as *const () as usize as u64),
             "scale-ppoll" => Some(ppoll_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_epoll::lookup(other),
         }
     }
 
@@ -98,7 +100,7 @@ mod imp {
     /// pointer when there is nothing to scale (null, or a timeout the kernel
     /// refuses — a negative field or an out-of-range `tv_nsec`), otherwise a
     /// scaled copy. `effective` outlives the call.
-    fn scaled_timespec(
+    pub(crate) fn scaled_timespec(
         timeout: *const libc::timespec,
         scaled: &mut libc::timespec,
     ) -> *const libc::timespec {
@@ -127,7 +129,7 @@ mod imp {
     /// Turn the C library's raw-syscall return into the C contract: the value
     /// as is on success (with the caller's errno put back), -1 on failure with
     /// the errno the syscall wrapper already set.
-    fn finish(rc: i64, saved: libc::c_int) -> libc::c_int {
+    pub(crate) fn finish(rc: i64, saved: libc::c_int) -> libc::c_int {
         if rc >= 0 {
             speed_clock::set_errno(saved);
             rc as libc::c_int
@@ -252,11 +254,11 @@ mod imp {
         finish(rc, saved)
     }
 
-    /// The `poll` timeout after scaling: whole milliseconds, truncated, and
+    /// The `poll` / `epoll_wait` / `epoll_pwait` timeout after scaling: whole milliseconds, truncated, and
     /// clamped to the kernel's `int` — under a slowing factor (below 1) the
     /// scaled wait can exceed it, and an unclamped cast would wrap negative
     /// and turn a finite timeout into an infinite one.
-    fn scaled_poll_ms(timeout: libc::c_int, factor: f64) -> libc::c_int {
+    pub(crate) fn scaled_poll_ms(timeout: libc::c_int, factor: f64) -> libc::c_int {
         let scaled_ms =
             scaled_timeout_ns(i64::from(timeout).saturating_mul(1_000_000), factor) / 1_000_000;
         // mutate: M60 (a scaled poll timeout beyond the kernel's int is handed over unclamped)
@@ -316,7 +318,7 @@ mod imp {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(crate) mod tests {
         use super::*;
         use std::os::unix::io::{AsRawFd, RawFd};
         use std::time::{Duration, Instant};
@@ -569,7 +571,7 @@ mod imp {
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
-        static SIGUSR1_SEEN: std::sync::atomic::AtomicBool =
+        pub(crate) static SIGUSR1_SEEN: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
 
         extern "C" fn on_sigusr1(_: libc::c_int) {
@@ -578,7 +580,7 @@ mod imp {
 
         /// Install the SIGUSR1 handler with `sigaction` (no `SA_RESTART`) and
         /// return the previous disposition so the test can put it back.
-        fn arm_sigusr1() -> libc::sigaction {
+        pub(crate) fn arm_sigusr1() -> libc::sigaction {
             // SAFETY: a zeroed sigaction filled in place; the handler is a plain C fn.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = on_sigusr1 as extern "C" fn(libc::c_int) as usize;
@@ -592,7 +594,7 @@ mod imp {
         }
 
         /// Put the caller's SIGUSR1 disposition back.
-        fn disarm_sigusr1(previous: libc::sigaction) {
+        pub(crate) fn disarm_sigusr1(previous: libc::sigaction) {
             // SAFETY: restoring a disposition that was in place before.
             unsafe {
                 libc::sigaction(libc::SIGUSR1, &previous, std::ptr::null_mut());
@@ -607,7 +609,7 @@ mod imp {
         /// enters the syscall must not leave the wait running forever. The
         /// `done` flag is checked again after each sleep, so no signal is sent
         /// once the wait is over. The first signal goes out at once.
-        fn spawn_killer(
+        pub(crate) fn spawn_killer(
             parked_thread: libc::pthread_t,
             done: std::sync::Arc<std::sync::atomic::AtomicBool>,
             interval: Duration,
@@ -912,7 +914,10 @@ mod imp {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use imp::lookup;
+pub(crate) use imp::{finish, lookup, scaled_poll_ms, scaled_timespec, KERNEL_SIGSET_BYTES};
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) use imp::tests::{arm_sigusr1, disarm_sigusr1, spawn_killer, SIGUSR1_SEEN};
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 pub(crate) fn lookup(_name: &str) -> Option<u64> {

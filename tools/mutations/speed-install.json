@@ -75,6 +75,12 @@
       "file": "s",
       "find": "    // mutate: M11 (the table drops the multiplex group's poll row).\n    (\"poll\", \"scale-poll\"),\n",
       "repl": "    // mutate: M11 (the table drops the multiplex group's poll row).\n"
+    },
+    {
+      "name": "M12 the table drops the epoll group's epoll_wait row",
+      "file": "s",
+      "find": "    // mutate: M12 (the table drops the epoll group's epoll_wait row).\n    (\"epoll_wait\", \"scale-epoll-wait\"),\n",
+      "repl": "    // mutate: M12 (the table drops the epoll group's epoll_wait row).\n"
     }
   ]
 }
