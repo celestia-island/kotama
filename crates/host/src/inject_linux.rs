@@ -3,8 +3,9 @@
 //!
 //! 边界照裁决：只对**显式 pid** 动作（没有自动扫描 / 批量）；只支持 64 位 x86_64 的
 //! glibc-dynamic ELF 目标；`dlopen` 先找 `libc.so.6!dlopen`（glibc ≥ 2.34 合并进 libc），
-//! 找不到再回退 `libdl.so.2!dlopen`（glibc < 2.34 的 dlopen 在 libdl），静态 / musl /
-//! 非 glibc 目标按名拒；同 uid 门与 ptrace 权限在 [`remote::Stopped::seize`] 里（跨用户 /
+//! 找不到再回退 `libdl.so.2!dlopen`（glibc < 2.34 且目标已映射 `libdl.so.2`，即链接过 `-ldl`
+//! 时才可用），静态 / musl / 非 glibc / 未映射 libdl 的旧 glibc 目标按名拒；同 uid 门与
+//! ptrace 权限在 [`remote::Stopped::seize`] 里（跨用户 /
 //! Yama 被拒按名报，不提权不绕）。`payload` 必须是**绝对路径**（目标内 `dlopen` 按目标
 //! 自己的 cwd 解析相对路径，宿主的校验与目标实际装入的文件便可能不是同一个；Windows 孪生
 //! 同样拒相对路径）。路径经目标栈上的 scratch 区传入 `dlopen`（`CallFrame::scratch` 256 字节，
@@ -56,7 +57,7 @@ mod imp {
     }
 
     /// 解析目标里的 `dlopen` 地址：先 `libc.so.6!dlopen`（glibc ≥ 2.34），再回退
-    /// `libdl.so.2!dlopen`（glibc < 2.34 的 dlopen 在 libdl）；取第一个非 ifunc 实现。
+    /// `libdl.so.2!dlopen`（glibc < 2.34 且目标已映射 libdl 时）；取第一个非 ifunc 实现。
     fn resolve_dlopen(process: &crate::TargetProcess) -> Result<u64, HostError> {
         let main = live_main_elf(process)?;
         if !is_supported_elf(main.arch, main.container) {
@@ -80,7 +81,7 @@ mod imp {
             }
         }
         Err(HostError::Inject(format!(
-            "dlopen is not available ({}); static or non-glibc targets are not supported",
+            "dlopen is not available ({}); static, non-glibc, or glibc < 2.34 without libdl mapped are not supported",
             failures.join("; ")
         )))
     }
@@ -90,8 +91,8 @@ mod imp {
     ///
     /// # Errors
     /// pid 非正 / 不是 64 位 x86_64 glibc 动态 ELF；载荷路径不是绝对路径 / 非 UTF-8 / 过长 /
-    /// 不存在 / 不是普通文件；目标打不开；回连 socket 已存在；ptrace 被拒；`dlopen` 超时或
-    /// 返回空；载荷不连接或握手失败。
+    /// 不存在 / 不是普通文件；目标打不开或在 seize 窗口里被回收（boot_token 变）；回连 socket
+    /// 已存在；ptrace 被拒；远程调用崩溃 / 线程退出；`dlopen` 超时或返回空；载荷不连接或握手失败。
     pub fn inject(payload: &Path, pid: i32) -> Result<Injected, HostError> {
         // mutate: M4 (a non-positive pid is accepted).
         if pid <= 0 {
@@ -128,13 +129,20 @@ mod imp {
         let process = crate::TargetProcess::open(pid)?;
         // 先不停机做一遍：明显不支持的目标按名拒绝，不去动它的线程。
         resolve_dlopen(&process)?;
-        let mut server = UnixSocketServer::for_pid(pid)?;
         let mut stopped = Stopped::seize(pid)?;
-        // 停住后复核：open 与 seize 之间目标可能 exec / 被同 uid 回收（exec 不改 start time，
-        // boot token 查不出），旧映像上解析出的 dlopen 地址不能再用——在冻结的目标上重新
-        // 读映像、重解析。
+        // 停住后复核：open 与 seize 之间目标可能 exec（start time、因而 boot token 都不变）
+        // 或被同 uid 回收（boot token 变）——前者照当前映像重解析；后者按名拒，不把载荷
+        // 装进一个不是用户点名 pid 的进程。
         let frozen = crate::TargetProcess::open(pid)?;
+        if frozen.boot_token() != process.boot_token() {
+            return Err(HostError::Inject(format!(
+                "pid {pid} was recycled while seizing; refusing to inject a different process"
+            )));
+        }
         let dlopen = resolve_dlopen(&frozen)?;
+        // 回连监听在冻结之后建：路径从冻结目标的 /proc/<pid>/environ 读，seize 前 exec 改了
+        // XDG_RUNTIME_DIR 也不会错位；且必须在 dlopen 之前就绪。
+        let mut server = UnixSocketServer::for_pid(pid)?;
         let tids = stopped.threads();
         let tid = if tids.contains(&pid) {
             pid
