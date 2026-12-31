@@ -37,7 +37,8 @@ HOOK_BODIES = [
 
 # The crate rule for a hook body (AGENTS.md, payload section): no allocation,
 # no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
-# The payload's speed hook bodies (#330 read group, #336 / #340 wait groups) run
+# The payload's speed hook bodies (#330 read group, #336 / #340 wait groups,
+# #349 vDSO ABI bodies, #350 multiplex group) run
 # on the target's own threads inside the hooked call, so the list below spells
 # that rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the
 # rows is a red row, not a review memory.
@@ -66,6 +67,10 @@ SPEED_HOOKS = [
     ("crates/payload/src/speed_wait.rs", 'fn clock_nanosleep_scaled('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_getres_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn vdso_clock_getres_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn select_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn pselect_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn poll_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn ppoll_hook('),
 ]
 HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
 

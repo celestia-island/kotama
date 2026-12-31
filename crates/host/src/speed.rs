@@ -1,5 +1,5 @@
 //! 变速安装器（Linux x86_64）：只读侦察目标主映像导入了哪些时间 API，
-//! 经载荷解析 `speed_clock` / `speed_wait` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
+//! 经载荷解析 `speed_clock` / `speed_wait` / `speed_poll` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
 //! 体，再用 [`wire::scale_clock`] 设置共享缩放因子。
 //!
 //! 本模块不改变传输路线：own-launch、任意 pid 注入与常驻通道的调用方都复用
@@ -32,12 +32,13 @@ use crate::wire;
 use crate::HostError;
 
 /// 可缩放的时间 API 与载荷里 C ABI 钩子体名的对应表：读组三只时钟 + 等待组
-/// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`，共享载荷里的同一份缩放状态——等待按 `请求 / factor`
+/// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres` + 多路复用组 `poll` / `ppoll` /
+/// `select` / `pselect`（2026-12-31，K5 S2-B1——超时按 `请求 / factor` 缩放、不设 1ms 下限），共享载荷里的同一份缩放状态——等待按 `请求 / factor`
 /// 真实耗时，所以程序「睡 50ms 再读自己的时钟」看到的仍是 50ms，只是墙钟走了
 /// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
 /// 顺序只影响 [`time_probe`] 的请求名列表；它按名字排序返回，安装按该顺序、
-/// 卸载按逆序进行。`select` / `poll` 超时不在此表。
+/// 卸载按逆序进行。epoll 三件与 `timer_*` 族在后续片。
 pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("clock_gettime", "scale-clock-gettime"),
     ("gettimeofday", "scale-gettimeofday"),
@@ -48,13 +49,19 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("sleep", "scale-sleep"),
     ("clock_nanosleep", "scale-clock-nanosleep"),
     ("clock_getres", "scale-clock-getres"),
+    // mutate: M11 (the table drops the multiplex group's poll row).
+    ("poll", "scale-poll"),
+    ("ppoll", "scale-ppoll"),
+    ("select", "scale-select"),
+    ("pselect", "scale-pselect"),
 ];
 
 /// 已安装的一处时间 API 钩子摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledClockHook {
     /// API 名（读组 `clock_gettime` / `gettimeofday` / `time`，等待组 `nanosleep` /
-    /// `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`）。
+    /// `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`，多路复用组 `poll` / `ppoll` /
+    /// `select` / `pselect`）。
     pub api: String,
     /// 解析出的钩子体入口地址。
     pub body: u64,
@@ -314,7 +321,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
     }
 }
 
-/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep/sleep/clock_nanosleep/clock_getres）按 `factor` 缩放。
+/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep/sleep/clock_nanosleep/clock_getres + 多路复用组 poll/ppoll/select/pselect）按 `factor` 缩放。
 ///
 /// `session` 必须是 [`Session::with_write`] 授出的写会话（安装要写目标内存）；
 /// `stream` 是与目标内载荷的连接，握手须声明 `Hook`（发 `ScaleClock`）与
@@ -681,9 +688,10 @@ mod tests {
     }
 
     /// The table is the one source for both the probe's request names and the
-    /// body each API maps to: a row lost here silently shrinks the coverage.
+    /// body each API maps to: a row lost here silently shrinks the coverage
+    /// (read, wait and multiplex groups, in the probe's name order).
     #[test]
-    fn the_table_covers_the_read_and_wait_groups_in_probe_order() {
+    fn the_table_covers_the_read_wait_and_multiplex_groups_in_probe_order() {
         assert_eq!(
             SPEED_HOOK_APIS,
             [
@@ -695,11 +703,20 @@ mod tests {
                 ("sleep", "scale-sleep"),
                 ("clock_nanosleep", "scale-clock-nanosleep"),
                 ("clock_getres", "scale-clock-getres"),
+                ("poll", "scale-poll"),
+                ("ppoll", "scale-ppoll"),
+                ("select", "scale-select"),
+                ("pselect", "scale-pselect"),
             ]
         );
-        // The probe's default list carries the one phase-two name a target can
-        // import on its own: sleep.
-        assert!(crate::time_probe::DEFAULT_TIME_APIS.contains(&"sleep"));
+        // Every hookable name is in the probe's default list, so a target that
+        // imports only one of them still shows up in a default diagnosis.
+        for (api, _) in SPEED_HOOK_APIS {
+            assert!(
+                crate::time_probe::DEFAULT_TIME_APIS.contains(api),
+                "{api} is missing from the probe's default list"
+            );
+        }
     }
 
     /// 架构门不能只测纯函数：真实 32 位 x86 目标必须在 `time_probe`/请求之前

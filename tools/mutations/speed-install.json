@@ -69,6 +69,12 @@
       "file": "s",
       "find": "        if previous == body {",
       "repl": "        if previous == body && previous != body {"
+    },
+    {
+      "name": "M11 the table drops the multiplex group's poll row",
+      "file": "s",
+      "find": "    // mutate: M11 (the table drops the multiplex group's poll row).\n    (\"poll\", \"scale-poll\"),\n",
+      "repl": "    // mutate: M11 (the table drops the multiplex group's poll row).\n"
     }
   ]
 }

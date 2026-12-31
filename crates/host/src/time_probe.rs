@@ -22,7 +22,9 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
     "usleep",
     "sleep",
     "select",
+    "pselect",
     "poll",
+    "ppoll",
     "clock_getres",
 ];
 
