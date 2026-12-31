@@ -18,7 +18,7 @@
       "repl": "        if let Some(expected) = &write.expect {\n            if false && &current != expected {"
     },
     {
-      "name": "M2 a thread executing inside a write range is not refused",
+      "name": "M2 a thread resuming through a write range is not refused",
       "file": "p",
       "find": "            if write.address < resume_to && resume_from < end {",
       "repl": "            if false && write.address < resume_to && resume_from < end {"

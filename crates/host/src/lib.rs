@@ -2204,8 +2204,8 @@ pub(crate) mod test_support {
         patch_probe_path("patch-flag", b"#include <stdio.h>\n#include <unistd.h>\n#include <sys/mman.h>\n#include <fcntl.h>\nvolatile int kotama_flag = 0;\nint main(void) { printf(\"%lx\\n\", (unsigned long)(void *)&kotama_flag); int fd = open(\"/dev/zero\", O_RDONLY); void *ro = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0); printf(\"%lx\\n\", (unsigned long)ro); fflush(stdout); while (!kotama_flag) usleep(1000); return 7; }\n")
     }
 
-    /// 一个只自旋的靶子：把自旋函数的地址打到 stdout 第一行然后永不停歇地空转——
-    /// 停住时 `rip` 就在循环里，供「线程正在被写字节里执行」的拒绝路径使用。
+    /// 一个只自旋的靶子：把自旋函数的入口地址打到 stdout 第一行然后永不停歇地空转——
+    /// 停住时 `rip` 落在自旋循环里，供「放开后从被写字节里继续执行」的拒绝路径使用。
     #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn patch_spin_path() -> Option<std::path::PathBuf> {
         patch_probe_path("patch-spin", b"#include <stdio.h>\nvoid kotama_spin(void) { for (;;) {} }\nint main(void) { printf(\"%lx\\n\", (unsigned long)(void *)&kotama_spin); fflush(stdout); kotama_spin(); return 0; }\n")

@@ -126,6 +126,23 @@ pub fn x86_prefix(
     })
 }
 
+/// `code[0]` 处那条 x86 指令的长度：按 `bitness` 解码一条，不可解码答 `None`。
+///
+/// 停全线程写入用它把「线程放开后会执行的窗口」从 `rip` 首字节扩到整条指令——
+/// 盖住一条多字节指令的后半同样会让放开后的线程执行被改写的指令。
+#[must_use]
+pub fn instruction_length(code: &[u8], bitness: u32) -> Option<usize> {
+    if !matches!(bitness, 16 | 32 | 64) {
+        return None;
+    }
+    let mut decoder = Decoder::with_ip(bitness, code, 0, DecoderOptions::NONE);
+    if !decoder.can_decode() {
+        return None;
+    }
+    let instruction = decoder.decode();
+    (!instruction.is_invalid()).then(|| instruction.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +258,16 @@ mod tests {
             x86_prefix(&[0x90; 8], &[], 0, 5),
             Err(PrefixError::Unsupported)
         );
+    }
+
+    /// `jmp`（`eb fe`，2 字节）与 `syscall`（`0f 05`，2 字节）、`push rbp`（1 字节）、
+    /// 截断的字节串与不存在的位数的答案。
+    #[test]
+    fn instruction_length_decodes_one_instruction() {
+        assert_eq!(instruction_length(&[0xeb, 0xfe], 64), Some(2));
+        assert_eq!(instruction_length(&[0x0f, 0x05], 64), Some(2));
+        assert_eq!(instruction_length(&[0x55], 64), Some(1));
+        assert_eq!(instruction_length(&[0x0f], 64), None);
+        assert_eq!(instruction_length(&[0x55], 8), None);
     }
 }

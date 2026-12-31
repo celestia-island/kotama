@@ -554,11 +554,13 @@ mod imp {
             Ok(get_regs(tid)?.rip)
         }
 
-        /// 停住的线程 `tid` 放开后会从哪里继续执行：`(from, to)`——`[from, to)` 里的字节不能被改写。
+        /// 停住的线程 `tid` 放开后会从哪里继续执行：`(from, rip)`——`from` 是放开后第一条会执行的
+        /// 字节，`rip` 是此刻记录的下一条指令。
         ///
         /// 停在**可重启的系统调用**里（`orig_rax != -1`：`nanosleep` / `pause` 这类被停住后内核会重跑的
         /// 调用）时，内核回用户态会把 `rip` 倒退 2 字节回到 `syscall` 指令本身（`call` 为此清 `orig_rax`），
-        /// 所以窗口从 `rip - 2` 起；否则窗口就是 `[rip, rip + 1)`——`rip` 处的那条指令还没执行。
+        /// 所以 `from = rip - 2`；否则 `from = rip`。`rip` 处那条指令本身占的字节由调用方按指令长度
+        /// 补上（它需要读目标内存），窗口 = `[from, rip + len)`。
         ///
         /// # Errors
         /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
@@ -570,7 +572,7 @@ mod imp {
             } else {
                 rip
             };
-            Ok((from, rip + 1))
+            Ok((from, rip))
         }
 
         /// 被停住的进程 pid。
