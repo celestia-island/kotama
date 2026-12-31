@@ -28,6 +28,8 @@ pub mod live_elf;
 #[cfg(target_os = "windows")]
 pub mod pipe;
 pub mod pointer;
+#[cfg(target_os = "linux")]
+pub mod remote;
 pub mod scanner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod speed;
