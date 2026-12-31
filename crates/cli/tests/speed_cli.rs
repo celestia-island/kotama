@@ -26,21 +26,29 @@ fn payload() -> Option<PathBuf> {
 
 /// Every malformed command line is a usage error (rc 2) before anything is
 /// launched, and the message names the cause: a missing or repeated
-/// `--preload` / `--factor`, a missing `--`, an empty command, a non-positive
-/// or non-numeric factor, and an unknown flag.
+/// `--preload` / `--factor`, a missing target (pid or `--`), an empty command, a
+/// non-positive or non-numeric factor, an unknown flag, a pid that is not a
+/// positive number, and a pid combined with `--`.
 ///
 /// mutate: M3 (factor positivity not checked) / M4 (a garbage factor parses as 1) /
 /// M5 (unknown flags are ignored) / M6 (an empty command launches) / M7 (a repeated
-/// flag is accepted).
+/// flag is accepted) / M12 (a non-positive attach pid is accepted) / M13 (a pid and
+/// `--` together are accepted).
 #[test]
 fn speed_refuses_malformed_arguments_before_launching() {
     let cases: Vec<(Vec<&str>, &str)> = vec![
-        (vec![], "speed wants -- before the command"),
-        (vec!["--preload", "x"], "speed wants -- before the command"),
-        (vec!["--factor", "2"], "speed wants -- before the command"),
+        (vec![], "speed wants <pid> or -- before the command"),
+        (
+            vec!["--preload", "x"],
+            "speed wants <pid> or -- before the command",
+        ),
+        (
+            vec!["--factor", "2"],
+            "speed wants <pid> or -- before the command",
+        ),
         (
             vec!["--preload", "x", "--factor", "2"],
-            "speed wants -- before the command",
+            "speed wants <pid> or -- before the command",
         ),
         (
             vec!["--preload", "x", "--factor", "2", "--"],
@@ -98,6 +106,26 @@ fn speed_refuses_malformed_arguments_before_launching() {
             ],
             "--factor is given twice",
         ),
+        (
+            vec!["abc", "--preload", "x", "--factor", "2"],
+            "pid must be a number",
+        ),
+        (
+            vec!["0", "--preload", "x", "--factor", "2"],
+            "pid must be positive, got 0",
+        ),
+        (
+            vec!["-3", "--preload", "x", "--factor", "2"],
+            "pid must be positive, got -3",
+        ),
+        (
+            vec!["123", "--preload", "x", "--factor", "2", "--", "true"],
+            "speed takes either <pid> or -- <command>, not both",
+        ),
+        (
+            vec!["123", "--preload", "x", "--factor", "2", "extra"],
+            "unknown speed argument",
+        ),
     ];
     for (bad, expected) in cases {
         let mut args = vec!["live", "speed"];
@@ -145,10 +173,11 @@ impl Ticker {
                 "static void clocks(void){struct timespec ts;struct timeval tv;",
                 "clock_gettime(CLOCK_MONOTONIC,&ts);gettimeofday(&tv,0);time(0);}\n",
                 "int main(int argc,char **argv){\n",
-                "  if(argc>1){for(int i=0;i<20;i++){clocks();usleep(50000);}",
+                "  if(argc>1 && argv[1][0]!='l'){for(int i=0;i<20;i++){clocks();usleep(50000);}",
                 "if(argv[1][0]=='t'){raise(SIGTERM);}return 7;}\n",
+                "  int loops=(argc>1)?60:20;\n",
                 "  printf(\"%d\\n\",(int)getpid());fflush(stdout);\n",
-                "  for(int i=0;i<20;i++){struct timespec ts;clocks();",
+                "  for(int i=0;i<loops;i++){struct timespec ts;clocks();",
                 "clock_gettime(CLOCK_MONOTONIC,&ts);",
                 "printf(\"%lld\\n\",(long long)ts.tv_sec*1000000000LL+ts.tv_nsec);",
                 "fflush(stdout);usleep(50000);}\n",
@@ -510,4 +539,255 @@ fn speed_rescales_a_running_target_from_stdin() {
         positions[0] < positions[1] && positions[1] < positions[2],
         "{stderr}"
     );
+}
+
+/// B 路线 B4: `live speed <pid>` attaches to a target that is already running.
+/// The ticker is spawned first and prints its pid; kotama injects the payload
+/// into that pid, installs the hooks at factor 10 and exits 0 when stdin closes
+/// (`Stdio::null()`). The target was not launched by kotama: it is still running
+/// after kotama exits and its own monotonic stamps advance about 2.95 s across
+/// its sixty waits while well under half of that wall time passes.
+///
+/// mutate: M14 (the attach factor is forwarded as 1) / M15 (the attach report
+/// names the wrong pid).
+#[test]
+fn speed_attaches_to_a_running_target_and_scales_it() {
+    let Some(payload) = payload() else {
+        return;
+    };
+    let ticker = Ticker::build();
+    let mut target = Command::new(ticker.path())
+        .arg("long")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the ticker target");
+    let mut reader = std::io::BufReader::new(target.stdout.take().expect("piped stdout"));
+    let mut first = String::new();
+    {
+        use std::io::BufRead as _;
+        reader.read_line(&mut first).expect("read the pid line");
+    }
+    let target_pid: i32 = first.trim().parse().expect("the target prints its pid");
+    assert_ne!(
+        target_pid,
+        i32::try_from(std::process::id()).expect("self pid fits i32")
+    );
+    let started = Instant::now();
+    let output = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            &payload.to_string_lossy(),
+            "--factor",
+            "10",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run kotama live speed (attach)");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let report_line = stderr
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report on stderr: {stderr}"));
+    let report: serde_json::Value = serde_json::from_str(report_line).expect("report is JSON");
+    assert_eq!(
+        report["pid"].as_i64(),
+        Some(i64::from(target_pid)),
+        "the report names the attached target: {report}"
+    );
+    assert_eq!(
+        report["factor"].as_f64(),
+        Some(10.0),
+        "the report carries the factor: {report}"
+    );
+    let hooks = report["hooks"].as_array().expect("hooks array");
+    assert_eq!(
+        hooks.len(),
+        4,
+        "three clock APIs and usleep redirected: {report}"
+    );
+    let mut rest = String::new();
+    {
+        use std::io::Read as _;
+        reader
+            .read_to_string(&mut rest)
+            .expect("read remaining stamps");
+    }
+    let stamps: Vec<i128> = rest
+        .lines()
+        .map(|line| {
+            line.trim()
+                .parse::<i128>()
+                .expect("a monotonic stamp per line")
+        })
+        .collect();
+    assert_eq!(stamps.len(), 60, "{rest}");
+    let virtual_elapsed = stamps[59] - stamps[0];
+    let wall = started.elapsed();
+    assert!(
+        (2_000_000_000..8_000_000_000).contains(&virtual_elapsed),
+        "59 waits of 50 ms read as about 2.95 s: {virtual_elapsed}ns"
+    );
+    assert!(
+        wall.as_nanos() as i128 * 2 < virtual_elapsed && wall < std::time::Duration::from_secs(2),
+        "factor 10 makes 2.95 s of waits take well under half the wall time: {wall:?}"
+    );
+    let status = target.wait().expect("wait the target");
+    assert!(status.success(), "{status:?}");
+}
+
+/// B 路线 B4: an attached target is not kotama's child. stdin lines rescale the
+/// running channel (valid echoed, garbage and negative refused without touching
+/// it), kotama exits 0 when stdin closes, and the target keeps running and exits
+/// on its own with its own code (7).
+///
+/// mutate: M16 (the attach path never reads stdin factors).
+#[test]
+fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
+    let Some(payload) = payload() else {
+        return;
+    };
+    let ticker = Ticker::build();
+    let mut target = Command::new(ticker.path())
+        .arg("exit7")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the ticker target");
+    let target_pid = i32::try_from(target.id()).expect("pid fits i32");
+    let mut child = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            &payload.to_string_lossy(),
+            "--factor",
+            "10",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn kotama live speed (attach)");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(b"5\nabc\n-1\n").expect("write the factors");
+    }
+    let output = child.wait_with_output().expect("kotama exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| line == "kotama: factor 5"),
+        "the valid factor is echoed: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("not a factor") && line.contains("abc")),
+        "a non-number is named on stderr: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("factor -1") && line.contains("positive and finite")),
+        "a negative factor is refused by the channel: {stderr}"
+    );
+    let report_line = stderr
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report on stderr: {stderr}"));
+    let report: serde_json::Value = serde_json::from_str(report_line).expect("report is JSON");
+    assert_eq!(report["pid"].as_i64(), Some(i64::from(target_pid)));
+    let status = target.wait().expect("wait the target");
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "kotama did not borrow the target's exit: {status:?}"
+    );
+}
+
+/// B 路线 B4 attach failures: no target process is launched and no payload is
+/// installed when the arguments or the target do not check out; the errors are
+/// rc 1 and name the cause. A non-loadable payload (`/bin/sh`) leaves the live
+/// target running. No payload environment is needed for this test.
+#[test]
+fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
+    let stale = kotama()
+        .args([
+            "live",
+            "speed",
+            "999999",
+            "--preload",
+            "/nonexistent/libkotama_payload.so",
+            "--factor",
+            "2",
+        ])
+        .output()
+        .expect("run kotama live speed");
+    assert_eq!(stale.status.code(), Some(1), "{:?}", stale.status);
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("not a regular file"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+
+    let relative = kotama()
+        .args([
+            "live",
+            "speed",
+            "999999",
+            "--preload",
+            "payload.so",
+            "--factor",
+            "2",
+        ])
+        .output()
+        .expect("run kotama live speed");
+    assert_eq!(relative.status.code(), Some(1), "{:?}", relative.status);
+    assert!(
+        String::from_utf8_lossy(&relative.stderr).contains("must be an absolute path"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+
+    let mut target = Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let target_pid = i32::try_from(target.id()).expect("pid fits i32");
+    let output = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            "/bin/sh",
+            "--factor",
+            "2",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run kotama live speed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("dlopen returned null"),
+        "a non-loadable payload is named: {stderr}"
+    );
+    assert!(
+        std::path::Path::new(&format!("/proc/{target_pid}")).exists(),
+        "the failed attach left the target alive"
+    );
+    let _ = target.kill();
+    let _ = target.wait();
 }
