@@ -193,7 +193,7 @@ pub fn plan_for(
     // `E9 rel32` is five bytes at 32 and 64 bits and three (`E9 rel16`) at 16, so a
     // 16-bit target would get a corrupt jump from this planner. The prefix decoder
     // would take 16 happily; this is the gate that says the *planner* does not.
-    // mutate: M1 (plan_for drops its bitness guard: a 16-bit target gets a five-byte jump).
+    // mutate: M6 (plan_for drops its bitness guard: a 16-bit target gets a five-byte jump).
     if !matches!(bitness, 32 | 64) {
         return Err(InstallError::Prefix(PrefixError::Unsupported));
     }
@@ -203,7 +203,7 @@ pub fn plan_for(
     if !prefix.is_patchable() {
         return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));
     }
-    // mutate: M2 (the trampoline prefix scan decodes at 64 whatever the target).
+    // mutate: M7 (the trampoline prefix scan decodes at 64 whatever the target).
     let mut decoder = Decoder::with_ip(
         bitness,
         &code[..prefix.overwrite],
@@ -492,9 +492,10 @@ mod tests {
     /// Measured: hard-coding the prefix decode to 64 leaves this test green, because the
     /// prefix is then seven bytes and the 32-bit scan of those seven bytes finds no
     /// RIP-relative operand; hard-coding the scan to 64 fails it on the `expect`. The
-    /// prefix decoder's bitness is unobservable here — inputs where a 32-bit prefix ends
-    /// at a different length than a 64-bit one exist (for example `A3 C2 5D D8 96 EB 4B
-    /// 8F BE 4D`: overwrite 5 at 32 and 9 at 64), but none of them is asserted.
+    /// prefix decoder's bitness is not observed by this test — inputs where a 32-bit
+    /// prefix ends at a different length than a 64-bit one exist (for example
+    /// `A3 C2 5D D8 96 EB 4B 8F BE 4D`: overwrite 5 at 32 and 9 at 64), and the
+    /// replacement planner's test asserts that split.
     ///
     /// The zero at the bottom is architectural, not a property of any seed matrix: a
     /// 32-bit decode has no RIP-relative addressing at all.
@@ -620,7 +621,7 @@ mod tests {
     /// jump lands on the relay's `jmp [rip+0]`, whose embedded absolute address
     /// is the hook.
     ///
-    /// mutate: M9 (the relay names address zero) / M6 (a near hook jumps to the
+    /// mutate: M9 (the relay names address zero) / M11 (a near hook jumps to the
     /// entry itself).
     #[test]
     fn a_far_replace_hook_is_reached_through_its_relay() {
@@ -655,10 +656,12 @@ mod tests {
     }
 
     /// The replacement planner keeps the prefix's refusals and the bitness
-    /// contract: too short, a stranded entry, 16-bit, and a far hook at 32 bits
-    /// (no relay there).
+    /// contract: too short, a stranded entry, 16-bit, a far hook at 32 bits (no
+    /// relay there), a prefix that covers different lengths at 32 and 64 bits, and
+    /// a relay page out of rel32 reach at 64 bits. A near hook ignores a far relay
+    /// page because it needs no relay.
     ///
-    /// mutate: M10 (the replacement planner drops its bitness guard) / M7 (a
+    /// mutate: M10 (the replacement planner drops its bitness guard) / M12 (a
     /// replacement jump stranded over another entry is still planned).
     #[test]
     fn replace_plan_keeps_prefix_and_bitness_refusals() {
@@ -691,6 +694,14 @@ mod tests {
         assert_eq!(
             plan_replace(&code, &[], 0x1000, far_hook, far_relay),
             Err(InstallError::OutOfRange)
+        );
+        let near_out = plan_replace(&code, &[], 0x1000, 0x2000, far_relay).unwrap();
+        assert!(near_out.relay.is_none());
+        let j = &near_out.jump.bytes;
+        let disp = i32::from_le_bytes([j[1], j[2], j[3], j[4]]);
+        assert_eq!(
+            0x1000u64.wrapping_add(5).wrapping_add(disp as i64 as u64),
+            0x2000
         );
     }
 }

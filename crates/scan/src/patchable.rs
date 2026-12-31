@@ -78,9 +78,8 @@ impl Prefix {
 /// The bytes a five-byte `E9 rel32` must cover, decoded for the target's bitness
 /// (16, 32 or 64 — this gate only reads the prefix; whether the planner can write a
 /// jump of that shape is `install::plan_for` / `install::plan_replace_for`'s decision).
-/// Both refuse 16, so no in-tree caller reaches the 16 arm today; it stays because this
-/// function's
-/// contract is the prefix, not the plan.
+/// Both refuse 16, so no in-tree caller reaches the 16 arm today; it stays because
+/// this function's contract is the prefix, not the plan.
 ///
 /// `code` is the function from its entry; `entries` are all known entry
 /// addresses **relative to the function's entry** (0 is the function itself and
