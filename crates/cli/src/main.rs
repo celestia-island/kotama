@@ -70,6 +70,10 @@ Commands:
                            Launch with the payload and scale the target's read-group clocks
                            (clock_gettime / gettimeofday / time) by <f> (x86_64 Linux); the
                            hooks live as long as the target; the install report goes to stderr
+  live speed <pid> --preload <so> --factor <f>
+                           Attach to a running target by pid (same user, glibc-dynamic x86_64):
+                           inject the payload and scale its clocks by <f>; stdin rescales a
+                           running target line by line; the hooks stay as long as the target
   live freeze <pid> <addr> u32:N --seconds N --write   Pin a value
   live inject --payload <dll> [--transport pipe|tcp] [--pid <pid> | -- <cmd...>] [--load-only]
                              Launch or attach, inject, handshake (Windows); --load-only skips the agent protocol
@@ -430,7 +434,8 @@ fn live(args: &[String]) -> ExitCode {
         eprintln!("kotama: live wants a subcommand\n\n{USAGE}");
         return ExitCode::from(2);
     };
-    // launch / inject / speed 不带 pid（自己拉起目标）；其余子命令第一个参数是 pid。
+    // launch / inject / speed 自己解析目标（launch / inject 拉起命令；speed 是 pid 或 -- 命令）；
+    // 其余子命令第一个参数是 pid。
     let pid = if sub == "launch" || sub == "inject" || sub == "speed" {
         0
     } else {
@@ -446,7 +451,7 @@ fn live(args: &[String]) -> ExitCode {
             }
         }
     };
-    // launch / speed 自己拉起目标，不开既有 pid 的句柄；其余子命令按 pid 开。
+    // launch / speed 自己开句柄；其余子命令按 pid 开。
     let open_process = || match TargetProcess::open(pid) {
         Ok(process) => process,
         Err(_) => {
@@ -730,6 +735,31 @@ fn live_launch(args: &[String]) -> ExitCode {
     }
 }
 
+/// `live speed`：own-launch 或 attach 两种形态，共用参数解析（见 `parse_speed_args`）。
+///
+/// - `live speed --preload <so> --factor <f> -- <cmd...>`：拉起目标，装上载荷的读组
+///   时钟钩子并设置缩放因子，然后随目标运行（退出码 = 目标的退出码；安装失败先杀目标）。
+/// - `live speed <pid> --preload <so> --factor <f>`（Linux x86_64）：对已在运行的显式 pid
+///   注入载荷、装钩子、报告 JSON 到 stderr、读 stdin 每行一个因子；stdin EOF 后退出
+///   （rc 0），目标留在最后一个 factor 继续跑（钩子随目标生命周期，不卸载）。
+///
+/// 用法错误退出码 2；拉起 / 注入 / 握手 / 安装失败退出码 1。attach 形态失败时目标留在
+/// 什么状态见 `speed_attach`。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn live_speed(args: &[String]) -> ExitCode {
+    let options = match parse_speed_args(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            report_failure(&message);
+            return ExitCode::from(2);
+        }
+    };
+    match options.target {
+        SpeedTarget::Launch(command) => speed_launch(&options.payload, options.factor, &command),
+        SpeedTarget::Attach(pid) => speed_attach(&options.payload, options.factor, pid),
+    }
+}
+
 /// `live speed --preload <so> --factor <f> -- <cmd...>`：own-launch 拉起目标，装上
 /// 载荷的读组时钟钩子并设置缩放因子，然后随目标运行。
 ///
@@ -737,18 +767,9 @@ fn live_launch(args: &[String]) -> ExitCode {
 /// 不与目标输出混在 stdout。钩子随目标生命周期存在：本命令**不卸载**——目标退出
 /// 时钩子随进程消亡；Ctrl-C 由终端同组送达两者。退出码 = 目标的退出码；安装失败
 /// 则先杀掉目标再以 1 退出（不留一个没被缩放的目标在跑）。
-/// 用法错误（参数缺漏 / 因子非正 / 未知参数）退出码 2；拉起、握手或安装失败退出码 1。
-/// 退出码 = 目标的正常退出码；目标被信号终止时按 shell 惯例给 `128 + 信号号`（SIGTERM → 143）。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn live_speed(args: &[String]) -> ExitCode {
-    let (payload, factor, command) = match parse_speed_args(args) {
-        Ok(parsed) => parsed,
-        Err(message) => {
-            report_failure(&message);
-            return ExitCode::from(2);
-        }
-    };
-    let mut launched = match kotama_host::launch::launch_inherit(&payload, &command) {
+fn speed_launch(payload: &str, factor: f64, command: &[String]) -> ExitCode {
+    let mut launched = match kotama_host::launch::launch_inherit(payload, command) {
         Ok(launched) => launched,
         Err(err) => {
             report_failure(&err.to_string());
@@ -787,47 +808,16 @@ fn live_speed(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    #[derive(Serialize)]
-    struct HookJson {
-        api: String,
-        slot: String,
-        previous: String,
-        body: String,
-    }
-    #[derive(Serialize)]
-    struct SpeedJson {
-        pid: i32,
-        factor: f64,
-        hooks: Vec<HookJson>,
-    }
-    let report = SpeedJson {
-        pid,
-        factor: installed.factor(),
-        hooks: installed
-            .hooks()
-            .iter()
-            .map(|hook| HookJson {
-                api: hook.api.clone(),
-                slot: format!("0x{:x}", hook.slot),
-                previous: format!("0x{:x}", hook.previous),
-                body: format!("0x{:x}", hook.body),
-            })
-            .collect(),
-    };
     // `eprintln!` would panic (rc 101) if stderr is gone; a failed report is a
     // runtime failure like any other, and the target must not outlive it unscaled.
-    let reported = serde_json::to_string(&report)
-        .map_err(|err| err.to_string())
-        .and_then(|text| writeln!(std::io::stderr(), "{text}").map_err(|err| err.to_string()));
-    if let Err(err) = reported {
-        let _ = writeln!(std::io::stderr(), "kotama: {err}");
+    if write_speed_report(pid, &installed).is_err() {
         let _ = launched.child.kill();
         let _ = launched.child.wait();
         return ExitCode::FAILURE;
     }
-    // D1: the channel takes the stream and the installed hooks, binds the payload
-    // to this target by its `Identify` answer, and rescales on stdin. A payload
-    // that cannot identify itself is a mismatched build, not a degraded mode.
+    // D1: the channel takes the stream and the installed hooks, binds the target
+    // by its `Identify` answer, and rescales on stdin. A payload that cannot
+    // identify itself is a mismatched build, not a degraded mode.
     let (placeholder, _keepalive) = std::os::unix::net::UnixStream::pair().expect("socket pair");
     let stream = std::mem::replace(&mut launched.stream, placeholder);
     let channel = kotama_host::speed::SpeedChannel::adopt(stream, handshake, session, installed);
@@ -855,6 +845,127 @@ fn live_speed(args: &[String]) -> ExitCode {
         Err(err) => {
             report_failure(&err.to_string());
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// `live speed <pid> --preload <so> --factor <f>`（B 路线 B4）：对已在运行的显式 pid
+/// 注入载荷（`inject_linux::inject`，仅同用户、glibc-dynamic x86_64）、装钩子并把报告
+/// 打到 stderr。目标不是本命令的孩子：**任何失败都不杀目标**（rc 1）。成功后 stdin 每行
+/// 一个因子；EOF 退出 rc 0，目标留在最后一个 factor（钩子随目标生命周期，不卸载——
+/// `--remove` 属 D2）。
+///
+/// 失败时目标的状态（按发生点）：注入被拒（不支持的目标 / `dlopen` 返空）——载荷未装入或
+/// 已被 loader 拒，目标原样；`inject` 在 `dlopen` 成功后仍可能因回连超时 / 握手失败报错——
+/// 此时载荷已装入目标、线程闲置（不做事；`dlopen` 超时还可能是 B3 的半装载态）；注入后
+/// `Identify` 自报 pid 不符 / 开写会话 / 装钩子失败——载荷已在目标里（不卸载、不做事），
+/// 钩子未装或已回滚（回滚自身失败时槽里留着新值，错误里带原错与回滚错）；报告写失败 / 通道绑定
+/// 失败——钩子已装且 factor 已发，目标以该 factor 继续跑（own-launch 对应路径会杀目标，
+/// attach 不杀）。装钩子前先经 `Identify` 核载荷自报 pid 等于目标 pid：流与目标错配时
+/// 不写槽。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
+    // mutate: M20 (a refused attach kills the target it was pointed at).
+    let injected = match kotama_host::inject_linux::inject(std::path::Path::new(payload), pid) {
+        Ok(injected) => injected,
+        Err(err) => {
+            report_failure(&err.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let kotama_host::inject_linux::Injected {
+        mut stream,
+        handshake,
+        ..
+    } = injected;
+    // 写槽之前先核：这条流里的载荷必须自报为目标 pid（D0 的 Identify），
+    // 错配的流一个槽都不写。`adopt` 在装完钩子后还会再核一次（连同 boot token）。
+    // 这道核没有变异钉（e2e 载荷恒报对 pid），缺口记在 AGENTS。
+    let reported = match kotama_host::wire::identify(&mut stream, &handshake) {
+        Ok(reported) => reported,
+        Err(err) => {
+            report_failure(&format!("identify the payload: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if reported != u32::try_from(pid).expect("pid is positive, fits u32") {
+        report_failure(&format!(
+            "the payload reports pid {reported}, not the target pid {pid}; refusing to write its slots"
+        ));
+        return ExitCode::FAILURE;
+    }
+    let session = match open_speed_session(pid) {
+        Ok(session) => session,
+        Err(err) => {
+            report_failure(&err.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    let installed =
+        kotama_host::speed::install_clock_speed(&mut stream, &handshake, &session, factor);
+    let installed = match installed {
+        Ok(installed) => installed,
+        Err(err) => {
+            report_failure(&err.to_string());
+            return ExitCode::FAILURE;
+        }
+    };
+    if write_speed_report(pid, &installed).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let channel = kotama_host::speed::SpeedChannel::adopt(stream, handshake, session, installed);
+    let channel = match channel {
+        Ok(channel) => channel,
+        Err(err) => {
+            report_failure(&format!("bind the speed channel: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    rescale_from_stdin(&channel);
+    ExitCode::SUCCESS
+}
+
+/// 安装报告（JSON）打到 stderr；写不出去时把原因再写一行 stderr 并返回 Err（调用方定退出码）。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn write_speed_report(
+    pid: i32,
+    installed: &kotama_host::speed::InstalledClockHooks,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct HookJson {
+        api: String,
+        slot: String,
+        previous: String,
+        body: String,
+    }
+    #[derive(Serialize)]
+    struct SpeedJson {
+        pid: i32,
+        factor: f64,
+        hooks: Vec<HookJson>,
+    }
+    let report = SpeedJson {
+        pid,
+        factor: installed.factor(),
+        hooks: installed
+            .hooks()
+            .iter()
+            .map(|hook| HookJson {
+                api: hook.api.clone(),
+                slot: format!("0x{:x}", hook.slot),
+                previous: format!("0x{:x}", hook.previous),
+                body: format!("0x{:x}", hook.body),
+            })
+            .collect(),
+    };
+    let reported = serde_json::to_string(&report)
+        .map_err(|err| err.to_string())
+        .and_then(|text| writeln!(std::io::stderr(), "{text}").map_err(|err| err.to_string()));
+    match reported {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "kotama: {err}");
+            Err(err)
         }
     }
 }
@@ -926,23 +1037,57 @@ fn exit_code_like_the_target(status: std::process::ExitStatus) -> ExitCode {
         .map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
-/// 解析 `live speed` 的参数：`--preload <so>`、`--factor <f>`（正有限数）与 `--`
-/// 之后的目标命令；`--` 之前的任何其它参数、以及重复给出的 `--preload` / `--factor`
-/// 都是用法错误（不静默 last-wins）。
+/// `live speed` 的目标：自己拉起一个命令，或 attach 到一个已在运行的显式 pid。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+enum SpeedTarget {
+    Launch(Vec<String>),
+    Attach(i32),
+}
+
+/// `live speed` 解析后的选项。
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct SpeedOptions {
+    payload: String,
+    factor: f64,
+    target: SpeedTarget,
+}
+
+/// 解析 `live speed` 的参数：两个互斥形态——
+/// - own-launch：`--preload <so> --factor <f> -- <command...>`；
+/// - attach（Linux x86_64）：`<pid> --preload <so> --factor <f>`（显式 pid，仅同用户可注入）。
+///
+/// 重复的 `--preload` / `--factor`、未知参数、非正 pid、因子不是正有限数、`--` 之后没有
+/// 命令、以及同时给了 pid 与 `--` 都是用法错误（不静默 last-wins）。
 ///
 /// # Errors
-/// 缺参数、参数重复、因子不是正有限数、`--` 之后没有命令，或出现未知参数。
+/// 缺参数、参数重复、pid 不是正整数、因子不是正有限数、`--` 之后没有命令、pid 与 `--`
+/// 同时出现，或出现未知参数。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), String> {
-    let split = args
-        .iter()
-        .position(|arg| arg == "--")
-        .ok_or("speed wants -- before the command")?;
-    let flags = &args[..split];
-    let command = args[split + 1..].to_vec();
-    if command.is_empty() {
-        return Err("speed wants a command after --".into());
-    }
+fn parse_speed_args(args: &[String]) -> Result<SpeedOptions, String> {
+    let split = args.iter().position(|arg| arg == "--");
+    let (flags, target) = match split {
+        Some(at) => {
+            if args[..at].first().is_some_and(|arg| !arg.starts_with("--")) {
+                return Err("speed takes either <pid> or -- <command>, not both".into());
+            }
+            (&args[..at], SpeedTarget::Launch(args[at + 1..].to_vec()))
+        }
+        None => {
+            let Some(first) = args.first() else {
+                return Err("speed wants <pid> or -- before the command".into());
+            };
+            if first.starts_with("--") {
+                return Err("speed wants <pid> or -- before the command".into());
+            }
+            let pid: i32 = first.parse().map_err(|_| {
+                format!("pid must be a positive number that fits in 32 bits, got {first:?}")
+            })?;
+            if pid <= 0 {
+                return Err(format!("pid must be positive, got {pid}"));
+            }
+            (&args[1..], SpeedTarget::Attach(pid))
+        }
+    };
     let mut payload = None;
     let mut factor = None;
     let mut index = 0;
@@ -975,6 +1120,11 @@ fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), Strin
             other => return Err(format!("unknown speed argument `{other}`")),
         }
     }
+    if let SpeedTarget::Launch(command) = &target {
+        if command.is_empty() {
+            return Err("speed wants a command after --".into());
+        }
+    }
     let payload = payload.ok_or("speed wants --preload <payload.so>")?;
     let factor = factor.ok_or("speed wants --factor <f>")?;
     let factor: f64 = factor
@@ -985,8 +1135,13 @@ fn parse_speed_args(args: &[String]) -> Result<(String, f64, Vec<String>), Strin
             "--factor must be positive and finite, got {factor}"
         ));
     }
-    Ok((payload, factor, command))
+    Ok(SpeedOptions {
+        payload,
+        factor,
+        target,
+    })
 }
+
 /// `live inject`：拉起目标 → 显式授权注入 → 载荷回连 → 握手/巡检（Windows）。
 #[cfg(target_os = "windows")]
 fn live_inject(args: &[String]) -> ExitCode {

@@ -44,8 +44,8 @@
     {
       "name": "M6 an empty command launches",
       "file": "m",
-      "find": "    if command.is_empty() {\n        return Err(\"speed wants a command after --\".into());\n    }",
-      "repl": "    let _ = &command;"
+      "find": "    if let SpeedTarget::Launch(command) = &target {\n        if command.is_empty() {\n            return Err(\"speed wants a command after --\".into());\n        }\n    }",
+      "repl": "    if let SpeedTarget::Launch(command) = &target {\n        let _ = command;\n    }"
     },
     {
       "name": "M7 a repeated flag is accepted",
@@ -76,6 +76,42 @@
       "file": "m",
       "find": "            Err(_) => {\n                let _ = writeln!(\n                    std::io::stderr(),\n                    \"kotama: not a factor: {text:?} (one positive number per line)\"\n                );\n            }",
       "repl": "            _ => {}"
+    },
+    {
+      "name": "M12 a non-positive attach pid is accepted",
+      "file": "m",
+      "find": "            if pid <= 0 {\n                return Err(format!(\"pid must be positive, got {pid}\"));\n            }",
+      "repl": "            if false {\n                return Err(format!(\"pid must be positive, got {pid}\"));\n            }"
+    },
+    {
+      "name": "M13 a pid and -- together are accepted",
+      "file": "m",
+      "find": "            if args[..at].first().is_some_and(|arg| !arg.starts_with(\"--\")) {\n                return Err(\"speed takes either <pid> or -- <command>, not both\".into());\n            }",
+      "repl": "            if false {\n                return Err(\"speed takes either <pid> or -- <command>, not both\".into());\n            }"
+    },
+    {
+      "name": "M14 the attach factor is forwarded as 1",
+      "file": "m",
+      "find": "        kotama_host::speed::install_clock_speed(&mut stream, &handshake, &session, factor);",
+      "repl": "        kotama_host::speed::install_clock_speed(&mut stream, &handshake, &session, 1.0);"
+    },
+    {
+      "name": "M15 the speed report names the wrong pid",
+      "file": "m",
+      "find": "    let report = SpeedJson {\n        pid,\n        factor: installed.factor(),",
+      "repl": "    let report = SpeedJson {\n        pid: pid + 1,\n        factor: installed.factor(),"
+    },
+    {
+      "name": "M16 the attach path never reads stdin factors",
+      "file": "m",
+      "find": "    rescale_from_stdin(&channel);\n    ExitCode::SUCCESS",
+      "repl": "    let _ = &channel;\n    ExitCode::SUCCESS"
+    },
+    {
+      "name": "M20 a refused attach kills the target it was pointed at",
+      "file": "m",
+      "find": "        Err(err) => {\n            report_failure(&err.to_string());\n            return ExitCode::FAILURE;\n        }\n    };\n    let kotama_host::inject_linux::Injected {",
+      "repl": "        Err(err) => {\n            report_failure(&err.to_string());\n            let _ = std::process::Command::new(\"sh\").args([\"-c\", &format!(\"kill -9 {pid}\")]).status();\n            return ExitCode::FAILURE;\n        }\n    };\n    let kotama_host::inject_linux::Injected {"
     }
   ]
 }

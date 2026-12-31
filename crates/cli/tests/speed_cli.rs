@@ -4,7 +4,31 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Instant;
+
+/// Every test that compiles a ticker with `cc` or runs the real payload takes this
+/// lock: the timing assertions (virtual clock vs wall clock) cannot survive another
+/// lane compiling in parallel, and the mutation runner takes a red baseline as a
+/// refusal. The argument-only test needs no lock.
+static E2E_LANE: Mutex<()> = Mutex::new(());
+
+fn e2e_lane() -> std::sync::MutexGuard<'static, ()> {
+    E2E_LANE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `/proc/<pid>/stat` 的状态位不是 Z：僵尸还在 /proc 里，「存在」分不出活/死。
+fn target_is_alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rfind(')')
+                .and_then(|close| stat[close + 1..].trim_start().chars().next())
+        })
+        .is_some_and(|state| state != 'Z')
+}
 
 fn kotama() -> Command {
     Command::new(env!("CARGO_BIN_EXE_kotama"))
@@ -26,21 +50,29 @@ fn payload() -> Option<PathBuf> {
 
 /// Every malformed command line is a usage error (rc 2) before anything is
 /// launched, and the message names the cause: a missing or repeated
-/// `--preload` / `--factor`, a missing `--`, an empty command, a non-positive
-/// or non-numeric factor, and an unknown flag.
+/// `--preload` / `--factor`, a missing target (pid or `--`), an empty command, a
+/// non-positive or non-numeric factor, an unknown flag, a pid that is not a
+/// positive number, and a pid combined with `--`.
 ///
 /// mutate: M3 (factor positivity not checked) / M4 (a garbage factor parses as 1) /
 /// M5 (unknown flags are ignored) / M6 (an empty command launches) / M7 (a repeated
-/// flag is accepted).
+/// flag is accepted) / M12 (a non-positive attach pid is accepted) / M13 (a pid and
+/// `--` together are accepted).
 #[test]
 fn speed_refuses_malformed_arguments_before_launching() {
     let cases: Vec<(Vec<&str>, &str)> = vec![
-        (vec![], "speed wants -- before the command"),
-        (vec!["--preload", "x"], "speed wants -- before the command"),
-        (vec!["--factor", "2"], "speed wants -- before the command"),
+        (vec![], "speed wants <pid> or -- before the command"),
+        (
+            vec!["--preload", "x"],
+            "speed wants <pid> or -- before the command",
+        ),
+        (
+            vec!["--factor", "2"],
+            "speed wants <pid> or -- before the command",
+        ),
         (
             vec!["--preload", "x", "--factor", "2"],
-            "speed wants -- before the command",
+            "speed wants <pid> or -- before the command",
         ),
         (
             vec!["--preload", "x", "--factor", "2", "--"],
@@ -98,6 +130,30 @@ fn speed_refuses_malformed_arguments_before_launching() {
             ],
             "--factor is given twice",
         ),
+        (
+            vec!["abc", "--preload", "x", "--factor", "2"],
+            "pid must be a positive number that fits in 32 bits",
+        ),
+        (
+            vec!["2147483648", "--preload", "x", "--factor", "2"],
+            "pid must be a positive number that fits in 32 bits",
+        ),
+        (
+            vec!["0", "--preload", "x", "--factor", "2"],
+            "pid must be positive, got 0",
+        ),
+        (
+            vec!["-3", "--preload", "x", "--factor", "2"],
+            "pid must be positive, got -3",
+        ),
+        (
+            vec!["123", "--preload", "x", "--factor", "2", "--", "true"],
+            "speed takes either <pid> or -- <command>, not both",
+        ),
+        (
+            vec!["123", "--preload", "x", "--factor", "2", "extra"],
+            "unknown speed argument",
+        ),
     ];
     for (bad, expected) in cases {
         let mut args = vec!["live", "speed"];
@@ -119,8 +175,10 @@ fn speed_refuses_malformed_arguments_before_launching() {
 
 /// A target built here: it imports the three read-group clock APIs. With no
 /// argument it prints its pid and then `CLOCK_MONOTONIC` twenty times 50 ms
-/// apart and exits 0; `exit7` and `term` keep calling the clocks for about a
-/// second (long enough for the install to land) and then exit 7 / raise SIGTERM.
+/// apart and exits 0; `long` prints its pid and stamps `CLOCK_MONOTONIC` sixty
+/// times 50 ms apart (about 3 s, for attaching from outside); `exit7` and `term`
+/// keep calling the clocks for about a second (long enough for the install to
+/// land) and then exit 7 / raise SIGTERM.
 struct Ticker {
     binary: PathBuf,
     dir: PathBuf,
@@ -145,10 +203,11 @@ impl Ticker {
                 "static void clocks(void){struct timespec ts;struct timeval tv;",
                 "clock_gettime(CLOCK_MONOTONIC,&ts);gettimeofday(&tv,0);time(0);}\n",
                 "int main(int argc,char **argv){\n",
-                "  if(argc>1){for(int i=0;i<20;i++){clocks();usleep(50000);}",
+                "  if(argc>1 && argv[1][0]!='l'){for(int i=0;i<20;i++){clocks();usleep(50000);}",
                 "if(argv[1][0]=='t'){raise(SIGTERM);}return 7;}\n",
+                "  int loops=(argc>1)?60:20;\n",
                 "  printf(\"%d\\n\",(int)getpid());fflush(stdout);\n",
-                "  for(int i=0;i<20;i++){struct timespec ts;clocks();",
+                "  for(int i=0;i<loops;i++){struct timespec ts;clocks();",
                 "clock_gettime(CLOCK_MONOTONIC,&ts);",
                 "printf(\"%lld\\n\",(long long)ts.tv_sec*1000000000LL+ts.tv_nsec);",
                 "fflush(stdout);usleep(50000);}\n",
@@ -211,6 +270,7 @@ fn speed(
 /// mutate: M1 (the factor is forwarded as 1) / M2 (the report drops its hooks).
 #[test]
 fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -290,12 +350,47 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         (800_000_000..2_500_000_000).contains(&virtual_elapsed),
         "nineteen 50 ms waits read as about 0.95 s: virtual={virtual_elapsed}ns"
     );
-    // ... while at most a quarter of that really passed.
+    // ... while at most a quarter of that really passed. The absolute bound leaves
+    // room for launch + handshake + install (tens of ms) on a loaded machine: the
+    // ratio is the evidence, the bound only rules out "not scaled at all".
     assert!(
         (wall.as_nanos() as i128 * 4) < virtual_elapsed
-            && wall < std::time::Duration::from_millis(600),
+            && wall < std::time::Duration::from_millis(1500),
         "factor 10 makes 0.95 s of waits take about 0.1 s of wall time: {wall:?}"
     );
+}
+
+/// A target that is alive but not our child: `/proc/<pid>` exists and its state is
+/// not `Z`; a reaped pid is neither.
+#[test]
+fn alive_helper_tells_a_live_process_from_a_zombie() {
+    let me = std::process::id();
+    assert!(target_is_alive(i32::try_from(me).expect("self pid fits")));
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    let zombie = i32::try_from(child.id()).expect("pid fits i32");
+    // Not reaped yet: the zombie is still listed under /proc, but is not alive.
+    // Bounded poll: the child may still be running for a moment under load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !target_is_alive(zombie) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exited child is still alive after 5 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::path::Path::new(&format!("/proc/{zombie}")).exists(),
+        "the unreaped child is still listed"
+    );
+    let _ = child.wait();
+    assert!(!std::path::Path::new(&format!("/proc/{zombie}")).exists());
 }
 
 /// The exit code is the target's: a target that returns 7 gives rc 7; a target
@@ -304,6 +399,7 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
 /// mutate: M8 (a signal death maps to plain failure).
 #[test]
 fn speed_propagates_the_targets_exit_status() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -338,6 +434,7 @@ fn speed_propagates_the_targets_exit_status() {
 /// mutate: M9 (the connect-timeout branch leaves the target running).
 #[test]
 fn speed_kills_the_target_when_the_payload_never_connects() {
+    let _lane = e2e_lane();
     if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
         eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
         return;
@@ -448,6 +545,7 @@ fn processes_carrying(marker: &str) -> Vec<u32> {
 /// silently accepted).
 #[test]
 fn speed_rescales_a_running_target_from_stdin() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -509,5 +607,267 @@ fn speed_rescales_a_running_target_from_stdin() {
     assert!(
         positions[0] < positions[1] && positions[1] < positions[2],
         "{stderr}"
+    );
+}
+
+/// B 路线 B4: `live speed <pid>` attaches to a target that is already running.
+/// The ticker is spawned first and prints its pid; kotama injects the payload
+/// into that pid, installs the hooks at factor 10 and exits 0 when stdin closes
+/// (`Stdio::null()`). The target was not launched by kotama: it is still running
+/// after kotama exits and its own monotonic stamps advance about 2.95 s across
+/// its sixty waits while well under half of that wall time passes.
+///
+/// mutate: M14 (the attach factor is forwarded as 1) / M15 (the speed report
+/// names the wrong pid).
+#[test]
+fn speed_attaches_to_a_running_target_and_scales_it() {
+    let _lane = e2e_lane();
+    let Some(payload) = payload() else {
+        return;
+    };
+    let ticker = Ticker::build();
+    let mut target = Command::new(ticker.path())
+        .arg("long")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the ticker target");
+    let mut reader = std::io::BufReader::new(target.stdout.take().expect("piped stdout"));
+    let mut first = String::new();
+    {
+        use std::io::BufRead as _;
+        reader.read_line(&mut first).expect("read the pid line");
+    }
+    let target_pid: i32 = first.trim().parse().expect("the target prints its pid");
+    assert_ne!(
+        target_pid,
+        i32::try_from(std::process::id()).expect("self pid fits i32")
+    );
+    let started = Instant::now();
+    let output = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            &payload.to_string_lossy(),
+            "--factor",
+            "10",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run kotama live speed (attach)");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let report_line = stderr
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report on stderr: {stderr}"));
+    let report: serde_json::Value = serde_json::from_str(report_line).expect("report is JSON");
+    assert_eq!(
+        report["pid"].as_i64(),
+        Some(i64::from(target_pid)),
+        "the report names the attached target: {report}"
+    );
+    assert_eq!(
+        report["factor"].as_f64(),
+        Some(10.0),
+        "the report carries the factor: {report}"
+    );
+    let hooks = report["hooks"].as_array().expect("hooks array");
+    assert_eq!(
+        hooks.len(),
+        4,
+        "three clock APIs and usleep redirected: {report}"
+    );
+    let mut rest = String::new();
+    {
+        use std::io::Read as _;
+        reader
+            .read_to_string(&mut rest)
+            .expect("read remaining stamps");
+    }
+    let stamps: Vec<i128> = rest
+        .lines()
+        .map(|line| {
+            line.trim()
+                .parse::<i128>()
+                .expect("a monotonic stamp per line")
+        })
+        .collect();
+    assert_eq!(stamps.len(), 60, "{rest}");
+    let virtual_elapsed = stamps[59] - stamps[0];
+    let wall = started.elapsed();
+    assert!(
+        (2_000_000_000..8_000_000_000).contains(&virtual_elapsed),
+        "59 waits of 50 ms read as about 2.95 s: {virtual_elapsed}ns"
+    );
+    assert!(
+        wall.as_nanos() as i128 * 2 < virtual_elapsed && wall < std::time::Duration::from_secs(3),
+        "factor 10 makes 2.95 s of waits take well under half the wall time: {wall:?}"
+    );
+    let status = target.wait().expect("wait the target");
+    assert!(status.success(), "{status:?}");
+}
+
+/// B 路线 B4: an attached target is not kotama's child. stdin lines rescale the
+/// running channel (valid echoed, garbage and negative refused without touching
+/// it), kotama exits 0 when stdin closes, and the target keeps running and exits
+/// on its own with its own code (7).
+///
+/// mutate: M16 (the attach path never reads stdin factors).
+#[test]
+fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
+    let _lane = e2e_lane();
+    let Some(payload) = payload() else {
+        return;
+    };
+    let ticker = Ticker::build();
+    let mut target = Command::new(ticker.path())
+        .arg("exit7")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn the ticker target");
+    let target_pid = i32::try_from(target.id()).expect("pid fits i32");
+    let mut child = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            &payload.to_string_lossy(),
+            "--factor",
+            "10",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn kotama live speed (attach)");
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(b"5\nabc\n-1\n").expect("write the factors");
+    }
+    let output = child.wait_with_output().expect("kotama exits");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(
+        stderr.lines().any(|line| line == "kotama: factor 5"),
+        "the valid factor is echoed: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("not a factor") && line.contains("abc")),
+        "a non-number is named on stderr: {stderr}"
+    );
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("factor -1") && line.contains("positive and finite")),
+        "a negative factor is refused by the channel: {stderr}"
+    );
+    let report_line = stderr
+        .lines()
+        .find(|line| line.starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON report on stderr: {stderr}"));
+    let report: serde_json::Value = serde_json::from_str(report_line).expect("report is JSON");
+    assert_eq!(report["pid"].as_i64(), Some(i64::from(target_pid)));
+    let status = target.wait().expect("wait the target");
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "kotama did not borrow the target's exit: {status:?}"
+    );
+}
+
+/// B 路线 B4 attach failures: a missing, relative or non-loadable payload is rc 1
+/// with the cause named, and the live `sleep` target the `/bin/sh` attempt was
+/// made on is untouched afterwards. Needs no payload environment: `/bin/sh` is
+/// the system shell and the other two payloads do not exist.
+///
+/// mutate: inject-M5 (a null dlopen result is taken as success).
+#[test]
+fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
+    let _lane = e2e_lane();
+    let stale = kotama()
+        .args([
+            "live",
+            "speed",
+            "999999",
+            "--preload",
+            "/nonexistent/libkotama_payload.so",
+            "--factor",
+            "2",
+        ])
+        .output()
+        .expect("run kotama live speed");
+    assert_eq!(stale.status.code(), Some(1), "{:?}", stale.status);
+    assert!(
+        String::from_utf8_lossy(&stale.stderr).contains("not a regular file"),
+        "{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+
+    let relative = kotama()
+        .args([
+            "live",
+            "speed",
+            "999999",
+            "--preload",
+            "payload.so",
+            "--factor",
+            "2",
+        ])
+        .output()
+        .expect("run kotama live speed");
+    assert_eq!(relative.status.code(), Some(1), "{:?}", relative.status);
+    assert!(
+        String::from_utf8_lossy(&relative.stderr).contains("must be an absolute path"),
+        "{}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+
+    let target = Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let target_pid = i32::try_from(target.id()).expect("pid fits i32");
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _kill = Kill(target);
+    let output = kotama()
+        .args([
+            "live",
+            "speed",
+            &target_pid.to_string(),
+            "--preload",
+            "/bin/sh",
+            "--factor",
+            "2",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run kotama live speed");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("dlopen returned null"),
+        "a non-loadable payload is named: {stderr}"
+    );
+    assert!(
+        target_is_alive(target_pid),
+        "the failed attach left the target alive"
     );
 }
