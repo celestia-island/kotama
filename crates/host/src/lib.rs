@@ -43,6 +43,8 @@ pub mod stack_linux;
 pub use stack_linux as stack;
 pub mod stack_types;
 #[cfg(target_os = "linux")]
+pub mod time_census;
+#[cfg(target_os = "linux")]
 pub mod time_probe;
 #[cfg(target_os = "linux")]
 pub mod trace;
@@ -1338,6 +1340,19 @@ pub fn parse_maps(text: &str) -> Vec<MapEntry> {
     out
 }
 
+/// maps 里 `[vdso]` 映射的并集区间 `(start, end)`；没有 `[vdso]` 就是 `None`。
+///
+/// `time_probe` / `time_census` / `vdso` 三处同一口径：vDSO 可能被拆成多条映射，取并集。
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn vdso_range(entries: &[MapEntry]) -> Option<(u64, u64)> {
+    entries
+        .iter()
+        .filter(|entry| entry.path == "[vdso]")
+        .map(|entry| (entry.start, entry.end))
+        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)))
+}
+
 /// 从 maps + 现场探测枚举模块。`read` 是内存读取回调（探测 `MZ` 头用）。
 #[cfg(target_os = "linux")]
 fn parse_modules(
@@ -1815,6 +1830,17 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
+        /// 链接到本地 `libclockuser.so`（一个调 `clock_gettime` / `nanosleep` 的函数）但从不调用它、
+        /// 只 `pause` 阻塞——主映像不导入任何时间 API，库自己的槽是懒绑定 PLT 桩。多模块普查
+        /// 用它验证库那一行被看见、主映像不列。
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        pub(crate) fn clock_user() -> Option<Self> {
+            let path = clock_user_path()?;
+            let mut spawned = Self::new(&path, &[]);
+            spawned.probe_dir = path.parent().map(std::path::Path::to_path_buf);
+            Some(spawned)
+        }
+
         /// 一个只忙等、不导入任何时间 API 的目标：安装器对它应按名拒绝。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn busy_loop() -> Option<Self> {
@@ -1956,6 +1982,71 @@ pub(crate) mod test_support {
             std::ffi::OsStr::new(&rpath),
             std::ffi::OsStr::new("-Wl,--no-as-needed"),
             std::ffi::OsStr::new("-lfakeclock"),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
+    }
+
+    /// 编 `libclockuser.so` 与一个链接它却不调用它的主程序；只在无 `cc` 时返回 `None`。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn clock_user_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-clock-user-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the clock user dir {}: {error}", dir.display()));
+        let library_source = dir.join("clockuser.c");
+        let library = dir.join("libclockuser.so");
+        std::fs::write(
+            &library_source,
+            b"#include <time.h>\nstruct timespec kotama_tick = {0, 5000000};\nvoid kotama_use_clock(struct timespec *out) { clock_gettime(CLOCK_MONOTONIC, out); nanosleep(&kotama_tick, 0); }\n",
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "write the clock user library source {}: {error}",
+                library_source.display()
+            )
+        });
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-shared"),
+            std::ffi::OsStr::new("-fPIC"),
+            std::ffi::OsStr::new("-o"),
+            library.as_os_str(),
+            library_source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        let source = dir.join("clock_user.c");
+        let binary = dir.join("clock_user");
+        std::fs::write(
+            &source,
+            b"#include <unistd.h>\nstruct timespec;\nvoid kotama_use_clock(struct timespec *);\nint main(void) { for (;;) pause(); return 0; }\n",
+        )
+        .unwrap_or_else(|error| {
+            panic!("write the clock user source {}: {error}", source.display())
+        });
+        let link_dir = format!("-L{}", dir.display());
+        let rpath = format!("-Wl,-rpath,{}", dir.display());
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+            std::ffi::OsStr::new(&link_dir),
+            std::ffi::OsStr::new(&rpath),
+            std::ffi::OsStr::new("-Wl,--no-as-needed"),
+            std::ffi::OsStr::new("-lclockuser"),
         ])
         .is_none()
         {
@@ -3070,6 +3161,36 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
         assert!(
             functions.iter().any(|entry| entry.name.is_some()),
             "the file has names"
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod vdso_range_tests {
+    /// `vdso_range` 对 maps 条目取 `[vdso]` 的并集区间；没有就是 `None`。
+    #[test]
+    fn vdso_range_unions_mappings_and_answers_none_without_vdso() {
+        let entry = |start: u64, end: u64, path: &str| crate::MapEntry {
+            start,
+            end,
+            readable: true,
+            writable: false,
+            executable: false,
+            offset: 0,
+            path: path.to_string(),
+        };
+        assert_eq!(crate::vdso_range(&[]), None);
+        assert_eq!(
+            crate::vdso_range(&[entry(0x1000, 0x2000, "/bin/prog")]),
+            None
+        );
+        assert_eq!(
+            crate::vdso_range(&[
+                entry(0x3000, 0x4000, "[vdso]"),
+                entry(0x1000, 0x2000, "[vdso]"),
+                entry(0x5000, 0x6000, "/bin/prog"),
+            ]),
+            Some((0x1000, 0x4000))
         );
     }
 }

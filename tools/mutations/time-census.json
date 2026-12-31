@@ -1,0 +1,46 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "--",
+    "time_census::"
+  ],
+  "files": {
+    "c": "crates/host/src/time_census.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 only the main image is surveyed",
+      "file": "c",
+      "find": "    for module in process.modules()? {",
+      "repl": "    for module in process.modules()?.into_iter().filter(|module| module.path == main.path) {"
+    },
+    {
+      "name": "M2 modules without a slot are listed too",
+      "file": "c",
+      "find": "        if slots.is_empty() {\n            continue;\n        }\n",
+      "repl": ""
+    },
+    {
+      "name": "M3 a library's lazy PLT stub is not recognised",
+      "file": "c",
+      "find": "            let where_ = if region == image.path",
+      "repl": "            let where_ = if where_ == \"main\""
+    },
+    {
+      "name": "M4 the slot is placed from the executable-segment base instead of the image base",
+      "file": "c",
+      "find": "            let slot = image.base + rva;",
+      "repl": "            let slot = module.base + rva;"
+    },
+    {
+      "name": "M5 IFUNC is never reported by the census",
+      "file": "c",
+      "find": "                is_ifunc: ifunc_names.contains(*api),",
+      "repl": "                is_ifunc: false,"
+    }
+  ],
+  "note": "M1-M2 pin which modules are listed, M3 the library-side PLT stub classification, M4 the slot address against the on-disk relocation, M5 the IFUNC flag. The slot read failure path (target dies mid-census) has no unit pin for the same reason time_probe has none: a dead target fails earlier in live_main_elf."
+}

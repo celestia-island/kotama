@@ -56,7 +56,7 @@ pub struct VdsoImage {
 pub fn vdso_symbols(process: &TargetProcess) -> Result<Option<VdsoImage>, HostError> {
     let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
-    let range = vdso_range(&entries);
+    let range = crate::vdso_range(&entries);
     let Some((base, end)) = range else {
         return Ok(None);
     };
@@ -79,15 +79,6 @@ pub fn vdso_symbols(process: &TargetProcess) -> Result<Option<VdsoImage>, HostEr
                 process.pid()
             ))
         })
-}
-
-/// maps 里 `[vdso]` 映射的并集区间；没有就是 `None`。
-fn vdso_range(entries: &[crate::MapEntry]) -> Option<(u64, u64)> {
-    entries
-        .iter()
-        .filter(|entry| entry.path == "[vdso]")
-        .map(|entry| (entry.start, entry.end))
-        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)))
 }
 
 /// 把映射内的虚拟地址（或已被 loader 加过基址的运行期地址）归一成 `data` 下标。
@@ -596,30 +587,6 @@ mod tests {
             .expect("probe again")
             .expect("[vdso] mapped");
         assert_eq!(image, again);
-    }
-
-    /// `vdso_range` 对 maps 条目取 `[vdso]` 的并集区间；没有就是 `None`。
-    #[test]
-    fn vdso_range_unions_mappings_and_answers_none_without_vdso() {
-        let entry = |start: u64, end: u64, path: &str| crate::MapEntry {
-            start,
-            end,
-            readable: true,
-            writable: false,
-            executable: false,
-            offset: 0,
-            path: path.to_string(),
-        };
-        assert_eq!(vdso_range(&[]), None);
-        assert_eq!(vdso_range(&[entry(0x1000, 0x2000, "/bin/prog")]), None);
-        assert_eq!(
-            vdso_range(&[
-                entry(0x3000, 0x4000, "[vdso]"),
-                entry(0x1000, 0x2000, "[vdso]"),
-                entry(0x5000, 0x6000, "/bin/prog"),
-            ]),
-            Some((0x1000, 0x4000))
-        );
     }
 
     fn which_python() -> Option<String> {

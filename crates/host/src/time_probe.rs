@@ -75,11 +75,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
         .map_err(|error| HostError::Inject(format!("{} does not parse: {error}", image.path)))?;
     let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
-    let vdso = entries
-        .iter()
-        .filter(|entry| entry.path == "[vdso]")
-        .map(|entry| (entry.start, entry.end))
-        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)));
+    let vdso = crate::vdso_range(&entries);
     // Which mapped library is "libc" for this image: the one its DT_NEEDED names,
     // located in maps. Substring matching on a path would mistake an LD_PRELOAD
     // shim named `libcusttime.so` for it — and that shim exports nanosleep too.
@@ -181,7 +177,7 @@ fn slot_unreadable(error: HostError, name: &str, slot: u64, pid: i32) -> HostErr
 /// 把 GOT 槽的原始字节解成地址：4 字节（ELF32）按低 32 位，8 字节整体读。
 ///
 /// mutate: M9 (the slot is always read as 8 bytes).
-fn decode_slot(raw: &[u8]) -> u64 {
+pub(crate) fn decode_slot(raw: &[u8]) -> u64 {
     if raw.len() == 4 {
         u64::from(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     } else {
@@ -213,7 +209,7 @@ fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
 /// Read the bytes a lazy slot can point at and classify the PLT tail. A read
 /// failure is "not a known lazy stub", never a panic; the caller keeps its
 /// existing `where_` (a failed read cannot turn an `unmapped` target into one).
-fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
+pub(crate) fn is_lazy_plt_stub(process: &TargetProcess, value: u64) -> bool {
     process
         .read_absolute(value, 16)
         .map(|bytes| lazy_plt_stub_bytes(&bytes))
