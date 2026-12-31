@@ -1,7 +1,7 @@
 //! vDSO 的内存 dynsym 解析（Linux x86_64，只读）：把 `[vdso]` 映射读成字节，按 ELF64
 //! 程序头 + `PT_DYNAMIC` + dynsym 解出每个在节里定义的符号的运行时地址与大小。
 //!
-//! 范围：只支持 Linux x86_64 的 `[vdso]`（ELF64 小端）；ELF32、大端或非 ELF 镜像按名
+//! 范围：只支持 Linux x86_64（64 位指针）的 `[vdso]`（ELF64 小端）；ELF32、大端或非 ELF 镜像按名
 //! 报错。刻意不复用 `time_probe` 的 GOT 扫描或 `kotama_image::dynamic_info`——前者只看
 //! 重定位表，后者只报导入名，都不给出 dynsym 的符号值/大小；这里按程序头重新走一遍
 //! `PT_DYNAMIC`（不依赖节表；vDSO 没有可读的磁盘文件）。
@@ -10,7 +10,11 @@
 //! 一定被重定位（x86_64 直接保留链接期的 vaddr），所以指针同时按链接期 vaddr 与已加
 //! 基址的运行期地址两种形状解释。
 
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
 
 use crate::{HostError, TargetProcess};
 
@@ -453,12 +457,12 @@ mod tests {
                 put_u64(&mut image, at + 8, value);
                 put_u64(&mut image, at + 16, size);
             };
-        add_symbol(1, clock_name, 0x12, 1, lowest_vaddr + 0x80, 16);
+        add_symbol(1, clock_name, 0x12, 1, lowest_vaddr + 0x90, 8);
         add_symbol(2, vdso_clock_name, 0x12, 1, lowest_vaddr + 0x80, 16);
         add_symbol(3, undef_name, 0x12, 0, 0, 0);
         add_symbol(4, abs_name, 0x12, 0xfff1, lowest_vaddr + 0x80, 16);
         add_symbol(5, data_name, 0x11, 1, lowest_vaddr + 0xc0, 8);
-        add_symbol(6, clock_name, 0x12, 1, lowest_vaddr + 0x90, 8);
+        add_symbol(6, clock_name, 0x12, 1, lowest_vaddr + 0x80, 16);
         image[STR_OFF..STR_OFF + strings.len()].copy_from_slice(&strings);
         if gnu_hash {
             put_u32(&mut image, table_off, 1);
@@ -478,12 +482,14 @@ mod tests {
     /// 解析按程序头 + PT_DYNAMIC 走（没有节头也能读）：符号数由 DT_HASH 的
     /// nchain（或 DT_GNU_HASH 的链尾）定界；SHN_UNDEF 与 SHN_ABS 不返回；地址按
     /// 最低 vaddr 与运行时 base 归一；链接期 vaddr 与已加基址的运行期指针都接受；
-    /// 结果按名字再按地址升序（重复名按地址）。
+    /// 结果按名字再按地址升序——同名两条在 dynsym 里按地址降序排列，所以只按名字稳定排序
+    /// 会答反；`vdso_range` 对 maps 条目取并集、没有 `[vdso]` 时为 `None`。
     ///
     /// mutate: M1 (address not rebased) / M2 (lowest vaddr not subtracted) /
     /// M3 (count ignores DT_HASH nchain) / M4 (undefined symbols returned) /
     /// M5 (symbols sorted descending) / M6 (all symbols reported as functions) /
-    /// M7 (GNU hash chain tail off by one) / M8 (special-section symbols returned).
+    /// M7 (GNU hash chain tail off by one) / M8 (special-section symbols returned) /
+    /// M9 (same-name symbols keep table order instead of address order).
     #[test]
     fn a_vdso_image_parses_for_both_hash_tables_and_pointer_shapes() {
         let base = 0x7f00_1000_0000u64;
@@ -527,7 +533,7 @@ mod tests {
         let junk = vec![0u8; 0x40];
         let err = parse_image(&junk, 0x1000).expect_err("junk");
         assert!(err.contains("no ELF magic"), "{err}");
-        let mut image = synthetic_vdso(0, false, None);
+        let image = synthetic_vdso(0, false, None);
         let err = parse_image(&image[..0x30], 0x1000).expect_err("truncated");
         assert!(err.contains("shorter than an ELF header"), "{err}");
         let mut class = synthetic_vdso(0, false, None);
@@ -554,7 +560,6 @@ mod tests {
         put_u64(&mut far_phoff, 0x20, u64::MAX);
         let err = parse_image(&far_phoff, 0x1000).expect_err("far phoff");
         assert!(err.contains("program header table overflows"), "{err}");
-        let _ = &mut image;
     }
 
     /// 运行中进程的 [vdso] 解析出四只时间函数，地址落在映射内、大小非零，
@@ -591,6 +596,30 @@ mod tests {
             .expect("probe again")
             .expect("[vdso] mapped");
         assert_eq!(image, again);
+    }
+
+    /// `vdso_range` 对 maps 条目取 `[vdso]` 的并集区间；没有就是 `None`。
+    #[test]
+    fn vdso_range_unions_mappings_and_answers_none_without_vdso() {
+        let entry = |start: u64, end: u64, path: &str| crate::MapEntry {
+            start,
+            end,
+            readable: true,
+            writable: false,
+            executable: false,
+            offset: 0,
+            path: path.to_string(),
+        };
+        assert_eq!(vdso_range(&[]), None);
+        assert_eq!(vdso_range(&[entry(0x1000, 0x2000, "/bin/prog")]), None);
+        assert_eq!(
+            vdso_range(&[
+                entry(0x3000, 0x4000, "[vdso]"),
+                entry(0x1000, 0x2000, "[vdso]"),
+                entry(0x5000, 0x6000, "/bin/prog"),
+            ]),
+            Some((0x1000, 0x4000))
+        );
     }
 
     fn which_python() -> Option<String> {

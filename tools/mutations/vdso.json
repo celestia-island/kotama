@@ -58,7 +58,13 @@
       "file": "v",
       "find": "        if shndx >= 0xff00 {\n            continue;\n        }",
       "repl": "        if false && shndx >= 0xff00 {\n            continue;\n        }"
+    },
+    {
+      "name": "M9 same-name symbols keep table order instead of address order",
+      "file": "v",
+      "find": "    symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));",
+      "repl": "    symbols.sort_by(|a, b| a.name.cmp(&b.name));"
     }
   ],
-  "note": "M1-M2 pin the address arithmetic, M3 the DT_HASH nchain count, M4 the SHN_UNDEF drop, M8 the special-section drop, M5 the deterministic ordering, M6 the function flag, M7 the DT_GNU_HASH chain walk. The ELF32/big-endian shapes are refused by class/encoding and pinned in the malformed-image test."
+  "note": "M1-M2 pin the address arithmetic, M3 the DT_HASH nchain count, M4 the SHN_UNDEF drop, M8 the special-section drop, M5 the name ordering, M9 the address tie-break for same-name symbols, M6 the function flag, M7 the DT_GNU_HASH chain walk. The ELF32/big-endian shapes are refused by class/encoding and pinned in the malformed-image test."
 }
