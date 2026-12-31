@@ -2029,10 +2029,14 @@ pub(crate) mod test_support {
                 library_source.display()
             )
         });
+        // Lazy PLT binding is what leaves the library's clock slots unresolved;
+        // it is the toolchain default here, and -z lazy says so instead of
+        // relying on it (the main program's flag does not decide the library's).
         if cc(&[
             std::ffi::OsStr::new("-O0"),
             std::ffi::OsStr::new("-shared"),
             std::ffi::OsStr::new("-fPIC"),
+            std::ffi::OsStr::new("-Wl,-z,lazy"),
             std::ffi::OsStr::new("-o"),
             library.as_os_str(),
             library_source.as_os_str(),
@@ -2061,6 +2065,7 @@ pub(crate) mod test_support {
             std::ffi::OsStr::new(&link_dir),
             std::ffi::OsStr::new(&rpath),
             std::ffi::OsStr::new("-Wl,--no-as-needed"),
+            std::ffi::OsStr::new("-Wl,-z,lazy"),
             std::ffi::OsStr::new("-lclockuser"),
         ])
         .is_none()
@@ -2085,7 +2090,9 @@ pub(crate) mod test_support {
             .unwrap_or_else(|error| panic!("make the junk exec dir {}: {error}", dir.display()));
         let source = dir.join("junk_exec.c");
         let binary = dir.join("junk_exec");
-        let _ = std::fs::write(dir.join("junk.bin"), [0x5au8; 4096]);
+        let junk_file = dir.join("junk.bin");
+        std::fs::write(&junk_file, [0x5au8; 4096])
+            .unwrap_or_else(|error| panic!("write the junk file {}: {error}", junk_file.display()));
         std::fs::write(
             &source,
             b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(int argc, char **argv) { if (argc < 2) return 1; int fd = open(argv[1], O_RDWR); if (fd < 0) return 2; void *p = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0); if (p == MAP_FAILED) return 3; for (;;) pause(); return 0; }\n",

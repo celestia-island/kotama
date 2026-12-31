@@ -100,10 +100,10 @@ pub fn time_census(process: &TargetProcess, apis: &[&str]) -> Result<TimeCensus,
             continue;
         }
         let name = module.path.rsplit('/').next().unwrap_or(&module.path);
-        // mutate: M6 (an unreadable module is dropped silently instead of being reported).
         if module.path.starts_with('[') {
             continue;
         }
+        // mutate: M6 (an unreadable module is dropped silently instead of being reported).
         let image = match crate::live_elf::live_elf_preferring(process, name, Some(&module.path)) {
             Ok(image) => image,
             Err(error) => {
@@ -111,9 +111,12 @@ pub fn time_census(process: &TargetProcess, apis: &[&str]) -> Result<TimeCensus,
                 continue;
             }
         };
-        let Ok((bytes, bias)) = image.file_image(process) else {
-            skipped.push((module.path.clone(), "file image unreadable".into()));
-            continue;
+        let (bytes, bias) = match image.file_image(process) {
+            Ok(image) => image,
+            Err(error) => {
+                skipped.push((module.path.clone(), error.to_string()));
+                continue;
+            }
         };
         let info = match kotama_image::dynamic_info(&bytes, bias) {
             Ok(info) => info,
@@ -207,11 +210,11 @@ mod tests {
 
     /// 主映像那一行与 `time_probe` 的主映像表逐槽相同（名字、槽地址、分类——分类相同钉住
     /// 普查侧的 libc / IFUNC 判定与 `time_probe` 同源），每个槽的值非零且落在某张映射里；
-    /// 没有表内 API 的模块不列；报告的主映像路径与基址同 `time_probe`。
+    /// 报告的主映像路径与基址同 `time_probe`。「哪些模块被列」由下面两支夹具钉。
     ///
     /// mutate: M5 (IFUNC is never reported by the census).
     #[test]
-    fn the_main_row_matches_the_probe_and_other_modules_are_surveyed() {
+    fn the_main_row_matches_the_probe_slot_for_slot() {
         let Some(python) = which_python() else {
             eprintln!("skip: no python to drive a multi-module target");
             return;
