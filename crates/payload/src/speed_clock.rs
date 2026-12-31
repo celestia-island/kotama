@@ -91,7 +91,8 @@ mod imp {
     /// `virtual_ns` on `clockid`: the inverse of the read group's mapping, for
     /// `clock_nanosleep(..., TIMER_ABSTIME, ...)`. Only CLOCK_REALTIME and
     /// CLOCK_MONOTONIC are mapped (a realtime deadline is anchored on `real0`,
-    /// a monotonic one on `mono0`); factor 1 returns the time untouched.
+    /// a monotonic one on `mono0`; a foreign clock id never reaches it); factor 1
+    /// returns the time untouched.
     /// The answer is never negative: under a factor below 1 a virtual deadline
     /// older than the anchor maps before the clock's origin, which is a
     /// deadline already past — 0 is the origin, always in the past, so the

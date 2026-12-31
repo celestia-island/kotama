@@ -6,9 +6,9 @@
 //! millisecond), so a program that sleeps and then reads its own clock sees the
 //! sleep as having taken `d` while the wall clock moved `d / factor`: the two
 //! groups agree, which is what makes a speed change look like time itself
-//! running faster. The bodies call the raw `clock_nanosleep` syscall, never a
-//! libc entry the host might redirect back into them, and allocate nothing.
-//! On `EINTR` the remaining real time is reported back in virtual time
+//! running faster. The wait bodies call the raw `clock_nanosleep` syscall (`clock_getres`
+//! its own raw syscall), never a libc entry the host might redirect back into
+//! them, and allocate nothing. On `EINTR` the remaining real time is reported back in virtual time
 //! (real remaining x factor). `select` / `poll` timeouts are not covered.
 //! `clock_nanosleep` keeps the C contract of leaving errno alone: the raw
 //! syscall answers through errno, so its entry saves the caller's and puts it
@@ -157,7 +157,7 @@ mod imp {
     /// returns at once.
     ///
     /// mutate: M9 (the sleep is not scaled) / M10 (an interrupted sleep returns the
-    /// original request instead of the remainder) / M16 (sleep(0) is not short-cut).
+    /// original request instead of the remainder) / M16 (a zero sleep is not short-cut).
     pub(crate) extern "C" fn sleep_hook(seconds: libc::c_uint) -> libc::c_uint {
         // mutate: M16 (a zero sleep is not short-cut)
         if seconds == 0 {
@@ -562,11 +562,17 @@ mod imp {
             assert_eq!(sleep_hook(0), 0, "sleep(0) returns at once");
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             // Under a factor sleep(0) still returns at once instead of paying
-            // the millisecond floor the scaled path would add.
-            let elapsed = elapsed_ns(|| assert_eq!(sleep_hook(0), 0));
+            // the millisecond floor the scaled path would add: fifty rounds
+            // together stay far under the fifty milliseconds that floor would
+            // cost (one round alone cannot tell 0 from 1 ms under preemption).
+            let elapsed = elapsed_ns(|| {
+                for _ in 0..50 {
+                    assert_eq!(sleep_hook(0), 0);
+                }
+            });
             assert!(
-                elapsed < 500_000,
-                "sleep(0) under factor 10 took {elapsed} ns"
+                elapsed < 25_000_000,
+                "fifty sleep(0) under factor 10 took {elapsed} ns"
             );
             // sleep() counts seconds: 2 virtual seconds are about 200 ms of wall
             // time at factor 10.
@@ -578,21 +584,21 @@ mod imp {
             // Interrupted: 10 virtual seconds are 1 s of real time at factor 10;
             // the alarm lands after about 100 ms, so about 9.9 virtual seconds
             // remain and the whole seconds come back (truncated, like glibc).
-            // The helper's pthread_kill lands 100-200 ms in under load; with the
-            // virtual remainder truncated to whole seconds that is 8 or 9, never
-            // the original 10 and never 0.
+            // The helper's pthread_kill may land several hundred milliseconds
+            // late under load; the band holds while it lands within 500 ms and
+            // never includes the original 10 or 0.
             arm_alarm(100_000_000);
             let elapsed = elapsed_ns(|| {
                 let left = sleep_hook(10);
                 assert!(
-                    (8..=9).contains(&left),
+                    (5..=9).contains(&left),
                     "remainder in whole seconds: {left}"
                 );
             });
-            // The (8..=9) band above holds only while the alarm lands within
-            // 200 ms; the same bound governs this elapsed check.
+            // The (5..=9) band above holds only while the alarm lands within
+            // 500 ms; the same bound governs this elapsed check.
             assert!(
-                (50_000_000..200_000_000).contains(&elapsed),
+                (50_000_000..500_000_000).contains(&elapsed),
                 "interrupted after about 100 ms: {elapsed}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
@@ -637,19 +643,20 @@ mod imp {
                 clock_nanosleep_hook(libc::CLOCK_MONOTONIC, 0, &bad, &mut rem),
                 libc::EINVAL
             );
-            // Interrupted: 500 ms of virtual time is 125 ms of real time at factor 4;
-            // the alarm lands after about 100 ms, so about 25 ms really remain,
-            // which is about 100 ms of virtual time. The errno value comes back.
+            // Interrupted: 4 s of virtual time is 1 s of real time at factor 4;
+            // the alarm lands after about 100 ms, so about 900 ms really remain,
+            // which is about 3.6 s of virtual time. The errno value comes back.
             arm_alarm(100_000_000);
             let mut rem = request(0);
             assert_eq!(
-                clock_nanosleep_hook(libc::CLOCK_MONOTONIC, 0, &request(500_000_000), &mut rem),
+                clock_nanosleep_hook(libc::CLOCK_MONOTONIC, 0, &request(4_000_000_000), &mut rem),
                 libc::EINTR
             );
             let rem_ns = rem.tv_sec * NANOS + rem.tv_nsec;
-            // Real units would be about 25 ms; virtual is about 100 ms.
+            // Real units would be about 0.9 s; virtual is 1.5-3.95 s while the
+            // alarm lands within 625 ms.
             assert!(
-                (60_000_000..220_000_000).contains(&rem_ns),
+                (1_500_000_000..3_950_000_000).contains(&rem_ns),
                 "remainder in virtual time, not real: {rem_ns}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");

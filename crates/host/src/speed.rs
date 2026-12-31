@@ -697,6 +697,9 @@ mod tests {
                 ("clock_getres", "scale-clock-getres"),
             ]
         );
+        // The probe's default list carries the one phase-two name a target can
+        // import on its own: sleep.
+        assert!(crate::time_probe::DEFAULT_TIME_APIS.contains(&"sleep"));
     }
 
     /// 架构门不能只测纯函数：真实 32 位 x86 目标必须在 `time_probe`/请求之前
