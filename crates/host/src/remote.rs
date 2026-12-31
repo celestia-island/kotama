@@ -139,7 +139,7 @@ mod imp {
     }
 
     /// 线程是否还在我们的掌控下：`/proc/<tid>/status` 的 TracerPid 非零即仍在被 traced
-    /// （僵尸进程的 `/proc/<pid>` 还在，但 TracerPid 已清零——它不再需要 detach）。
+    /// （仍被 traced 的僵尸 TracerPid 还是我们——判死不靠它，见 `thread_is_dead` / `reaped_or_gone`）。
     fn still_traced(tid: i32) -> bool {
         let Ok(status) = std::fs::read_to_string(format!("/proc/{tid}/status")) else {
             return false;
@@ -397,7 +397,7 @@ mod imp {
             if pid <= 0 {
                 return Err(HostError::Inject(format!("pid must be positive: {pid}")));
             }
-            // `/proc/<pid>` 的属主是进程的有效 uid（非 dumpable / setuid 目标为 root）。
+            // `/proc/<pid>` 的属主是进程的有效 uid（setuid 目标为 root；非 dumpable 同 uid 仍是原 euid）。
             let meta = std::fs::metadata(format!("/proc/{pid}"))
                 .map_err(|e| HostError::Inject(format!("pid {pid}: {e} (no such process?)")))?;
             use std::os::unix::fs::MetadataExt;
