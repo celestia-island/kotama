@@ -95,8 +95,9 @@ mod imp {
     }
 
     /// The scaled timeout a `const timespec` argument becomes: the caller's
-    /// pointer when there is nothing to scale (null, or negative the kernel
-    /// must refuse), otherwise a scaled copy. `effective` outlives the call.
+    /// pointer when there is nothing to scale (null, or a timeout the kernel
+    /// refuses — a negative field or an out-of-range `tv_nsec`), otherwise a
+    /// scaled copy. `effective` outlives the call.
     fn scaled_timespec(
         timeout: *const libc::timespec,
         scaled: &mut libc::timespec,
@@ -598,22 +599,32 @@ mod imp {
             }
         }
 
-        /// A helper that keeps signalling the parked thread every 50 ms until
-        /// the wait has returned: a signal that lands before the thread enters
-        /// the syscall must not leave the wait running forever.
+        /// What the killer reports back: how many signals it sent.
+        type Sent = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+        /// A helper that keeps signalling the parked thread every `interval`
+        /// until the wait has returned: a signal that lands before the thread
+        /// enters the syscall must not leave the wait running forever. The
+        /// `done` flag is checked again after each sleep, so no signal is sent
+        /// once the wait is over. The first signal goes out at once.
         fn spawn_killer(
             parked_thread: libc::pthread_t,
             done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-        ) -> std::thread::JoinHandle<()> {
-            std::thread::spawn(move || {
+            interval: Duration,
+        ) -> (std::thread::JoinHandle<()>, Sent) {
+            let sent = Sent::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = sent.clone();
+            let handle = std::thread::spawn(move || {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
                     // SAFETY: a signal aimed at the thread parked in the wait.
                     unsafe {
                         libc::pthread_kill(parked_thread, libc::SIGUSR1);
                     }
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::thread::sleep(interval);
                 }
-            })
+            });
+            (handle, sent)
         }
 
         /// `pselect` / `ppoll` do not normalise an out-of-range `tv_nsec` like
@@ -680,7 +691,8 @@ mod imp {
             // SAFETY: this thread's own handle, handed to the killer.
             let blocked_thread = unsafe { libc::pthread_self() };
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let killer = spawn_killer(blocked_thread, done.clone());
+            let (killer, _sent) =
+                spawn_killer(blocked_thread, done.clone(), Duration::from_millis(50));
             let (rc, errno) = errno_of(|| {
                 select_hook(
                     idle.fd + 1,
@@ -784,7 +796,8 @@ mod imp {
             // SAFETY: this thread's own handle, handed to the killer.
             let parked_thread = unsafe { libc::pthread_self() };
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let killer = spawn_killer(parked_thread, done.clone());
+            let (killer, _sent) =
+                spawn_killer(parked_thread, done.clone(), Duration::from_millis(50));
             let (rc, errno) = errno_of(|| {
                 let mut fds = [idle.pollfd()];
                 poll_hook(fds.as_mut_ptr(), 1, -1)
@@ -846,11 +859,21 @@ mod imp {
                 (0, 0),
                 "ppoll with a full sigmask times out, not EINVAL"
             );
-            // The mask is in force for the wait and lifted after it: signals that
-            // land while parked are held, so the wait times out instead of
-            // answering EINTR, and the handler runs once the mask is restored.
+            // The mask is in force for the wait and lifted after it: signals
+            // that land while parked are held, so the wait times out instead
+            // of answering EINTR, and the handler runs once the mask is
+            // restored. Factor 1 and a 150 ms wait give the killer (first
+            // signal at once, then every 10 ms) time to land several signals
+            // inside the window; the count proves at least one was sent before
+            // the wait returned.
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            let held = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 150_000_000,
+            };
             let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let killer = spawn_killer(parked_thread, done.clone());
+            let (killer, sent) =
+                spawn_killer(parked_thread, done.clone(), Duration::from_millis(10));
             let (rc, errno) = errno_of(|| {
                 let mut set = idle.set();
                 pselect_hook(
@@ -858,7 +881,7 @@ mod imp {
                     &mut set,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &ts,
+                    &held,
                     &full,
                 )
             });
@@ -868,6 +891,11 @@ mod imp {
                 (rc, errno),
                 (0, 0),
                 "a blocked SIGUSR1 does not interrupt the pselect"
+            );
+            assert!(
+                sent.load(std::sync::atomic::Ordering::Relaxed) >= 3,
+                "several signals landed inside the 150 ms wait: {}",
+                sent.load(std::sync::atomic::Ordering::Relaxed)
             );
             let deadline = Instant::now() + Duration::from_secs(2);
             while !SIGUSR1_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
