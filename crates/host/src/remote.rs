@@ -545,12 +545,32 @@ mod imp {
         /// # Errors
         /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
         pub fn rip(&self, tid: i32) -> Result<u64, HostError> {
+            // mutate: M15 (an unknown tid is handed a rip).
             if !self.threads.iter().any(|s| s.tid == tid) {
                 return Err(HostError::Inject(format!(
                     "tid {tid} is not one of the stopped threads"
                 )));
             }
             Ok(get_regs(tid)?.rip)
+        }
+
+        /// 停住的线程 `tid` 放开后会从哪里继续执行：`(from, to)`——`[from, to)` 里的字节不能被改写。
+        ///
+        /// 停在**可重启的系统调用**里（`orig_rax != -1`：`nanosleep` / `pause` 这类被停住后内核会重跑的
+        /// 调用）时，内核回用户态会把 `rip` 倒退 2 字节回到 `syscall` 指令本身（`call` 为此清 `orig_rax`），
+        /// 所以窗口从 `rip - 2` 起；否则窗口就是 `[rip, rip + 1)`——`rip` 处的那条指令还没执行。
+        ///
+        /// # Errors
+        /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
+        pub fn resume_window(&self, tid: i32) -> Result<(u64, u64), HostError> {
+            let rip = self.rip(tid)?;
+            let regs = get_regs(tid)?;
+            let from = if regs.orig_rax != u64::MAX {
+                rip.saturating_sub(2)
+            } else {
+                rip
+            };
+            Ok((from, rip + 1))
         }
 
         /// 被停住的进程 pid。
@@ -1316,6 +1336,30 @@ int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); for (;;) usleep(10
                 .expect("getenv on the scratch string");
             assert_ne!(result.rax, 0, "getenv read PATH from the scratch area");
             stopped.release().expect("detach");
+        }
+
+        /// `rip` / `resume_window` 对不在停住列表里的 tid 按名拒。
+        ///
+        /// mutate: M15 (an unknown tid is handed a rip).
+        #[cfg(target_arch = "x86_64")]
+        #[test]
+        fn rip_refuses_an_unknown_tid() {
+            let Some(child) = crate::test_support::Spawned::nanosleeper() else {
+                eprintln!("skip: no cc to build the nanosleeper probe");
+                return;
+            };
+            let stopped = Stopped::seize(child.pid()).expect("seize");
+            let error = stopped.rip(i32::MAX).expect_err("unknown tid");
+            assert!(
+                error.to_string().contains("not one of the stopped threads"),
+                "{error}"
+            );
+            let error = stopped.resume_window(i32::MAX).expect_err("unknown tid");
+            assert!(
+                error.to_string().contains("not one of the stopped threads"),
+                "{error}"
+            );
+            stopped.release().expect("release");
         }
 
         #[test]

@@ -20,14 +20,14 @@
     {
       "name": "M2 a thread executing inside a write range is not refused",
       "file": "p",
-      "find": "            if rip >= write.address && rip < end {",
-      "repl": "            if false && rip >= write.address && rip < end {"
+      "find": "            if write.address < resume_to && resume_from < end {",
+      "repl": "            if false && write.address < resume_to && resume_from < end {"
     },
     {
       "name": "M3 a failed later write leaves the earlier ones in place",
       "file": "p",
-      "find": "    applied\n        .iter()\n        .rev()\n        .find_map(|write| session.write_bytes(write.address, &write.previous).err())",
-      "repl": "    None"
+      "find": "    for (address, previous) in applied.rev() {\n        restore(address, previous);\n    }\n    if let Some((address, before)) = partial {",
+      "repl": "    if let Some((address, before)) = partial {"
     },
     {
       "name": "M4 the previous bytes are recorded after the write",
@@ -36,5 +36,5 @@
       "repl": "            previous: write.bytes.clone(),"
     }
   ],
-  "note": "M1-M4 are pinned by the four patch tests (wrong expectation, rip inside the range, rollback, previous bytes). The boot token recheck after seize (the recycled-pid door) has no fixture and no mutation: pid recycling between open and seize cannot be produced deterministically; it is a recorded gap, not a claim."
+  "note": "M1-M4 are pinned by the four anchored patch tests (wrong expectation, resume window inside the range, rollback, previous bytes); the read-only, empty-writes and syscall-window tests carry no anchor. The boot token recheck after seize (the recycled-pid door) has no fixture and no mutation: pid recycling between open and seize cannot be produced deterministically; it is a recorded gap, not a claim."
 }
