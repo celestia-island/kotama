@@ -1,0 +1,50 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "inject_linux::"
+  ],
+  "files": {
+    "i": "crates/host/src/inject_linux.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 a non-ELF64 x86_64 target passes the gate",
+      "file": "i",
+      "find": "        arch == Arch::X86_64 && container == Container::Elf64",
+      "repl": "        arch == Arch::X86_64"
+    },
+    {
+      "name": "M2 an over-long payload path is passed to dlopen",
+      "file": "i",
+      "find": "        if bytes.len() > MAX_PATH {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 a missing payload is accepted",
+      "file": "i",
+      "find": "        // mutate: M3 (a missing payload is accepted).\n        if !payload.is_file() {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M4 a non-positive pid is accepted",
+      "file": "i",
+      "find": "        // mutate: M4 (a non-positive pid is accepted).\n        if pid <= 0 {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M5 a null dlopen result is taken as success",
+      "file": "i",
+      "find": "        // mutate: M5 (a null dlopen result is taken as success).\n        if result.rax == 0 {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M6 a relative payload path is passed to dlopen",
+      "file": "i",
+      "find": "        // mutate: M6 (a relative payload path is passed to dlopen).\n        if !payload.is_absolute() {",
+      "repl": "        if false {"
+    }
+  ]
+}
