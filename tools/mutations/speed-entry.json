@@ -85,14 +85,20 @@
     {
       "name": "M13 an entry already jumping to its hook body is patched again",
       "file": "e",
-      "find": "        if code.len() >= 5 && code[0] == 0xE9 {",
-      "repl": "        if false && code.len() >= 5 && code[0] == 0xE9 {"
+      "find": "        if entry_jumps_to_body(target.entry, &code, body, |at, len| {",
+      "repl": "        if false && entry_jumps_to_body(target.entry, &code, body, |at, len| {"
     },
     {
       "name": "M14 the architecture check is dropped from the arch gate",
       "file": "e",
       "find": "    if arch == Arch::X86_64 && container == Container::Elf64 {",
       "repl": "    if container == Container::Elf64 {"
+    },
+    {
+      "name": "M15 an IFUNC resolver is patched as if it were the implementation",
+      "file": "e",
+      "find": "    if candidate.is_ifunc_resolver {",
+      "repl": "    if false && candidate.is_ifunc_resolver {"
     }
   ]
 }

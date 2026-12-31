@@ -31,8 +31,8 @@
     {
       "name": "M23 a foreign clock id is scaled like the monotonic one",
       "file": "c",
-      "find": "            other => real_ns(other),",
-      "repl": "            other => virtual_monotonic_ns(snap),"
+      "find": "            // mutate: M23 (a foreign clock id is scaled like the monotonic one).\n            libc::CLOCK_REALTIME => virtual_realtime_ns(snap),\n            libc::CLOCK_MONOTONIC => virtual_monotonic_ns(snap),\n            other => real_ns(other),",
+      "repl": "            // mutate: M23 (a foreign clock id is scaled like the monotonic one).\n            libc::CLOCK_REALTIME => virtual_realtime_ns(snap),\n            libc::CLOCK_MONOTONIC => virtual_monotonic_ns(snap),\n            other => virtual_monotonic_ns(snap),"
     },
     {
       "name": "M24 the remainder is dropped instead of carried",

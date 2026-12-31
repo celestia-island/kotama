@@ -1,6 +1,6 @@
 //! Read-group clock hook bodies and the one scale state they share (Linux x86_64).
 //!
-//! Three C ABI bodies (`time`, `gettimeofday`, `clock_gettime`) read one state: a
+//! Three libc-ABI bodies (`time`, `gettimeofday`, `clock_gettime`) read one state: a
 //! positive finite factor and the anchors sampled when it is configured (the real
 //! monotonic value and the real realtime value). Virtual time is anchor + factor x
 //! (real monotonic - anchor); the realtime APIs and the monotonic API both derive
@@ -11,6 +11,13 @@
 //! nothing. Only CLOCK_REALTIME and CLOCK_MONOTONIC are scaled; any other clock id
 //! passes through to the real syscall. The state is read through a seq-lock so a body
 //! running during a reconfigure never mixes fields from two generations.
+//!
+//! Three more bodies speak the **vDSO ABI** for the vDSO entry hooks (K4 slice 4,
+//! `scale-vdso-clock-gettime` / `scale-vdso-gettimeofday` / `scale-vdso-time`): the
+//! kernel's vDSO answers 0 or a negative errno in the return and never touches
+//! errno (`__vdso_time` answers `time_t`, -1 on failure) — measured against the live
+//! vDSO, and different from the libc ABI of the three bodies above. They share the
+//! same state and scaling; the wait group's `scale-vdso-clock-getres` is the fourth.
 //!
 //! Only Linux x86_64 has these bodies; other targets declare no `Hook` capability.
 

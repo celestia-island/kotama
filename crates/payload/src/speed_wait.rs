@@ -1,6 +1,8 @@
 //! Wait-group hook bodies (Linux x86_64): `nanosleep`, `usleep`, `sleep`,
 //! `clock_nanosleep` and `clock_getres`, scaled by the one speed state the read
-//! group in [`super::speed_clock`] owns (`clock_getres` passes through).
+//! group in [`super::speed_clock`] owns (`clock_getres` passes through); plus
+//! `scale-vdso-clock-getres`, the vDSO-ABI twin of `clock_getres` for the vDSO
+//! entry hook (0 or a negative errno in the return, errno untouched).
 //!
 //! A wait of `d` of virtual time really lasts `d / factor` (never less than a
 //! millisecond), so a program that sleeps and then reads its own clock sees the

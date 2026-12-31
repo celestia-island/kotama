@@ -8,8 +8,9 @@
 //! entries themselves:
 //!
 //! - vDSO entries (__vdso_clock_gettime, __vdso_gettimeofday, __vdso_time,
-//!   __vdso_clock_getres) with bodies that speak the vDSO ABI (0 or a negative
-//!   errno in the return, errno untouched);
+//!   __vdso_clock_getres) with bodies that speak the vDSO ABI: 0 or a negative
+//!   errno in the return for the three int-returning ones, time_t for
+//!   __vdso_time (-1 when the clock cannot be read); errno is never touched;
 //! - libc exported entries (clock_gettime, nanosleep, usleep, sleep,
 //!   clock_nanosleep, clock_getres) with the existing libc-ABI bodies (-1 and
 //!   errno on failure, clock_nanosleep returns the errno value).
@@ -20,10 +21,14 @@
 //!
 //! Every entry is planned with kotama_scan::install::plan_replace, then all writes
 //! (relays first, then the entry jumps) go through crate::patch::patch_stopped in
-//! one stopped-target pass; ScaleClock is sent only after the writes landed. A
-//! far body gets a relay page from the payload's AllocExec request. Removal plans
-//! the reverse writes through the same stopped writer and checks pid and boot
-//! token first.
+//! one stopped-target pass; ScaleClock is sent only after the writes landed, and
+//! a refused ScaleClock rolls the entry jumps back through the same writer (relay
+//! pages stay mapped). In the real layout the payload library sits in the mmap
+//! area while [vdso] sits near the stack, several hundred GiB apart, so the vDSO
+//! entries always go through a relay page from the payload's AllocExec request;
+//! the libc entries are usually within rel32 of the payload. Removal plans the
+//! reverse writes through the same stopped writer and checks pid and boot token
+//! first.
 
 #![cfg(all(
     target_os = "linux",
@@ -33,7 +38,7 @@
 
 use kotama_image::{Arch, Container};
 use kotama_proto::{Capability, Handshake};
-use kotama_scan::install::{plan_replace, InstallError, ReplaceInstall};
+use kotama_scan::install::{jump_bytes, plan_replace, InstallError, ReplaceInstall};
 
 use crate::control::Session;
 use crate::exports;
@@ -43,7 +48,8 @@ use crate::wire;
 use crate::HostError;
 
 /// vDSO entry symbol and the payload body that replaces it. The body speaks the
-/// vDSO ABI (0 or negative errno, errno untouched), not the libc ABI.
+/// vDSO ABI (0 or a negative errno, time_t for __vdso_time; errno untouched), not
+/// the libc ABI.
 pub const VDSO_HOOKS: &[(&str, &str)] = &[
     ("__vdso_clock_gettime", "scale-vdso-clock-gettime"),
     ("__vdso_gettimeofday", "scale-vdso-gettimeofday"),
@@ -174,8 +180,11 @@ fn plan_entry(
             "planning the entry hook at {entry:#x} to {hook:#x}: {error}"
         ))
     };
-    match plan_replace(code, &relative, entry, hook, 0) {
-        Ok(plan) => Ok(plan),
+    // Near or far is decided on the body itself rather than probed with a plan
+    // against address zero: an entry in the low 2 GiB would otherwise plan a
+    // relay at zero and be refused for that instead of getting a real page.
+    let relay_page = match jump_bytes(entry, hook) {
+        Ok(_) => 0,
         Err(InstallError::OutOfRange) => {
             // mutate: M9 (a far hook gets no relay page and is planned against zero)
             let relay_page = allocate(entry)?;
@@ -184,10 +193,43 @@ fn plan_entry(
                     "allocating a relay page near {entry:#x} returned zero"
                 )));
             }
-            plan_replace(code, &relative, entry, hook, relay_page).map_err(plan_error)
+            relay_page
         }
-        Err(error) => Err(plan_error(error)),
+        Err(error) => return Err(plan_error(error)),
+    };
+    plan_replace(code, &relative, entry, hook, relay_page).map_err(plan_error)
+}
+
+/// Whether `entry` already jumps to `body`, directly or through one of this
+/// installer's relays (`jmp [rip+0]` followed by the absolute body). A jump to
+/// anything else is not ours and is not refused; `read` supplies the bytes at the
+/// jump's landing address (an unreadable landing is not ours either).
+fn entry_jumps_to_body(
+    entry: u64,
+    code: &[u8],
+    body: u64,
+    mut read: impl FnMut(u64, usize) -> Result<Vec<u8>, HostError>,
+) -> Result<bool, HostError> {
+    let Some(first) = code.first() else {
+        return Ok(false);
+    };
+    if *first != 0xE9 || code.len() < 5 {
+        return Ok(false);
     }
+    let displacement = i32::from_le_bytes(code[1..5].try_into().expect("four bytes")) as i64;
+    let landed = i128::from(entry) + 5 + i128::from(displacement);
+    if landed == i128::from(body) {
+        return Ok(true);
+    }
+    let Ok(landed) = u64::try_from(landed) else {
+        return Ok(false);
+    };
+    let Ok(relay) = read(landed, 14) else {
+        return Ok(false);
+    };
+    Ok(relay.len() == 14
+        && relay[..6] == [0xff, 0x25, 0, 0, 0, 0]
+        && u64::from_le_bytes(relay[6..14].try_into().expect("eight bytes")) == body)
 }
 
 fn resolve_entry_targets(
@@ -214,6 +256,8 @@ fn resolve_entry_targets(
             .filter(|symbol| symbol.is_function)
             .map(|symbol| symbol.address)
             .collect();
+        resolution.vdso_entries.sort_unstable();
+        resolution.vdso_entries.dedup();
         for (api, body_name) in VDSO_HOOKS {
             let mut addresses: Vec<u64> = image
                 .symbols
@@ -272,21 +316,8 @@ fn resolve_entry_targets(
         let mut libc_path: Option<String> = None;
         let mut libc_entries: Vec<u64> = Vec::new();
         for (api, body_name) in LIBC_HOOKS {
-            let candidates = exports::remote_symbol_in(process, &libc_name, api)?;
-            if candidates.len() != 1 {
-                return Err(HostError::Proc(format!(
-                    "libc symbol {api} in pid {} has {} candidate exports; refusing an ambiguous implementation hook",
-                    process.pid(),
-                    candidates.len()
-                )));
-            }
-            let candidate = &candidates[0];
-            if candidate.is_ifunc_resolver {
-                return Err(HostError::Proc(format!(
-                    "libc symbol {api} in pid {} is an IFUNC resolver, not a resolved implementation; refusing to patch the resolver",
-                    process.pid()
-                )));
-            }
+            let resolved = resolve_libc_entry(process, &libc_name, api)?;
+            let candidate = &resolved;
             match (libc_base, libc_path.as_deref()) {
                 (None, None) => {
                     libc_base = Some(candidate.module_base);
@@ -313,6 +344,35 @@ fn resolve_entry_targets(
         resolution.libc_entries = libc_entries;
     }
     Ok(resolution)
+}
+
+/// One libc export as an entry-hook target: exactly one candidate, and not an
+/// IFUNC resolver — its dynsym address selects the implementation at load time,
+/// so patching it would patch the selector, never the implementation the target
+/// calls (glibc's `time` and `gettimeofday` are of this kind; their resolved
+/// implementations are the vDSO entries).
+fn resolve_libc_entry(
+    process: &crate::TargetProcess,
+    libc_name: &str,
+    api: &str,
+) -> Result<exports::ResolvedSymbol, HostError> {
+    let candidates = exports::remote_symbol_in(process, libc_name, api)?;
+    if candidates.len() != 1 {
+        return Err(HostError::Proc(format!(
+            "libc symbol {api} in pid {} has {} candidate exports; refusing an ambiguous implementation hook",
+            process.pid(),
+            candidates.len()
+        )));
+    }
+    let candidate = &candidates[0];
+    // mutate: M15 (an IFUNC resolver is patched as if it were the implementation)
+    if candidate.is_ifunc_resolver {
+        return Err(HostError::Proc(format!(
+            "libc symbol {api} in pid {} is an IFUNC resolver, not a resolved implementation; refusing to patch the resolver",
+            process.pid()
+        )));
+    }
+    Ok(candidate.clone())
 }
 
 fn libc_function_entries(candidate: &exports::ResolvedSymbol) -> Result<Vec<u64>, HostError> {
@@ -357,8 +417,9 @@ fn libc_function_entries(candidate: &exports::ResolvedSymbol) -> Result<Vec<u64>
 /// before any target write; every entry is planned with kotama_scan::install::
 /// plan_replace (a far body allocates a relay page through AllocExec) and all
 /// writes go through patch_stopped in one stopped pass. ScaleClock is sent only
-/// after the writes landed; if ScaleClock fails the writes are rolled back
-/// through patch_stopped and the scale error is reported.
+/// after the writes landed; if ScaleClock fails the entry jumps are rolled back
+/// through patch_stopped (relay pages stay mapped) and the scale error is
+/// reported.
 ///
 /// # Errors
 /// Factor is not positive and finite; handshake lacks Hook or InstallHook; the
@@ -367,8 +428,11 @@ fn libc_function_entries(candidate: &exports::ResolvedSymbol) -> Result<Vec<u64>
 /// ambiguous or an IFUNC resolver; the payload resolves an empty body; planning
 /// refuses an entry (bad prefix, stranded entry, out-of-rel32 relay); the stopped
 /// write is refused or fails; ScaleClock fails (rollback errors are included).
-/// Installation is not idempotent: an entry already jumping to the resolved body
-/// is refused; remove the installed hooks before reinstalling.
+/// Installation is not idempotent: an entry already jumping to the resolved body,
+/// directly or through one of this installer's relays, is refused; remove the
+/// installed hooks before reinstalling. An entry hooked by a different payload is
+/// overwritten like any other code (its previous bytes are recorded), so remove
+/// that install first as well.
 pub fn install_clock_speed_entries<S>(
     stream: &mut S,
     handshake: &Handshake,
@@ -444,16 +508,13 @@ where
             ))
         })?;
         // mutate: M13 (an entry already jumping to its hook body is patched again)
-        if code.len() >= 5 && code[0] == 0xE9 {
-            let displacement =
-                i32::from_le_bytes(code[1..5].try_into().expect("four bytes")) as i64;
-            let landed = i128::from(target.entry) + 5 + i128::from(displacement);
-            if landed == i128::from(body) {
-                return Err(HostError::Proc(format!(
-                    "clock entry {} at {:#x} already jumps to its hook body; remove the installed entry hooks before reinstalling",
-                    target.api, target.entry
-                )));
-            }
+        if entry_jumps_to_body(target.entry, &code, body, |at, len| {
+            process.read_absolute(at, len)
+        })? {
+            return Err(HostError::Proc(format!(
+                "clock entry {} at {:#x} already jumps to its hook body (directly or through its relay); remove the installed entry hooks before reinstalling",
+                target.api, target.entry
+            )));
         }
         let plan = plan_entry(&code, entries, target.entry, body, |near| {
             wire::alloc_exec(stream, handshake, 64, near)
@@ -1198,6 +1259,142 @@ mod tests {
                 .expect("read restored entry"),
             before
         );
+    }
+
+    #[test]
+    fn the_reinstall_probe_reads_a_relay_and_tolerates_an_unreadable_landing() {
+        let entry = 0x7f00_0000_0000u64;
+        // 256 MiB away: within rel32, so the direct jump encodes.
+        let body = entry + 0x1000_0000;
+        let relay_at = entry + 0x1000;
+        let other_relay_at = relay_at + 0x40;
+        let mut relay = [0u8; 14];
+        relay[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        relay[6..].copy_from_slice(&body.to_le_bytes());
+        let mut other_relay = relay;
+        other_relay[6..].copy_from_slice(&(body + 0x100).to_le_bytes());
+        let memory = std::collections::BTreeMap::from([
+            (relay_at, relay.to_vec()),
+            (other_relay_at, other_relay.to_vec()),
+        ]);
+        let read = |at: u64, len: usize| {
+            memory
+                .get(&at)
+                .map(|bytes| bytes[..len].to_vec())
+                .ok_or_else(|| HostError::Proc("unmapped".into()))
+        };
+        let direct = jump_bytes(entry, body).expect("a direct jump");
+        let via_relay = jump_bytes(entry, relay_at).expect("a jump to the relay");
+        let to_other = jump_bytes(entry, other_relay_at).expect("a jump to another relay");
+        let to_nowhere = jump_bytes(entry, relay_at + 0x2000).expect("a jump to unmapped memory");
+        assert!(entry_jumps_to_body(entry, &direct, body, read).expect("probe"));
+        assert!(
+            entry_jumps_to_body(entry, &via_relay, body, read).expect("probe"),
+            "the entry jumps to a relay that names the body"
+        );
+        assert!(
+            !entry_jumps_to_body(entry, &via_relay, body + 1, read).expect("probe"),
+            "the relay names another body"
+        );
+        assert!(
+            !entry_jumps_to_body(entry, &to_other, body, read).expect("probe"),
+            "another relay is not ours"
+        );
+        assert!(
+            !entry_jumps_to_body(entry, &to_nowhere, body, read).expect("probe"),
+            "an unreadable landing is not ours"
+        );
+        assert!(!entry_jumps_to_body(entry, &[0x55, 0x48, 0x89, 0xe5], body, read).expect("probe"));
+        assert!(!entry_jumps_to_body(entry, &[], body, read).expect("probe"));
+    }
+
+    /// A real target whose entry was hooked through a relay by an earlier
+    /// install of this installer: reinstalling is refused before any write,
+    /// and the earlier hook is left exactly as it was.
+    #[test]
+    fn reinstalling_over_an_entry_hooked_through_a_relay_is_refused() {
+        let Some(fixture) = Fixture::new() else {
+            eprintln!("skip: no cc to build the lazy clock target");
+            return;
+        };
+        let process = fixture.session.process();
+        let body = fixture.image.base + 0x10;
+        let entry = vdso_entry(&fixture.image, "__vdso_time");
+        let original = process.read_absolute(entry, 8).expect("read the entry");
+        // The relay slot: the zero padding at the tail of the vDSO mapping
+        // (its data ends well before the page boundary), verified zero so
+        // nothing live is overwritten; within rel32 of every vDSO entry.
+        let slot = fixture.image.end - 0x40;
+        if !process
+            .read_absolute(slot, 14)
+            .is_ok_and(|bytes| bytes.iter().all(|byte| *byte == 0))
+        {
+            eprintln!("skip: the vDSO mapping has no zero padding at its tail");
+            return;
+        }
+        let mut relay = [0u8; 14];
+        relay[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+        relay[6..].copy_from_slice(&body.to_le_bytes());
+        fixture
+            .session
+            .write_bytes(slot, &relay)
+            .expect("write the relay");
+        let jump = jump_bytes(entry, slot).expect("a jump to the relay");
+        fixture
+            .session
+            .write_bytes(entry, &jump)
+            .expect("hook the entry through the relay");
+        let mut stream = Script::new(&responses(VDSO_HOOKS.len(), body));
+        let error = install_clock_speed_entries(
+            &mut stream,
+            &handshake_ok(),
+            &fixture.session,
+            2.0,
+            EntryScope::Vdso,
+        )
+        .expect_err("an entry hooked through this installer's relay is refused");
+        assert!(error.to_string().contains("already jumps"), "{error}");
+        assert!(
+            !stream
+                .requests()
+                .iter()
+                .any(|request| matches!(request, Request::ScaleClock { .. })),
+            "no ScaleClock is sent when the reinstall is refused"
+        );
+        assert_eq!(
+            process.read_absolute(entry, 5).expect("read the entry"),
+            jump.to_vec(),
+            "the earlier hook is left in place"
+        );
+        assert_eq!(
+            process.read_absolute(slot, 14).expect("read the relay"),
+            relay.to_vec(),
+            "the earlier relay is left in place"
+        );
+        fixture
+            .session
+            .write_bytes(entry, &original[..5])
+            .expect("restore the entry");
+        fixture
+            .session
+            .write_bytes(slot, &[0u8; 14])
+            .expect("clear the relay");
+    }
+
+    #[test]
+    fn an_ifunc_resolver_is_refused_as_an_entry() {
+        let process = TargetProcess::open(std::process::id() as i32).expect("open self");
+        let found = exports::remote_symbol_in(&process, "libc.so.6", "time").expect("resolve time");
+        if !found.iter().any(|symbol| symbol.is_ifunc_resolver) {
+            eprintln!("skip: this libc exports time as a plain function");
+            return;
+        }
+        let error = resolve_libc_entry(&process, "libc.so.6", "time")
+            .expect_err("an IFUNC resolver is not an entry");
+        assert!(error.to_string().contains("IFUNC resolver"), "{error}");
+        let plain = resolve_libc_entry(&process, "libc.so.6", "nanosleep")
+            .expect("nanosleep is a plain function");
+        assert!(!plain.is_ifunc_resolver);
     }
 
     #[test]
