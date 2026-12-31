@@ -20,6 +20,8 @@ pub mod exports;
 #[cfg(target_os = "windows")]
 pub mod inject;
 #[cfg(target_os = "linux")]
+pub mod inject_linux;
+#[cfg(target_os = "linux")]
 pub mod launch;
 /// A loaded ELF image's snapshot. The type is platform-independent (plain
 /// data plus the `AddressSpace` it reads from); building one needs the Linux

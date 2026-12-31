@@ -1,0 +1,32 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "inject_linux::"
+  ],
+  "files": {
+    "i": "crates/host/src/inject_linux.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 a non-x86_64 or non-ELF64 target passes the gate",
+      "file": "i",
+      "find": "        arch == Arch::X86_64 && container == Container::Elf64",
+      "repl": "        arch == Arch::X86_64"
+    },
+    {
+      "name": "M2 an over-long payload path is passed to dlopen",
+      "file": "i",
+      "find": "        if bytes.len() > MAX_PATH {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 a missing payload is accepted",
+      "file": "i",
+      "find": "        if !payload.is_file() {",
+      "repl": "        if false {"
+    }
+  ]
+}

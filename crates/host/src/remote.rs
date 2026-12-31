@@ -333,7 +333,7 @@ mod imp {
 
     /// 一次远程调用的参数：六个整型/指针寄存器 + 可选的落地字节（写到 scratch 区，
     /// 其地址由调用方填进寄存器）。
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug)]
     pub struct CallFrame {
         /// 第 1 个整型 / 指针参数。
         pub rdi: u64,
@@ -349,9 +349,24 @@ mod imp {
         pub r9: u64,
         /// 写到 scratch 区的字节（返回地址之下、16 字节对齐）；`scratch` 的地址回填在
         /// [`CallResult::scratch`]。
-        pub scratch: [u8; 16],
+        pub scratch: [u8; 256],
         /// `scratch` 里实际写入的字节数。
         pub scratch_len: usize,
+    }
+
+    impl Default for CallFrame {
+        fn default() -> Self {
+            Self {
+                rdi: 0,
+                rsi: 0,
+                rdx: 0,
+                rcx: 0,
+                r8: 0,
+                r9: 0,
+                scratch: [0u8; 256],
+                scratch_len: 0,
+            }
+        }
     }
 
     /// 调用结束后的返回值与 scratch 地址。
@@ -508,6 +523,20 @@ mod imp {
                 this.threads.retain(|s| !exited.contains(&s.tid));
             }
             Ok(this)
+        }
+
+        /// 该线程下一次 `call` 的 scratch 区地址（同一停住状态下稳定：布局只取决于 rsp）。
+        ///
+        /// # Errors
+        /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
+        pub fn scratch_address(&self, tid: i32) -> Result<u64, HostError> {
+            if !self.threads.iter().any(|s| s.tid == tid) {
+                return Err(HostError::Inject(format!(
+                    "tid {tid} is not one of the stopped threads"
+                )));
+            }
+            let saved = get_regs(tid)?;
+            Ok(frame_layout(saved.rsp).scratch_address)
         }
 
         /// 被停住的进程 pid。
