@@ -11,7 +11,8 @@
 //! running faster. The wait bodies call the raw `clock_nanosleep` syscall (`clock_getres`
 //! its own raw syscall), never a libc entry the host might redirect back into
 //! them, and allocate nothing. On `EINTR` the remaining real time is reported back in virtual time
-//! (real remaining x factor). `select` / `poll` timeouts are not covered.
+//! (real remaining x factor). `select` / `pselect` / `poll` / `ppoll` timeouts are covered by
+//! [`super::speed_poll`], whose names this module's `lookup` hands on.
 //! `clock_nanosleep` keeps the C contract of leaving errno alone: the raw
 //! syscall answers through errno, so its entry saves the caller's and puts it
 //! back.
@@ -21,7 +22,8 @@ mod imp {
     use super::super::speed_clock;
     use speed_clock::NANOS;
 
-    /// Resolve one wait hook body name to its entry address, or `None`.
+    /// Resolve one wait hook body name to its entry address, or `None` for a
+    /// name that is not a wait body either (the multiplex group answers next).
     pub(crate) fn lookup(name: &str) -> Option<u64> {
         match name {
             "scale-nanosleep" => Some(nanosleep_hook as *const () as usize as u64),

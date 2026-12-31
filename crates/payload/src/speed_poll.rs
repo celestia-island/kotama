@@ -11,21 +11,21 @@
 //! the real remaining time back on every exit that reached the wait (ready
 //! descriptors, expiry, interruption), and the body converts it to virtual
 //! units (real × factor). `pselect` / `ppoll` take a `const` timeout and get
-//! no write-back. A negative timeout is refused by the kernel with `EINVAL`;
-//! the body refuses it the same way and leaves the arguments alone. A null
-//! timeout blocks forever and is passed as is.
+//! no write-back. A negative `timeval` / `timespec` is refused by the kernel
+//! with `EINVAL`; the body answers the same way and leaves the arguments alone.
+//! A null timeout blocks forever and is passed as is — and for `poll` a
+//! negative timeout *is* the infinite wait, so it is passed through too.
 //!
 //! The bodies call the raw syscalls (`SYS_select`, `SYS_pselect6`,
 //! `SYS_poll`, `SYS_ppoll`), never a libc entry the host might redirect back
 //! into them, and allocate nothing. The kernel's sigset is 8 bytes on this
 //! platform while glibc's `sigset_t` is 128: `pselect6` and `ppoll` are
-//! handed the kernel size (glibc does the same; any other size is `EINVAL`),
-//! and `pselect6` takes the sigmask through a two-word struct. glibc's
-//! `select` / `poll` are cancellation points; the raw syscalls are not, so a
-//! thread cancelled while parked in a hooked call is cancelled when it returns
+//! handed the kernel size (glibc does the same; with a non-null mask any other size
+//! is `EINVAL`),
+//! and `pselect6` takes the sigmask through a two-word struct. glibc's four
+//! wrappers are cancellation points; the raw syscalls are not, so a thread
+//! cancelled while parked in a hooked call is cancelled when it returns
 //! instead of inside the call.
-
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -82,10 +82,13 @@ mod imp {
         }
     }
 
-    /// A `timespec` in nanoseconds, or `None` when either field is negative
-    /// (the kernel refuses those); saturating on the way.
+    /// A `timespec` in nanoseconds, or `None` when the kernel refuses it
+    /// (a negative field, or a `tv_nsec` of a second or more — unlike `select`'s
+    /// `timeval`, `pselect` / `ppoll` do not normalise but answer `EINVAL`);
+    /// saturating on the way.
     fn timespec_ns(ts: &libc::timespec) -> Option<i64> {
-        if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        // mutate: M61 (an out-of-range tv_nsec is normalised instead of left for the kernel to refuse)
+        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NANOS {
             return None;
         }
         Some(ts.tv_sec.saturating_mul(NANOS).saturating_add(ts.tv_nsec))
@@ -107,11 +110,13 @@ mod imp {
         match timespec_ns(&requested) {
             None => timeout,
             Some(requested_ns) => {
+                // One read of the factor: two reads could straddle a reconfigure
+                // and pair a second from one generation with a nanosecond from the next.
+                let factor = speed_clock::current_factor();
+                let scaled_ns = scaled_timeout_ns(requested_ns, factor);
                 *scaled = libc::timespec {
-                    tv_sec: (scaled_timeout_ns(requested_ns, speed_clock::current_factor()) / NANOS)
-                        as libc::time_t,
-                    tv_nsec: (scaled_timeout_ns(requested_ns, speed_clock::current_factor())
-                        % NANOS) as libc::c_long,
+                    tv_sec: (scaled_ns / NANOS) as libc::time_t,
+                    tv_nsec: (scaled_ns % NANOS) as libc::c_long,
                 };
                 scaled as *const libc::timespec
             }
@@ -181,7 +186,9 @@ mod imp {
                 &mut scaled as *mut libc::timeval,
             )
         };
-        // Only the exits that reached the wait wrote the timeval back.
+        // The kernel writes the remaining time back on the ready, expiry and
+        // interruption exits; POSIX leaves a refused call's timeout unspecified,
+        // so the body converts only those three.
         if rc >= 0 || speed_clock::current_errno() == libc::EINTR {
             // The kernel wrote the real remaining time; report it in virtual time.
             let remaining = virtual_remaining_ns(timeval_ns(&scaled), factor);
@@ -244,6 +251,17 @@ mod imp {
         finish(rc, saved)
     }
 
+    /// The `poll` timeout after scaling: whole milliseconds, truncated, and
+    /// clamped to the kernel's `int` — under a slowing factor (below 1) the
+    /// scaled wait can exceed it, and an unclamped cast would wrap negative
+    /// and turn a finite timeout into an infinite one.
+    fn scaled_poll_ms(timeout: libc::c_int, factor: f64) -> libc::c_int {
+        let scaled_ms =
+            scaled_timeout_ns(i64::from(timeout).saturating_mul(1_000_000), factor) / 1_000_000;
+        // mutate: M60 (a scaled poll timeout beyond the kernel's int is handed over unclamped)
+        scaled_ms.clamp(0, i64::from(libc::c_int::MAX)) as libc::c_int
+    }
+
     /// `int poll(struct pollfd *, nfds_t, int)`: whole-millisecond timeout,
     /// scaled on the way in with no write-back; negative means infinity and is
     /// handed through.
@@ -257,10 +275,7 @@ mod imp {
         let effective = if timeout < 0 {
             timeout
         } else {
-            (scaled_timeout_ns(
-                i64::from(timeout).saturating_mul(1_000_000),
-                speed_clock::current_factor(),
-            ) / 1_000_000) as libc::c_int
+            scaled_poll_ms(timeout, speed_clock::current_factor())
         };
         // SAFETY: the descriptor array is the caller's; the raw syscall
         // answers EFAULT instead of faulting.
@@ -389,6 +404,27 @@ mod imp {
             assert_eq!(speed_clock::lookup("scale-poll"), lookup("scale-poll"));
         }
 
+        /// Under a slowing factor the scaled `poll` timeout can exceed the
+        /// kernel's `int`: it is clamped, never wrapped into a negative (infinite)
+        /// wait.
+        #[test]
+        fn a_poll_timeout_beyond_the_kernel_int_is_clamped_not_wrapped() {
+            let _state = locked();
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            assert_eq!(scaled_poll_ms(100, 1.0), 100);
+            speed_clock::configure(0.5f64.to_bits()).expect("factor 0.5 slows time down");
+            assert_eq!(scaled_poll_ms(100, 0.5), 200);
+            assert_eq!(
+                scaled_poll_ms(libc::c_int::MAX, 0.5),
+                libc::c_int::MAX,
+                "twice INT_MAX milliseconds clamps to INT_MAX, not -2"
+            );
+            assert!(scaled_poll_ms(2_000_000_000, 0.5) > 0);
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            assert_eq!(scaled_poll_ms(100, 10.0), 10);
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
         #[test]
         fn a_timeout_is_scaled_without_the_sleep_floor() {
             let _state = locked();
@@ -413,8 +449,7 @@ mod imp {
         }
 
         /// factor 10: a 100 ms virtual timeout on an idle descriptor waits about
-        /// 10 ms of real time for all four bodies, and the time the target then
-        /// reads has moved about 100 ms.
+        /// 10 ms of real time for all four bodies.
         #[test]
         fn the_four_bodies_wait_the_scaled_timeout() {
             let _state = locked();
@@ -449,10 +484,10 @@ mod imp {
                 poll_hook(fds.as_mut_ptr(), 1, 100)
             });
             assert_eq!((rc, errno), (0, 0), "poll times out on an idle descriptor");
+            let elapsed = started.elapsed();
             assert!(
-                started.elapsed() < Duration::from_millis(40),
-                "poll: 100 ms virtual is about 10 ms real: {:?}",
-                started.elapsed()
+                (Duration::from_millis(5)..Duration::from_millis(40)).contains(&elapsed),
+                "poll: 100 ms virtual is about 10 ms real: {elapsed:?}"
             );
 
             let ts = libc::timespec {
@@ -476,7 +511,11 @@ mod imp {
                 (0, 0),
                 "pselect times out on an idle descriptor"
             );
-            assert!(started.elapsed() < Duration::from_millis(40));
+            let elapsed = started.elapsed();
+            assert!(
+                (Duration::from_millis(5)..Duration::from_millis(40)).contains(&elapsed),
+                "pselect: 100 ms virtual is about 10 ms real: {elapsed:?}"
+            );
 
             let started = Instant::now();
             let (rc, errno) = errno_of(|| {
@@ -484,37 +523,146 @@ mod imp {
                 ppoll_hook(fds.as_mut_ptr(), 1, &ts, std::ptr::null())
             });
             assert_eq!((rc, errno), (0, 0), "ppoll times out on an idle descriptor");
-            assert!(started.elapsed() < Duration::from_millis(40));
-            speed_clock::configure(1.0f64.to_bits()).expect("restore");
-        }
-
-        /// A ready descriptor returns at once and `select` reports the time it
-        /// did not wait in virtual units: the remainder is the whole request
-        /// within tolerance, not the scaled real one.
-        #[test]
-        fn select_reports_the_remaining_time_in_virtual_units() {
-            let _state = locked();
-            speed_clock::configure(4.0f64.to_bits()).expect("factor 4");
-            let mut idle = Idle::new();
-            use std::io::Write;
-            idle.peer
-                .write_all(b"x")
-                .expect("make the descriptor readable");
-            let mut tv = libc::timeval {
-                tv_sec: 1,
-                tv_usec: 0,
-            };
-            let (rc, errno) = select_idle(&idle, &mut tv);
-            assert_eq!((rc, errno), (1, 0), "the readable descriptor is reported");
-            let remaining = timeval_ns(&tv);
+            let elapsed = started.elapsed();
             assert!(
-                (900_000_000..=1_000_000_000).contains(&remaining),
-                "the remainder is the virtual request, not the scaled real one: {remaining}ns"
+                (Duration::from_millis(5)..Duration::from_millis(40)).contains(&elapsed),
+                "ppoll: 100 ms virtual is about 10 ms real: {elapsed:?}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
-        extern "C" fn on_sigusr1(_: libc::c_int) {}
+        /// A descriptor that becomes ready after a tenth of the (real) wait
+        /// makes `select` return early and report the time it did not wait in
+        /// virtual units: the remainder is well below the untouched request and
+        /// still about four times the real time it did wait, not the real one.
+        #[test]
+        fn select_reports_the_remaining_time_in_virtual_units() {
+            let _state = locked();
+            speed_clock::configure(4.0f64.to_bits()).expect("factor 4");
+            let idle = Idle::new();
+            let mut peer = idle.peer.try_clone().expect("clone the peer");
+            let writer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                use std::io::Write;
+                peer.write_all(b"x").expect("make the descriptor readable");
+            });
+            let mut tv = libc::timeval {
+                tv_sec: 1,
+                tv_usec: 0,
+            };
+            let started = Instant::now();
+            let (rc, errno) = select_idle(&idle, &mut tv);
+            let waited = started.elapsed();
+            writer.join().expect("writer");
+            assert_eq!((rc, errno), (1, 0), "the readable descriptor is reported");
+            // The scaled wait was 250 ms of real time; the ready came at 100 ms.
+            assert!(
+                waited < Duration::from_millis(240),
+                "select returned when the descriptor became ready, not at expiry: {waited:?}"
+            );
+            let remaining = timeval_ns(&tv);
+            assert!(
+                (400_000_000..700_000_000).contains(&remaining),
+                "the remainder is the virtual time not waited (about 150 ms real x 4), neither the untouched request nor the real remainder: {remaining}ns"
+            );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        static SIGUSR1_SEEN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+
+        extern "C" fn on_sigusr1(_: libc::c_int) {
+            SIGUSR1_SEEN.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        /// Install the SIGUSR1 handler with `sigaction` (no `SA_RESTART`) and
+        /// return the previous disposition so the test can put it back.
+        fn arm_sigusr1() -> libc::sigaction {
+            // SAFETY: a zeroed sigaction filled in place; the handler is a plain C fn.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = on_sigusr1 as extern "C" fn(libc::c_int) as usize;
+            let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: installing a handler for SIGUSR1 only.
+            unsafe {
+                libc::sigaction(libc::SIGUSR1, &action, &mut previous);
+            }
+            SIGUSR1_SEEN.store(false, std::sync::atomic::Ordering::Relaxed);
+            previous
+        }
+
+        /// Put the caller's SIGUSR1 disposition back.
+        fn disarm_sigusr1(previous: libc::sigaction) {
+            // SAFETY: restoring a disposition that was in place before.
+            unsafe {
+                libc::sigaction(libc::SIGUSR1, &previous, std::ptr::null_mut());
+            }
+        }
+
+        /// A helper that keeps signalling the parked thread every 50 ms until
+        /// the wait has returned: a signal that lands before the thread enters
+        /// the syscall must not leave the wait running forever.
+        fn spawn_killer(
+            parked_thread: libc::pthread_t,
+            done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> std::thread::JoinHandle<()> {
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                    // SAFETY: a signal aimed at the thread parked in the wait.
+                    unsafe {
+                        libc::pthread_kill(parked_thread, libc::SIGUSR1);
+                    }
+                }
+            })
+        }
+
+        /// `pselect` / `ppoll` do not normalise an out-of-range `tv_nsec` like
+        /// `select` does: the kernel refuses it with `EINVAL` and the body
+        /// hands the original through, so a caller sees the same refusal with
+        /// or without a sigmask.
+        #[test]
+        fn pselect_and_ppoll_refuse_an_out_of_range_tv_nsec() {
+            let _state = locked();
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            let idle = Idle::new();
+            // SAFETY: a zeroed sigset filled in place.
+            let full: libc::sigset_t = unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&mut set);
+                set
+            };
+            for tv_nsec in [NANOS, 2 * NANOS + 5] {
+                let ts = libc::timespec { tv_sec: 0, tv_nsec };
+                for sigmask in [std::ptr::null(), &full as *const libc::sigset_t] {
+                    let (rc, errno) = errno_of(|| {
+                        let mut set = idle.set();
+                        pselect_hook(
+                            idle.fd + 1,
+                            &mut set,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &ts,
+                            sigmask,
+                        )
+                    });
+                    assert_eq!(
+                        (rc, errno),
+                        (-1, libc::EINVAL),
+                        "pselect refuses tv_nsec={tv_nsec}"
+                    );
+                    let (rc, errno) = errno_of(|| {
+                        let mut fds = [idle.pollfd()];
+                        ppoll_hook(fds.as_mut_ptr(), 1, &ts, sigmask)
+                    });
+                    assert_eq!(
+                        (rc, errno),
+                        (-1, libc::EINVAL),
+                        "ppoll refuses tv_nsec={tv_nsec}"
+                    );
+                }
+            }
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
 
         /// A signal interrupt answers -1 / EINTR like the libc wrappers and the
         /// remainder `select` reports stays within the request.
@@ -528,23 +676,11 @@ mod imp {
                 tv_sec: 5,
                 tv_usec: 0,
             };
-            // A handler in place, or the signal would end the test process.
-            // SAFETY: installing a handler is async-signal-safe enough here.
-            unsafe {
-                libc::signal(
-                    libc::SIGUSR1,
-                    on_sigusr1 as extern "C" fn(libc::c_int) as libc::sighandler_t,
-                );
-            }
+            let previous = arm_sigusr1();
             // SAFETY: this thread's own handle, handed to the killer.
             let blocked_thread = unsafe { libc::pthread_self() };
-            let killer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                // SAFETY: a signal aimed at the thread parked in select.
-                unsafe {
-                    libc::pthread_kill(blocked_thread, libc::SIGUSR1);
-                }
-            });
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let killer = spawn_killer(blocked_thread, done.clone());
             let (rc, errno) = errno_of(|| {
                 select_hook(
                     idle.fd + 1,
@@ -554,7 +690,9 @@ mod imp {
                     &mut tv,
                 )
             });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
             killer.join().expect("killer");
+            disarm_sigusr1(previous);
             assert_eq!(
                 (rc, errno),
                 (-1, libc::EINTR),
@@ -562,8 +700,8 @@ mod imp {
             );
             let remaining = timeval_ns(&tv);
             assert!(
-                (3_000_000_000..=5_000_000_000).contains(&remaining),
-                "the remainder is the time not waited: {remaining}ns"
+                (3_000_000_000..5_000_000_000).contains(&remaining),
+                "the remainder is the time not waited, strictly below the untouched request: {remaining}ns"
             );
         }
 
@@ -591,6 +729,46 @@ mod imp {
             };
             let (rc, _) = select_idle(&idle, &mut tv);
             assert_eq!(rc, 0, "a zero timeout polls and reports no descriptor");
+            let mut tv = libc::timeval {
+                tv_sec: 0,
+                tv_usec: -1,
+            };
+            let (rc, errno) = select_idle(&idle, &mut tv);
+            assert_eq!(
+                (rc, errno),
+                (-1, libc::EINVAL),
+                "a negative tv_usec is refused too"
+            );
+            assert_eq!((tv.tv_sec, tv.tv_usec), (0, -1), "the timeval is untouched");
+            let negative = libc::timespec {
+                tv_sec: -1,
+                tv_nsec: 0,
+            };
+            let (rc, errno) = errno_of(|| {
+                let mut set = idle.set();
+                pselect_hook(
+                    idle.fd + 1,
+                    &mut set,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &negative,
+                    std::ptr::null(),
+                )
+            });
+            assert_eq!(
+                (rc, errno),
+                (-1, libc::EINVAL),
+                "pselect hands a negative timespec to the kernel"
+            );
+            let (rc, errno) = errno_of(|| {
+                let mut fds = [idle.pollfd()];
+                ppoll_hook(fds.as_mut_ptr(), 1, &negative, std::ptr::null())
+            });
+            assert_eq!(
+                (rc, errno),
+                (-1, libc::EINVAL),
+                "ppoll hands a negative timespec to the kernel"
+            );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
@@ -602,27 +780,18 @@ mod imp {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             let idle = Idle::new();
-            // SAFETY: a handler in place, or the signal would end the process.
-            unsafe {
-                libc::signal(
-                    libc::SIGUSR1,
-                    on_sigusr1 as extern "C" fn(libc::c_int) as libc::sighandler_t,
-                );
-            }
+            let previous = arm_sigusr1();
             // SAFETY: this thread's own handle, handed to the killer.
             let parked_thread = unsafe { libc::pthread_self() };
-            let killer = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(50));
-                // SAFETY: a signal aimed at the thread parked in poll.
-                unsafe {
-                    libc::pthread_kill(parked_thread, libc::SIGUSR1);
-                }
-            });
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let killer = spawn_killer(parked_thread, done.clone());
             let (rc, errno) = errno_of(|| {
                 let mut fds = [idle.pollfd()];
                 poll_hook(fds.as_mut_ptr(), 1, -1)
             });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
             killer.join().expect("killer");
+            disarm_sigusr1(previous);
             assert_eq!(
                 (rc, errno),
                 (-1, libc::EINTR),
@@ -639,6 +808,9 @@ mod imp {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             let idle = Idle::new();
+            let previous = arm_sigusr1();
+            // SAFETY: this thread's own handle, handed to the killer.
+            let parked_thread = unsafe { libc::pthread_self() };
             // SAFETY: a zeroed sigset filled in place.
             let full: libc::sigset_t = unsafe {
                 let mut set: libc::sigset_t = std::mem::zeroed();
@@ -674,7 +846,39 @@ mod imp {
                 (0, 0),
                 "ppoll with a full sigmask times out, not EINVAL"
             );
+            // The mask is in force for the wait and lifted after it: signals that
+            // land while parked are held, so the wait times out instead of
+            // answering EINTR, and the handler runs once the mask is restored.
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let killer = spawn_killer(parked_thread, done.clone());
+            let (rc, errno) = errno_of(|| {
+                let mut set = idle.set();
+                pselect_hook(
+                    idle.fd + 1,
+                    &mut set,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &ts,
+                    &full,
+                )
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            killer.join().expect("killer");
+            assert_eq!(
+                (rc, errno),
+                (0, 0),
+                "a blocked SIGUSR1 does not interrupt the pselect"
+            );
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !SIGUSR1_SEEN.load(std::sync::atomic::Ordering::Relaxed) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the held signal is delivered once the mask is restored"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
+            disarm_sigusr1(previous);
         }
     }
 }

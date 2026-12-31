@@ -63,6 +63,18 @@
       "file": "p",
       "find": "                // mutate: M58 (ppoll's sigmask is handed with glibc's sigset size)\n                KERNEL_SIGSET_BYTES,",
       "repl": "                // mutate: M58 (ppoll's sigmask is handed with glibc's sigset size)\n                std::mem::size_of::<libc::sigset_t>(),"
+    },
+    {
+      "name": "M60 a scaled poll timeout beyond the kernel's int is handed over unclamped",
+      "file": "p",
+      "find": "        scaled_ms.clamp(0, i64::from(libc::c_int::MAX)) as libc::c_int",
+      "repl": "        scaled_ms as libc::c_int"
+    },
+    {
+      "name": "M61 an out-of-range tv_nsec is normalised instead of left for the kernel to refuse",
+      "file": "p",
+      "find": "        if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= NANOS {",
+      "repl": "        if ts.tv_sec < 0 || ts.tv_nsec < 0 {"
     }
   ]
 }
