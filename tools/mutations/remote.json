@@ -79,8 +79,8 @@
     {
       "name": "M12 a dead thread's ESRCH is reported as a detach failure",
       "file": "r",
-      "find": "                    let gone = e.errno.raw_os_error() == Some(libc::ESRCH);",
-      "repl": "                    let gone = false;"
+      "find": "                        && (thread_is_dead(seized.tid) || reaped_or_gone(seized.tid));",
+      "repl": "                        && false;"
     }
   ]
 }

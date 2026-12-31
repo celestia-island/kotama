@@ -163,6 +163,32 @@ mod imp {
             .is_some_and(|close| stat[close + 1..].trim_start().starts_with('Z'))
     }
 
+    /// 对一条已退出的 tracee 收尸：waitpid 报出退出（或已经没有可等的）→ 真。
+    /// 刚被 SIGKILL 的线程会短暂处在「退出中」：DETACH 已 ESRCH 而 waitpid 还答 0，
+    /// 所以有界轮询等内核报出退出。
+    fn reaped_or_gone(tid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        loop {
+            let mut status = 0;
+            // SAFETY: status is writable.
+            let rc = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
+            if rc == tid {
+                return libc::WIFEXITED(status) || libc::WIFSIGNALED(status);
+            }
+            if rc == -1 {
+                let errno = std::io::Error::last_os_error();
+                if errno.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     /// 线程是否已经不在了（`/proc/<tid>` 消失）。
     fn thread_is_gone(tid: i32) -> bool {
         !std::path::Path::new(&format!("/proc/{tid}")).exists()
@@ -276,6 +302,11 @@ mod imp {
         }
     }
 
+    /// 错误返回时线程是否已被停住并放回寄存器（哨兵崩溃 / 超时两路带此标记）。
+    fn restored_after_error(e: &HostError) -> bool {
+        matches!(e, HostError::Inject(msg) if msg.ends_with("(thread restored)"))
+    }
+
     /// 线程退出的错误（waitpid 看到退出 / 被杀）。
     fn is_exit_error(e: &HostError) -> bool {
         matches!(e, HostError::Inject(msg) if msg.starts_with("thread exited or was killed"))
@@ -384,6 +415,9 @@ mod imp {
                 released: false,
                 _tracer: std::marker::PhantomData,
             };
+            // 已判死 / 已退出的 tid：僵尸在 `/proc/<pid>/task` 里还会被列出、SEIZE 答
+            // EPERM，不记下来每轮重扫都会再遇见它——循环永不收敛（R2 三席实测）。
+            let mut dead: Vec<i32> = Vec::new();
             // 快照与 seize 之间克隆出来的线程：重扫直到没有新 tid。每轮：seize 新出现的
             // 线程 → 把还没停的线程 INTERRUPT 到 PTRACE_EVENT_STOP → 重扫。全部已知线程
             // 停住之后就不可能再克隆，所以最后一次重扫为空即「全部停住」。不用
@@ -393,9 +427,16 @@ mod imp {
                 let tids = thread_ids(pid)?;
                 let fresh: Vec<i32> = tids
                     .into_iter()
-                    .filter(|tid| !this.threads.iter().any(|s| s.tid == *tid))
+                    .filter(|tid| {
+                        !this.threads.iter().any(|s| s.tid == *tid) && !dead.contains(tid)
+                    })
                     .collect();
                 if fresh.is_empty() {
+                    if this.threads.is_empty() {
+                        return Err(HostError::Inject(format!(
+                            "pid {pid} has no live thread to seize (a zombie or already gone)"
+                        )));
+                    }
                     break;
                 }
                 for tid in fresh {
@@ -406,6 +447,7 @@ mod imp {
                                 && thread_is_gone(tid) =>
                         {
                             // 快照后退出：不算我们的。
+                            dead.push(tid);
                             continue;
                         }
                         // 正在退出的线程对 SEIZE 答 EPERM（僵尸），不算拒绝。
@@ -413,6 +455,7 @@ mod imp {
                             if e.errno.raw_os_error() == Some(libc::EPERM)
                                 && thread_is_dead(tid) =>
                         {
+                            dead.push(tid);
                             continue;
                         }
                         Err(e) if e.errno.raw_os_error() == Some(libc::EPERM) => {
@@ -439,6 +482,7 @@ mod imp {
                     if let Err(e) = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0) {
                         if e.errno.raw_os_error() == Some(libc::ESRCH) && !still_traced(seized.tid)
                         {
+                            dead.push(seized.tid);
                             exited.push(seized.tid);
                             continue;
                         }
@@ -452,6 +496,7 @@ mod imp {
                         // waitpid 已经看到退出就是权威（僵尸在被 reap 前 TracerPid 仍是
                         // 我们，按 still_traced 判会漏）。
                         if is_exit_error(&e) || !still_traced(seized.tid) {
+                            dead.push(seized.tid);
                             exited.push(seized.tid);
                             continue;
                         }
@@ -539,8 +584,9 @@ mod imp {
             let rax = match self.wait_return(tid, timeout, &saved) {
                 Ok(rax) => rax,
                 Err(e) => {
-                    // 超时与崩溃两条路都已把线程停住并放回寄存器；只有线程退出时它不在了。
-                    if !thread_is_gone(tid) {
+                    // 哨兵崩溃与超时两路由 wait_return 放回寄存器后才报错（带标记）；
+                    // waitpid 的其它错误 / 线程退出没有停住，不标——release 要能先停它。
+                    if restored_after_error(&e) && !thread_is_gone(tid) {
                         self.mark_stopped(tid);
                     }
                     return Err(e);
@@ -590,7 +636,7 @@ mod imp {
                             Err(_) if thread_is_gone(tid) => {}
                             Err(stop_err) => return Err(stop_err),
                         }
-                        return Err(e);
+                        return Err(HostError::Inject(format!("{e} (thread restored)")));
                     }
                     Err(e) => return Err(e),
                 };
@@ -611,9 +657,9 @@ mod imp {
                     return Ok(regs.rax);
                 }
                 // 函数在别处崩了：线程停在这里，寄存器放回原状，哨兵信号不下发。
-                let _ = set_regs(tid, saved);
+                set_regs(tid, saved)?;
                 return Err(HostError::Inject(format!(
-                    "the remote call faulted at {:#x} before returning",
+                    "the remote call faulted at {:#x} before returning (thread restored)",
                     regs.rip
                 )));
             }
@@ -636,15 +682,29 @@ mod imp {
                     continue;
                 }
                 if !seized.stopped {
-                    let _ = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0);
-                    let _ = wait_interrupted(seized.tid, Instant::now() + Duration::from_secs(2));
+                    // 对还在跑的线程 DETACH 会 ESRCH：先停住。停不住就如实报，不盲 detach。
+                    let stopped = ptrace(libc::PTRACE_INTERRUPT, seized.tid, 0, 0).is_ok()
+                        && wait_interrupted(seized.tid, Instant::now() + Duration::from_secs(2))
+                            .is_ok();
+                    if !stopped {
+                        if thread_is_dead(seized.tid) {
+                            continue;
+                        }
+                        first = first.or(Some(HostError::Inject(format!(
+                            "tid {} could not be stopped for detach (still traced by us)",
+                            seized.tid
+                        ))));
+                        continue;
+                    }
                 }
-                // ESRCH = 内核那边已经没有这个 tracee 了（退出、或已被别的路 detach）。
-                // `Stopped` 不是 `Send`，DETACH 不可能从别的线程发来，所以 ESRCH 只会
-                // 是「目标已退出」；僵尸在被 reap 前 TracerPid 仍是我们，按它判会误报。
+                // 僵尸（退出但未 reap）对 DETACH 答 ESRCH——只在这种情况放过；
+                // running 的 tracee 也答 ESRCH，所以不能无条件当退出（R2 三席实测）。
                 // mutate: M12 (a dead thread's ESRCH is reported as a detach failure)
                 if let Err(e) = ptrace(libc::PTRACE_DETACH, seized.tid, 0, 0) {
-                    let gone = e.errno.raw_os_error() == Some(libc::ESRCH);
+                    // ESRCH：线程正在退出 / 已退出。僵尸与「退出中」都以 waitpid 为准：
+                    // 它要么报出退出（顺手 reap），要么答没有这个 tracee 了。
+                    let gone = e.errno.raw_os_error() == Some(libc::ESRCH)
+                        && (thread_is_dead(seized.tid) || reaped_or_gone(seized.tid));
                     if !gone {
                         first = first.or(Some(e.into()));
                     }
@@ -959,11 +1019,11 @@ int main(void) { signal(SIGUSR1, h); for (;;) pause(); return 0; }
                 &source,
                 r#"#include <pthread.h>
 #include <unistd.h>
-static void *shortlived(void *p) { (void)p; usleep(10000); return 0; }
+static void *shortlived(void *p) { (void)p; usleep(400000); return 0; }
 static void *cloner(void *p) {
     (void)p;
     pthread_t t;
-    for (;;) { if (pthread_create(&t, 0, shortlived, 0) == 0) pthread_detach(t); usleep(100); }
+    for (;;) { if (pthread_create(&t, 0, shortlived, 0) == 0) pthread_detach(t); usleep(2000); }
     return 0;
 }
 int main(void) {
@@ -1024,6 +1084,86 @@ int main(void) {
             // thread is gone from the kernel's side, which SIGKILL settles in microseconds.
             std::thread::sleep(Duration::from_millis(200));
             stopped.release().expect("a dead target releases cleanly");
+        }
+
+        /// A zombie pid (exited, not yet reaped) has no live thread: seize answers at once
+        /// instead of spinning on the one dead tid /proc still lists.
+        #[test]
+        fn remote_a_zombie_pid_is_refused_without_spinning() {
+            let mut child = std::process::Command::new("/bin/sh")
+                .args(["-c", "exit 0"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn a short-lived child");
+            let pid = i32::try_from(child.id()).expect("pid fits");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(
+                std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                "the child is a zombie until we reap it"
+            );
+            let started = Instant::now();
+            let err = match Stopped::seize(pid) {
+                Err(err) => err,
+                Ok(stopped) => {
+                    let _ = stopped.release();
+                    panic!("a zombie was seized");
+                }
+            };
+            assert!(err.to_string().contains("no live thread"), "{err}");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "seize spun on a zombie"
+            );
+            let _ = child.wait();
+        }
+
+        /// A process whose leader is a zombie while a worker runs: the dead leader is
+        /// skipped and the worker is seized — the sweep converges.
+        #[test]
+        fn remote_a_zombie_leader_with_a_live_worker_seizes_the_worker() {
+            let dir =
+                std::env::temp_dir().join(format!("kotama-remote-zleader-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).expect("dir");
+            let source = dir.join("zl.c");
+            let binary = dir.join("zl");
+            std::fs::write(
+                &source,
+                r#"#include <pthread.h>
+#include <unistd.h>
+static void *spin(void *p) { (void)p; for (;;) usleep(1000); return 0; }
+int main(void) { pthread_t t; pthread_create(&t, 0, spin, 0); pthread_exit(0); return 0; }
+"#,
+            )
+            .expect("source");
+            let compiled = crate::test_support::cc(&[
+                "-O0".as_ref(),
+                "-pthread".as_ref(),
+                "-o".as_ref(),
+                binary.as_os_str(),
+                source.as_os_str(),
+            ]);
+            if compiled.is_none() {
+                let _ = std::fs::remove_dir_all(&dir);
+                eprintln!("skip: no cc to build the zombie-leader fixture");
+                return;
+            }
+            let spawned = crate::test_support::Spawned::new(&binary, &[]);
+            std::thread::sleep(Duration::from_millis(300));
+            let pid = spawned.pid();
+            let started = Instant::now();
+            let stopped = Stopped::seize(pid).expect("seize around the zombie leader");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "seize spun on the zombie leader"
+            );
+            let seized = stopped.threads();
+            assert_eq!(seized.len(), 1, "only the worker is live: {seized:?}");
+            assert_ne!(seized[0], pid, "the leader is a zombie");
+            stopped.release().expect("detach");
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         /// A thread interrupted in user mode (a busy loop, not a syscall) keeps its red
