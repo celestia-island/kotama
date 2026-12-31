@@ -42,6 +42,8 @@ pub mod stack_types;
 pub mod time_probe;
 #[cfg(target_os = "linux")]
 pub mod trace;
+#[cfg(target_os = "linux")]
+pub mod uds;
 #[cfg(target_os = "windows")]
 mod windows;
 pub mod wire;
