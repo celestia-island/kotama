@@ -1,0 +1,62 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "remote::"
+  ],
+  "files": {
+    "r": "crates/host/src/remote.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the owner check is dropped",
+      "file": "r",
+      "find": "        target_uid == own_uid",
+      "repl": "        true"
+    },
+    {
+      "name": "M2 an exited thread is read as a stop",
+      "file": "r",
+      "find": "        if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {",
+      "repl": "        if false {"
+    },
+    {
+      "name": "M3 the entry rsp is not 16-byte aligned",
+      "file": "r",
+      "find": "        let top = rsp.saturating_sub(FRAME) & !0xF;",
+      "repl": "        let top = rsp.saturating_sub(FRAME) & !0x7;"
+    },
+    {
+      "name": "M4 a non-positive pid is accepted",
+      "file": "r",
+      "find": "            // mutate: M4 (a non-positive pid is accepted)\n            if pid <= 0 {",
+      "repl": "            if false {"
+    },
+    {
+      "name": "M5 the pending syscall restart is left armed",
+      "file": "r",
+      "find": "            regs.rax = 0;\n            regs.orig_rax = u64::MAX;",
+      "repl": "            regs.rax = saved.rax;\n            regs.orig_rax = saved.orig_rax;"
+    },
+    {
+      "name": "M6 the saved registers are not restored after a return",
+      "file": "r",
+      "find": "            set_regs(tid, &saved)?;\n            Ok(CallResult {",
+      "repl": "            Ok(CallResult {"
+    },
+    {
+      "name": "M7 a fault anywhere is read as the return",
+      "file": "r",
+      "find": "                if regs.rip == SENTINEL {",
+      "repl": "                if true {"
+    },
+    {
+      "name": "M8 a signal meant for the target is swallowed",
+      "file": "r",
+      "find": "                if signal != libc::SIGSEGV {",
+      "repl": "                if false {"
+    }
+  ]
+}
