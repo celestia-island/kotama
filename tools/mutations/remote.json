@@ -93,6 +93,12 @@
       "file": "r",
       "find": "            // mutate: M14 (a scratch longer than the frame is accepted).\n            if frame.scratch_len > frame.scratch.len() {",
       "repl": "            if false {"
+    },
+    {
+      "name": "M15 an unknown tid is handed a rip",
+      "file": "r",
+      "find": "            // mutate: M15 (an unknown tid is handed a rip).\n            if !self.threads.iter().any(|s| s.tid == tid) {",
+      "repl": "            // mutate: M15 (an unknown tid is handed a rip).\n            if false && !self.threads.iter().any(|s| s.tid == tid) {"
     }
   ]
 }

@@ -1,0 +1,40 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "--",
+    "patch::"
+  ],
+  "files": {
+    "p": "crates/host/src/patch.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the expected bytes are not compared",
+      "file": "p",
+      "find": "        if let Some(expected) = &write.expect {\n            if &current != expected {",
+      "repl": "        if let Some(expected) = &write.expect {\n            if false && &current != expected {"
+    },
+    {
+      "name": "M2 a thread resuming through a write range is not refused",
+      "file": "p",
+      "find": "            if write.address < resume_to && resume_from < end {",
+      "repl": "            if false && write.address < resume_to && resume_from < end {"
+    },
+    {
+      "name": "M3 a failed later write leaves the earlier ones in place",
+      "file": "p",
+      "find": "    for (address, previous) in applied.rev() {\n        restore(address, previous);\n    }\n    if let Some((address, before)) = partial {",
+      "repl": "    if let Some((address, before)) = partial {"
+    },
+    {
+      "name": "M4 the previous bytes are recorded after the write",
+      "file": "p",
+      "find": "            previous: before.clone(),",
+      "repl": "            previous: write.bytes.clone(),"
+    }
+  ],
+  "note": "M1-M4 are pinned by the four anchored patch tests (wrong expectation, resume window inside the range, rollback, previous bytes); the read-only, empty-writes and syscall-window tests carry no anchor. The boot token recheck after seize (the recycled-pid door) has no fixture and no mutation: pid recycling between open and seize cannot be produced deterministically; it is a recorded gap, not a claim."
+}
