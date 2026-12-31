@@ -26,6 +26,9 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
     "poll",
     "ppoll",
     "clock_getres",
+    "epoll_wait",
+    "epoll_pwait",
+    "epoll_pwait2",
 ];
 
 /// 一个导入的时间 API 在目标进程里的现状。
