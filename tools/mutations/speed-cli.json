@@ -108,7 +108,7 @@
       "repl": "    let _ = &channel;\n    ExitCode::SUCCESS"
     },
     {
-      "name": "M18 a refused attach kills the target it was pointed at",
+      "name": "M20 a refused attach kills the target it was pointed at",
       "file": "m",
       "find": "        Err(err) => {\n            report_failure(&err.to_string());\n            return ExitCode::FAILURE;\n        }\n    };\n    let kotama_host::inject_linux::Injected {",
       "repl": "        Err(err) => {\n            report_failure(&err.to_string());\n            let _ = std::process::Command::new(\"sh\").args([\"-c\", &format!(\"kill -9 {pid}\")]).status();\n            return ExitCode::FAILURE;\n        }\n    };\n    let kotama_host::inject_linux::Injected {"
