@@ -785,8 +785,10 @@ fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
 
 /// B 路线 B4 attach failures: a missing, relative or non-loadable payload is rc 1
 /// with the cause named, and the live `sleep` target the `/bin/sh` attempt was
-/// made on is untouched afterwards. No payload environment is needed for this
-/// test (the three early refusals never reach the payload).
+/// made on is untouched afterwards. Needs no payload environment: `/bin/sh` is
+/// the system shell and the other two payloads do not exist.
+///
+/// mutate: M5 (a null dlopen result is taken as success).
 #[test]
 fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
     let _lane = e2e_lane();
