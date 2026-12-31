@@ -11,8 +11,10 @@
 //! running faster. The wait bodies call the raw `clock_nanosleep` syscall (`clock_getres`
 //! its own raw syscall), never a libc entry the host might redirect back into
 //! them, and allocate nothing. On `EINTR` the remaining real time is reported back in virtual time
-//! (real remaining x factor). `select` / `pselect` / `poll` / `ppoll` timeouts are covered by
-//! [`super::speed_poll`], whose names this module's `lookup` hands on.
+//! (real remaining x factor). The multiplex group's `select` / `pselect` / `poll` / `ppoll`
+//! timeouts are covered by [`super::speed_poll`] and the epoll group's
+//! `epoll_wait` / `epoll_pwait` / `epoll_pwait2` by [`super::speed_epoll`], whose names
+//! this module's `lookup` hands on.
 //! `clock_nanosleep` keeps the C contract of leaving errno alone: the raw
 //! syscall answers through errno, so its entry saves the caller's and puts it
 //! back.

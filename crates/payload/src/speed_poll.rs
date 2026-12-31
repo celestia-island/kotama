@@ -254,7 +254,7 @@ mod imp {
         finish(rc, saved)
     }
 
-    /// The `poll` timeout after scaling: whole milliseconds, truncated, and
+    /// The `poll` / `epoll_wait` / `epoll_pwait` timeout after scaling: whole milliseconds, truncated, and
     /// clamped to the kernel's `int` — under a slowing factor (below 1) the
     /// scaled wait can exceed it, and an unclamped cast would wrap negative
     /// and turn a finite timeout into an infinite one.

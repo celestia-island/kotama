@@ -38,7 +38,7 @@ use crate::HostError;
 /// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
 /// 顺序只影响 [`time_probe`] 的请求名列表；它按名字排序返回，安装按该顺序、
-/// 卸载按逆序进行。`timer_*` 族与条件变量族在后续片。
+/// 卸载按逆序进行。定时器 / 信号 / 条件变量族在后续片。
 pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("clock_gettime", "scale-clock-gettime"),
     ("gettimeofday", "scale-gettimeofday"),

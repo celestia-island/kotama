@@ -208,6 +208,50 @@ mod imp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         }
 
+        /// A zero timeout polls without waiting, and a millisecond under
+        /// factor 10 truncates to zero as well: the epoll family has no floor
+        /// (like poll), and epoll_pwait2's {0, 0} is the same.
+        #[test]
+        fn zero_and_truncated_timeouts_return_at_once() {
+            let _state = locked();
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let ep = Epoll::new();
+            let started = Instant::now();
+            let (rc, errno, events, _) = wait(&ep, 0);
+            assert_eq!(
+                (rc, errno, events),
+                (0, 0, 0),
+                "epoll_wait(0) polls and returns"
+            );
+            let (rc, errno, events, _) = wait(&ep, 1);
+            assert_eq!(
+                (rc, errno, events),
+                (0, 0, 0),
+                "1 ms virtual under factor 10 truncates to zero"
+            );
+            let mut out: libc::epoll_event = unsafe { std::mem::zeroed() };
+            let (rc, errno) =
+                errno_of(|| epoll_pwait_hook(ep.epfd, &mut out, 1, 0, std::ptr::null()));
+            assert_eq!((rc, errno), (0, 0), "epoll_pwait(0) polls and returns");
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let (rc, errno) =
+                errno_of(|| epoll_pwait2_hook(ep.epfd, &mut out, 1, &ts, std::ptr::null()));
+            assert_eq!(
+                (rc, errno),
+                (0, 0),
+                "epoll_pwait2({{0, 0}}) polls and returns"
+            );
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "a zero timeout did not wait: {:?}",
+                started.elapsed()
+            );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
         /// mutate: M70 (the epoll body names are swapped)
         #[test]
         fn the_epoll_bodies_resolve_by_name_and_through_the_chain() {
@@ -358,6 +402,10 @@ mod imp {
                 libc::timespec {
                     tv_sec: -1,
                     tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: -5,
                 },
             ];
             for ts in bad {
