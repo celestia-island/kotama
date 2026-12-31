@@ -30,7 +30,7 @@ mod imp {
             "scale-clock-nanosleep" => Some(clock_nanosleep_hook as *const () as usize as u64),
             "scale-clock-getres" => Some(clock_getres_hook as *const () as usize as u64),
             "scale-vdso-clock-getres" => Some(vdso_clock_getres_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_poll::lookup(other),
         }
     }
 

@@ -1,0 +1,68 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_poll"
+  ],
+  "files": {
+    "p": "crates/payload/src/speed_poll.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M50 the timeout is not scaled",
+      "file": "p",
+      "find": "        ((requested_ns.max(0) as f64 / factor) as i64).max(0)",
+      "repl": "        let _ = factor;\n        requested_ns.max(0)"
+    },
+    {
+      "name": "M51 the remaining time is reported in real time",
+      "file": "p",
+      "find": "        (real_remaining_ns.max(0) as f64 * factor) as i64",
+      "repl": "        let _ = factor;\n        real_remaining_ns.max(0)"
+    },
+    {
+      "name": "M52 the multiplex body names are swapped",
+      "file": "p",
+      "find": "            \"scale-select\" => Some(select_hook as *const () as usize as u64),\n            \"scale-pselect\" => Some(pselect_hook as *const () as usize as u64),",
+      "repl": "            \"scale-select\" => Some(pselect_hook as *const () as usize as u64),\n            \"scale-pselect\" => Some(select_hook as *const () as usize as u64),"
+    },
+    {
+      "name": "M53 the pselect sigmask is handed to the kernel with glibc's sigset size",
+      "file": "p",
+      "find": "            // mutate: M53 (the sigmask is handed to the kernel with glibc's sigset size)\n            bytes: if sigmask.is_null() {\n                0\n            } else {\n                KERNEL_SIGSET_BYTES\n            },",
+      "repl": "            // mutate: M53 (the sigmask is handed to the kernel with glibc's sigset size)\n            bytes: if sigmask.is_null() {\n                0\n            } else {\n                std::mem::size_of::<libc::sigset_t>()\n            },"
+    },
+    {
+      "name": "M54 a negative timeout is scaled instead of refused",
+      "file": "p",
+      "find": "        if requested.tv_sec < 0 || requested.tv_usec < 0 {",
+      "repl": "        if false && (requested.tv_sec < 0 || requested.tv_usec < 0) {"
+    },
+    {
+      "name": "M55 the sleep family's one-millisecond floor is applied to multiplex timeouts",
+      "file": "p",
+      "find": "        ((requested_ns.max(0) as f64 / factor) as i64).max(0)",
+      "repl": "        ((requested_ns.max(0) as f64 / factor) as i64).max(1_000_000)"
+    },
+    {
+      "name": "M56 select's timeout is handed to the kernel in virtual units",
+      "file": "p",
+      "find": "        let mut scaled = ns_to_timeval(scaled_timeout_ns(requested_ns, factor));",
+      "repl": "        let mut scaled = ns_to_timeval(requested_ns);"
+    },
+    {
+      "name": "M57 an infinite poll timeout is scaled instead of handed through",
+      "file": "p",
+      "find": "        let effective = if timeout < 0 {",
+      "repl": "        let effective = if false && timeout < 0 {"
+    },
+    {
+      "name": "M58 the ppoll sigmask is handed with glibc's sigset size",
+      "file": "p",
+      "find": "                // mutate: M58 (ppoll's sigmask is handed with glibc's sigset size)\n                KERNEL_SIGSET_BYTES,",
+      "repl": "                // mutate: M58 (ppoll's sigmask is handed with glibc's sigset size)\n                std::mem::size_of::<libc::sigset_t>(),"
+    }
+  ]
+}

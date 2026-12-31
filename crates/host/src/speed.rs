@@ -32,7 +32,8 @@ use crate::wire;
 use crate::HostError;
 
 /// 可缩放的时间 API 与载荷里 C ABI 钩子体名的对应表：读组三只时钟 + 等待组
-/// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`，共享载荷里的同一份缩放状态——等待按 `请求 / factor`
+/// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres` + 多路复用组 `poll` / `ppoll` /
+/// `select` / `pselect`（2026-12-31，K5 S2-B1——超时按 `请求 / factor` 缩放、不设 1ms 下限），共享载荷里的同一份缩放状态——等待按 `请求 / factor`
 /// 真实耗时，所以程序「睡 50ms 再读自己的时钟」看到的仍是 50ms，只是墙钟走了
 /// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
@@ -48,6 +49,11 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("sleep", "scale-sleep"),
     ("clock_nanosleep", "scale-clock-nanosleep"),
     ("clock_getres", "scale-clock-getres"),
+    // mutate: M11 (the table drops the multiplex group's poll row).
+    ("poll", "scale-poll"),
+    ("ppoll", "scale-ppoll"),
+    ("select", "scale-select"),
+    ("pselect", "scale-pselect"),
 ];
 
 /// 已安装的一处时间 API 钩子摘要。
@@ -695,6 +701,10 @@ mod tests {
                 ("sleep", "scale-sleep"),
                 ("clock_nanosleep", "scale-clock-nanosleep"),
                 ("clock_getres", "scale-clock-getres"),
+                ("poll", "scale-poll"),
+                ("ppoll", "scale-ppoll"),
+                ("select", "scale-select"),
+                ("pselect", "scale-pselect"),
             ]
         );
         // The probe's default list carries the one phase-two name a target can

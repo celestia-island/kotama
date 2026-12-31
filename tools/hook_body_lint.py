@@ -66,6 +66,10 @@ SPEED_HOOKS = [
     ("crates/payload/src/speed_wait.rs", 'fn clock_nanosleep_scaled('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_getres_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn vdso_clock_getres_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn select_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn pselect_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn poll_hook('),
+    ("crates/payload/src/speed_poll.rs", 'pub(crate) extern "C" fn ppoll_hook('),
 ]
 HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
 
