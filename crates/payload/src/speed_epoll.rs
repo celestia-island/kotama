@@ -216,6 +216,10 @@ mod imp {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             let ep = Epoll::new();
+            // The millisecond helper itself has no floor: 0 and 1 ms virtual
+            // under factor 10 both scale to zero milliseconds.
+            assert_eq!(crate::speed_poll::scaled_poll_ms(0, 10.0), 0);
+            assert_eq!(crate::speed_poll::scaled_poll_ms(1, 10.0), 0);
             let started = Instant::now();
             let (rc, errno, events, _) = wait(&ep, 0);
             assert_eq!(
