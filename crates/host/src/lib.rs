@@ -48,7 +48,7 @@ pub mod time_probe;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod uds;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod vdso;
 #[cfg(target_os = "windows")]
 mod windows;

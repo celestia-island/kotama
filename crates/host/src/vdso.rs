@@ -1,15 +1,16 @@
-//! vDSO 的内存 dynsym 解析（Linux，只读）：把 `[vdso]` 映射读成字节，按 ELF
+//! vDSO 的内存 dynsym 解析（Linux x86_64，只读）：把 `[vdso]` 映射读成字节，按 ELF64
 //! 程序头 + `PT_DYNAMIC` + dynsym 解出每个在节里定义的符号的运行时地址与大小。
 //!
-//! 为什么读内存而不是读 `/proc/self/vdso` 或磁盘：目标进程的 vDSO 是内核按进程映射
-//! 的，没有可用的磁盘文件；动态段里的指针也不一定被重定位（x86_64 直接保留链接期
-//! 的 vaddr）。这里只信目标内存里的字节与程序头，不依赖节表。
+//! 范围：只支持 Linux x86_64 的 `[vdso]`（ELF64 小端）；ELF32、大端或非 ELF 镜像按名
+//! 报错。刻意不复用 `time_probe` 的 GOT 扫描或 `kotama_image::dynamic_info`——前者只看
+//! 重定位表，后者只报导入名，都不给出 dynsym 的符号值/大小；这里按程序头重新走一遍
+//! `PT_DYNAMIC`（不依赖节表；vDSO 没有可读的磁盘文件）。
 //!
-//! 只支持 `PT_LOAD` + `PT_DYNAMIC` 的小端/大端 ELF32/ELF64；符号数取自
-//! `DT_HASH` 的 `nchain`，没有 `DT_HASH` 时退到 `DT_GNU_HASH` 的链尾。`SHN_UNDEF`
-//! 与 `SHN_ABS`/`SHN_COMMON` 等特殊节索引的符号不返回（它们不是映射里的函数）。
+//! 为什么读内存而不是磁盘：目标进程的 vDSO 是内核按进程映射的；动态段里的指针也不
+//! 一定被重定位（x86_64 直接保留链接期的 vaddr），所以指针同时按链接期 vaddr 与已加
+//! 基址的运行期地址两种形状解释。
 
-#![cfg(target_os = "linux")]
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use crate::{HostError, TargetProcess};
 
@@ -19,7 +20,7 @@ const MAX_VDSO_BYTES: u64 = 4 * 1024 * 1024;
 /// vDSO dynsym 里的一个已定义符号。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct VdsoSymbol {
-    /// 符号名（dynstr 里的原样字符串）。
+    /// 符号名（dynstr 字节按 UTF-8 有损解码）。
     pub name: String,
     /// 符号的运行期地址（目标进程里的绝对地址）。
     pub address: u64,
@@ -36,25 +37,22 @@ pub struct VdsoImage {
     pub base: u64,
     /// `[vdso]` 映射的结束地址（不含）。
     pub end: u64,
-    /// 已定义符号，按名字 / 地址 / 大小排序。
+    /// 已定义符号，按名字再按地址升序（同键保留 dynsym 表内的顺序）。
     pub symbols: Vec<VdsoSymbol>,
 }
 
 /// 解析目标进程 `[vdso]` 的内存 dynsym（只读）。
 ///
-/// `[vdso]` 不在目标里时返回 `Ok(None)`；读 maps / 内存失败或镜像不合法返回 `Err`。
+/// `[vdso]` 不在目标里时返回 `Ok(None)`。
 ///
 /// # Errors
-/// 读 maps 或内存失败；`[vdso]` 映射大小不合理；镜像不是 ELF、没有
-/// `PT_DYNAMIC`、没有可据以定界的哈希表、字符串表或符号表越界。
+/// 读 maps / 内存失败返回该调用自身的 `HostError`；`[vdso]` 映射大小不合理、或镜像不
+/// 是合法的 ELF64 小端 vDSO（缺 `PT_DYNAMIC`、缺哈希表、表越界）时包为
+/// `HostError::Inject`。
 pub fn vdso_symbols(process: &TargetProcess) -> Result<Option<VdsoImage>, HostError> {
     let maps = process.maps_text()?;
     let entries = crate::parse_maps(&maps);
-    let range = entries
-        .iter()
-        .filter(|entry| entry.path == "[vdso]")
-        .map(|entry| (entry.start, entry.end))
-        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)));
+    let range = vdso_range(&entries);
     let Some((base, end)) = range else {
         return Ok(None);
     };
@@ -79,12 +77,22 @@ pub fn vdso_symbols(process: &TargetProcess) -> Result<Option<VdsoImage>, HostEr
         })
 }
 
+/// maps 里 `[vdso]` 映射的并集区间；没有就是 `None`。
+fn vdso_range(entries: &[crate::MapEntry]) -> Option<(u64, u64)> {
+    entries
+        .iter()
+        .filter(|entry| entry.path == "[vdso]")
+        .map(|entry| (entry.start, entry.end))
+        .reduce(|acc, next| (acc.0.min(next.0), acc.1.max(next.1)))
+}
+
 /// 把映射内的虚拟地址（或已被 loader 加过基址的运行期地址）归一成 `data` 下标。
 ///
 /// `data[i]` 对应运行时虚拟地址 `base + i`，即链接期 vaddr `lowest_vaddr + i`。
 fn image_index(value: u64, base: u64, lowest_vaddr: u64, len: usize) -> Option<usize> {
-    let vaddr = if value >= base && value < base.checked_add(len as u64)? {
-        value - base + lowest_vaddr
+    let limit = base.checked_add(u64::try_from(len).ok()?)?;
+    let vaddr = if value >= base && value < limit {
+        value.checked_sub(base)?.checked_add(lowest_vaddr)?
     } else {
         value
     };
@@ -102,78 +110,63 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
     if &header[..4] != b"\x7fELF" {
         return Err(malformed("no ELF magic"));
     }
-    let class = header[4];
-    if class != 1 && class != 2 {
-        return Err(malformed("ELF class is neither 32 nor 64"));
+    if header[4] != 2 {
+        return Err(malformed("ELF class is not 64"));
     }
-    let little = match header[5] {
-        1 => true,
-        2 => false,
-        _ => return Err(malformed("unknown ELF data encoding")),
-    };
+    if header[5] != 1 {
+        return Err(malformed("ELF data encoding is not little-endian"));
+    }
     let u16_at = |at: usize| -> Result<u16, String> {
+        let end = at
+            .checked_add(2)
+            .ok_or_else(|| malformed("16-bit field offset overflows"))?;
         let raw = data
-            .get(at..at + 2)
+            .get(at..end)
             .ok_or_else(|| malformed("16-bit field lies outside the image"))?;
-        Ok(if little {
-            u16::from_le_bytes([raw[0], raw[1]])
-        } else {
-            u16::from_be_bytes([raw[0], raw[1]])
-        })
+        Ok(u16::from_le_bytes([raw[0], raw[1]]))
     };
     let u32_at = |at: usize| -> Result<u32, String> {
+        let end = at
+            .checked_add(4)
+            .ok_or_else(|| malformed("32-bit field offset overflows"))?;
         let raw = data
-            .get(at..at + 4)
+            .get(at..end)
             .ok_or_else(|| malformed("32-bit field lies outside the image"))?;
-        Ok(if little {
-            u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]])
-        } else {
-            u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
-        })
+        Ok(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
     };
     let u64_at = |at: usize| -> Result<u64, String> {
+        let end = at
+            .checked_add(8)
+            .ok_or_else(|| malformed("64-bit field offset overflows"))?;
         let raw = data
-            .get(at..at + 8)
+            .get(at..end)
             .ok_or_else(|| malformed("64-bit field lies outside the image"))?;
-        Ok(if little {
-            u64::from_le_bytes(raw.try_into().unwrap())
-        } else {
-            u64::from_be_bytes(raw.try_into().unwrap())
-        })
+        Ok(u64::from_le_bytes(raw.try_into().unwrap()))
     };
-    let (phoff, phentsize, phnum) = if class == 1 {
-        (
-            u64::from(u32_at(0x1c)?),
-            usize::from(u16_at(0x2a)?),
-            usize::from(u16_at(0x2c)?),
-        )
-    } else {
-        (
-            u64_at(0x20)?,
-            usize::from(u16_at(0x36)?),
-            usize::from(u16_at(0x38)?),
-        )
-    };
-    if phnum > 0 && phentsize == 0 {
-        return Err(malformed("program header entry size is zero"));
+    let phoff =
+        usize::try_from(u64_at(0x20)?).map_err(|_| malformed("program header offset overflows"))?;
+    let phentsize = usize::from(u16_at(0x36)?);
+    let phnum = usize::from(u16_at(0x38)?);
+    if phnum > 0 && phentsize < 56 {
+        return Err(malformed("program header entry size is too small"));
     }
-    let phoff = usize::try_from(phoff).map_err(|_| malformed("program header offset overflows"))?;
+    let phdr_end = phoff
+        .checked_add(
+            phnum
+                .checked_mul(phentsize)
+                .ok_or_else(|| malformed("program header table overflows"))?,
+        )
+        .ok_or_else(|| malformed("program header table overflows"))?;
+    if phdr_end > data.len() {
+        return Err(malformed("program header table lies outside the image"));
+    }
     let mut lowest_vaddr: Option<u64> = None;
     let mut dynamic: Option<(u64, u64)> = None;
     for index in 0..phnum {
-        let at = phoff
-            .checked_add(
-                index
-                    .checked_mul(phentsize)
-                    .ok_or_else(|| malformed("program header table overflows"))?,
-            )
-            .ok_or_else(|| malformed("program header table overflows"))?;
+        let at = phoff + index * phentsize;
         let kind = u32_at(at)?;
-        let (vaddr, filesz) = if class == 1 {
-            (u64::from(u32_at(at + 8)?), u64::from(u32_at(at + 0x10)?))
-        } else {
-            (u64_at(at + 0x10)?, u64_at(at + 0x20)?)
-        };
+        let vaddr = u64_at(at + 0x10)?;
+        let filesz = u64_at(at + 0x20)?;
         if kind == 1 {
             lowest_vaddr = Some(lowest_vaddr.map_or(vaddr, |low| low.min(vaddr)));
         } else if kind == 2 {
@@ -185,20 +178,24 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
         dynamic.ok_or_else(|| malformed("no PT_DYNAMIC segment"))?;
     let dynamic_at = image_index(dynamic_vaddr, base, lowest_vaddr, data.len())
         .ok_or_else(|| malformed("PT_DYNAMIC lies outside the image"))?;
-    let dynamic_ent = if class == 1 { 8usize } else { 16usize };
     let dynamic_count = usize::try_from(dynamic_size)
         .map_err(|_| malformed("dynamic segment size overflows"))?
-        / dynamic_ent;
+        / 16;
+    let dynamic_end = dynamic_at
+        .checked_add(
+            dynamic_count
+                .checked_mul(16)
+                .ok_or_else(|| malformed("dynamic segment overflows"))?,
+        )
+        .ok_or_else(|| malformed("dynamic segment overflows"))?;
+    if dynamic_end > data.len() {
+        return Err(malformed("dynamic segment lies outside the image"));
+    }
     let mut tags: Vec<(u64, u64)> = Vec::new();
     for index in 0..dynamic_count {
-        let at = dynamic_at
-            .checked_add(index * dynamic_ent)
-            .ok_or_else(|| malformed("dynamic segment overflows"))?;
-        let (tag, value) = if class == 1 {
-            (u64::from(u32_at(at)?), u64::from(u32_at(at + 4)?))
-        } else {
-            (u64_at(at)?, u64_at(at + 8)?)
-        };
+        let at = dynamic_at + index * 16;
+        let tag = u64_at(at)?;
+        let value = u64_at(at + 8)?;
         if tag == 0 {
             break;
         }
@@ -222,12 +219,11 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
         .checked_add(strsz)
         .filter(|end| *end <= data.len())
         .ok_or_else(|| malformed("string table extends past the image"))?;
-    let default_syment = if class == 1 { 16usize } else { 24usize };
     let syment = match tag_value(0xb) {
-        None => default_syment,
+        None => 24usize,
         Some(size) => {
             let size = usize::try_from(size).map_err(|_| malformed("DT_SYMENT overflows"))?;
-            if size < default_syment {
+            if size < 24 {
                 return Err(malformed("DT_SYMENT is shorter than a symbol entry"));
             }
             size
@@ -244,25 +240,37 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
         let nbuckets = u32_at(gnu_at)? as usize;
         let symoffset = u32_at(gnu_at + 4)? as usize;
         let bloom_size = u32_at(gnu_at + 8)? as usize;
-        let bloom_word = if class == 2 { 8usize } else { 4usize };
         let bucket_at = gnu_at
             .checked_add(16)
-            .and_then(|at| at.checked_add(bloom_size.checked_mul(bloom_word)?))
+            .and_then(|at| at.checked_add(bloom_size.checked_mul(8)?))
             .ok_or_else(|| malformed("GNU hash bloom filter overflows"))?;
         let mut last_bucket = 0usize;
         for bucket in 0..nbuckets {
-            let value = u32_at(bucket_at + bucket * 4)? as usize;
+            let offset = bucket_at
+                .checked_add(
+                    bucket
+                        .checked_mul(4)
+                        .ok_or_else(|| malformed("GNU hash buckets overflow"))?,
+                )
+                .ok_or_else(|| malformed("GNU hash buckets overflow"))?;
+            let value = u32_at(offset)? as usize;
             last_bucket = last_bucket.max(value);
         }
         if last_bucket < symoffset {
             symoffset
         } else {
             let chains_at = bucket_at
-                .checked_add(nbuckets * 4)
+                .checked_add(
+                    nbuckets
+                        .checked_mul(4)
+                        .ok_or_else(|| malformed("GNU hash buckets overflow"))?,
+                )
                 .ok_or_else(|| malformed("GNU hash buckets overflow"))?;
             let mut symbol = last_bucket;
             loop {
-                let chain = symbol - symoffset;
+                let chain = symbol
+                    .checked_sub(symoffset)
+                    .ok_or_else(|| malformed("GNU hash bucket is below symoffset"))?;
                 let offset = chains_at
                     .checked_add(
                         chain
@@ -270,6 +278,7 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
                             .ok_or_else(|| malformed("GNU hash chain overflows"))?,
                     )
                     .ok_or_else(|| malformed("GNU hash chain overflows"))?;
+                // mutate: M7 (the GNU hash chain tail is off by one).
                 if u32_at(offset)? & 1 != 0 {
                     break symbol + 1;
                 }
@@ -283,27 +292,30 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
             "no DT_HASH or DT_GNU_HASH to bound the symbol table",
         ));
     };
+    let symtab_end = symtab_at
+        .checked_add(
+            count
+                .checked_mul(syment)
+                .ok_or_else(|| malformed("symbol table overflows"))?,
+        )
+        .ok_or_else(|| malformed("symbol table overflows"))?;
+    if symtab_end > data.len() {
+        return Err(malformed("symbol table extends past the image"));
+    }
     let mut symbols = Vec::new();
     for index in 1..count {
-        let at = symtab_at
-            .checked_add(
-                index
-                    .checked_mul(syment)
-                    .ok_or_else(|| malformed("symbol table overflows"))?,
-            )
-            .ok_or_else(|| malformed("symbol table overflows"))?;
+        let at = symtab_at + index * syment;
         let name_offset = u32_at(at)? as usize;
-        let info = *data
-            .get(at + if class == 1 { 12 } else { 4 })
-            .ok_or_else(|| malformed("symbol entry lies outside the image"))?;
-        let shndx = u16_at(at + if class == 1 { 14 } else { 6 })?;
-        let (value, size) = if class == 1 {
-            (u64::from(u32_at(at + 4)?), u64::from(u32_at(at + 8)?))
-        } else {
-            (u64_at(at + 8)?, u64_at(at + 16)?)
-        };
-        // mutate: M4 (undefined and special-section symbols are returned too).
-        if shndx == 0 || shndx >= 0xff00 {
+        let info = data[at + 4];
+        let shndx = u16_at(at + 6)?;
+        let value = u64_at(at + 8)?;
+        let size = u64_at(at + 16)?;
+        // mutate: M4 (undefined symbols are returned too).
+        if shndx == 0 {
+            continue;
+        }
+        // mutate: M8 (special-section symbols are returned too).
+        if shndx >= 0xff00 {
             continue;
         }
         let name_start = strtab_at
@@ -340,14 +352,10 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
         });
     }
     // mutate: M5 (symbols are returned in descending name order).
-    symbols.sort_by(|a, b| {
-        a.name
-            .cmp(&b.name)
-            .then(a.address.cmp(&b.address))
-            .then(a.size.cmp(&b.size))
-    });
+    symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
     Ok(symbols)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,14 +372,14 @@ mod tests {
         image[at..at + 8].copy_from_slice(&value.to_le_bytes());
     }
 
-    /// 一张最小 ELF64 vDSO 镜像：没有节头，PT_LOAD vaddr 非 0；dynsym 含函数、
-    /// 别名、未定义、ABS 与一个对象符号。`gnu_hash` 为真时用 DT_GNU_HASH 而不是
-    /// DT_HASH 定界。
-    fn synthetic_vdso(lowest_vaddr: u64, gnu_hash: bool) -> Vec<u8> {
+    /// 一张最小 ELF64 小端 vDSO 镜像：没有节头，PT_LOAD vaddr 非 0；dynsym 含函数、
+    /// 别名、重复名、未定义、ABS 与一个对象符号。`gnu_hash` 为真时用 DT_GNU_HASH
+    /// 而不是 DT_HASH 定界；`rebased` 给出时动态段指针是已加基址的运行期地址。
+    fn synthetic_vdso(lowest_vaddr: u64, gnu_hash: bool, rebased: Option<u64>) -> Vec<u8> {
         const DYN_OFF: usize = 0x100;
         const DYN_ENTRIES: usize = 6;
         const SYM_OFF: usize = 0x160;
-        const SYM_COUNT: usize = 6;
+        const SYM_COUNT: usize = 7;
         const STR_OFF: usize = SYM_OFF + SYM_COUNT * 24;
         let mut strings = vec![0u8];
         let mut add_name = |name: &str| {
@@ -387,7 +395,7 @@ mod tests {
         let data_name = add_name("data_blob");
         let table_off = (STR_OFF + strings.len() + 3) & !3;
         let table_len = if gnu_hash {
-            16 + 8 + 4 + 5 * 4
+            16 + 8 + 4 + (SYM_COUNT - 1) * 4
         } else {
             8 + 4 + SYM_COUNT * 4
         };
@@ -418,11 +426,15 @@ mod tests {
         put_u64(&mut image, dyn_phdr + 16, lowest_vaddr + DYN_OFF as u64);
         put_u64(&mut image, dyn_phdr + 32, (DYN_ENTRIES * 16) as u64);
         put_u64(&mut image, dyn_phdr + 40, (DYN_ENTRIES * 16) as u64);
+        let pointer = |offset: usize| match rebased {
+            Some(base) => base + offset as u64,
+            None => lowest_vaddr + offset as u64,
+        };
         let hash_tag = if gnu_hash { 0x6fff_fef5u64 } else { 4 };
         let tags = [
-            (hash_tag, lowest_vaddr + table_off as u64),
-            (5, lowest_vaddr + STR_OFF as u64),
-            (6, lowest_vaddr + SYM_OFF as u64),
+            (hash_tag, pointer(table_off)),
+            (5, pointer(STR_OFF)),
+            (6, pointer(SYM_OFF)),
             (0xa, strings.len() as u64),
             (0xb, 24),
             (0, 0),
@@ -444,17 +456,18 @@ mod tests {
         add_symbol(1, clock_name, 0x12, 1, lowest_vaddr + 0x80, 16);
         add_symbol(2, vdso_clock_name, 0x12, 1, lowest_vaddr + 0x80, 16);
         add_symbol(3, undef_name, 0x12, 0, 0, 0);
-        add_symbol(4, abs_name, 0x10, 0xfff1, 0, 0);
+        add_symbol(4, abs_name, 0x12, 0xfff1, lowest_vaddr + 0x80, 16);
         add_symbol(5, data_name, 0x11, 1, lowest_vaddr + 0xc0, 8);
+        add_symbol(6, clock_name, 0x12, 1, lowest_vaddr + 0x90, 8);
         image[STR_OFF..STR_OFF + strings.len()].copy_from_slice(&strings);
         if gnu_hash {
             put_u32(&mut image, table_off, 1);
             put_u32(&mut image, table_off + 4, 1);
             put_u32(&mut image, table_off + 8, 1);
             put_u32(&mut image, table_off + 12, 0);
-            put_u32(&mut image, table_off + 16 + 8, 5);
+            put_u32(&mut image, table_off + 16 + 8, (SYM_COUNT - 1) as u32);
             let chains = table_off + 16 + 8 + 4;
-            put_u32(&mut image, chains + 4 * 4, 1);
+            put_u32(&mut image, chains + (SYM_COUNT - 2) * 4, 1);
         } else {
             put_u32(&mut image, table_off, 1);
             put_u32(&mut image, table_off + 4, SYM_COUNT as u32);
@@ -463,48 +476,85 @@ mod tests {
     }
 
     /// 解析按程序头 + PT_DYNAMIC 走（没有节头也能读）：符号数由 DT_HASH 的
-    /// nchain（或 DT_GNU_HASH 的链尾）定界，SHN_UNDEF / SHN_ABS 不返回，地址按
-    /// 最低 vaddr 与运行时 base 归一，结果按名字升序。
+    /// nchain（或 DT_GNU_HASH 的链尾）定界；SHN_UNDEF 与 SHN_ABS 不返回；地址按
+    /// 最低 vaddr 与运行时 base 归一；链接期 vaddr 与已加基址的运行期指针都接受；
+    /// 结果按名字再按地址升序（重复名按地址）。
     ///
     /// mutate: M1 (address not rebased) / M2 (lowest vaddr not subtracted) /
-    /// M3 (count ignores DT_HASH nchain) / M4 (special symbols returned) /
+    /// M3 (count ignores DT_HASH nchain) / M4 (undefined symbols returned) /
     /// M5 (symbols sorted descending) / M6 (all symbols reported as functions) /
-    /// M7 (GNU hash chain tail off by one).
+    /// M7 (GNU hash chain tail off by one) / M8 (special-section symbols returned).
     #[test]
-    fn a_vdso_image_parses_for_both_hash_tables() {
+    fn a_vdso_image_parses_for_both_hash_tables_and_pointer_shapes() {
         let base = 0x7f00_1000_0000u64;
         let lowest = 0x4000u64;
         for gnu_hash in [false, true] {
-            let image = synthetic_vdso(lowest, gnu_hash);
-            let symbols = parse_image(&image, base).expect("parses");
-            let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
-            assert_eq!(
-                names,
-                vec!["__vdso_clock_gettime", "clock_gettime", "data_blob"]
-            );
-            for (index, symbol) in symbols.iter().enumerate() {
-                if index < 2 {
-                    assert_eq!(symbol.address, base + 0x80, "{symbol:?}");
-                    assert_eq!(symbol.size, 16);
-                    assert!(symbol.is_function);
-                } else {
-                    assert_eq!(symbol.address, base + 0xc0);
-                    assert_eq!(symbol.size, 8);
-                    assert!(!symbol.is_function);
+            for rebased in [None, Some(base)] {
+                let image = synthetic_vdso(lowest, gnu_hash, rebased);
+                let symbols = parse_image(&image, base).expect("parses");
+                let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+                assert_eq!(
+                    names,
+                    vec![
+                        "__vdso_clock_gettime",
+                        "clock_gettime",
+                        "clock_gettime",
+                        "data_blob"
+                    ]
+                );
+                let expected = [
+                    ("__vdso_clock_gettime", 0x80, 16, true),
+                    ("clock_gettime", 0x80, 16, true),
+                    ("clock_gettime", 0x90, 8, true),
+                    ("data_blob", 0xc0, 8, false),
+                ];
+                for (symbol, (name, offset, size, is_function)) in symbols.iter().zip(expected) {
+                    assert_eq!(symbol.name, name);
+                    assert_eq!(symbol.address, base + offset, "{symbol:?}");
+                    assert_eq!(symbol.size, size);
+                    assert_eq!(symbol.is_function, is_function, "{symbol:?}");
                 }
             }
         }
     }
 
-    /// 不是 ELF、截断、或没有 PT_DYNAMIC 的字节按名报错，不猜。
+    /// 不是 ELF、类/字节序不对、截断、没有 PT_DYNAMIC / 哈希表、表项过小都按名报错，
+    /// 不猜。
     #[test]
-    fn a_malformed_vdso_is_refused() {
-        assert!(parse_image(b"not an elf", 0x1000).is_err());
-        let image = synthetic_vdso(0, false);
-        assert!(parse_image(&image[..0x30], 0x1000).is_err());
-        let mut no_dynamic = synthetic_vdso(0, false);
+    fn a_malformed_vdso_is_refused_by_name() {
+        let err = parse_image(b"short", 0x1000).expect_err("short");
+        assert!(err.contains("shorter than an ELF header"), "{err}");
+        let junk = vec![0u8; 0x40];
+        let err = parse_image(&junk, 0x1000).expect_err("junk");
+        assert!(err.contains("no ELF magic"), "{err}");
+        let mut image = synthetic_vdso(0, false, None);
+        let err = parse_image(&image[..0x30], 0x1000).expect_err("truncated");
+        assert!(err.contains("shorter than an ELF header"), "{err}");
+        let mut class = synthetic_vdso(0, false, None);
+        class[4] = 1;
+        let err = parse_image(&class, 0x1000).expect_err("class");
+        assert!(err.contains("ELF class is not 64"), "{err}");
+        let mut endian = synthetic_vdso(0, false, None);
+        endian[5] = 2;
+        let err = parse_image(&endian, 0x1000).expect_err("endian");
+        assert!(err.contains("not little-endian"), "{err}");
+        let mut no_dynamic = synthetic_vdso(0, false, None);
         put_u32(&mut no_dynamic, 0x40 + 56, 0);
-        assert!(parse_image(&no_dynamic, 0x1000).is_err());
+        let err = parse_image(&no_dynamic, 0x1000).expect_err("no dynamic");
+        assert!(err.contains("no PT_DYNAMIC"), "{err}");
+        let mut no_hash = synthetic_vdso(0, false, None);
+        put_u64(&mut no_hash, 0x100, 0xdead_beef);
+        let err = parse_image(&no_hash, 0x1000).expect_err("no hash");
+        assert!(err.contains("DT_HASH or DT_GNU_HASH"), "{err}");
+        let mut small_header = synthetic_vdso(0, false, None);
+        put_u16(&mut small_header, 0x36, 32);
+        let err = parse_image(&small_header, 0x1000).expect_err("small phdr");
+        assert!(err.contains("entry size is too small"), "{err}");
+        let mut far_phoff = synthetic_vdso(0, false, None);
+        put_u64(&mut far_phoff, 0x20, u64::MAX);
+        let err = parse_image(&far_phoff, 0x1000).expect_err("far phoff");
+        assert!(err.contains("program header table overflows"), "{err}");
+        let _ = &mut image;
     }
 
     /// 运行中进程的 [vdso] 解析出四只时间函数，地址落在映射内、大小非零，
@@ -564,8 +614,8 @@ mod tests {
             &["-c", "import time; time.time(); time.sleep(60)"],
         );
         let process = TargetProcess::open(child.pid()).expect("open python");
-        let probe = crate::time_probe::time_probe(&process, &["time"]).expect("probe");
-        let time = probe
+        let time_probe = crate::time_probe::time_probe(&process, &["time"]).expect("probe");
+        let time = time_probe
             .apis
             .iter()
             .find(|api| api.name == "time")

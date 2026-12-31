@@ -3,7 +3,8 @@
     "-p",
     "kotama-host",
     "--lib",
-    "vdso"
+    "--",
+    "vdso::"
   ],
   "files": {
     "v": "crates/host/src/vdso.rs"
@@ -29,16 +30,16 @@
       "repl": "        1usize"
     },
     {
-      "name": "M4 undefined and special-section symbols are returned too",
+      "name": "M4 undefined symbols are returned too",
       "file": "v",
-      "find": "        if shndx == 0 || shndx >= 0xff00 {",
-      "repl": "        if shndx >= 0xff00 {"
+      "find": "        if shndx == 0 {\n            continue;\n        }",
+      "repl": "        if false && shndx == 0 {\n            continue;\n        }"
     },
     {
       "name": "M5 symbols are returned in descending name order",
       "file": "v",
-      "find": "    symbols.sort_by(|a, b| {\n        a.name\n            .cmp(&b.name)\n            .then(a.address.cmp(&b.address))\n            .then(a.size.cmp(&b.size))\n    });",
-      "repl": "    symbols.sort_by(|a, b| {\n        b.name\n            .cmp(&a.name)\n            .then(b.address.cmp(&a.address))\n            .then(b.size.cmp(&a.size))\n    });"
+      "find": "    symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));",
+      "repl": "    symbols.sort_by(|a, b| b.name.cmp(&a.name).then(b.address.cmp(&a.address)));"
     },
     {
       "name": "M6 every defined symbol is reported as a function",
@@ -51,7 +52,13 @@
       "file": "v",
       "find": "                    break symbol + 1;",
       "repl": "                    break symbol;"
+    },
+    {
+      "name": "M8 special-section symbols are returned too",
+      "file": "v",
+      "find": "        if shndx >= 0xff00 {\n            continue;\n        }",
+      "repl": "        if false && shndx >= 0xff00 {\n            continue;\n        }"
     }
   ],
-  "note": "M1-M2 pin the address arithmetic, M3 the DT_HASH nchain count, M4 the SHN_UNDEF/SHN_ABS filter, M5 the deterministic ordering, M6 the function flag, M7 the DT_GNU_HASH chain walk."
+  "note": "M1-M2 pin the address arithmetic, M3 the DT_HASH nchain count, M4 the SHN_UNDEF drop, M8 the special-section drop, M5 the deterministic ordering, M6 the function flag, M7 the DT_GNU_HASH chain walk. The ELF32/big-endian shapes are refused by class/encoding and pinned in the malformed-image test."
 }
