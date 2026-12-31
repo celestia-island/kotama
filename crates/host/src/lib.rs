@@ -27,6 +27,12 @@ pub mod launch;
 /// data plus the `AddressSpace` it reads from); building one needs the Linux
 /// maps view, and every constructor here is gated on it.
 pub mod live_elf;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub mod patch;
 #[cfg(target_os = "windows")]
 pub mod pipe;
 pub mod pointer;
@@ -1856,6 +1862,21 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
+        /// 把一个 `volatile` 标志与一段 `MAP_SHARED` 只读映射的地址依次打到 stdout 前两行、然后轮询
+        /// 标志：停全线程把标志写成 1，靶子放开后自己退出 7；只读共享映射读得出、写不进，
+        /// 供「后一处写失败回滚前一处」使用。stdout 由调用方接管道读地址。
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        pub(crate) fn patch_flag_path() -> Option<std::path::PathBuf> {
+            patch_probe_path("patch-flag", b"#include <stdio.h>\n#include <unistd.h>\n#include <sys/mman.h>\n#include <fcntl.h>\nvolatile int kotama_flag = 0;\nint main(void) { printf(\"%lx\\n\", (unsigned long)(void *)&kotama_flag); int fd = open(\"/dev/zero\", O_RDONLY); void *ro = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0); printf(\"%lx\\n\", (unsigned long)ro); fflush(stdout); while (!kotama_flag) usleep(1000); return 7; }\n")
+        }
+
+        /// 一个只自旋的靶子：把自旋函数的地址打到 stdout 第一行然后永不停歇地空转——
+        /// 停住时 `rip` 就在循环里，供「线程正在被写字节里执行」的拒绝路径使用。
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        pub(crate) fn patch_spin_path() -> Option<std::path::PathBuf> {
+            patch_probe_path("patch-spin", b"#include <stdio.h>\nvoid kotama_spin(void) { for (;;) {} }\nint main(void) { printf(\"%lx\\n\", (unsigned long)(void *)&kotama_spin); fflush(stdout); kotama_spin(); return 0; }\n")
+        }
+
         /// 一个只忙等、不导入任何时间 API 的目标：安装器对它应按名拒绝。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn busy_loop() -> Option<Self> {
@@ -2188,6 +2209,40 @@ pub(crate) mod test_support {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => panic!("{program} could not be run: {err}"),
         }
+    }
+
+    /// 编一个把地址打到 stdout 的停写探针（`patch_flag_path` / `patch_spin_path` 共用）；
+    /// 只在无 `cc` 时返回 `None`，其它失败 panic。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn patch_probe_path(name: &str, source_bytes: &[u8]) -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-{}-{}-{}",
+            name,
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the {name} dir {}: {error}", dir.display()));
+        let source = dir.join(format!("{name}.c"));
+        let binary = dir.join(name);
+        std::fs::write(&source, source_bytes).unwrap_or_else(|error| {
+            panic!("write the {name} source {}: {error}", source.display())
+        });
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        // The directory stays until the caller has spawned the binary (it is
+        // mapped once exec'd); the caller removes it after reading the line.
+        Some(binary)
     }
 
     /// 编一个忙等目标（`for(;;){}`）：无 `cc` 时返回 `None`。

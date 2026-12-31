@@ -540,6 +540,19 @@ mod imp {
             Ok(frame_layout(saved.rsp).scratch_address)
         }
 
+        /// 停住的线程 `tid` 此刻的 `rip`（下一条要执行的指令）。
+        ///
+        /// # Errors
+        /// `tid` 不在被停住的线程里，或 `GETREGS` 失败。
+        pub fn rip(&self, tid: i32) -> Result<u64, HostError> {
+            if !self.threads.iter().any(|s| s.tid == tid) {
+                return Err(HostError::Inject(format!(
+                    "tid {tid} is not one of the stopped threads"
+                )));
+            }
+            Ok(get_regs(tid)?.rip)
+        }
+
         /// 被停住的进程 pid。
         pub fn pid(&self) -> i32 {
             self.pid
