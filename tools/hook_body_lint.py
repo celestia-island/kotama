@@ -56,12 +56,16 @@ SPEED_HOOKS = [
     ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn clock_gettime_hook('),
     ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn gettimeofday_hook('),
     ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn time_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn vdso_clock_gettime_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn vdso_gettimeofday_hook('),
+    ("crates/payload/src/speed_clock.rs", 'pub(crate) extern "C" fn vdso_time_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn nanosleep_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn usleep_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn sleep_hook('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_nanosleep_hook('),
     ("crates/payload/src/speed_wait.rs", 'fn clock_nanosleep_scaled('),
     ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn clock_getres_hook('),
+    ("crates/payload/src/speed_wait.rs", 'pub(crate) extern "C" fn vdso_clock_getres_hook('),
 ]
 HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
 

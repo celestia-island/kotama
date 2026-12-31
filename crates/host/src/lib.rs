@@ -41,6 +41,7 @@ pub mod remote;
 pub mod scanner;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod speed;
+pub mod speed_entry;
 #[cfg(target_os = "windows")]
 pub mod stack;
 #[cfg(target_os = "linux")]

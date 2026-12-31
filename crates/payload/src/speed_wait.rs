@@ -27,6 +27,7 @@ mod imp {
             "scale-sleep" => Some(sleep_hook as *const () as usize as u64),
             "scale-clock-nanosleep" => Some(clock_nanosleep_hook as *const () as usize as u64),
             "scale-clock-getres" => Some(clock_getres_hook as *const () as usize as u64),
+            "scale-vdso-clock-getres" => Some(vdso_clock_getres_hook as *const () as usize as u64),
             _ => None,
         }
     }
@@ -330,6 +331,25 @@ mod imp {
         // mutate: M14 (the reported resolution is scaled by the factor)
         let rc = unsafe { libc::syscall(libc::SYS_clock_getres, clockid, res) };
         rc as libc::c_int
+    }
+
+    /// The vDSO clock_getres ABI: returns 0 or a negative errno, never touches
+    /// errno. The resolution is passed through unscaled.
+    // mutate: M42 (the vDSO clock_getres body answers -1 with errno instead of a negative errno) / M43 (the vDSO body leaves the caller's errno changed)
+    pub(crate) extern "C" fn vdso_clock_getres_hook(
+        clockid: libc::clockid_t,
+        res: *mut libc::timespec,
+    ) -> libc::c_int {
+        let saved = speed_clock::current_errno();
+        let rc = unsafe { libc::syscall(libc::SYS_clock_getres, clockid, res) };
+        if rc == 0 {
+            speed_clock::set_errno(saved);
+            0
+        } else {
+            let errno = speed_clock::current_errno();
+            speed_clock::set_errno(saved);
+            -errno
+        }
     }
 
     #[cfg(test)]
@@ -942,6 +962,43 @@ mod imp {
             assert_eq!(remaining_virtual_ns(10_000_000, 2.5), 25_000_000);
             assert_eq!(remaining_virtual_ns(0, 3.0), 0);
             assert_eq!(remaining_virtual_ns(-7, 3.0), 0);
+        }
+
+        #[test]
+        fn the_vdso_clock_getres_body_answers_the_vdso_abi() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(
+                lookup("scale-vdso-clock-getres"),
+                Some(vdso_clock_getres_hook as *const () as usize as u64)
+            );
+            let mut res = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(vdso_clock_getres_hook(libc::CLOCK_MONOTONIC, &mut res), 0);
+            assert!(res.tv_sec == 0 && res.tv_nsec > 0, "{res:?}");
+            assert_eq!(
+                vdso_clock_getres_hook(libc::CLOCK_MONOTONIC, std::ptr::null_mut()),
+                0,
+                "a null res is legal"
+            );
+            speed_clock::set_errno(44);
+            assert_eq!(vdso_clock_getres_hook(99, &mut res), -libc::EINVAL);
+            assert_eq!(speed_clock::current_errno(), 44);
+            // The resolution is the kernel's own under any factor.
+            speed_clock::configure(5.0f64.to_bits()).expect("factor 5");
+            let mut scaled = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                vdso_clock_getres_hook(libc::CLOCK_MONOTONIC, &mut scaled),
+                0
+            );
+            assert_eq!((scaled.tv_sec, scaled.tv_nsec), (res.tv_sec, res.tv_nsec));
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
         }
     }
 }
