@@ -40,7 +40,13 @@
       "file": "c",
       "find": "                is_ifunc: ifunc_names.contains(*api),",
       "repl": "                is_ifunc: false,"
+    },
+    {
+      "name": "M6 an unreadable module is dropped silently instead of being reported",
+      "file": "c",
+      "find": "        let image = match crate::live_elf::live_elf_preferring(process, name, Some(&module.path)) {\n            Ok(image) => image,\n            Err(error) => {\n                skipped.push((module.path.clone(), error.to_string()));\n                continue;\n            }\n        };",
+      "repl": "        let image = match crate::live_elf::live_elf_preferring(process, name, Some(&module.path)) {\n            Ok(image) => image,\n            Err(_) => continue,\n        };"
     }
   ],
-  "note": "M1-M2 pin which modules are listed, M3 the library-side PLT stub classification, M4 the slot address against the on-disk relocation, M5 the IFUNC flag. The slot read failure path (target dies mid-census) has no unit pin for the same reason time_probe has none: a dead target fails earlier in live_main_elf."
+  "note": "M1-M2 pin which modules are listed, M3 the library-side PLT stub classification, M4 the slot address against the on-disk relocation, M5 the IFUNC flag, M6 that an unreadable module is reported in skipped rather than dropped (the junk-exec fixture mmaps a non-ELF file PROT_EXEC). The slot width is slot_width, pinned in time_probe (M14). The slot read failure path has no unit pin for the same reason time_probe has none: a dead target fails earlier in live_main_elf."
 }

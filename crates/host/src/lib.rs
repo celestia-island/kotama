@@ -1841,6 +1841,21 @@ pub(crate) mod test_support {
             Some(spawned)
         }
 
+        /// 把一个非 ELF 的垃圾文件 `mmap(PROT_EXEC)` 后 `pause`——模块表把它列为 ELF 模块、
+        /// 活体 ELF 却读不出。多模块普查用它验证「读不出 ELF 的模块进 `skipped`、不静默吞」。
+        #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+        pub(crate) fn junk_exec() -> Option<Self> {
+            let path = junk_exec_path()?;
+            let junk = path.parent().map(std::path::Path::to_path_buf);
+            // The mapped file sits next to the binary (junk_exec_path writes it
+            // there) so the same probe_dir cleans both up.
+            let junk_file = path.with_file_name("junk.bin");
+            let junk_arg = junk_file.to_string_lossy().into_owned();
+            let mut spawned = Self::new(&path, &[junk_arg.as_str()]);
+            spawned.probe_dir = junk;
+            Some(spawned)
+        }
+
         /// 一个只忙等、不导入任何时间 API 的目标：安装器对它应按名拒绝。
         #[cfg(target_arch = "x86_64")]
         pub(crate) fn busy_loop() -> Option<Self> {
@@ -2047,6 +2062,42 @@ pub(crate) mod test_support {
             std::ffi::OsStr::new(&rpath),
             std::ffi::OsStr::new("-Wl,--no-as-needed"),
             std::ffi::OsStr::new("-lclockuser"),
+        ])
+        .is_none()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        Some(binary)
+    }
+
+    /// 编一个把垃圾文件 `mmap(PROT_EXEC)` 的主程序（垃圾文件与它同目录、由 `probe_dir` 清理）；
+    /// 只在无 `cc` 时返回 `None`。
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    fn junk_exec_path() -> Option<std::path::PathBuf> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kotama-junk-exec-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .unwrap_or_else(|error| panic!("make the junk exec dir {}: {error}", dir.display()));
+        let source = dir.join("junk_exec.c");
+        let binary = dir.join("junk_exec");
+        let _ = std::fs::write(dir.join("junk.bin"), [0x5au8; 4096]);
+        std::fs::write(
+            &source,
+            b"#include <fcntl.h>\n#include <sys/mman.h>\n#include <unistd.h>\nint main(int argc, char **argv) { if (argc < 2) return 1; int fd = open(argv[1], O_RDWR); if (fd < 0) return 2; void *p = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0); if (p == MAP_FAILED) return 3; for (;;) pause(); return 0; }\n",
+        )
+        .unwrap_or_else(|error| {
+            panic!("write the junk exec source {}: {error}", source.display())
+        });
+        if cc(&[
+            std::ffi::OsStr::new("-O0"),
+            std::ffi::OsStr::new("-o"),
+            binary.as_os_str(),
+            source.as_os_str(),
         ])
         .is_none()
         {

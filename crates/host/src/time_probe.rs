@@ -31,7 +31,8 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
 pub struct TimeApi {
     /// 导入的符号名。
     pub name: String,
-    /// 主映像里该导入的 GOT 槽（绝对地址）。
+    /// 该导入所在模块里的 GOT 槽（绝对地址）——`time_probe` 为主映像，
+    /// `time_census` 为任一被普查的模块。
     pub got_slot: u64,
     /// 槽里此刻的值。
     pub value: u64,
@@ -121,13 +122,7 @@ pub fn time_probe(process: &TargetProcess, apis: &[&str]) -> Result<TimeProbe, H
             continue;
         };
         let slot = image.base + rva;
-        // Slot width follows the container: an ELF32 GOT entry is 4 bytes, and
-        // reading 8 would splice the next slot into the value.
-        let width = if image.container == kotama_image::Container::Elf32 {
-            4
-        } else {
-            8
-        };
+        let width = slot_width(image.container);
         let raw = process
             .read_absolute(slot, width)
             .map_err(|error| slot_unreadable(error, name, slot, process.pid()))?;
@@ -174,6 +169,19 @@ fn slot_unreadable(error: HostError, name: &str, slot: u64, pid: i32) -> HostErr
     ))
 }
 
+/// 一个 GOT 槽的字节宽度：ELF32 槽是 4 字节，其它（ELF64）是 8。
+///
+/// `time_probe` 与 `time_census` 同一份：按 8 读一个 4 字节槽会把相邻槽拼进值里。
+///
+/// mutate: M14 (the width is always 8 bytes).
+pub(crate) fn slot_width(container: kotama_image::Container) -> usize {
+    if container == kotama_image::Container::Elf32 {
+        4
+    } else {
+        8
+    }
+}
+
 /// 把 GOT 槽的原始字节解成地址：4 字节（ELF32）按低 32 位，8 字节整体读。
 ///
 /// mutate: M9 (the slot is always read as 8 bytes).
@@ -191,7 +199,8 @@ pub(crate) fn decode_slot(raw: &[u8]) -> u64 {
 /// the push. The optional `bnd` and IBT prefixes are recognised.
 ///
 /// This is an opcode-shape heuristic: it does not decode the `jmp rel32` target
-/// and does not prove the entry is a PLT stub. A main-image function that
+/// and does not prove the entry is a PLT stub. A function in the module's own
+/// image (the main image for `time_probe`, the library for `time_census`) that
 /// happens to start with `push imm32; jmp rel32` would be classified as lazy.
 fn lazy_plt_stub_bytes(bytes: &[u8]) -> bool {
     let mut index = 0;
@@ -555,6 +564,15 @@ mod tests {
             "a dead target must not produce a report: {outcome:?}"
         );
     }
+    /// 槽宽随容器：ELF32 槽 4 字节、ELF64 槽 8 字节。
+    ///
+    /// mutate: M14 (the width is always 8 bytes).
+    #[test]
+    fn the_slot_width_follows_the_container() {
+        assert_eq!(slot_width(kotama_image::Container::Elf32), 4);
+        assert_eq!(slot_width(kotama_image::Container::Elf64), 8);
+    }
+
     /// 4 字节槽只取低 32 位：按 8 字节读会把相邻槽拼进来。
     ///
     /// mutate: M9 (the slot is always read as 8 bytes).

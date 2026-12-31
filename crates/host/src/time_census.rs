@@ -8,11 +8,15 @@
 //! 口径：
 //! - 模块来自 [`TargetProcess::modules`] 的 ELF 条目（有可执行映射的路径），按基址升序；
 //!   同名不同目录的副本按完整路径取（[`crate::live_elf::live_elf_preferring`]）。
-//! - 只列**至少有一个表内 API 槽**的模块；读不出 ELF 的模块进 `skipped`，不静默吞掉。
+//! - 只列**至少有一个表内 API 槽**的模块；`[` 开头的伪映射（`[vdso]` / `[vvar]`，不是文件）显式
+//!   跳过——vDSO 由 `vdso_range` / `vdso_symbols` 负责；其余读不出 ELF 的模块进 `skipped`，不静默吞掉。
 //! - libc 指主映像 `DT_NEEDED` 点名的那一份（与 [`time_probe`] 同一判定）；IFUNC 是它的
 //!   符号属性。
-//! - 槽宽随容器（ELF32 4 字节 / ELF64 8 字节）；懒绑定槽指向**本模块**的 PLT 桩时报
-//!   `plt-stub`——对共享库，桩在库自己的可执行段里。
+//! - 槽宽随容器（ELF32 4 字节 / ELF64 8 字节，`slot_width`）；懒绑定槽指向**本模块**的
+//!   PLT 桩时报 `plt-stub`——对共享库，桩在库自己的可执行段里；桩识别是 x86_64 的
+//!   字节型启发式（与 `time_probe` 同），其它架构的懒槽按 `classify` 的归属报。
+//! - 「每个模块」以 `TargetProcess::modules` 为准：它按路径折叠，同一路径加载两份
+//!   （新命名空间 `dlmopen`）只见一份——这是模块表的既有口径，不在本片改。
 
 #![cfg(target_os = "linux")]
 
@@ -37,11 +41,16 @@ pub struct ModuleSlots {
 pub struct TimeCensus {
     /// 被普查的进程。
     pub pid: i32,
+    /// 主映像路径（maps 写法，与 `time_probe` 的 `main_image` 同口径）。
+    pub main_image: String,
+    /// 主映像基址（与 `time_probe` 的 `image_base` 同口径）。
+    pub image_base: u64,
     /// `[vdso]` 是否在场及其地址范围（与 `time_probe` 同一归约）。
     pub vdso: Option<(u64, u64)>,
     /// 至少有一个表内 API 槽的模块，按基址升序。
     pub modules: Vec<ModuleSlots>,
     /// 读不出 ELF 的模块：`(路径, 原因)`——普查不替它们猜槽位，也不把它们算作「没导入」。
+    /// `[` 开头的伪映射不在此列（按口径显式跳过）。
     pub skipped: Vec<(String, String)>,
 }
 
@@ -91,9 +100,16 @@ pub fn time_census(process: &TargetProcess, apis: &[&str]) -> Result<TimeCensus,
             continue;
         }
         let name = module.path.rsplit('/').next().unwrap_or(&module.path);
-        let Ok(image) = crate::live_elf::live_elf_preferring(process, name, Some(&module.path))
-        else {
+        // mutate: M6 (an unreadable module is dropped silently instead of being reported).
+        if module.path.starts_with('[') {
             continue;
+        }
+        let image = match crate::live_elf::live_elf_preferring(process, name, Some(&module.path)) {
+            Ok(image) => image,
+            Err(error) => {
+                skipped.push((module.path.clone(), error.to_string()));
+                continue;
+            }
         };
         let Ok((bytes, bias)) = image.file_image(process) else {
             skipped.push((module.path.clone(), "file image unreadable".into()));
@@ -120,11 +136,7 @@ pub fn time_census(process: &TargetProcess, apis: &[&str]) -> Result<TimeCensus,
             };
             // mutate: M4 (the slot is placed from the executable-segment base instead of the image base).
             let slot = image.base + rva;
-            let width = if image.container == kotama_image::Container::Elf32 {
-                4
-            } else {
-                8
-            };
+            let width = time_probe::slot_width(image.container);
             let raw = process.read_absolute(slot, width).map_err(|error| {
                 HostError::Proc(format!(
                     "cannot read the GOT slot of {api} at {slot:#x} in {} (pid {}): {error}",
@@ -171,6 +183,8 @@ pub fn time_census(process: &TargetProcess, apis: &[&str]) -> Result<TimeCensus,
     }
     Ok(TimeCensus {
         pid: process.pid(),
+        main_image: main.path,
+        image_base: main.base,
         vdso,
         modules,
         skipped,
@@ -191,12 +205,13 @@ mod tests {
         })
     }
 
-    /// 主映像那一行与 `time_probe` 的主映像表逐槽相同（名字与槽地址），每一行的槽都落在
-    /// 该模块自己的映射范围内、值非零；没有表内 API 的模块不列。
+    /// 主映像那一行与 `time_probe` 的主映像表逐槽相同（名字、槽地址、分类——分类相同钉住
+    /// 普查侧的 libc / IFUNC 判定与 `time_probe` 同源），每个槽的值非零且落在某张映射里；
+    /// 没有表内 API 的模块不列；报告的主映像路径与基址同 `time_probe`。
     ///
-    /// mutate: M1 (only the main image is surveyed) / M5 (IFUNC is never reported).
+    /// mutate: M5 (IFUNC is never reported by the census).
     #[test]
-    fn the_main_row_matches_time_probe_and_other_modules_are_surveyed() {
+    fn the_main_row_matches_the_probe_and_other_modules_are_surveyed() {
         let Some(python) = which_python() else {
             eprintln!("skip: no python to drive a multi-module target");
             return;
@@ -207,6 +222,8 @@ mod tests {
         let probe = time_probe::time_probe(&process, apis).expect("probe");
         let census = time_census(&process, apis).expect("census");
         assert_eq!(census.pid, process.pid());
+        assert_eq!(census.main_image, probe.main_image);
+        assert_eq!(census.image_base, probe.image_base);
         assert_eq!(census.vdso, probe.vdso);
         let main = census
             .modules
@@ -215,17 +232,12 @@ mod tests {
             .expect("the main image is surveyed");
         assert_eq!(main.path, probe.main_image);
         assert_eq!(main.base, probe.image_base);
-        let probe_rows: Vec<(&str, u64)> = probe
-            .apis
-            .iter()
-            .map(|api| (api.name.as_str(), api.got_slot))
-            .collect();
-        let census_rows: Vec<(&str, u64)> = main
-            .slots
-            .iter()
-            .map(|api| (api.name.as_str(), api.got_slot))
-            .collect();
-        assert_eq!(census_rows, probe_rows);
+        fn rows(apis: &[TimeApi]) -> Vec<(&str, u64, &str)> {
+            apis.iter()
+                .map(|api| (api.name.as_str(), api.got_slot, api.where_))
+                .collect()
+        }
+        assert_eq!(rows(&main.slots), rows(&probe.apis));
         assert!(
             main.slots.iter().any(|api| api.is_ifunc),
             "python's main image imports at least one IFUNC time API: {:?}",
@@ -242,13 +254,41 @@ mod tests {
         assert_eq!(census, again);
     }
 
+    /// 一个把非 ELF 垃圾文件 `mmap(PROT_EXEC)` 的目标：模块表把它列为 ELF 模块、活体 ELF 读不出，
+    /// 普查必须把它放进 `skipped`（带原因）、不静默吞；主映像没有表内 API 不列。
+    ///
+    /// mutate: M6 (an unreadable module is dropped silently instead of being reported).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn an_unreadable_module_is_reported_in_skipped() {
+        let Some(child) = Spawned::junk_exec() else {
+            eprintln!("skip: no cc to build the junk-exec target");
+            return;
+        };
+        let process = TargetProcess::open(child.pid()).expect("open junk exec");
+        let modules = process.modules().expect("modules");
+        assert!(
+            modules
+                .iter()
+                .any(|module| module.path.ends_with("junk.bin")
+                    && module.kind == kotama_proto::ModuleKind::Elf),
+            "the module table lists the junk mapping as an ELF module: {modules:?}"
+        );
+        let census = time_census(&process, time_probe::DEFAULT_TIME_APIS).expect("census");
+        assert!(census.modules.is_empty(), "{:?}", census.modules);
+        assert_eq!(census.skipped.len(), 1, "{:?}", census.skipped);
+        let (path, reason) = &census.skipped[0];
+        assert!(path.ends_with("junk.bin"), "{path}");
+        assert!(!reason.is_empty(), "{reason}");
+    }
+
     /// 一个只从共享库调用时钟 API 的目标：主映像不导入任何表内 API，库自己的 GOT 槽
     /// 是懒绑定桩（库还没被调用过）——普查必须在库那一行报出它们，主映像不列。
     /// 槽地址 = 库的活体基址 + 磁盘上同一文件的重定位 RVA。
     ///
-    /// mutate: M2 (modules without a slot are listed too) / M3 (a library's lazy PLT
-    /// stub is not recognised) / M4 (the slot is placed from the executable-segment
-    /// base instead of the image base).
+    /// mutate: M1 (only the main image is surveyed) / M2 (modules without a slot are
+    /// listed too) / M3 (a library's lazy PLT stub is not recognised) / M4 (the slot
+    /// is placed from the executable-segment base instead of the image base).
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn a_librarys_lazy_clock_slots_are_surveyed_where_the_main_image_has_none() {
@@ -284,9 +324,16 @@ mod tests {
             assert_eq!(api.where_, "plt-stub", "{api:?}");
             assert_eq!(api.region, library.path, "{api:?}");
         }
-        // The slot address is the live base plus the on-disk relocation: read the
-        // same file the loader mapped and compare, rather than recomputing from the
-        // census's own base.
+        // The slot address is the live base plus the on-disk relocation of the same
+        // file the loader mapped. The base comes from the live image on its own,
+        // not from the census, so a base that drifted with the slots cannot pass.
+        let live = crate::live_elf::live_elf_preferring(
+            &process,
+            "libclockuser.so",
+            Some(library.path.as_str()),
+        )
+        .expect("the library is a live image");
+        assert_eq!(library.base, live.base);
         let on_disk = kotama_image::LoadedModule::parse(
             &std::fs::read(format!("/proc/{}/root{}", child.pid(), library.path))
                 .expect("the library is on disk"),
@@ -299,7 +346,7 @@ mod tests {
                 .rev()
                 .find(|(reloc, _)| reloc == &api.name)
                 .expect("the on-disk relocation");
-            assert_eq!(api.got_slot, library.base + rva, "{api:?}");
+            assert_eq!(api.got_slot, live.base + rva, "{api:?}");
         }
     }
 }
