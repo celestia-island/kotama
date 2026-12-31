@@ -48,6 +48,12 @@ pub mod time_probe;
 pub mod trace;
 #[cfg(target_os = "linux")]
 pub mod uds;
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    target_pointer_width = "64"
+))]
+pub mod vdso;
 #[cfg(target_os = "windows")]
 mod windows;
 pub mod wire;
