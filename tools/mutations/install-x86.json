@@ -23,35 +23,36 @@
       "repl": "    let mut decoder = Decoder::with_ip(\n        64,"
     },
     {
-      "name": "M3 the replacement jump is not padded to the overwritten instructions",
+      "name": "M8 the replacement jump is not padded to the overwritten instructions",
       "file": "i",
       "find": "    bytes.resize(prefix.overwrite, 0x90);",
       "repl": "    bytes.resize(JUMP_SIZE, 0x90);"
     },
     {
-      "name": "M4 the relay names address zero instead of its target",
+      "name": "M9 the relay names address zero instead of its target",
       "file": "i",
       "find": "    relay[6..].copy_from_slice(&target.to_le_bytes());",
       "repl": "    relay[6..].copy_from_slice(&0u64.to_le_bytes());"
     },
     {
-      "name": "M5 the replacement planner drops its bitness guard",
+      "name": "M10 the replacement planner drops its bitness guard",
       "file": "i",
       "find": "    if bitness != 32 && bitness != 64 {\n        return Err(InstallError::Prefix(PrefixError::Unsupported));\n    }\n",
       "repl": ""
     },
     {
-      "name": "M6 a hook in rel32 reach is jumped to at the entry itself",
+      "name": "M11 a hook in rel32 reach is jumped to at the entry itself",
       "file": "i",
       "find": "        Ok(_) => (None, hook),",
       "repl": "        Ok(_) => (None, entry),"
     },
     {
-      "name": "M7 a replacement jump stranded over another entry is still planned",
+      "name": "M12 a replacement jump stranded over another entry is still planned",
       "file": "i",
-      "find": "    // mutate: M7 (a replacement jump stranded over another entry is still planned).\n    if !prefix.is_patchable() {\n        return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));\n    }\n    let (relay, target) = match jump_bytes(entry, hook) {",
-      "repl": "    // mutate: M7 (a replacement jump stranded over another entry is still planned).\n    if false && !prefix.is_patchable() {\n        return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));\n    }\n    let (relay, target) = match jump_bytes(entry, hook) {"
+      "find": "    // mutate: M12 (a replacement jump stranded over another entry is still planned).\n    if !prefix.is_patchable() {\n        let stranded = prefix.stranded;\n        return Err(InstallError::Prefix(PrefixError::Stranded(stranded)));\n    }\n    let (relay, target) = match jump_bytes(entry, hook) {",
+      "repl": "    // mutate: M12 (a replacement jump stranded over another entry is still planned).\n    if false && !prefix.is_patchable() {\n        let stranded = prefix.stranded;\n        return Err(InstallError::Prefix(PrefixError::Stranded(stranded)));\n    }\n    let (relay, target) = match jump_bytes(entry, hook) {"
     }
   ],
-  "note": "The prefix decoder's bitness is unobservable from the install tests: forcing it to 64 leaves every one of them green. The RIP-relative scan's bitness is observable and is pinned by M2. A 32-bit decode has no RIP-relative addressing, which is why."
+  "note": "The prefix decoder's bitness is unobservable from the install tests: forcing it to 64 leaves every one of them green. The RIP-relative scan's bitness is observable and is pinned by M2. A 32-bit decode has no RIP-relative addressing, which is why.",
+  "anchor_comments": true
 }

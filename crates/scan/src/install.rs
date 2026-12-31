@@ -6,7 +6,7 @@
 //! a process: the install step in `host` consumes an [`Install`] and writes it
 //! under the `WriteMemory` capability, and this module cannot.
 //!
-//! # x86 and x64, and only prefixes without RIP-relative operands
+//! # x86 and x64: a relocated-prefix planner and a replacement planner
 //!
 //! Bitness 16 is refused by `plan_for`: the planner writes `E9 rel32`, which is a
 //! three-byte `E9 rel16` there, so accepting it would produce a corrupt jump.
@@ -51,9 +51,10 @@ pub enum InstallError {
         /// Offset of the instruction from the entry.
         at: u64,
     },
-    /// Out of rel32 reach: the trampoline page from the entry, or - at 32 bits,
-    /// where no relay is written - the hook from the entry. (A hook that far is
-    /// routed through a relay at 64 bits; only the page itself has to be near.)
+    /// Out of rel32 reach: the trampoline page (for [`plan`]) or the relay page
+    /// (for [`plan_replace`]) from the entry, or - at 32 bits, where no relay is
+    /// written - the hook from the entry. (A hook that far is routed through a
+    /// relay at 64 bits; only the page itself has to be near.)
     OutOfRange,
 }
 
@@ -65,9 +66,9 @@ impl std::fmt::Display for InstallError {
                 f,
                 "RIP-relative instruction at +{at:#x} cannot be relocated"
             ),
-            Self::OutOfRange => {
-                f.write_str("trampoline, or the hook at 32 bits, is farther than rel32 reaches")
-            }
+            Self::OutOfRange => f.write_str(
+                "trampoline or relay page, or the hook at 32 bits, is farther than rel32 reaches",
+            ),
         }
     }
 }
@@ -102,7 +103,7 @@ pub struct ReplaceInstall {
 fn relay_bytes(target: u64) -> [u8; 14] {
     let mut relay = [0u8; 14];
     relay[..6].copy_from_slice(&[0xff, 0x25, 0x00, 0x00, 0x00, 0x00]);
-    // mutate: M4 (the relay names address zero instead of its target).
+    // mutate: M9 (the relay names address zero instead of its target).
     relay[6..].copy_from_slice(&target.to_le_bytes());
     relay
 }
@@ -192,6 +193,7 @@ pub fn plan_for(
     // `E9 rel32` is five bytes at 32 and 64 bits and three (`E9 rel16`) at 16, so a
     // 16-bit target would get a corrupt jump from this planner. The prefix decoder
     // would take 16 happily; this is the gate that says the *planner* does not.
+    // mutate: M1 (plan_for drops its bitness guard: a 16-bit target gets a five-byte jump).
     if !matches!(bitness, 32 | 64) {
         return Err(InstallError::Prefix(PrefixError::Unsupported));
     }
@@ -201,6 +203,7 @@ pub fn plan_for(
     if !prefix.is_patchable() {
         return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));
     }
+    // mutate: M2 (the trampoline prefix scan decodes at 64 whatever the target).
     let mut decoder = Decoder::with_ip(
         bitness,
         &code[..prefix.overwrite],
@@ -267,7 +270,8 @@ pub fn plan_for(
 /// [`plan`] refuses it. `entries` and the prefix checks are the same as
 /// [`plan`]'s — the jump still replaces whole instructions and must not strand
 /// another entry inside them. When `hook` is out of rel32 reach and the target
-/// is 64-bit, the entry jumps to a relay at `relay_page`.
+/// is 64-bit, the entry jumps to a relay at `relay_page`; `relay_page` is only
+/// consulted then, and a near hook needs no relay.
 ///
 /// # Errors
 /// [`InstallError::Prefix`] if the entry cannot take the jump;
@@ -299,17 +303,18 @@ pub fn plan_replace_for(
     hook: u64,
     relay_page: u64,
 ) -> Result<ReplaceInstall, InstallError> {
-    // mutate: M5 (the replacement planner drops its bitness guard).
+    // mutate: M10 (the replacement planner drops its bitness guard).
     if bitness != 32 && bitness != 64 {
         return Err(InstallError::Prefix(PrefixError::Unsupported));
     }
     let prefix: Prefix = x86_prefix(code, entries, bitness, JUMP_SIZE)?;
-    // mutate: M7 (a replacement jump stranded over another entry is still planned).
+    // mutate: M12 (a replacement jump stranded over another entry is still planned).
     if !prefix.is_patchable() {
-        return Err(InstallError::Prefix(PrefixError::Stranded(prefix.stranded)));
+        let stranded = prefix.stranded;
+        return Err(InstallError::Prefix(PrefixError::Stranded(stranded)));
     }
     let (relay, target) = match jump_bytes(entry, hook) {
-        // mutate: M6 (a hook in rel32 reach is jumped to at the entry itself).
+        // mutate: M11 (a hook in rel32 reach is jumped to at the entry itself).
         Ok(_) => (None, hook),
         Err(InstallError::OutOfRange) if bitness == 64 => {
             let relay = InstallWrite {
@@ -323,7 +328,7 @@ pub fn plan_replace_for(
     let jump = jump_bytes(entry, target)?;
     let mut bytes = jump.to_vec();
     debug_assert!(bytes.len() <= prefix.overwrite);
-    // mutate: M3 (the jump is not padded to the whole overwritten instructions).
+    // mutate: M8 (the jump is not padded to the whole overwritten instructions).
     bytes.resize(prefix.overwrite, 0x90);
     Ok(ReplaceInstall {
         relay,
@@ -581,7 +586,7 @@ mod tests {
     /// though `plan` refuses it. The jump is padded with NOPs to the end of the
     /// overwritten instructions.
     ///
-    /// mutate: M3 (the jump is not padded to the whole overwritten instructions).
+    /// mutate: M8 (the jump is not padded to the whole overwritten instructions).
     #[test]
     fn a_replace_plan_accepts_a_rip_relative_prologue_and_pads_with_nops() {
         let code = [0x48u8, 0x8B, 0x05, 0x10, 0x00, 0x00, 0x00, 0x90, 0xC3];
@@ -615,7 +620,7 @@ mod tests {
     /// jump lands on the relay's `jmp [rip+0]`, whose embedded absolute address
     /// is the hook.
     ///
-    /// mutate: M4 (the relay names address zero) / M6 (a near hook jumps to the
+    /// mutate: M9 (the relay names address zero) / M6 (a near hook jumps to the
     /// entry itself).
     #[test]
     fn a_far_replace_hook_is_reached_through_its_relay() {
@@ -653,7 +658,7 @@ mod tests {
     /// contract: too short, a stranded entry, 16-bit, and a far hook at 32 bits
     /// (no relay there).
     ///
-    /// mutate: M5 (the replacement planner drops its bitness guard) / M7 (a
+    /// mutate: M10 (the replacement planner drops its bitness guard) / M7 (a
     /// replacement jump stranded over another entry is still planned).
     #[test]
     fn replace_plan_keeps_prefix_and_bitness_refusals() {
@@ -676,5 +681,16 @@ mod tests {
         let far = plan_replace_for(&code, &[], 32, 0x1000, 0x7FBF_EDCE_CCE0, 0x9000);
         assert_eq!(far, Err(InstallError::OutOfRange));
         plan_replace_for(&code, &[], 32, 0x1000, 0x2000, 0x9000).expect("near 32-bit replaces");
+        let split = [0xA3u8, 0xC2, 0x5D, 0xD8, 0x96, 0xEB, 0x4B, 0x8F, 0xBE, 0x4D];
+        let wide = plan_replace_for(&split, &[], 64, 0x1000, 0x2000, 0x9000).unwrap();
+        assert_eq!(wide.jump.bytes.len(), 9);
+        let narrow = plan_replace_for(&split, &[], 32, 0x1000, 0x2000, 0x9000).unwrap();
+        assert_eq!(narrow.jump.bytes.len(), 5);
+        let far_hook = 0x7FBF_EDCE_CCE0u64;
+        let far_relay = 0x7FBF_EDCE_0000u64;
+        assert_eq!(
+            plan_replace(&code, &[], 0x1000, far_hook, far_relay),
+            Err(InstallError::OutOfRange)
+        );
     }
 }
