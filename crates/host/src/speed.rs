@@ -32,7 +32,7 @@ use crate::wire;
 use crate::HostError;
 
 /// 可缩放的时间 API 与载荷里 C ABI 钩子体名的对应表：读组三只时钟 + 等待组
-/// `nanosleep` / `usleep`，共享载荷里的同一份缩放状态——等待按 `请求 / factor`
+/// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`，共享载荷里的同一份缩放状态——等待按 `请求 / factor`
 /// 真实耗时，所以程序「睡 50ms 再读自己的时钟」看到的仍是 50ms，只是墙钟走了
 /// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
@@ -53,7 +53,8 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
 /// 已安装的一处时间 API 钩子摘要。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledClockHook {
-    /// API 名（`clock_gettime` / `gettimeofday` / `time` / `nanosleep` / `usleep`）。
+    /// API 名（读组 `clock_gettime` / `gettimeofday` / `time`，等待组 `nanosleep` /
+    /// `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`）。
     pub api: String,
     /// 解析出的钩子体入口地址。
     pub body: u64,
@@ -313,7 +314,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
     }
 }
 
-/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep）按 `factor` 缩放。
+/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep/sleep/clock_nanosleep/clock_getres）按 `factor` 缩放。
 ///
 /// `session` 必须是 [`Session::with_write`] 授出的写会话（安装要写目标内存）；
 /// `stream` 是与目标内载荷的连接，握手须声明 `Hook`（发 `ScaleClock`）与

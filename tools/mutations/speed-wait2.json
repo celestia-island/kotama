@@ -58,6 +58,36 @@
       "file": "c",
       "find": "        let delta = (virtual_ns.saturating_sub(anchor) as f64) / snap.factor;",
       "repl": "        let delta = (virtual_ns.saturating_sub(anchor) as f64) * snap.factor;"
+    },
+    {
+      "name": "M16 sleep(0) is not short-cut",
+      "file": "w",
+      "find": "        // mutate: M16 (a zero sleep is not short-cut)\n        if seconds == 0 {\n            return 0;\n        }",
+      "repl": "        if false {\n            return 0;\n        }"
+    },
+    {
+      "name": "M17 clock_nanosleep leaves the errno changed by the raw syscall",
+      "file": "w",
+      "find": "        let answer = clock_nanosleep_scaled(clockid, flags, req, rem);\n        speed_clock::set_errno(saved);\n        answer",
+      "repl": "        clock_nanosleep_scaled(clockid, flags, req, rem)"
+    },
+    {
+      "name": "M18 clock_nanosleep hands the kernel a stack remainder instead of the caller's",
+      "file": "w",
+      "find": "            // mutate: M18 (the kernel is handed a stack remainder instead of the caller's)\n            match sleep_round(speed_clock::real_wait_ns(requested_ns), rem) {",
+      "repl": "            let mut stack = libc::timespec {\n                tv_sec: 0,\n                tv_nsec: 0,\n            };\n            match sleep_round(speed_clock::real_wait_ns(requested_ns), &mut stack) {"
+    },
+    {
+      "name": "M19 nanosleep hands the kernel a stack remainder instead of the caller's",
+      "file": "w",
+      "find": "        // mutate: M19 (the kernel is handed a stack remainder instead of the caller's)\n        match sleep_round(speed_clock::real_wait_ns(requested_ns), rem) {",
+      "repl": "        let mut stack = libc::timespec {\n            tv_sec: 0,\n            tv_nsec: 0,\n        };\n        match sleep_round(speed_clock::real_wait_ns(requested_ns), &mut stack) {"
+    },
+    {
+      "name": "M41 a deadline before the clock origin is not floored",
+      "file": "c",
+      "find": "        // mutate: M41 (the floor is dropped)\n        anchor.saturating_add(delta as i64).max(0)",
+      "repl": "        anchor.saturating_add(delta as i64)"
     }
   ]
 }

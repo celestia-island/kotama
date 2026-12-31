@@ -92,9 +92,14 @@ mod imp {
     /// `clock_nanosleep(..., TIMER_ABSTIME, ...)`. Only CLOCK_REALTIME and
     /// CLOCK_MONOTONIC are mapped (a realtime deadline is anchored on `real0`,
     /// a monotonic one on `mono0`); factor 1 returns the time untouched.
+    /// The answer is never negative: under a factor below 1 a virtual deadline
+    /// older than the anchor maps before the clock's origin, which is a
+    /// deadline already past — 0 is the origin, always in the past, so the
+    /// kernel answers at once instead of refusing a negative `tv_sec`.
     ///
     /// mutate: M40 (the absolute deadline is not inverted: the factor is applied
-    /// the same way round as the read group instead of divided out).
+    /// the same way round as the read group instead of divided out) / M41 (the
+    /// floor is dropped).
     pub(crate) fn real_deadline_ns(clockid: libc::clockid_t, virtual_ns: i64) -> i64 {
         let snap = snapshot();
         if snap.factor == 1.0 {
@@ -106,7 +111,8 @@ mod imp {
             snap.mono0
         };
         let delta = (virtual_ns.saturating_sub(anchor) as f64) / snap.factor;
-        anchor.saturating_add(delta as i64)
+        // mutate: M41 (the floor is dropped)
+        anchor.saturating_add(delta as i64).max(0)
     }
 
     /// One consistent (factor, anchors) generation. The writer holds `STATE_LOCK`

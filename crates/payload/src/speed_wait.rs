@@ -1,5 +1,6 @@
-//! Wait-group hook bodies (Linux x86_64): `nanosleep` and `usleep`, scaled by
-//! the one speed state the read group in [`super::speed_clock`] owns.
+//! Wait-group hook bodies (Linux x86_64): `nanosleep`, `usleep`, `sleep`,
+//! `clock_nanosleep` and `clock_getres`, scaled by the one speed state the read
+//! group in [`super::speed_clock`] owns (`clock_getres` passes through).
 //!
 //! A wait of `d` of virtual time really lasts `d / factor` (never less than a
 //! millisecond), so a program that sleeps and then reads its own clock sees the
@@ -9,6 +10,9 @@
 //! libc entry the host might redirect back into them, and allocate nothing.
 //! On `EINTR` the remaining real time is reported back in virtual time
 //! (real remaining x factor). `select` / `poll` timeouts are not covered.
+//! `clock_nanosleep` keeps the C contract of leaving errno alone: the raw
+//! syscall answers through errno, so its entry saves the caller's and puts it
+//! back.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -36,8 +40,10 @@ mod imp {
     }
 
     /// One raw `clock_nanosleep(CLOCK_MONOTONIC, 0, ..)` round; `0` on completion,
-    /// else the errno.
-    fn sleep_round(request_ns: i64, remaining: &mut libc::timespec) -> Result<(), libc::c_int> {
+    /// else the errno. `remaining` goes to the kernel as is: on `EINTR` the kernel
+    /// writes the real remaining time through it, and a pointer it cannot write
+    /// comes back as `EFAULT` instead of a fault in the body.
+    fn sleep_round(request_ns: i64, remaining: *mut libc::timespec) -> Result<(), libc::c_int> {
         let (sec, nsec) = speed_clock::split_ns(request_ns.max(0));
         let request = libc::timespec {
             tv_sec: sec,
@@ -50,7 +56,7 @@ mod imp {
                 libc::CLOCK_MONOTONIC,
                 0,
                 &request as *const libc::timespec,
-                remaining as *mut libc::timespec,
+                remaining,
             )
         };
         if rc == 0 {
@@ -77,7 +83,8 @@ mod imp {
     /// `req / factor` of real time. A null `req` is `EFAULT`; a negative or
     /// out-of-range request is `EINVAL`, checked before scaling so a negative
     /// duration cannot turn into a short sleep; on `EINTR` `rem` receives the
-    /// remaining time in virtual units.
+    /// remaining time in virtual units. `rem` itself goes to the kernel, so a
+    /// pointer it cannot write is `EFAULT`, as it is with glibc.
     ///
     /// mutate: M2 (an invalid request is slept instead of refused).
     pub(crate) extern "C" fn nanosleep_hook(
@@ -94,23 +101,23 @@ mod imp {
             speed_clock::set_errno(libc::EINVAL);
             return -1;
         };
-        let mut remaining = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        match sleep_round(speed_clock::real_wait_ns(requested_ns), &mut remaining) {
+        // mutate: M19 (the kernel is handed a stack remainder instead of the caller's)
+        match sleep_round(speed_clock::real_wait_ns(requested_ns), rem) {
             Ok(()) => 0,
             Err(errno) => {
                 if errno == libc::EINTR && !rem.is_null() {
-                    let real_remaining = remaining
+                    // SAFETY: non-null, and the kernel has just written the real
+                    // remainder through it (a bad pointer came back as EFAULT).
+                    let written = unsafe { *rem };
+                    let real_remaining = written
                         .tv_sec
                         .saturating_mul(NANOS)
-                        .saturating_add(remaining.tv_nsec);
+                        .saturating_add(written.tv_nsec);
                     let (sec, nsec) = speed_clock::split_ns(remaining_virtual_ns(
                         real_remaining,
                         speed_clock::current_factor(),
                     ));
-                    // SAFETY: non-null rem pointer supplied by the caller.
+                    // SAFETY: non-null rem pointer the kernel just wrote through.
                     unsafe {
                         (*rem).tv_sec = sec;
                         (*rem).tv_nsec = nsec;
@@ -150,8 +157,9 @@ mod imp {
     /// returns at once.
     ///
     /// mutate: M9 (the sleep is not scaled) / M10 (an interrupted sleep returns the
-    /// original request instead of the remainder).
+    /// original request instead of the remainder) / M16 (sleep(0) is not short-cut).
     pub(crate) extern "C" fn sleep_hook(seconds: libc::c_uint) -> libc::c_uint {
+        // mutate: M16 (a zero sleep is not short-cut)
         if seconds == 0 {
             return 0;
         }
@@ -201,19 +209,39 @@ mod imp {
     }
 
     /// `int clock_nanosleep(clockid_t, int, const struct timespec *, struct timespec *)`:
-    /// returns 0 or the errno value itself (never -1 with errno set). A relative
-    /// request on CLOCK_REALTIME / CLOCK_MONOTONIC waits `req / factor` of real
-    /// time; an absolute request (TIMER_ABSTIME) names a virtual deadline and is
-    /// mapped back to the real deadline of the same clock; any other clock id
-    /// passes through untouched. A null request is EFAULT and a malformed one
-    /// EINVAL, both returned as values. On EINTR a relative request's remainder
-    /// is written back in virtual time.
+    /// returns 0 or the errno value itself (never -1 with errno set) and, like
+    /// the C function, leaves the caller's errno alone — the raw syscall inside
+    /// answers through errno, so the entry saves it and puts it back.
+    ///
+    /// mutate: M17 (the errno is left changed by the raw syscall).
+    pub(crate) extern "C" fn clock_nanosleep_hook(
+        clockid: libc::clockid_t,
+        flags: libc::c_int,
+        req: *const libc::timespec,
+        rem: *mut libc::timespec,
+    ) -> libc::c_int {
+        // SAFETY: errno location is valid on the calling thread.
+        let saved = unsafe { *libc::__errno_location() };
+        // mutate: M17 (the errno is left changed by the raw syscall)
+        let answer = clock_nanosleep_scaled(clockid, flags, req, rem);
+        speed_clock::set_errno(saved);
+        answer
+    }
+
+    /// The scaled wait itself. A relative request on CLOCK_REALTIME /
+    /// CLOCK_MONOTONIC waits `req / factor` of real time with the caller's `rem`
+    /// handed to the kernel (a pointer it cannot write comes back as EFAULT,
+    /// never a fault in here); an absolute request (TIMER_ABSTIME) names a
+    /// virtual deadline and is mapped back to the real deadline of the same
+    /// clock; any other clock id passes through untouched. A null request is
+    /// EFAULT and a malformed one EINVAL, both returned as values. On EINTR a
+    /// relative request's remainder is written back in virtual time.
     ///
     /// mutate: M11 (the return value is -1 with errno instead of the errno value) /
     /// M12 (the absolute deadline is not mapped back to real time) /
     /// M13 (a foreign clock id goes through the scaling branch) /
     /// M15 (the interrupted remainder is reported in real units).
-    pub(crate) extern "C" fn clock_nanosleep_hook(
+    fn clock_nanosleep_scaled(
         clockid: libc::clockid_t,
         flags: libc::c_int,
         req: *const libc::timespec,
@@ -262,23 +290,23 @@ mod imp {
                 unsafe { *libc::__errno_location() }
             }
         } else {
-            let mut remaining = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 0,
-            };
-            match sleep_round(speed_clock::real_wait_ns(requested_ns), &mut remaining) {
+            // mutate: M18 (the kernel is handed a stack remainder instead of the caller's)
+            match sleep_round(speed_clock::real_wait_ns(requested_ns), rem) {
                 Ok(()) => 0,
                 Err(errno) => {
                     if errno == libc::EINTR && !rem.is_null() {
-                        let real_remaining = remaining
+                        // SAFETY: non-null, and the kernel has just written the real
+                        // remainder through it (a bad pointer came back as EFAULT).
+                        let written = unsafe { *rem };
+                        let real_remaining = written
                             .tv_sec
                             .saturating_mul(NANOS)
-                            .saturating_add(remaining.tv_nsec);
+                            .saturating_add(written.tv_nsec);
                         // mutate: M15 (the interrupted remainder is reported in real units)
                         let virtual_remaining =
                             remaining_virtual_ns(real_remaining, speed_clock::current_factor());
                         let (sec, nsec) = speed_clock::split_ns(virtual_remaining);
-                        // SAFETY: non-null rem pointer supplied by the caller.
+                        // SAFETY: non-null rem pointer the kernel just wrote through.
                         unsafe {
                             (*rem).tv_sec = sec;
                             (*rem).tv_nsec = nsec;
@@ -533,6 +561,13 @@ mod imp {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert_eq!(sleep_hook(0), 0, "sleep(0) returns at once");
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            // Under a factor sleep(0) still returns at once instead of paying
+            // the millisecond floor the scaled path would add.
+            let elapsed = elapsed_ns(|| assert_eq!(sleep_hook(0), 0));
+            assert!(
+                elapsed < 500_000,
+                "sleep(0) under factor 10 took {elapsed} ns"
+            );
             // sleep() counts seconds: 2 virtual seconds are about 200 ms of wall
             // time at factor 10.
             let elapsed = elapsed_ns(|| assert_eq!(sleep_hook(2), 0));
@@ -554,8 +589,10 @@ mod imp {
                     "remainder in whole seconds: {left}"
                 );
             });
+            // The (8..=9) band above holds only while the alarm lands within
+            // 200 ms; the same bound governs this elapsed check.
             assert!(
-                (50_000_000..400_000_000).contains(&elapsed),
+                (50_000_000..200_000_000).contains(&elapsed),
                 "interrupted after about 100 ms: {elapsed}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
@@ -646,9 +683,145 @@ mod imp {
                     0
                 );
             });
+            // Under load the deadline may already have passed by the time the
+            // body enters the syscall, so an immediate return is in band too.
             assert!(
-                (10_000_000..150_000_000).contains(&elapsed),
+                elapsed < 150_000_000,
                 "an absolute deadline 200 ms ahead in virtual time took {elapsed} ns of wall time"
+            );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// The C function never touches errno; the raw syscall inside answers
+        /// through it, so every failed path — a relative wait's EINTR, an
+        /// absolute wait's EINTR, a clock id the kernel refuses — must put the
+        /// caller's errno back.
+        #[test]
+        fn clock_nanosleep_leaves_the_callers_errno_untouched() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let sentinel = libc::EDOM;
+            let mut rem = request(0);
+            // Interrupted relative wait: 10 s of virtual time is 1 s of real time
+            // at factor 10; the alarm lands after about 100 ms.
+            arm_alarm(100_000_000);
+            speed_clock::set_errno(sentinel);
+            assert_eq!(
+                clock_nanosleep_hook(libc::CLOCK_MONOTONIC, 0, &request(10_000_000_000), &mut rem),
+                libc::EINTR
+            );
+            assert_eq!(
+                errno(),
+                sentinel,
+                "a relative wait's EINTR left errno changed"
+            );
+            // Interrupted absolute wait: a deadline 20 s ahead in virtual time is
+            // 2 s of real time.
+            let now = speed_clock::raw_monotonic_ns();
+            let anchor = speed_clock::snapshot().mono0;
+            let deadline_ns =
+                (anchor as f64 + 10.0 * (now - anchor) as f64 + 20_000_000_000.0) as i64;
+            let deadline = request(deadline_ns);
+            arm_alarm(100_000_000);
+            speed_clock::set_errno(sentinel);
+            assert_eq!(
+                clock_nanosleep_hook(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TIMER_ABSTIME,
+                    &deadline,
+                    std::ptr::null_mut()
+                ),
+                libc::EINTR
+            );
+            assert_eq!(
+                errno(),
+                sentinel,
+                "an absolute wait's EINTR left errno changed"
+            );
+            // A clock id the kernel refuses goes through the pass-through path.
+            speed_clock::set_errno(sentinel);
+            assert_eq!(
+                clock_nanosleep_hook(9999, 0, &request(1_000_000), &mut rem),
+                libc::EINVAL
+            );
+            assert_eq!(errno(), sentinel, "a refused clock id left errno changed");
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// The caller's `rem` goes to the kernel as is: a pointer it cannot
+        /// write comes back as EFAULT when the wait is interrupted, never a
+        /// fault inside the body — in `clock_nanosleep` and in `nanosleep`.
+        #[test]
+        fn a_bad_remainder_pointer_is_refused_by_the_kernel_not_dereferenced() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            // Non-null and aligned, but in the first page: nothing is mapped there,
+            // so the kernel's remainder write is refused.
+            let bad_rem = std::ptr::dangling_mut::<libc::timespec>();
+            // 10 s of virtual time is 1 s of real time at factor 10; the alarm
+            // lands after about 100 ms.
+            arm_alarm(100_000_000);
+            assert_eq!(
+                clock_nanosleep_hook(libc::CLOCK_MONOTONIC, 0, &request(10_000_000_000), bad_rem),
+                libc::EFAULT
+            );
+            arm_alarm(100_000_000);
+            speed_clock::set_errno(0);
+            assert_eq!(nanosleep_hook(&request(10_000_000_000), bad_rem), -1);
+            assert_eq!(errno(), libc::EFAULT);
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// Under a factor below 1 a virtual deadline older than the anchor maps
+        /// before the clock's origin: that is a deadline already past, answered
+        /// at once the way the kernel answers {0, 0} — never EINVAL for a
+        /// negative `tv_sec`.
+        #[test]
+        fn an_expired_deadline_under_a_slow_factor_returns_at_once() {
+            let _state = speed_clock::TEST_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            speed_clock::configure(0.5f64.to_bits()).expect("factor 0.5");
+            let elapsed = elapsed_ns(|| {
+                assert_eq!(
+                    clock_nanosleep_hook(
+                        libc::CLOCK_MONOTONIC,
+                        libc::TIMER_ABSTIME,
+                        &request(0),
+                        std::ptr::null_mut()
+                    ),
+                    0,
+                    "a deadline before the anchor is already past"
+                );
+            });
+            assert!(
+                elapsed < 50_000_000,
+                "an expired deadline took {elapsed} ns"
+            );
+            // A deadline 100 ms ahead in virtual time is about 200 ms of real
+            // time when the clock runs at half speed.
+            let now = speed_clock::raw_monotonic_ns();
+            let anchor = speed_clock::snapshot().mono0;
+            let deadline_ns = (anchor as f64 + 0.5 * (now - anchor) as f64 + 100_000_000.0) as i64;
+            let deadline = request(deadline_ns);
+            let elapsed = elapsed_ns(|| {
+                assert_eq!(
+                    clock_nanosleep_hook(
+                        libc::CLOCK_MONOTONIC,
+                        libc::TIMER_ABSTIME,
+                        &deadline,
+                        std::ptr::null_mut()
+                    ),
+                    0
+                );
+            });
+            assert!(
+                (120_000_000..450_000_000).contains(&elapsed),
+                "a 100 ms virtual deadline at factor 0.5 took {elapsed} ns"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
@@ -734,6 +907,21 @@ mod imp {
             assert_eq!(
                 speed_clock::real_deadline_ns(libc::CLOCK_REALTIME, virtual_real),
                 snap.real0 + 3_000_000_000
+            );
+            // Under a factor below 1 a deadline older than the anchor maps before
+            // the clock's origin: the floor makes it a past deadline (0) instead
+            // of a negative tv_sec the kernel would refuse.
+            speed_clock::configure(0.5f64.to_bits()).expect("factor 0.5");
+            let snap = speed_clock::snapshot();
+            assert_eq!(
+                speed_clock::real_deadline_ns(libc::CLOCK_MONOTONIC, 0),
+                0,
+                "a deadline before the anchor is clamped to the clock's origin"
+            );
+            assert_eq!(
+                speed_clock::real_deadline_ns(libc::CLOCK_MONOTONIC, snap.mono0 + 500_000_000),
+                snap.mono0 + 1_000_000_000,
+                "half speed: 500 ms of virtual time is a second of real time"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
             assert_eq!(
