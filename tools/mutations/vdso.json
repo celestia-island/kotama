@@ -1,0 +1,57 @@
+{
+  "test": [
+    "-p",
+    "kotama-host",
+    "--lib",
+    "vdso"
+  ],
+  "files": {
+    "v": "crates/host/src/vdso.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M1 the symbol address is not rebased into the process",
+      "file": "v",
+      "find": "        let address = base\n            .checked_add(offset)\n            .ok_or_else(|| malformed(\"symbol address overflows\"))?;",
+      "repl": "        let address = offset;"
+    },
+    {
+      "name": "M2 the symbol value is used without subtracting the lowest vaddr",
+      "file": "v",
+      "find": "        let offset = value\n            .checked_sub(lowest_vaddr)\n            .ok_or_else(|| malformed(\"symbol value lies below the image\"))?;",
+      "repl": "        let offset = value;"
+    },
+    {
+      "name": "M3 the dynsym count ignores DT_HASH nchain",
+      "file": "v",
+      "find": "        u32_at(hash_at + 4)? as usize",
+      "repl": "        1usize"
+    },
+    {
+      "name": "M4 undefined and special-section symbols are returned too",
+      "file": "v",
+      "find": "        if shndx == 0 || shndx >= 0xff00 {",
+      "repl": "        if shndx >= 0xff00 {"
+    },
+    {
+      "name": "M5 symbols are returned in descending name order",
+      "file": "v",
+      "find": "    symbols.sort_by(|a, b| {\n        a.name\n            .cmp(&b.name)\n            .then(a.address.cmp(&b.address))\n            .then(a.size.cmp(&b.size))\n    });",
+      "repl": "    symbols.sort_by(|a, b| {\n        b.name\n            .cmp(&a.name)\n            .then(b.address.cmp(&a.address))\n            .then(b.size.cmp(&a.size))\n    });"
+    },
+    {
+      "name": "M6 every defined symbol is reported as a function",
+      "file": "v",
+      "find": "        let is_function = (info & 0xf) == 2;",
+      "repl": "        let is_function = true;"
+    },
+    {
+      "name": "M7 the GNU hash chain tail is off by one",
+      "file": "v",
+      "find": "                    break symbol + 1;",
+      "repl": "                    break symbol;"
+    }
+  ],
+  "note": "M1-M2 pin the address arithmetic, M3 the DT_HASH nchain count, M4 the SHN_UNDEF/SHN_ABS filter, M5 the deterministic ordering, M6 the function flag, M7 the DT_GNU_HASH chain walk."
+}
