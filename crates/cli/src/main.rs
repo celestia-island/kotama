@@ -865,6 +865,7 @@ fn speed_launch(payload: &str, factor: f64, command: &[String]) -> ExitCode {
 /// 不写槽。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
+    // mutate: M18 (a refused attach kills the target it was pointed at).
     let injected = match kotama_host::inject_linux::inject(std::path::Path::new(payload), pid) {
         Ok(injected) => injected,
         Err(err) => {

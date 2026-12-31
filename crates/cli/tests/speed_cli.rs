@@ -617,7 +617,7 @@ fn speed_rescales_a_running_target_from_stdin() {
 /// after kotama exits and its own monotonic stamps advance about 2.95 s across
 /// its sixty waits while well under half of that wall time passes.
 ///
-/// mutate: M14 (the attach factor is forwarded as 1) / M15 (the attach report
+/// mutate: M14 (the attach factor is forwarded as 1) / M15 (the speed report
 /// names the wrong pid).
 #[test]
 fn speed_attaches_to_a_running_target_and_scales_it() {
@@ -788,7 +788,7 @@ fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
 /// made on is untouched afterwards. Needs no payload environment: `/bin/sh` is
 /// the system shell and the other two payloads do not exist.
 ///
-/// mutate: M5 (a null dlopen result is taken as success).
+/// mutate: inject-M5 (a null dlopen result is taken as success).
 #[test]
 fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
     let _lane = e2e_lane();
