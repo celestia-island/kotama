@@ -373,13 +373,24 @@ fn alive_helper_tells_a_live_process_from_a_zombie() {
         .expect("spawn sh");
     let zombie = i32::try_from(child.id()).expect("pid fits i32");
     // Not reaped yet: the zombie is still listed under /proc, but is not alive.
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    // Bounded poll: the child may still be running for a moment under load.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !target_is_alive(zombie) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exited child is still alive after 5 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     assert!(
         std::path::Path::new(&format!("/proc/{zombie}")).exists(),
         "the unreaped child is still listed"
     );
-    assert!(!target_is_alive(zombie), "a zombie is not alive");
     let _ = child.wait();
+    assert!(!std::path::Path::new(&format!("/proc/{zombie}")).exists());
 }
 
 /// The exit code is the target's: a target that returns 7 gives rc 7; a target
@@ -772,10 +783,10 @@ fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
     );
 }
 
-/// B 路线 B4 attach failures: no target process is launched and no payload is
-/// installed when the arguments or the target do not check out; the errors are
-/// rc 1 and name the cause. A non-loadable payload (`/bin/sh`) leaves the live
-/// target running. No payload environment is needed for this test.
+/// B 路线 B4 attach failures: a missing, relative or non-loadable payload is rc 1
+/// with the cause named, and the live `sleep` target the `/bin/sh` attempt was
+/// made on is untouched afterwards. No payload environment is needed for this
+/// test (the three early refusals never reach the payload).
 #[test]
 fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
     let _lane = e2e_lane();
@@ -825,6 +836,14 @@ fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
         .spawn()
         .expect("spawn sleep");
     let target_pid = i32::try_from(target.id()).expect("pid fits i32");
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let _kill = Kill(target);
     let output = kotama()
         .args([
             "live",
@@ -849,12 +868,4 @@ fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
         target_is_alive(target_pid),
         "the failed attach left the target alive"
     );
-    struct Kill(std::process::Child);
-    impl Drop for Kill {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    drop(Kill(target));
 }

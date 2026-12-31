@@ -855,11 +855,14 @@ fn speed_launch(payload: &str, factor: f64, command: &[String]) -> ExitCode {
 /// 一个因子；EOF 退出 rc 0，目标留在最后一个 factor（钩子随目标生命周期，不卸载——
 /// `--remove` 属 D2）。
 ///
-/// 失败时目标的状态（按发生点）：注入失败（不支持的目标 / dlopen 返空）——载荷未装入或
-/// 已被 loader 拒，目标原样；注入成功后开写会话 / 装钩子失败——载荷已在目标里（不卸载，
-/// 只登记不做事），钩子未装或已回滚；报告写失败 / 通道绑定失败——钩子已装且 factor 已发，
-/// 目标以该 factor 继续跑（own-launch 对应路径会杀目标，attach 不杀）。装钩子前先经
-/// `Identify` 核载荷自报 pid 等于目标 pid：流与目标错配时不写槽。
+/// 失败时目标的状态（按发生点）：注入被拒（不支持的目标 / `dlopen` 返空）——载荷未装入或
+/// 已被 loader 拒，目标原样；`inject` 在 `dlopen` 成功后仍可能因回连超时 / 握手失败报错——
+/// 此时载荷已装入目标、线程闲置（不做事；`dlopen` 超时还可能是 B3 的半装载态）；注入后
+/// `Identify` 自报 pid 不符 / 开写会话 / 装钩子失败——载荷已在目标里（不卸载、不做事），
+/// 钩子未装或已回滚（回滚自身失败时槽里留着新值，错误里带原值）；报告写失败 / 通道绑定
+/// 失败——钩子已装且 factor 已发，目标以该 factor 继续跑（own-launch 对应路径会杀目标，
+/// attach 不杀）。装钩子前先经 `Identify` 核载荷自报 pid 等于目标 pid：流与目标错配时
+/// 不写槽。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
     let injected = match kotama_host::inject_linux::inject(std::path::Path::new(payload), pid) {
@@ -874,9 +877,20 @@ fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
         handshake,
         ..
     } = injected;
-    // 写槽之前先核：这条流里的载荷必须自报为目标 pid（D0 的 Identify）。
-    if let Err(err) = kotama_host::wire::identify(&mut stream, &handshake) {
-        report_failure(&format!("bind the speed channel: {err}"));
+    // 写槽之前先核：这条流里的载荷必须自报为目标 pid（D0 的 Identify），
+    // 错配的流一个槽都不写。`adopt` 在装完钩子后还会再核一次（连同 boot token）。
+    // mutate: M17 (a payload that reports another pid is written into anyway).
+    let reported = match kotama_host::wire::identify(&mut stream, &handshake) {
+        Ok(reported) => reported,
+        Err(err) => {
+            report_failure(&format!("identify the payload: {err}"));
+            return ExitCode::FAILURE;
+        }
+    };
+    if reported != u32::try_from(pid).expect("pid is positive, fits u32") {
+        report_failure(&format!(
+            "the payload reports pid {reported}, not the target pid {pid}; refusing to write its slots"
+        ));
         return ExitCode::FAILURE;
     }
     let session = match open_speed_session(pid) {

@@ -96,7 +96,7 @@
       "repl": "        kotama_host::speed::install_clock_speed(&mut stream, &handshake, &session, 1.0);"
     },
     {
-      "name": "M15 the attach report names the wrong pid",
+      "name": "M15 the speed report names the wrong pid",
       "file": "m",
       "find": "    let report = SpeedJson {\n        pid,\n        factor: installed.factor(),",
       "repl": "    let report = SpeedJson {\n        pid: pid + 1,\n        factor: installed.factor(),"
