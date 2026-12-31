@@ -8,7 +8,7 @@
 //!   `/tmp/kotama-payload-<uid>-<pid>.sock`）；
 //! - socket 建好即收紧到 `0600`（同 uid 才连得上；公共目录下再加一道 `SO_PEERCRED`）；
 //! - accept 时核 `SO_PEERCRED`：**只收目标 pid、只收同 uid**——别的进程抢先连进来会被
-//!   丢开而不是被当成目标；串口是阻塞恢复成默认再交出（监听在本模块里是轮询的）；
+//!   丢开而不是被当成目标；交出的流是阻塞的（监听在本模块里是轮询的）；
 //! - 路径已存在时**拒绝**（不删别人的 socket）；drop 时按绑定时记下的 dev/ino 卸掉
 //!   自己的 socket。
 //!
@@ -18,6 +18,7 @@
 #![allow(unsafe_code)] // SO_PEERCRED / getuid 是 C ABI；逐处 SAFETY 注。
 
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -46,6 +47,24 @@ fn is_expected_peer(cred: PeerCreds, expected_uid: u32, expected_pid: i32) -> bo
 fn own_uid() -> u32 {
     // SAFETY: getuid is always valid.
     unsafe { libc::getuid() }
+}
+
+/// 目标进程的环境块（`/proc/<pid>/environ`），同 uid 可读；读不到（无此 pid /
+/// 非 dumpable / 跨 uid）返回 `None`。
+fn target_environ(pid: i32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
+}
+
+/// 从 NUL 分隔的环境块里取 `XDG_RUNTIME_DIR`。
+///
+/// mutate: M12 (the variable name is not matched: a target's runtime dir is never seen).
+fn runtime_dir_from_environ(data: &[u8]) -> Option<std::ffi::OsString> {
+    for entry in data.split(|byte| *byte == 0) {
+        if let Some(value) = entry.strip_prefix(b"XDG_RUNTIME_DIR=") {
+            return Some(OsStringExt::from_vec(value.to_vec()));
+        }
+    }
+    None
 }
 
 /// The kernel's record of the other end, or `None` when it will not say.
@@ -88,7 +107,13 @@ impl UnixSocketServer {
     /// pid 非正、路径已存在（另一个会话正在注入同一 pid，或残留了旧 socket），
     /// 或 bind / 收紧权限失败。
     pub fn for_pid(pid: i32) -> Result<Self, HostError> {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        // 同 uid 不保证同 env：目标可能由 cron / systemd-run / env -i 起。优先读
+        // 目标自己的 /proc/<pid>/environ 取 XDG_RUNTIME_DIR（读不到时才退回宿主 env，
+        // 那种情况下两端可能不同目录，见文档的 caveat）。
+        let runtime = match target_environ(pid) {
+            Some(data) => runtime_dir_from_environ(&data),
+            None => std::env::var_os("XDG_RUNTIME_DIR"),
+        };
         Self::for_pid_in(pid, runtime.as_deref())
     }
 
@@ -98,6 +123,7 @@ impl UnixSocketServer {
     /// # Errors
     /// 同 [`Self::for_pid`]。
     pub fn for_pid_in(pid: i32, runtime_dir: Option<&OsStr>) -> Result<Self, HostError> {
+        // mutate: M11 (a non-positive pid is accepted)
         if pid <= 0 {
             return Err(HostError::Proc(format!("pid must be positive: {pid}")));
         }
@@ -151,13 +177,22 @@ impl UnixSocketServer {
     ///
     /// # Errors
     /// 窗口内没有合格的对端，或监听出了错。
-    pub fn accept_with_timeout(&self, timeout: Duration) -> Result<UnixStream, HostError> {
+    pub fn accept_with_timeout(&mut self, timeout: Duration) -> Result<UnixStream, HostError> {
         self.listener
             .set_nonblocking(true)
             .map_err(|e| HostError::Proc(format!("listener nonblocking: {e}")))?;
         let deadline = Instant::now() + timeout;
         let mut rejected = 0u32;
         let outcome = loop {
+            if Instant::now() >= deadline {
+                break Err(HostError::Proc(format!(
+                    "accept timeout on {} (expected pid {} uid {}; rejected {} connection(s))",
+                    self.path.display(),
+                    self.expected_pid,
+                    self.expected_uid,
+                    rejected
+                )));
+            }
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     // mutate: M7 (a connection from another pid or uid is accepted)
@@ -170,16 +205,10 @@ impl UnixSocketServer {
                     rejected += 1;
                 }
                 Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        break Err(HostError::Proc(format!(
-                            "accept timeout on {} (expected pid {} uid {}; rejected {} connection(s))",
-                            self.path.display(),
-                            self.expected_pid,
-                            self.expected_uid,
-                            rejected
-                        )));
-                    }
                     std::thread::sleep(Duration::from_millis(ACCEPT_POLL_MS));
+                }
+                Err(ref err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
                 }
                 Err(err) => {
                     break Err(HostError::Proc(format!(
@@ -197,6 +226,7 @@ impl UnixSocketServer {
 impl Drop for UnixSocketServer {
     fn drop(&mut self) {
         // 只卸自己 bind 的那个 socket（dev/ino 对得上）；换过文件就不碰。
+        // mutate: M10 (the dev/ino guard is dropped: a foreign file at the path is removed)
         if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
             if (meta.dev(), meta.ino()) == self.bound {
                 let _ = std::fs::remove_file(&self.path);
@@ -249,7 +279,7 @@ mod tests {
         );
         let dir = unique_runtime_dir("accept");
         let pid = std::process::id() as i32;
-        let server = UnixSocketServer::for_pid_in(pid, Some(dir.as_os_str())).expect("bind");
+        let mut server = UnixSocketServer::for_pid_in(pid, Some(dir.as_os_str())).expect("bind");
         let _client = UnixStream::connect(server.path()).expect("connect");
         let _accepted = server
             .accept_with_timeout(std::time::Duration::from_secs(1))
@@ -263,7 +293,7 @@ mod tests {
         let dir = unique_runtime_dir("wrong-pid");
         let own = std::process::id() as i32;
         let other = own + 1;
-        let server = UnixSocketServer::for_pid_in(other, Some(dir.as_os_str())).expect("bind");
+        let mut server = UnixSocketServer::for_pid_in(other, Some(dir.as_os_str())).expect("bind");
         let _client = UnixStream::connect(server.path()).expect("connect");
         let err = server
             .accept_with_timeout(std::time::Duration::from_millis(200))
@@ -286,6 +316,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn uds_runtime_dir_from_environ_names_the_runtime_dir() {
+        let data = b"HOME=/home/x\0XDG_RUNTIME_DIR=/run/user/1000\0LANG=C\0";
+        assert_eq!(
+            runtime_dir_from_environ(data),
+            Some(std::ffi::OsString::from("/run/user/1000"))
+        );
+        assert_eq!(runtime_dir_from_environ(b"HOME=/home/x\0"), None);
+        assert_eq!(
+            runtime_dir_from_environ(b"XDG_RUNTIME_DIR=\0"),
+            Some(std::ffi::OsString::new())
+        );
+    }
+
+    #[test]
+    fn uds_drop_keeps_a_foreign_file_that_replaced_its_path() {
+        let dir = unique_runtime_dir("drop-guard");
+        let pid = std::process::id() as i32;
+        let server = UnixSocketServer::for_pid_in(pid, Some(dir.as_os_str())).expect("bind");
+        let path = server.path().to_path_buf();
+        std::fs::remove_file(&path).expect("unlink socket");
+        std::fs::write(&path, b"foreign").expect("write foreign");
+        drop(server);
+        assert_eq!(
+            std::fs::read(&path).expect("foreign file remains"),
+            b"foreign"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 真跑 e2e（宿主机 + `KOTAMA_LIVE_E2E=1` + `KOTAMA_PAYLOAD_SO` + 已构建的 `spin`
     /// 夹具）：子进程只拿 `LD_PRELOAD` 与 `XDG_RUNTIME_DIR`（**没有**
     /// `KOTAMA_PAYLOAD_SOCKET`），宿主在它起跑后按 pid 建默认监听——载荷必须自己
@@ -300,9 +360,15 @@ mod tests {
             eprintln!("skip: set KOTAMA_PAYLOAD_SO=<libkotama_payload.so>");
             return;
         };
+        let payload = std::fs::canonicalize(&payload).unwrap_or_else(|_| PathBuf::from(payload));
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures/generated/x86_64-linux-gnu/-O2/spin");
         if !fixture.exists() {
+            if std::env::var_os("KOTAMA_REQUIRE_FIXTURES").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                panic!("required fixture missing: {}", fixture.display());
+            }
             eprintln!("skip: fixture spin is not built (run build_fixtures.py)");
             return;
         }
@@ -317,7 +383,7 @@ mod tests {
             .spawn()
             .expect("spawn target");
         let pid = child.id() as i32;
-        let server = UnixSocketServer::for_pid_in(pid, Some(dir.as_os_str())).expect("bind");
+        let mut server = UnixSocketServer::for_pid_in(pid, Some(dir.as_os_str())).expect("bind");
         let mut stream = server
             .accept_with_timeout(Duration::from_secs(5))
             .expect("payload connects to its default pid socket");

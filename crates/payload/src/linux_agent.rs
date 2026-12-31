@@ -37,7 +37,7 @@ pub(crate) extern "C" fn bootstrap() {
 
 /// 回连路径：宿主命名了就用它（own-launch），没命名才按自身 pid 推默认路径。
 ///
-/// mutate: M8 (the host-named socket is ignored in favour of the default path).
+/// mutate: M8 (the host-named socket is ignored in favour of the default path) / M13 (an empty named socket is honoured).
 fn choose_reconnect_path(
     named: Option<&std::ffi::OsStr>,
     runtime_dir: Option<&std::ffi::OsStr>,
@@ -45,8 +45,8 @@ fn choose_reconnect_path(
     uid: u32,
 ) -> PathBuf {
     match named {
-        Some(path) => PathBuf::from(path),
-        None => kotama_proto::payload_socket_path(runtime_dir, pid, uid),
+        Some(path) if !path.is_empty() => PathBuf::from(path),
+        _ => kotama_proto::payload_socket_path(runtime_dir, pid, uid),
     }
 }
 
@@ -142,6 +142,17 @@ mod tests {
         assert_eq!(
             had_none,
             PathBuf::from("/tmp/kotama-payload-1000-4242.sock")
+        );
+        let empty = choose_reconnect_path(
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new("/run/user/1000")),
+            4242,
+            1000,
+        );
+        assert_eq!(
+            empty,
+            PathBuf::from("/run/user/1000/kotama-payload-4242.sock"),
+            "an empty named socket falls back to the default path"
         );
     }
 

@@ -49,8 +49,8 @@
     {
       "name": "M6 the socket keeps default permissions instead of 0600",
       "file": "u",
-      "find": "if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {",
-      "repl": "if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)) {"
+      "find": "        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {",
+      "repl": "        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)) {"
     },
     {
       "name": "M7 a connection from another pid or uid is accepted",
@@ -61,7 +61,7 @@
     {
       "name": "M8 the host-named socket is ignored in favour of the default path",
       "file": "a",
-      "find": "        Some(path) => PathBuf::from(path),",
+      "find": "        Some(path) if !path.is_empty() => PathBuf::from(path),",
       "repl": "        Some(_path) => kotama_proto::payload_socket_path(runtime_dir, pid, uid),"
     },
     {
@@ -69,6 +69,30 @@
       "file": "a",
       "find": "    peer_uid == own_uid",
       "repl": "    true"
+    },
+    {
+      "name": "M10 the dev/ino guard on drop is dropped",
+      "file": "u",
+      "find": "if (meta.dev(), meta.ino()) == self.bound {",
+      "repl": "if true {"
+    },
+    {
+      "name": "M11 a non-positive pid is accepted",
+      "file": "u",
+      "find": "        // mutate: M11 (a non-positive pid is accepted)\n        if pid <= 0 {\n            return Err(HostError::Proc(format!(\"pid must be positive: {pid}\")));\n        }",
+      "repl": "        if false {\n            return Err(HostError::Proc(format!(\"pid must be positive: {pid}\")));\n        }"
+    },
+    {
+      "name": "M12 the target environ does not name the runtime dir",
+      "file": "u",
+      "find": "        if let Some(value) = entry.strip_prefix(b\"XDG_RUNTIME_DIR=\") {",
+      "repl": "        if let Some(value) = entry.strip_prefix(b\"XDG_RUNTIME_OTHER=\") {"
+    },
+    {
+      "name": "M13 an empty named socket is honoured",
+      "file": "a",
+      "find": "        Some(path) if !path.is_empty() => PathBuf::from(path),",
+      "repl": "        Some(path) => PathBuf::from(path),"
     }
   ]
 }
