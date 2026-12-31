@@ -20,6 +20,7 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
     "time",
     "nanosleep",
     "usleep",
+    "sleep",
     "select",
     "poll",
     "clock_getres",

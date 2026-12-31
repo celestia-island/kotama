@@ -45,6 +45,9 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("nanosleep", "scale-nanosleep"),
     // mutate: M9 (the table drops the wait group's usleep row).
     ("usleep", "scale-usleep"),
+    ("sleep", "scale-sleep"),
+    ("clock_nanosleep", "scale-clock-nanosleep"),
+    ("clock_getres", "scale-clock-getres"),
 ];
 
 /// 已安装的一处时间 API 钩子摘要。
@@ -688,6 +691,9 @@ mod tests {
                 ("time", "scale-time"),
                 ("nanosleep", "scale-nanosleep"),
                 ("usleep", "scale-usleep"),
+                ("sleep", "scale-sleep"),
+                ("clock_nanosleep", "scale-clock-nanosleep"),
+                ("clock_getres", "scale-clock-getres"),
             ]
         );
     }
