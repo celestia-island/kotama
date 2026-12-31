@@ -355,7 +355,7 @@ fn parse_image(data: &[u8], base: u64) -> Result<Vec<VdsoSymbol>, String> {
             is_function,
         });
     }
-    // mutate: M5 (symbols are returned in descending name order).
+    // mutate: M5 (symbols are returned in descending name order) / M9 (same-name symbols keep table order instead of address order).
     symbols.sort_by(|a, b| a.name.cmp(&b.name).then(a.address.cmp(&b.address)));
     Ok(symbols)
 }
