@@ -434,7 +434,8 @@ fn live(args: &[String]) -> ExitCode {
         eprintln!("kotama: live wants a subcommand\n\n{USAGE}");
         return ExitCode::from(2);
     };
-    // launch / inject / speed 不带 pid（自己拉起目标）；其余子命令第一个参数是 pid。
+    // launch / inject / speed 自己解析目标（launch / inject 拉起命令；speed 是 pid 或 -- 命令）；
+    // 其余子命令第一个参数是 pid。
     let pid = if sub == "launch" || sub == "inject" || sub == "speed" {
         0
     } else {
@@ -450,7 +451,7 @@ fn live(args: &[String]) -> ExitCode {
             }
         }
     };
-    // launch / speed 自己拉起目标，不开既有 pid 的句柄；其余子命令按 pid 开。
+    // launch / speed 自己开句柄；其余子命令按 pid 开。
     let open_process = || match TargetProcess::open(pid) {
         Ok(process) => process,
         Err(_) => {
@@ -734,15 +735,6 @@ fn live_launch(args: &[String]) -> ExitCode {
     }
 }
 
-/// `live speed --preload <so> --factor <f> -- <cmd...>`：own-launch 拉起目标，装上
-/// 载荷的读组时钟钩子并设置缩放因子，然后随目标运行。
-///
-/// 目标的 stdout / stderr 原样继承（它是前台程序）；安装报告以 JSON 打到 stderr，
-/// 不与目标输出混在 stdout。钩子随目标生命周期存在：本命令**不卸载**——目标退出
-/// 时钩子随进程消亡；Ctrl-C 由终端同组送达两者。退出码 = 目标的退出码；安装失败
-/// 则先杀掉目标再以 1 退出（不留一个没被缩放的目标在跑）。
-/// 用法错误（参数缺漏 / 因子非正 / 未知参数）退出码 2；拉起、握手或安装失败退出码 1。
-/// 退出码 = 目标的正常退出码；目标被信号终止时按 shell 惯例给 `128 + 信号号`（SIGTERM → 143）。
 /// `live speed`：own-launch 或 attach 两种形态，共用参数解析（见 `parse_speed_args`）。
 ///
 /// - `live speed --preload <so> --factor <f> -- <cmd...>`：拉起目标，装上载荷的读组
@@ -751,7 +743,8 @@ fn live_launch(args: &[String]) -> ExitCode {
 ///   注入载荷、装钩子、报告 JSON 到 stderr、读 stdin 每行一个因子；stdin EOF 后退出
 ///   （rc 0），目标留在最后一个 factor 继续跑（钩子随目标生命周期，不卸载）。
 ///
-/// 用法错误退出码 2；拉起 / 注入 / 握手 / 安装失败退出码 1。
+/// 用法错误退出码 2；拉起 / 注入 / 握手 / 安装失败退出码 1。attach 形态失败时目标留在
+/// 什么状态见 `speed_attach`。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn live_speed(args: &[String]) -> ExitCode {
     let options = match parse_speed_args(args) {
@@ -858,8 +851,15 @@ fn speed_launch(payload: &str, factor: f64, command: &[String]) -> ExitCode {
 
 /// `live speed <pid> --preload <so> --factor <f>`（B 路线 B4）：对已在运行的显式 pid
 /// 注入载荷（`inject_linux::inject`，仅同用户、glibc-dynamic x86_64）、装钩子并把报告
-/// 打到 stderr。目标不是本命令的孩子：任何失败都不杀目标。成功后 stdin 每行一个因子；
-/// EOF 退出 rc 0，目标留在最后一个 factor（钩子随目标生命周期，不卸载——`--remove` 属 D2）。
+/// 打到 stderr。目标不是本命令的孩子：**任何失败都不杀目标**（rc 1）。成功后 stdin 每行
+/// 一个因子；EOF 退出 rc 0，目标留在最后一个 factor（钩子随目标生命周期，不卸载——
+/// `--remove` 属 D2）。
+///
+/// 失败时目标的状态（按发生点）：注入失败（不支持的目标 / dlopen 返空）——载荷未装入或
+/// 已被 loader 拒，目标原样；注入成功后开写会话 / 装钩子失败——载荷已在目标里（不卸载，
+/// 只登记不做事），钩子未装或已回滚；报告写失败 / 通道绑定失败——钩子已装且 factor 已发，
+/// 目标以该 factor 继续跑（own-launch 对应路径会杀目标，attach 不杀）。装钩子前先经
+/// `Identify` 核载荷自报 pid 等于目标 pid：流与目标错配时不写槽。
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
     let injected = match kotama_host::inject_linux::inject(std::path::Path::new(payload), pid) {
@@ -874,6 +874,11 @@ fn speed_attach(payload: &str, factor: f64, pid: i32) -> ExitCode {
         handshake,
         ..
     } = injected;
+    // 写槽之前先核：这条流里的载荷必须自报为目标 pid（D0 的 Identify）。
+    if let Err(err) = kotama_host::wire::identify(&mut stream, &handshake) {
+        report_failure(&format!("bind the speed channel: {err}"));
+        return ExitCode::FAILURE;
+    }
     let session = match open_speed_session(pid) {
         Ok(session) => session,
         Err(err) => {
@@ -1059,9 +1064,9 @@ fn parse_speed_args(args: &[String]) -> Result<SpeedOptions, String> {
             if first.starts_with("--") {
                 return Err("speed wants <pid> or -- before the command".into());
             }
-            let pid: i32 = first
-                .parse()
-                .map_err(|_| format!("pid must be a number, got {first:?}"))?;
+            let pid: i32 = first.parse().map_err(|_| {
+                format!("pid must be a positive number that fits in 32 bits, got {first:?}")
+            })?;
             if pid <= 0 {
                 return Err(format!("pid must be positive, got {pid}"));
             }

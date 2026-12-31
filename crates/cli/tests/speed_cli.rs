@@ -4,7 +4,31 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Instant;
+
+/// Every test that compiles a ticker with `cc` or runs the real payload takes this
+/// lock: the timing assertions (virtual clock vs wall clock) cannot survive another
+/// lane compiling in parallel, and the mutation runner takes a red baseline as a
+/// refusal. The argument-only test needs no lock.
+static E2E_LANE: Mutex<()> = Mutex::new(());
+
+fn e2e_lane() -> std::sync::MutexGuard<'static, ()> {
+    E2E_LANE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `/proc/<pid>/stat` 的状态位不是 Z：僵尸还在 /proc 里，「存在」分不出活/死。
+fn target_is_alive(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rfind(')')
+                .and_then(|close| stat[close + 1..].trim_start().chars().next())
+        })
+        .is_some_and(|state| state != 'Z')
+}
 
 fn kotama() -> Command {
     Command::new(env!("CARGO_BIN_EXE_kotama"))
@@ -108,7 +132,11 @@ fn speed_refuses_malformed_arguments_before_launching() {
         ),
         (
             vec!["abc", "--preload", "x", "--factor", "2"],
-            "pid must be a number",
+            "pid must be a positive number that fits in 32 bits",
+        ),
+        (
+            vec!["2147483648", "--preload", "x", "--factor", "2"],
+            "pid must be a positive number that fits in 32 bits",
         ),
         (
             vec!["0", "--preload", "x", "--factor", "2"],
@@ -147,8 +175,10 @@ fn speed_refuses_malformed_arguments_before_launching() {
 
 /// A target built here: it imports the three read-group clock APIs. With no
 /// argument it prints its pid and then `CLOCK_MONOTONIC` twenty times 50 ms
-/// apart and exits 0; `exit7` and `term` keep calling the clocks for about a
-/// second (long enough for the install to land) and then exit 7 / raise SIGTERM.
+/// apart and exits 0; `long` prints its pid and stamps `CLOCK_MONOTONIC` sixty
+/// times 50 ms apart (about 3 s, for attaching from outside); `exit7` and `term`
+/// keep calling the clocks for about a second (long enough for the install to
+/// land) and then exit 7 / raise SIGTERM.
 struct Ticker {
     binary: PathBuf,
     dir: PathBuf,
@@ -240,6 +270,7 @@ fn speed(
 /// mutate: M1 (the factor is forwarded as 1) / M2 (the report drops its hooks).
 #[test]
 fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -319,12 +350,36 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
         (800_000_000..2_500_000_000).contains(&virtual_elapsed),
         "nineteen 50 ms waits read as about 0.95 s: virtual={virtual_elapsed}ns"
     );
-    // ... while at most a quarter of that really passed.
+    // ... while at most a quarter of that really passed. The absolute bound leaves
+    // room for launch + handshake + install (tens of ms) on a loaded machine: the
+    // ratio is the evidence, the bound only rules out "not scaled at all".
     assert!(
         (wall.as_nanos() as i128 * 4) < virtual_elapsed
-            && wall < std::time::Duration::from_millis(600),
+            && wall < std::time::Duration::from_millis(1500),
         "factor 10 makes 0.95 s of waits take about 0.1 s of wall time: {wall:?}"
     );
+}
+
+/// A target that is alive but not our child: `/proc/<pid>` exists and its state is
+/// not `Z`; a reaped pid is neither.
+#[test]
+fn alive_helper_tells_a_live_process_from_a_zombie() {
+    let me = std::process::id();
+    assert!(target_is_alive(i32::try_from(me).expect("self pid fits")));
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sh");
+    let zombie = i32::try_from(child.id()).expect("pid fits i32");
+    // Not reaped yet: the zombie is still listed under /proc, but is not alive.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(
+        std::path::Path::new(&format!("/proc/{zombie}")).exists(),
+        "the unreaped child is still listed"
+    );
+    assert!(!target_is_alive(zombie), "a zombie is not alive");
+    let _ = child.wait();
 }
 
 /// The exit code is the target's: a target that returns 7 gives rc 7; a target
@@ -333,6 +388,7 @@ fn speed_scales_a_preloaded_target_and_reports_the_hooks() {
 /// mutate: M8 (a signal death maps to plain failure).
 #[test]
 fn speed_propagates_the_targets_exit_status() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -367,6 +423,7 @@ fn speed_propagates_the_targets_exit_status() {
 /// mutate: M9 (the connect-timeout branch leaves the target running).
 #[test]
 fn speed_kills_the_target_when_the_payload_never_connects() {
+    let _lane = e2e_lane();
     if std::env::var_os("KOTAMA_LIVE_E2E").is_none() {
         eprintln!("skip: set KOTAMA_LIVE_E2E=1 to run the live e2e");
         return;
@@ -477,6 +534,7 @@ fn processes_carrying(marker: &str) -> Vec<u32> {
 /// silently accepted).
 #[test]
 fn speed_rescales_a_running_target_from_stdin() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -552,6 +610,7 @@ fn speed_rescales_a_running_target_from_stdin() {
 /// names the wrong pid).
 #[test]
 fn speed_attaches_to_a_running_target_and_scales_it() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -633,7 +692,7 @@ fn speed_attaches_to_a_running_target_and_scales_it() {
         "59 waits of 50 ms read as about 2.95 s: {virtual_elapsed}ns"
     );
     assert!(
-        wall.as_nanos() as i128 * 2 < virtual_elapsed && wall < std::time::Duration::from_secs(2),
+        wall.as_nanos() as i128 * 2 < virtual_elapsed && wall < std::time::Duration::from_secs(3),
         "factor 10 makes 2.95 s of waits take well under half the wall time: {wall:?}"
     );
     let status = target.wait().expect("wait the target");
@@ -648,6 +707,7 @@ fn speed_attaches_to_a_running_target_and_scales_it() {
 /// mutate: M16 (the attach path never reads stdin factors).
 #[test]
 fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
+    let _lane = e2e_lane();
     let Some(payload) = payload() else {
         return;
     };
@@ -718,6 +778,7 @@ fn speed_attach_rescales_from_stdin_and_leaves_the_target() {
 /// target running. No payload environment is needed for this test.
 #[test]
 fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
+    let _lane = e2e_lane();
     let stale = kotama()
         .args([
             "live",
@@ -756,7 +817,7 @@ fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
         String::from_utf8_lossy(&relative.stderr)
     );
 
-    let mut target = Command::new("sleep")
+    let target = Command::new("sleep")
         .arg("30")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -785,9 +846,15 @@ fn speed_attach_refuses_bad_targets_and_payloads_without_killing_the_target() {
         "a non-loadable payload is named: {stderr}"
     );
     assert!(
-        std::path::Path::new(&format!("/proc/{target_pid}")).exists(),
+        target_is_alive(target_pid),
         "the failed attach left the target alive"
     );
-    let _ = target.kill();
-    let _ = target.wait();
+    struct Kill(std::process::Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    drop(Kill(target));
 }
