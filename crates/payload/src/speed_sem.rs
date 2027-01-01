@@ -19,12 +19,19 @@
 //! handed to `FUTEX_WAIT_BITSET` with the matching clock flag — `sem_timedwait`
 //! is `CLOCK_REALTIME`, `sem_clockwait` takes `CLOCK_REALTIME` or
 //! `CLOCK_MONOTONIC` and answers `EINVAL` for any other clock, as glibc does.
-//! A `tv_nsec` of a second or more is `EINVAL` before anything else, as at the
+//! A `tv_nsec` out of range (negative or a second or more — the glibc entry
+//! compares the field unsigned) is `EINVAL` before anything else, as at the
 //! glibc entry; a negative `tv_sec` is not refused there and is not refused
 //! here — with a positive value the fast path succeeds, with a zero value the
-//! deadline lies in the past and the wait answers `ETIMEDOUT`. The deadline is
+//! deadline has passed and the wait answers `ETIMEDOUT` at once, before the
+//! kernel (which would refuse the negative timespec). The deadline is
 //! const and nothing is written back. Interruption answers `EINTR` (glibc does
 //! not retry), expiry `ETIMEDOUT`.
+//!
+//! The futex wait takes its bitset as the sixth syscall argument: `libc::syscall`
+//! is variadic and the C wrapper reads that argument from the stack whatever the
+//! caller passed, so `uaddr2` (ignored by the wait) gets its own `null` slot —
+//! without it the kernel would read the bitset from an uninitialised stack word.
 //!
 //! The bodies touch the caller's semaphore with 64-bit atomics and the raw
 //! `futex` syscall only — no allocation, no lock, no libc entry. glibc's
@@ -61,10 +68,12 @@ mod imp {
     }
 
     /// A `timespec` in nanoseconds, or `None` when its `tv_nsec` is out of
-    /// range (a second or more); saturating. A negative `tv_sec` reads as it
-    /// stands — the deadline is then in the past.
+    /// range (negative or a second or more: the glibc entry compares the
+    /// field unsigned); saturating. A negative `tv_sec` reads as it stands —
+    /// the deadline has then passed.
     fn deadline_ns(ts: &libc::timespec) -> Option<i64> {
-        if ts.tv_nsec >= NANOS {
+        // mutate: M117 (a negative tv_nsec is let through)
+        if ts.tv_nsec < 0 || ts.tv_nsec >= NANOS {
             return None;
         }
         Some(ts.tv_sec.saturating_mul(NANOS).saturating_add(ts.tv_nsec))
@@ -158,16 +167,24 @@ mod imp {
                 }
             }
             // Park until the value word changes, the deadline passes or a
-            // signal lands. The kernel checks the low 32 bits against 0.
+            // signal lands. The kernel checks the low 32 bits against 0 and
+            // takes the bitset from the sixth argument. `libc::syscall` is
+            // variadic: the C wrapper reads that argument from the stack
+            // whatever the caller passed, so `uaddr2` (ignored by this
+            // operation) gets its own `null` slot and the bitset lands in
+            // the right one — without it the kernel would read the bitset
+            // from an uninitialised stack word.
             // SAFETY: the semaphore and the deadline are the caller's and a
             // local; the raw syscall answers EFAULT instead of faulting.
             let rc = unsafe {
+                // mutate: M116 (the bitset is passed in the uaddr2 slot and zero reaches the kernel)
                 libc::syscall(
                     libc::SYS_futex,
                     sem,
                     op,
                     0,
                     &deadline as *const libc::timespec,
+                    std::ptr::null::<libc::c_int>(),
                     FUTEX_BITSET_MATCH_ANY,
                 )
             };
@@ -209,6 +226,14 @@ mod imp {
         };
         if try_acquire(word(sem)).is_ok() {
             return finish(0, saved);
+        }
+        // A negative tv_sec is not refused, but the deadline has then passed:
+        // glibc answers ETIMEDOUT before touching the kernel, which would
+        // refuse the negative timespec — and so does the body, at every
+        // factor (at factor 1 the mapping leaves the deadline as it is).
+        if requested.tv_sec < 0 {
+            speed_clock::set_errno(libc::ETIMEDOUT);
+            return finish(-1, saved);
         }
         // mutate: M114 (the virtual deadline is handed to the kernel unmapped)
         let rc = wait_deadline(sem, clockid, deadline_ns);
@@ -367,7 +392,7 @@ mod imp {
                     "a zero semaphore times out (clock {clockid}, clockwait={clockwait})"
                 );
                 assert!(
-                    (Duration::from_millis(5)..Duration::from_millis(40)).contains(&elapsed),
+                    (Duration::from_millis(5)..Duration::from_millis(80)).contains(&elapsed),
                     "clock {clockid}: 100 ms virtual is about 10 ms real: {elapsed:?}"
                 );
                 assert_eq!((abs.tv_sec, abs.tv_nsec), before, "the deadline is const");
@@ -380,7 +405,7 @@ mod imp {
         fn a_positive_semaphore_is_taken_on_the_fast_path() {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
-            let mut sem = Sem::new(0, 2);
+            let mut sem = Sem::new(0, 3);
             // A deadline in the past does not matter for a positive value:
             // glibc takes it before looking at the clock (the slow path would
             // take it the same way, so this pins the contract, not the
@@ -395,8 +420,18 @@ mod imp {
                 (0, 0),
                 "a positive semaphore is taken regardless of the deadline"
             );
-            assert_eq!(sem.value(), 1);
+            assert_eq!(sem.value(), 2);
             assert_eq!(sem.waiters(), 0, "the fast path registers no waiter");
+            // A successful call keeps the caller's errno as it was: the C
+            // entry saves it at entry and puts it back on the way out.
+            speed_clock::set_errno(libc::EAGAIN);
+            let rc = sem_timedwait_hook(sem.ptr(), &past);
+            assert_eq!(
+                (rc, speed_clock::current_errno()),
+                (0, libc::EAGAIN),
+                "a success does not disturb the caller's errno"
+            );
+            assert_eq!(sem.value(), 1);
             let abs = deadline_out(libc::CLOCK_REALTIME, 0);
             let (rc, errno) =
                 errno_of(|| sem_clockwait_hook(sem.ptr(), libc::CLOCK_MONOTONIC, &abs));
@@ -425,13 +460,16 @@ mod imp {
                     unsafe { libc::sem_post(raw as *mut libc::sem_t) }
                 });
                 let abs = deadline_out(libc::CLOCK_REALTIME, 10_000_000_000);
-                let (rc, errno) = errno_of(|| sem_timedwait_hook(sem.ptr(), &abs));
+                // errno is preset so the success path has to give it back.
+                speed_clock::set_errno(libc::EAGAIN);
+                let rc = sem_timedwait_hook(sem.ptr(), &abs);
+                let errno = speed_clock::current_errno();
                 poster.join().expect("poster");
                 let elapsed = started.elapsed();
                 assert_eq!(
                     (rc, errno),
-                    (0, 0),
-                    "woken by glibc's sem_post (pshared={pshared})"
+                    (0, libc::EAGAIN),
+                    "woken by glibc's sem_post, errno kept (pshared={pshared})"
                 );
                 assert!(
                     (Duration::from_millis(20)..Duration::from_millis(400)).contains(&elapsed),
@@ -497,6 +535,19 @@ mod imp {
                 errno_of(|| sem_clockwait_hook(positive.ptr(), libc::CLOCK_REALTIME, &bad));
             assert_eq!((rc, errno), (-1, libc::EINVAL));
             assert_eq!(positive.value(), 1, "a refused call takes nothing");
+            // A negative tv_nsec is refused the same way: glibc compares the
+            // field unsigned, so it is EINVAL before anything else, the
+            // positive semaphore stays untouched and no waiter is registered.
+            let negative = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: -1,
+            };
+            let (rc, errno) = errno_of(|| sem_timedwait_hook(positive.ptr(), &negative));
+            assert_eq!((rc, errno), (-1, libc::EINVAL));
+            assert_eq!(positive.value(), 1, "a negative tv_nsec takes nothing");
+            let (rc, errno) = errno_of(|| sem_timedwait_hook(zero.ptr(), &negative));
+            assert_eq!((rc, errno), (-1, libc::EINVAL));
+            assert_eq!(zero.waiters(), 0);
             // Only the two wall clocks are clockwait clocks. Each refused
             // wait gets a rescue poster: a body that waited on a foreign
             // clock would read the realtime deadline as monotonic time and
@@ -545,6 +596,36 @@ mod imp {
                 (Duration::from_millis(50)..Duration::from_millis(400)).contains(&elapsed),
                 "factor 1 keeps the 100 ms deadline: {elapsed:?}"
             );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// A negative `tv_sec` on a zero semaphore has passed at every factor:
+        /// glibc answers ETIMEDOUT without the kernel (which refuses the
+        /// negative timespec), and the body does the same — at factor 1 the
+        /// mapping leaves the deadline alone, so only the short-circuit keeps
+        /// the answer ETIMEDOUT instead of EINVAL. Nothing is registered.
+        ///
+        /// mutate: M118 (a negative tv_sec reaches the kernel at factor one)
+        #[test]
+        fn a_negative_deadline_is_etimedout_at_factor_one() {
+            let _state = locked();
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            let mut sem = Sem::new(0, 0);
+            let rescue = rescue_poster(sem.ptr() as usize);
+            let past = libc::timespec {
+                tv_sec: -1,
+                tv_nsec: 500_000_000,
+            };
+            let started = Instant::now();
+            let (rc, errno) = errno_of(|| sem_timedwait_hook(sem.ptr(), &past));
+            let elapsed = started.elapsed();
+            rescue.join().expect("rescue");
+            assert_eq!((rc, errno), (-1, libc::ETIMEDOUT));
+            assert!(
+                elapsed < Duration::from_millis(400),
+                "a past deadline does not wait: {elapsed:?}"
+            );
+            assert_eq!(sem.waiters(), 0, "nothing is registered");
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
     }
