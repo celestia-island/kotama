@@ -15,10 +15,24 @@ fn temporary_socket() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
-    std::env::temp_dir().join(format!(
-        "kotama-server-bin-{}-{nanos}.sock",
-        std::process::id()
-    ))
+    let dir =
+        std::env::temp_dir().join(format!("kotama-server-bin-{}-{nanos}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("create the socket directory");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict the socket directory to 0o700");
+    }
+    dir.join("server.sock")
+}
+
+fn clean_up(socket: &Path) {
+    let _ = std::fs::remove_file(socket);
+    if let Some(parent) = socket.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
 }
 
 fn health(path: &Path) -> Option<Value> {
@@ -54,7 +68,6 @@ fn health(path: &Path) -> Option<Value> {
 }
 
 fn spawn_serving(binary: &str, socket: &Path) -> Child {
-    let _ = std::fs::remove_file(socket);
     Command::new(binary)
         .arg("--socket")
         .arg(socket)
@@ -97,7 +110,7 @@ fn the_binary_refuses_bad_arguments_and_serves_health_on_its_socket() {
     assert_eq!(answer, json!({"sessions": 0}));
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(&socket);
+    clean_up(&socket);
 }
 
 #[cfg(unix)]
@@ -131,4 +144,5 @@ fn ctrl_c_stops_the_binary_and_removes_the_socket() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(!socket.exists(), "a graceful stop removes its socket");
+    clean_up(&socket);
 }

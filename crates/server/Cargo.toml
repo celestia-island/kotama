@@ -19,6 +19,9 @@ kotama-cfg.workspace = true
 kotama-image.workspace = true
 kotama-scan.workspace = true
 plana.workspace = true
+# The tokio accept trait of plana's interprocess listener; plana re-exports only
+# the sync one.
+interprocess.workspace = true
 kirino-config.workspace = true
 axum.workspace = true
 tokio.workspace = true

@@ -25,6 +25,7 @@ crates/desktop/ui-dist/
 *.swp
 
 # A core dump a test child leaves behind in the crate directory (the host tests
-# spawn a short-lived child and kill it; the sandbox lane does not set ulimit -c 0
-# unless the command does, and the host does not either).
+# spawn a short-lived child and kill it; the sandbox lane leaves RLIMIT_CORE
+# unlimited unless the command sets ulimit -c 0, while a host systemd session
+# has a soft limit of 0 and drops nothing).
 **/core

@@ -12,8 +12,9 @@
 //!   its own, not a line inside a bind call) and the parse cache's byte cap.
 //! - [`face`] — the local wire. JSON-RPC 2.0 over plana's local socket, one
 //!   message per line: a Unix-domain socket on Unix and a named pipe on Windows,
-//!   through plana's interprocess listener (`JsonRpcServer::bind_local` /
-//!   `JsonRpcTransport::connect_local`). The envelope is plana's
+//!   through plana's hardened interprocess listener (`bind_interprocess_tokio_with`
+//!   with `unix_private` plus the uid peer gate) - clients use
+//!   `JsonRpcTransport::connect_local`. The envelope is plana's
 //!   (`JsonRpcRequest` / `JsonRpcResponse` / `JsonRpcError`), not one written
 //!   here. Every decision in it goes through the registry, which records it in
 //!   the audit.

@@ -186,9 +186,15 @@ fn serve_http_refuses_a_public_address_and_serves_loopback() {
 /// JSON-RPC line reaches the same dispatch, and SIGINT stops it with exit 0.
 #[test]
 fn serve_socket_answers_health_and_sigint_stops_it() {
-    let path =
-        std::env::temp_dir().join(format!("kotama-serve-socket-{}.sock", std::process::id()));
-    let _ = std::fs::remove_file(&path);
+    let dir = std::env::temp_dir().join(format!("kotama-serve-socket-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("create the socket directory");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict the socket directory to 0o700");
+    }
+    let path = dir.join("kotama.sock");
     let mut child = kotama()
         .args(["serve", "--socket", path.to_str().expect("utf-8 temp path")])
         .stdin(Stdio::null())
@@ -241,7 +247,7 @@ fn serve_socket_answers_health_and_sigint_stops_it() {
         output.stdout.is_empty(),
         "stdout stays for stdio replies: {output:?}"
     );
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Send SIGINT to a child through the system's own `kill` command, so the

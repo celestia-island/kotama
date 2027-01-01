@@ -68,6 +68,9 @@ rmp-serde = "^1"
 axum = { version = "^0.8", features = ["ws"] }
 tokio = { version = "^1", features = ["rt", "net", "macros", "sync", "io-util", "time", "signal"] }
 plana = { version = "^0.18", default-features = false }
+# plana's local-socket crate: kotama-server names its tokio accept trait directly;
+# the same declaration plana's own workspace uses (two-segment rule: ^2, features tokio).
+interprocess = { version = "^2", features = ["tokio"] }
 # The family config facility: one file as the parameter entry point, with the
 # unknown-key guard and the envelope. The bind policy reads through it (#259).
 kirino-config = "^0.10"
