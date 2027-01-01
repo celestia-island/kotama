@@ -25,8 +25,9 @@
 //! and `pselect6` takes the sigmask through a two-word struct. glibc's four
 //! wrappers are cancellation points; the raw syscalls are not, so a thread
 //! cancelled while parked in a hooked call is cancelled when it returns
-//! instead of inside the call. The epoll group ([`super::speed_epoll`])
-//! reuses the timeout arithmetic and the sigset size from here.
+//! instead of inside the call. The epoll group ([`super::speed_epoll`]) and
+//! the itimer group ([`super::speed_itimer`]) reuse the timeout arithmetic and
+//! the sigset size from here.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -48,7 +49,7 @@ mod imp {
         }
     }
 
-    /// Real nanoseconds a multiplex timeout of `requested_ns` virtual
+    /// Real nanoseconds a multiplex (or itimer) timeout of `requested_ns` virtual
     /// nanoseconds may wait: `requested / factor`, truncated, never floored.
     ///
     /// mutate: M50 (the timeout is not scaled) / M55 (the sleep family's one-millisecond floor is applied to multiplex timeouts)
@@ -60,7 +61,8 @@ mod imp {
     }
 
     /// Virtual nanoseconds corresponding to `real_remaining_ns` of real time
-    /// the kernel handed back: real × factor, what `select` reports.
+    /// the kernel handed back: real × factor, what `select` and the itimer
+    /// bodies report.
     ///
     /// mutate: M51 (the remaining time is reported in real time)
     pub(crate) fn virtual_remaining_ns(real_remaining_ns: i64, factor: f64) -> i64 {
@@ -69,14 +71,14 @@ mod imp {
 
     /// A `timeval` in nanoseconds, saturating; a `tv_usec` beyond its range
     /// (the kernel normalises it) counts as it reads.
-    fn timeval_ns(tv: &libc::timeval) -> i64 {
+    pub(crate) fn timeval_ns(tv: &libc::timeval) -> i64 {
         tv.tv_sec
             .saturating_mul(NANOS)
             .saturating_add(tv.tv_usec.saturating_mul(1000))
     }
 
     /// Nanoseconds split into a `timeval`; the negative part is clamped away.
-    fn ns_to_timeval(ns: i64) -> libc::timeval {
+    pub(crate) fn ns_to_timeval(ns: i64) -> libc::timeval {
         let ns = ns.max(0);
         libc::timeval {
             tv_sec: (ns / NANOS) as libc::time_t,
@@ -914,7 +916,10 @@ mod imp {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use imp::{finish, lookup, scaled_poll_ms, scaled_timespec, KERNEL_SIGSET_BYTES};
+pub(crate) use imp::{
+    finish, lookup, ns_to_timeval, scaled_poll_ms, scaled_timeout_ns, scaled_timespec, timeval_ns,
+    virtual_remaining_ns, KERNEL_SIGSET_BYTES,
+};
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use imp::tests::{arm_sigusr1, disarm_sigusr1, spawn_killer, SIGUSR1_SEEN};

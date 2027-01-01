@@ -1,5 +1,5 @@
 //! 变速安装器（Linux x86_64）：只读侦察目标主映像导入了哪些时间 API，
-//! 经载荷解析 `speed_clock` / `speed_wait` / `speed_poll` / `speed_epoll` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
+//! 经载荷解析 `speed_clock` / `speed_wait` / `speed_poll` / `speed_epoll` / `speed_itimer` 的 C ABI 钩子体，把主映像的导入 GOT 槽改指向钩子
 //! 体，再用 [`wire::scale_clock`] 设置共享缩放因子。
 //!
 //! 本模块不改变传输路线：own-launch、任意 pid 注入与常驻通道的调用方都复用
@@ -33,12 +33,12 @@ use crate::HostError;
 
 /// 可缩放的时间 API 与载荷里 C ABI 钩子体名的对应表：读组三只时钟 + 等待组
 /// `nanosleep` / `usleep` / `sleep` / `clock_nanosleep` / `clock_getres` + 多路复用组 `poll` / `ppoll` /
-/// `select` / `pselect` + epoll 组 `epoll_wait` / `epoll_pwait` / `epoll_pwait2`（2026-12-31，K5 S2-B1/B2——超时按 `请求 / factor` 缩放、不设 1ms 下限），共享载荷里的同一份缩放状态——等待按 `请求 / factor`
+/// `select` / `pselect` + epoll 组 `epoll_wait` / `epoll_pwait` / `epoll_pwait2` + 辅助定时器组 `alarm` / `setitimer` / `getitimer` / `sigtimedwait`（2026-12-31，K5 S2-B1/B2 + S4-C1——超时按 `请求 / factor` 缩放、不设 1ms 下限），共享载荷里的同一份缩放状态——等待按 `请求 / factor`
 /// 真实耗时，所以程序「睡 50ms 再读自己的时钟」看到的仍是 50ms，只是墙钟走了
 /// `50ms / factor`。只导入 `nanosleep` 的目标（如 `sleep`）由此可被缩放。
 ///
 /// 顺序只影响 [`time_probe`] 的请求名列表；它按名字排序返回，安装按该顺序、
-/// 卸载按逆序进行。定时器 / 信号 / 条件变量族在后续片。
+/// 卸载按逆序进行。`timer_*` 族与绝对 deadline 系在后续片。
 pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("clock_gettime", "scale-clock-gettime"),
     ("gettimeofday", "scale-gettimeofday"),
@@ -58,6 +58,11 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
     ("epoll_wait", "scale-epoll-wait"),
     ("epoll_pwait", "scale-epoll-pwait"),
     ("epoll_pwait2", "scale-epoll-pwait2"),
+    // mutate: M13 (the table drops the itimer group's alarm row).
+    ("alarm", "scale-alarm"),
+    ("setitimer", "scale-setitimer"),
+    ("getitimer", "scale-getitimer"),
+    ("sigtimedwait", "scale-sigtimedwait"),
 ];
 
 /// 已安装的一处时间 API 钩子摘要。
@@ -65,7 +70,8 @@ pub const SPEED_HOOK_APIS: &[(&str, &str)] = &[
 pub struct InstalledClockHook {
     /// API 名（读组 `clock_gettime` / `gettimeofday` / `time`，等待组 `nanosleep` /
     /// `usleep` / `sleep` / `clock_nanosleep` / `clock_getres`，多路复用组 `poll` / `ppoll` /
-    /// `select` / `pselect`，epoll 组 `epoll_wait` / `epoll_pwait` / `epoll_pwait2`）。
+    /// `select` / `pselect`，epoll 组 `epoll_wait` / `epoll_pwait` / `epoll_pwait2`，辅助定时器组
+    /// `alarm` / `setitimer` / `getitimer` / `sigtimedwait`）。
     pub api: String,
     /// 解析出的钩子体入口地址。
     pub body: u64,
@@ -325,7 +331,7 @@ fn check_target_elf(arch: Arch, container: Container, path: &str) -> Result<(), 
     }
 }
 
-/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep/sleep/clock_nanosleep/clock_getres + 多路复用组 poll/ppoll/select/pselect + epoll 组 epoll_wait/epoll_pwait/epoll_pwait2）按 `factor` 缩放。
+/// 把目标主映像的时间 API（读组三只时钟 + 等待组 nanosleep/usleep/sleep/clock_nanosleep/clock_getres + 多路复用组 poll/ppoll/select/pselect + epoll 组 epoll_wait/epoll_pwait/epoll_pwait2 + 辅助定时器组 alarm/setitimer/getitimer/sigtimedwait）按 `factor` 缩放。
 ///
 /// `session` 必须是 [`Session::with_write`] 授出的写会话（安装要写目标内存）；
 /// `stream` 是与目标内载荷的连接，握手须声明 `Hook`（发 `ScaleClock`）与
@@ -693,9 +699,9 @@ mod tests {
 
     /// The table is the one source for both the probe's request names and the
     /// body each API maps to: a row lost here silently shrinks the coverage
-    /// (read, wait, multiplex and epoll groups, in the probe's name order).
+    /// (read, wait, multiplex, epoll and itimer groups, in the probe's name order).
     #[test]
-    fn the_table_covers_the_read_wait_multiplex_and_epoll_groups_in_probe_order() {
+    fn the_table_covers_the_read_wait_multiplex_epoll_and_itimer_groups_in_probe_order() {
         assert_eq!(
             SPEED_HOOK_APIS,
             [
@@ -714,6 +720,10 @@ mod tests {
                 ("epoll_wait", "scale-epoll-wait"),
                 ("epoll_pwait", "scale-epoll-pwait"),
                 ("epoll_pwait2", "scale-epoll-pwait2"),
+                ("alarm", "scale-alarm"),
+                ("setitimer", "scale-setitimer"),
+                ("getitimer", "scale-getitimer"),
+                ("sigtimedwait", "scale-sigtimedwait"),
             ]
         );
         // Every hookable name is in the probe's default list, so a target that

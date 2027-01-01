@@ -24,7 +24,8 @@ mod imp {
     use super::super::speed_clock;
     use super::super::speed_poll::{finish, scaled_poll_ms, scaled_timespec, KERNEL_SIGSET_BYTES};
 
-    /// Resolve one `epoll` hook body name to its entry address, or `None`.
+    /// Resolve one `epoll` hook body name to its entry address, or `None` for a
+    /// name the itimer group does not answer either.
     ///
     /// mutate: M70 (the epoll body names are swapped)
     pub(crate) fn lookup(name: &str) -> Option<u64> {
@@ -32,7 +33,7 @@ mod imp {
             "scale-epoll-wait" => Some(epoll_wait_hook as *const () as usize as u64),
             "scale-epoll-pwait" => Some(epoll_pwait_hook as *const () as usize as u64),
             "scale-epoll-pwait2" => Some(epoll_pwait2_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_itimer::lookup(other),
         }
     }
 

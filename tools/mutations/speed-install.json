@@ -81,6 +81,12 @@
       "file": "s",
       "find": "    // mutate: M12 (the table drops the epoll group's epoll_wait row).\n    (\"epoll_wait\", \"scale-epoll-wait\"),\n",
       "repl": "    // mutate: M12 (the table drops the epoll group's epoll_wait row).\n"
+    },
+    {
+      "name": "M13 the table drops the itimer group's alarm row",
+      "file": "s",
+      "find": "    // mutate: M13 (the table drops the itimer group's alarm row).\n    (\"alarm\", \"scale-alarm\"),\n",
+      "repl": "    // mutate: M13 (the table drops the itimer group's alarm row).\n"
     }
   ]
 }
