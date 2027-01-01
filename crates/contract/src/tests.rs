@@ -35,15 +35,11 @@ fn read_dir(dir: &Path) -> BTreeMap<String, String> {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if name.ends_with(".ts") {
-            // Line endings normalised to LF: a Windows checkout with
-            // `core.autocrlf=true` hands the committed bindings back with CRLF,
-            // and the drift test compares content, not checkout configuration
-            // (`export_bindings` always writes LF; a genuine drift differs in
-            // more than the line endings).
-            let text = std::fs::read_to_string(&path)
-                .unwrap()
-                .replace("\r\n", "\n");
-            files.insert(name, text);
+            // Byte for byte: the committed bindings carry `eol=lf` in
+            // `.gitattributes`, so every checkout hands them back with LF
+            // (a Windows `core.autocrlf=true` would otherwise turn them into
+            // CRLF) and a CRLF blob committed by mistake still fails here.
+            files.insert(name, std::fs::read_to_string(&path).unwrap());
         }
     }
     files
