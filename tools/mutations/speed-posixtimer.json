@@ -1,0 +1,68 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_posixtimer"
+  ],
+  "files": {
+    "e": "crates/payload/src/speed_posixtimer.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M100 the POSIX timer body names are swapped",
+      "file": "e",
+      "find": "\"scale-timer-settime\" => Some(timer_settime_hook",
+      "repl": "\"scale-timer-settime\" => Some(timer_gettime_hook"
+    },
+    {
+      "name": "M101 an absolute deadline is scaled as if it were a relative duration",
+      "file": "e",
+      "find": "                        // mutate: M101 (an absolute deadline is scaled as if it were a relative duration)\n                        Some(scaled_absolute(\n                            armed.clockid,\n                            value_ns,\n                            interval_ns,\n                            factor,\n                        ))",
+      "repl": "                        // mutate: M101 (an absolute deadline is scaled as if it were a relative duration)\n                        Some(scaled_relative(value_ns, interval_ns, factor))"
+    },
+    {
+      "name": "M102 a relative timer is armed unscaled",
+      "file": "e",
+      "find": "                        // mutate: M102 (a relative timer is armed unscaled)\n                        Some(scaled_relative(value_ns, interval_ns, factor))",
+      "repl": "                        // mutate: M102 (a relative timer is armed unscaled)\n                        Some(scaled_relative(value_ns, interval_ns, 1.0))"
+    },
+    {
+      "name": "M103 an absolute timer's remaining time is converted as if relative",
+      "file": "e",
+      "find": "                // mutate: M103 (an absolute timer's remaining time is converted as if relative)\n                return;",
+      "repl": "                // mutate: M103 (an absolute timer's remaining time is converted as if relative)\n                let _ = armed;"
+    },
+    {
+      "name": "M104 an itimerspec the kernel refuses is normalised instead of handed through",
+      "file": "e",
+      "find": "                // mutate: M104 (an itimerspec the kernel refuses is normalised instead of handed through)\n                None => None,",
+      "repl": "                // mutate: M104 (an itimerspec the kernel refuses is normalised instead of handed through)\n                None => Some(scaled_relative(0, 0, factor)),"
+    },
+    {
+      "name": "M105 the previous timer the kernel reported is left in real units",
+      "file": "e",
+      "find": "                // mutate: M105 (the previous timer the kernel reported is left in real units)\n                virtualize(unsafe { &mut *old }, Some(armed), factor);",
+      "repl": "                // mutate: M105 (the previous timer the kernel reported is left in real units)\n                let _ = (old, armed, factor);"
+    },
+    {
+      "name": "M106 the remaining time is left in real units",
+      "file": "e",
+      "find": "                // mutate: M106 (the remaining time is left in real units)\n                virtualize(\n                    unsafe { &mut *curr },\n                    Some(armed),\n                    speed_clock::current_factor(),\n                );",
+      "repl": "                // mutate: M106 (the remaining time is left in real units)\n                let _ = (curr, armed);"
+    },
+    {
+      "name": "M107 a timer on a CPU clock is scaled as if it were a wall clock",
+      "file": "e",
+      "find": "    fn scaled_clock(clockid: libc::clockid_t) -> bool {\n        clockid == libc::CLOCK_REALTIME || clockid == libc::CLOCK_MONOTONIC\n    }",
+      "repl": "    fn scaled_clock(clockid: libc::clockid_t) -> bool {\n        let _ = clockid;\n        true\n    }"
+    },
+    {
+      "name": "M108 the table is ignored and every timer is treated as unscaled",
+      "file": "e",
+      "find": "        // mutate: M108 (the table is ignored and every timer is treated as unscaled)\n        let armed = match lookup_armed(timerid).filter(|a| scaled_clock(a.clockid)) {",
+      "repl": "        // mutate: M108 (the table is ignored and every timer is treated as unscaled)\n        let armed = match lookup_armed(timerid).map(|a| a).filter(|a| scaled_clock(a.clockid)).filter(|_| false) {"
+    }
+  ]
+}

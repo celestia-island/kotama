@@ -38,7 +38,8 @@ HOOK_BODIES = [
 # The crate rule for a hook body (AGENTS.md, payload section): no allocation,
 # no locking, no I/O, no blocking, and nothing that unwinds across the C ABI.
 # The payload's speed hook bodies (#330 read group, #336 / #340 wait groups,
-# #349 vDSO ABI bodies, #350 multiplex group, #351 epoll group, #352 itimer group) run
+# #349 vDSO ABI bodies, #350 multiplex group, #351 epoll group, #352 itimer
+# group, #353 POSIX timer group) run
 # on the target's own threads inside the hooked call, so the list below spells
 # that rule out: a `String`, a `Mutex` or a `panic!` sneaking into one of the
 # rows is a red row, not a review memory.
@@ -78,6 +79,11 @@ SPEED_HOOKS = [
     ("crates/payload/src/speed_itimer.rs", 'pub(crate) extern "C" fn getitimer_hook('),
     ("crates/payload/src/speed_itimer.rs", 'pub(crate) extern "C" fn alarm_hook('),
     ("crates/payload/src/speed_itimer.rs", 'pub(crate) extern "C" fn sigtimedwait_hook('),
+    ("crates/payload/src/speed_posixtimer.rs", 'pub(crate) extern "C" fn timer_create_hook('),
+    ("crates/payload/src/speed_posixtimer.rs", 'pub(crate) extern "C" fn timer_settime_hook('),
+    ("crates/payload/src/speed_posixtimer.rs", 'pub(crate) extern "C" fn timer_gettime_hook('),
+    ("crates/payload/src/speed_posixtimer.rs", 'pub(crate) extern "C" fn timer_getoverrun_hook('),
+    ("crates/payload/src/speed_posixtimer.rs", 'pub(crate) extern "C" fn timer_delete_hook('),
 ]
 HOOK_BODIES += [(rel, sig, HOOK_BODY_FORBIDDEN) for rel, sig in SPEED_HOOKS]
 

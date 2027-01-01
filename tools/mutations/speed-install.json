@@ -87,6 +87,12 @@
       "file": "s",
       "find": "    // mutate: M13 (the table drops the itimer group's alarm row).\n    (\"alarm\", \"scale-alarm\"),\n",
       "repl": "    // mutate: M13 (the table drops the itimer group's alarm row).\n"
+    },
+    {
+      "name": "M14 the table drops the POSIX timer group's first row",
+      "file": "s",
+      "find": "    // mutate: M14 (the table drops the POSIX timer group's first row).\n    (\"timer_create\", \"scale-timer-create\"),\n",
+      "repl": "    // mutate: M14 (the table drops the POSIX timer group's first row).\n"
     }
   ]
 }

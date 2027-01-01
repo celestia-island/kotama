@@ -43,7 +43,8 @@ mod imp {
     };
     use speed_clock::NANOS;
 
-    /// Resolve one S4-C1 hook body name to its entry address, or `None`.
+    /// Resolve one S4-C1 hook body name to its entry address, or `None` for a
+    /// name the POSIX timer group does not answer either.
     ///
     /// mutate: M80 (the itimer body names are swapped)
     pub(crate) fn lookup(name: &str) -> Option<u64> {
@@ -52,7 +53,7 @@ mod imp {
             "scale-setitimer" => Some(setitimer_hook as *const () as usize as u64),
             "scale-getitimer" => Some(getitimer_hook as *const () as usize as u64),
             "scale-sigtimedwait" => Some(sigtimedwait_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_posixtimer::lookup(other),
         }
     }
 
