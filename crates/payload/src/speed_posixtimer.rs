@@ -14,24 +14,36 @@
 //! process) counts something the speed state does not own and is handed
 //! through untouched, arm and read alike. What the kernel reports back — the
 //! previous timer in `timer_settime`'s `old_value` and `timer_gettime`'s
-//! current value — is converted to virtual units (real × factor) when it came
-//! from a relative request; an absolute deadline is read back as the virtual
-//! deadline it was. `timer_getoverrun` is a count, not a duration, and is
-//! handed through.
+//! current value — is the real time left until the next expiry; it is
+//! converted to virtual units (real × factor) for a relative or an absolute
+//! arming alike, since the virtual remainder is factor × the real one either
+//! way. `timer_getoverrun` is a count, not a duration, and is handed through.
 //!
-//! A disarm zeros both fields. A SIGEV_NONE timer's read-back keeps showing
-//! the old expiry until the moment it would have fired (the kernel only stops
-//! the timer then, nothing is delivered to notice it earlier), so the tests
-//! read the disarmed state back through a signal timer.
+//! A relative value or interval that truncates to zero is a disarm (a zero
+//! it_value) or a one-shot (a zero it_interval), as the caller asked in
+//! virtual time. A SIGEV_NONE timer's read-back keeps showing the old expiry
+//! until the moment it would have fired (the kernel only stops the timer then,
+//! nothing is delivered to notice it earlier), so the tests read the disarmed
+//! state back through a signal timer.
 //!
 //! Which timers were armed how is the one piece of state this module keeps: a
-//! fixed table of (timer id, clock, absolute flag) entries, written on a
-//! successful `timer_settime` and read by the read-back paths. It is a plain
-//! array of atomics under a sequence counter and a try-lock, so a hook body
-//! never allocates, blocks or calls into libc: `timer_settime` and
-//! `timer_delete` are the only writers, and a writer that cannot take the
-//! lock skips the bookkeeping (the timer is handed through unscaled next
-//! time). Entries are reused by timer id; `timer_delete` releases one.
+//! fixed table of (timer id, clock) entries, written on a
+//! successful `timer_create` and `timer_settime` and read by the read-back
+//! paths. It is a plain array of atomics under a sequence counter and a
+//! try-lock, so a hook body never allocates, blocks or calls into libc:
+//! `timer_create`, `timer_settime` and `timer_delete` are the only writers,
+//! and a writer that cannot take the lock skips the bookkeeping (a `timer_create`
+//! that loses the race leaves the timer unscaled until a later `timer_settime`
+//! takes the lock and remembers it; a table with no free slot does the same).
+//! The kernel's timer ids are small integers in the low 32 bits of `timer_t`
+//! and the first one is 0, so a slot's id cannot double as the "free" marker:
+//! every slot carries a separate occupied flag. Entries are reused by timer
+//! id; `timer_delete` releases one.
+//!
+//! The raw `timer_create` does not implement `SIGEV_THREAD` (the kernel answers
+//! `EINVAL`; glibc emulates it with a helper thread and a pointer-shaped
+//! `timer_t`), so a hooked `timer_create` with that notification fails where
+//! the library call would have succeeded.
 //!
 //! The bodies call the raw syscalls (`SYS_timer_create` / `SYS_timer_settime`
 //! / `SYS_timer_gettime` / `SYS_timer_getoverrun` / `SYS_timer_delete`),
@@ -45,12 +57,10 @@ mod imp {
     use super::super::speed_poll::{finish, scaled_timeout_ns, virtual_remaining_ns};
     use speed_clock::NANOS;
 
-    /// One remembered timer: the clock it runs on and whether its last
-    /// arming was an absolute deadline.
+    /// One remembered timer: the clock it runs on.
     #[derive(Clone, Copy, Debug)]
     struct Armed {
         clockid: libc::clockid_t,
-        absolute: bool,
     }
 
     /// How many distinct timers the table remembers. A process with more
@@ -64,18 +74,19 @@ mod imp {
     static ARMED: [ArmedSlot; ARMED_SLOTS] = [EMPTY; ARMED_SLOTS];
     static ARMED_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-    /// One slot: an id of null marks it free.
+    /// One slot: `occupied` marks it in use. The id cannot be the marker —
+    /// the kernel's first timer id is 0, which is a null `timer_t`.
     struct ArmedSlot {
+        occupied: std::sync::atomic::AtomicBool,
         id: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
         clockid: std::sync::atomic::AtomicI32,
-        absolute: std::sync::atomic::AtomicBool,
     }
 
     #[allow(clippy::declare_interior_mutable_const)]
     const EMPTY: ArmedSlot = ArmedSlot {
+        occupied: std::sync::atomic::AtomicBool::new(false),
         id: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         clockid: std::sync::atomic::AtomicI32::new(0),
-        absolute: std::sync::atomic::AtomicBool::new(false),
     };
 
     /// The writer's lock: `timer_settime` and `timer_delete` are the only
@@ -100,26 +111,24 @@ mod imp {
         ARMED_WRITE.store(false, std::sync::atomic::Ordering::Release);
     }
 
-    /// Remember how `id` was armed; the caller holds the writer's lock, so the
-    /// write cannot tear against another writer. The sequence counter still
+    /// Remember the clock `id` runs on; the caller holds the writer's lock, so
+    /// the write cannot tear against another writer. The sequence counter still
     /// flips odd around the store so a reader that does not take the lock
     /// retries rather than reading a half-written entry.
-    fn remember(id: libc::timer_t, clockid: libc::clockid_t, absolute: bool) {
+    fn remember(id: libc::timer_t, clockid: libc::clockid_t) {
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let taken = |s: &ArmedSlot| s.occupied.load(std::sync::atomic::Ordering::Relaxed);
         let slot = ARMED
             .iter()
-            .find(|s| s.id.load(std::sync::atomic::Ordering::Relaxed) == id)
-            .or_else(|| {
-                ARMED
-                    .iter()
-                    .find(|s| s.id.load(std::sync::atomic::Ordering::Relaxed).is_null())
-            });
+            .find(|s| taken(s) && s.id.load(std::sync::atomic::Ordering::Relaxed) == id)
+            .or_else(|| ARMED.iter().find(|s| !taken(s)));
         if let Some(slot) = slot {
             slot.clockid
                 .store(clockid, std::sync::atomic::Ordering::Relaxed);
-            slot.absolute
-                .store(absolute, std::sync::atomic::Ordering::Relaxed);
             slot.id.store(id, std::sync::atomic::Ordering::Relaxed);
+            // Occupied goes last: a reader that sees it finds the rest in place.
+            slot.occupied
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -127,12 +136,12 @@ mod imp {
     /// Release the slot held by `id`; the caller holds the writer's lock.
     fn forget(id: libc::timer_t) {
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        if let Some(slot) = ARMED
-            .iter()
-            .find(|s| s.id.load(std::sync::atomic::Ordering::Relaxed) == id)
-        {
-            slot.id
-                .store(std::ptr::null_mut(), std::sync::atomic::Ordering::Relaxed);
+        if let Some(slot) = ARMED.iter().find(|s| {
+            s.occupied.load(std::sync::atomic::Ordering::Relaxed)
+                && s.id.load(std::sync::atomic::Ordering::Relaxed) == id
+        }) {
+            slot.occupied
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
@@ -145,14 +154,14 @@ mod imp {
                 std::hint::spin_loop();
                 continue;
             }
-            let found = ARMED
-                .iter()
-                .find(|s| s.id.load(std::sync::atomic::Ordering::Relaxed) == id);
+            let found = ARMED.iter().find(|s| {
+                s.occupied.load(std::sync::atomic::Ordering::Relaxed)
+                    && s.id.load(std::sync::atomic::Ordering::Relaxed) == id
+            });
             let slot = found?;
             let clockid = slot.clockid.load(std::sync::atomic::Ordering::Relaxed);
-            let absolute = slot.absolute.load(std::sync::atomic::Ordering::Relaxed);
             if ARMED_SEQ.load(std::sync::atomic::Ordering::Acquire) == before {
-                return Some(Armed { clockid, absolute });
+                return Some(Armed { clockid });
             }
         }
     }
@@ -229,19 +238,15 @@ mod imp {
         }
     }
 
-    /// Write a kernel-reported `itimerspec` back in virtual units: a relative
-    /// timer's remaining time and interval are real × factor; an absolute
-    /// timer's value is the virtual deadline it was armed with, which the
-    /// kernel reports back unchanged, so only the interval is converted.
-    fn virtualize(its: &mut libc::itimerspec, armed: Option<Armed>, factor: f64) {
+    /// Write a kernel-reported `itimerspec` back in virtual units: the time
+    /// left until the next expiry and the interval, both real × factor. The
+    /// kernel reports a remaining time for an absolute timer too (POSIX
+    /// `timer_gettime` never echoes the deadline), and the virtual remainder
+    /// is factor × the real one either way.
+    fn virtualize(its: &mut libc::itimerspec, factor: f64) {
+        // mutate: M103 (an absolute timer's remaining time is left in real units)
         let interval_ns = timespec_ns(&its.it_interval).unwrap_or(0);
         its.it_interval = ns_to_timespec(virtual_remaining_ns(interval_ns, factor));
-        if let Some(armed) = armed {
-            if armed.absolute {
-                // mutate: M103 (an absolute timer's remaining time is converted as if relative)
-                return;
-            }
-        }
         let value_ns = timespec_ns(&its.it_value).unwrap_or(0);
         its.it_value = ns_to_timespec(virtual_remaining_ns(value_ns, factor));
     }
@@ -250,7 +255,8 @@ mod imp {
     /// is created as asked — the clock and the delivery method are the
     /// caller's — and remembered with its clock, so `timer_settime` knows
     /// from the first arming whether the durations are the speed state's to
-    /// scale.
+    /// scale. The kernel writes the id (a small integer, the first one 0)
+    /// through the caller's pointer whatever it held before.
     pub(crate) extern "C" fn timer_create_hook(
         clockid: libc::clockid_t,
         evp: *mut libc::sigevent,
@@ -260,14 +266,10 @@ mod imp {
         // SAFETY: the pointers are the caller's; the raw syscall answers EFAULT
         // instead of faulting.
         let rc = unsafe { libc::syscall(libc::SYS_timer_create, clockid, evp, timerid) };
-        if rc >= 0 && !timerid.is_null() {
-            // SAFETY: on success the kernel wrote the new id through this pointer
-            // (only when the slot held a non-null value; a null slot stays null).
-            let id = unsafe { *timerid };
-            if !id.is_null() && try_write_lock() {
-                remember(id, clockid, false);
-                write_unlock();
-            }
+        if rc >= 0 && !timerid.is_null() && try_write_lock() {
+            // SAFETY: on success the kernel wrote the new id through this pointer.
+            remember(unsafe { *timerid }, clockid);
+            write_unlock();
         }
         finish(rc, saved)
     }
@@ -287,7 +289,11 @@ mod imp {
         let saved = speed_clock::current_errno();
         // mutate: M108 (the table is ignored and every timer is treated as unscaled)
         let armed = match lookup_armed(timerid).filter(|a| scaled_clock(a.clockid)) {
-            // Not a timer this table knows, or not on a wall clock.
+            // Not a timer this table knows, or not on a wall clock. A timer
+            // the table does not know stays unscaled: the clock it runs on is
+            // only known at timer_create, so a create that lost the lock race
+            // or found the table full is handed through until the table has
+            // room and the timer is created again.
             None => {
                 // SAFETY: the pointers are the caller's; the raw syscall answers
                 // EFAULT or EINVAL instead of faulting.
@@ -332,23 +338,22 @@ mod imp {
         let rc = unsafe { libc::syscall(libc::SYS_timer_settime, timerid, flags, effective, old) };
         if rc >= 0 {
             if try_write_lock() {
-                remember(timerid, armed.clockid, flags & libc::TIMER_ABSTIME != 0);
+                remember(timerid, armed.clockid);
                 write_unlock();
             }
             if !old.is_null() {
                 // SAFETY: on success the kernel wrote `old` through this pointer;
-                // it describes the previous arming, which had the same clock
-                // and flag as this one unless the caller switched between them.
+                // it describes the previous arming; the remainder is converted
+                // like any other, whichever flag that arming used.
                 // mutate: M105 (the previous timer the kernel reported is left in real units)
-                virtualize(unsafe { &mut *old }, Some(armed), factor);
+                virtualize(unsafe { &mut *old }, factor);
             }
         }
         finish(rc, saved)
     }
 
     /// `int timer_gettime(timer_t, struct itimerspec *)`: on a wall clock the
-    /// remaining time and interval are converted to virtual units; the
-    /// absolute deadline of an absolute timer is left as it was armed.
+    /// remaining time and interval are converted to virtual units.
     pub(crate) extern "C" fn timer_gettime_hook(
         timerid: libc::timer_t,
         curr: *mut libc::itimerspec,
@@ -357,16 +362,13 @@ mod imp {
         // SAFETY: the pointer is the caller's; the raw syscall answers EFAULT
         // or EINVAL instead of faulting.
         let rc = unsafe { libc::syscall(libc::SYS_timer_gettime, timerid, curr) };
-        if rc >= 0 && !curr.is_null() {
-            if let Some(armed) = lookup_armed(timerid).filter(|a| scaled_clock(a.clockid)) {
-                // SAFETY: on success the kernel wrote `curr` through this pointer.
-                // mutate: M106 (the remaining time is left in real units)
-                virtualize(
-                    unsafe { &mut *curr },
-                    Some(armed),
-                    speed_clock::current_factor(),
-                );
-            }
+        if rc >= 0
+            && !curr.is_null()
+            && lookup_armed(timerid).is_some_and(|a| scaled_clock(a.clockid))
+        {
+            // SAFETY: on success the kernel wrote `curr` through this pointer.
+            // mutate: M106 (the remaining time is left in real units)
+            virtualize(unsafe { &mut *curr }, speed_clock::current_factor());
         }
         finish(rc, saved)
     }
@@ -444,12 +446,34 @@ mod imp {
                 id
             }
 
+            /// Like `silent`, but with a zero-initialised `timer_t` slot: the
+            /// first timer a process creates gets the kernel id 0, which is
+            /// what a zeroed slot reads back as. The id is not asserted on.
+            fn silent_zero(clockid: libc::clockid_t) -> libc::timer_t {
+                let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+                let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+                // SAFETY: SIG_IGN for SIGUSR1, keeping what was there.
+                unsafe {
+                    ignore.sa_sigaction = libc::SIG_IGN;
+                    libc::sigaction(libc::SIGUSR1, &ignore, &mut previous);
+                }
+                IGNORED.with(|cell| cell.set(previous));
+                let mut ev: libc::sigevent = unsafe { std::mem::zeroed() };
+                ev.sigev_notify = libc::SIGEV_SIGNAL;
+                ev.sigev_signo = libc::SIGUSR1;
+                let mut id: libc::timer_t = std::ptr::null_mut();
+                let (rc, errno) = errno_of(|| timer_create_hook(clockid, &mut ev, &mut id));
+                assert_eq!((rc, errno), (0, 0), "timer_create");
+                id
+            }
+
             fn create(clockid: libc::clockid_t, previous: libc::sigaction) -> Self {
                 let mut ev: libc::sigevent = unsafe { std::mem::zeroed() };
                 ev.sigev_notify = libc::SIGEV_SIGNAL;
                 ev.sigev_signo = libc::SIGUSR1;
-                // The kernel only writes the id when the slot already holds a
-                // non-null value; a null slot comes back null.
+                // The kernel writes a small integer id through the pointer
+                // whatever it held; the first timer in a process gets 0, which
+                // is a null timer_t, so the table keys on an occupied flag.
                 let mut id: libc::timer_t = usize::MAX as libc::timer_t;
                 let (rc, errno) = errno_of(|| timer_create_hook(clockid, &mut ev, &mut id));
                 assert_eq!((rc, errno), (0, 0), "timer_create");
@@ -619,14 +643,65 @@ mod imp {
             let mut curr = its(0, 0, 0, 0);
             let (rc, errno) = errno_of(|| timer_gettime_hook(id, &mut curr));
             assert_eq!((rc, errno), (0, 0));
+            // The kernel reports the real time left (about 1 s); the body
+            // converts it like any remainder, so the caller reads about 10 s
+            // of virtual time left — the same units a relative arming reads.
             let left = ts_ns(&curr.it_value);
             assert!(
-                (500_000_000..=1_100_000_000).contains(&left),
-                "the kernel holds a real deadline about 1 s out: {left}ns"
+                (5_000_000_000..=10_500_000_000).contains(&left),
+                "the remaining time to an absolute deadline is virtual: {left}ns"
             );
+            // The disarm reports the previous (absolute) timer's remaining
+            // time, converted like any other.
+            let mut old = its(0, 0, 0, 0);
             let (rc, errno) = errno_of(|| timer_settime_hook(id, 0, &its(0, 0, 0, 0), &mut old));
             assert_eq!((rc, errno), (0, 0));
+            assert!(
+                (4_000_000_000..=10_500_000_000).contains(&ts_ns(&old.it_value)),
+                "the previous absolute timer's remainder is virtual: {}ns",
+                ts_ns(&old.it_value)
+            );
             forget_silent(id);
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// The kernel's first timer id is 0 — a null `timer_t`. The table
+        /// must still key on it: a CPU-clock timer created as the process's
+        /// first timer is handed through, and a wall-clock one is scaled.
+        /// mutate: M107 (a timer on a CPU clock is scaled as if it were a wall clock)
+        #[test]
+        fn a_zero_timer_id_is_remembered_like_any_other() {
+            let _state = locked();
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let cpu = SigTimer::silent_zero(libc::CLOCK_THREAD_CPUTIME_ID);
+            let wall = SigTimer::silent_zero(libc::CLOCK_MONOTONIC);
+            let mut old = its(0, 0, 0, 0);
+            let (rc, errno) =
+                errno_of(|| timer_settime_hook(cpu, 0, &its(0, 200_000_000, 0, 0), &mut old));
+            assert_eq!(
+                (rc, errno),
+                (0, 0),
+                "a CPU-clock timer with a low id is armed"
+            );
+            let (rc, errno) = errno_of(|| timer_settime_hook(wall, 0, &its(10, 0, 2, 0), &mut old));
+            assert_eq!((rc, errno), (0, 0), "a wall-clock timer is armed");
+            let mut curr = its(0, 0, 0, 0);
+            let (rc, errno) = errno_of(|| timer_gettime_hook(cpu, &mut curr));
+            assert_eq!((rc, errno), (0, 0));
+            assert!(
+                (190_000_000..=200_000_000).contains(&ts_ns(&curr.it_value)),
+                "the low-id CPU timer is not scaled: {}ns",
+                ts_ns(&curr.it_value)
+            );
+            let (rc, errno) = errno_of(|| timer_gettime_hook(wall, &mut curr));
+            assert_eq!((rc, errno), (0, 0));
+            assert!(
+                (5_000_000_000..=10_000_000_000).contains(&ts_ns(&curr.it_value)),
+                "a wall-clock timer is scaled: {}ns",
+                ts_ns(&curr.it_value)
+            );
+            forget_silent(cpu);
+            forget_silent(wall);
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
