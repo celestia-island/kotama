@@ -2169,6 +2169,17 @@ impl Scratch {
     fn path(&self) -> &str {
         self.0.to_str().expect("a utf-8 temp path")
     }
+
+    /// The path the registry registers: the canonical one. On Windows
+    /// `canonicalize` answers a verbatim (`\\?\`) path, which is what `open_file`
+    /// stores - the registry stores resolved paths, not the spelling given.
+    fn resolved(&self) -> String {
+        std::fs::canonicalize(&self.0)
+            .expect("canonical")
+            .to_str()
+            .expect("a utf-8 canonical path")
+            .to_owned()
+    }
 }
 
 impl Drop for Scratch {
@@ -2186,7 +2197,7 @@ fn a_file_session_is_registered_audited_closed_and_counted() {
     let reference = registry
         .open_file("f1", scratch.path())
         .expect("a readable file registers");
-    assert_eq!(reference.path, scratch.path());
+    assert_eq!(reference.path, scratch.resolved());
     assert_eq!(reference.grant, Grant::read_only());
     assert_eq!(registry.file_reference("f1").as_ref(), Some(&reference));
     assert_eq!(registry.len(), 1, "a file session is a session");
@@ -2610,7 +2621,13 @@ fn the_read_door_re_judges_what_stands_at_the_path_now() {
     // And back to a small file: the door opens again.
     std::fs::write(&path, b"x").expect("restores");
     let file = registry.file_read_door("f").expect("reads again");
-    assert_eq!(file.reference.path, path.to_str().expect("utf-8"));
+    assert_eq!(
+        file.reference.path,
+        std::fs::canonicalize(&path)
+            .expect("canonical")
+            .to_str()
+            .expect("a utf-8 canonical path")
+    );
 }
 
 /// The module-side evidence door is a door: an unknown session is refused (and

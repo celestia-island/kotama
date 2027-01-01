@@ -1,0 +1,5 @@
+# Generated TypeScript bindings are compared byte for byte with what
+# `kotama-contract`'s `export_bindings` writes (always LF). Pin the checkout
+# line ending so a Windows `core.autocrlf=true` does not turn them into CRLF;
+# a CRLF blob committed by mistake still fails the drift test on every platform.
+crates/contract/bindings/*.ts text eol=lf
