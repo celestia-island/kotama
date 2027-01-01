@@ -26,8 +26,8 @@
 //! nothing is delivered to notice it earlier), so the tests read the disarmed
 //! state back through a signal timer.
 //!
-//! Which timers were armed how is the one piece of state this module keeps: a
-//! fixed table of (timer id, clock) entries, written on a
+//! Which clock each timer runs on is the one piece of state this module keeps:
+//! a fixed table of (timer id, clock) entries, written on a
 //! successful `timer_create` and `timer_settime` and read by the read-back
 //! paths. It is a plain array of atomics under a sequence counter and a
 //! try-lock, so a hook body never allocates, blocks or calls into libc:
@@ -147,10 +147,10 @@ mod imp {
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// Look up how `id` was armed, retrying while a writer is in flight. The
-    /// wait is bounded: a writer preempted mid-store must not keep a hook body
-    /// spinning, so after a few retries the answer is "not found" — the worst
-    /// case is one call handed through unscaled.
+    /// Look up the clock `id` runs on, retrying while a writer is in flight.
+    /// The wait is bounded: a writer preempted mid-store must not keep a hook
+    /// body spinning, so after sixteen tries the answer is "not found" — the
+    /// worst case is one call handed through unscaled.
     fn lookup_armed(id: libc::timer_t) -> Option<Armed> {
         for _ in 0..16 {
             let before = ARMED_SEQ.load(std::sync::atomic::Ordering::Acquire);
@@ -239,8 +239,7 @@ mod imp {
     ) -> libc::itimerspec {
         // A zero value with TIMER_ABSTIME is the POSIX disarm, not a deadline
         // at the epoch: mapping it through the anchor would arm a timer that
-        // has already expired (or, under a slowing factor, disarm one that
-        // should have fired at once).
+        // has already expired (and with an interval, keep it firing).
         // mutate: M109 (an absolute zero deadline is mapped through the anchor instead of disarming)
         if deadline_ns == 0 {
             return libc::itimerspec {
@@ -730,20 +729,43 @@ mod imp {
         fn a_zero_timer_id_is_remembered_like_any_other() {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
-            // The first timer created in the process gets the kernel id 0; the
-            // earlier tests may have taken it already, so the id is not
-            // asserted on — what is pinned is that a timer created from a
-            // zeroed slot (which reads back as 0 whenever it is the first) is
-            // scaled: a 100 ms virtual one-shot fires in about 10 ms.
+            // The kernel hands out ids 0, 1, 2, ... in order, so the process's
+            // first timer — and only that one — gets id 0, a null timer_t.
+            // This test is alphabetically first among the timer tests, so it
+            // is the one that gets it (the id is printed, not asserted).
             let wall = SigTimer::new_zero(libc::CLOCK_MONOTONIC);
+            eprintln!("zero-slot timer id = {:#x}", wall.id as usize);
+            // An absolute MONOTONIC deadline 1 s of virtual time out. With a
+            // table keyed on the id, id 0 would match a free slot whose clock
+            // reads 0 — CLOCK_REALTIME — and the deadline would be mapped
+            // through the realtime anchor: a point in the past, fired at
+            // once. Through the occupied table it is the monotonic anchor,
+            // and the timer fires about 100 ms of real time later.
+            let virt_ns = speed_clock::virtual_now_ns().expect("virtual monotonic");
+            let deadline_ns = virt_ns + 1_000_000_000;
+            let deadline = libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: deadline_ns / NANOS,
+                    tv_nsec: deadline_ns % NANOS,
+                },
+            };
             let (rc, errno) = errno_of(|| {
-                timer_settime_hook(wall.id, 0, &its(0, 100_000_000, 0, 0), std::ptr::null_mut())
+                timer_settime_hook(
+                    wall.id,
+                    libc::TIMER_ABSTIME,
+                    &deadline,
+                    std::ptr::null_mut(),
+                )
             });
             assert_eq!((rc, errno), (0, 0), "a timer from a zeroed slot is armed");
             let elapsed = wait_fires(Duration::from_secs(2)).expect("the scaled timer fires");
             assert!(
-                (Duration::from_millis(5)..Duration::from_millis(80)).contains(&elapsed),
-                "a timer from a zeroed slot is scaled: {elapsed:?}"
+                (Duration::from_millis(50)..Duration::from_millis(500)).contains(&elapsed),
+                "a timer from a zeroed slot is mapped through its own clock: {elapsed:?}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
