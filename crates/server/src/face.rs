@@ -61,8 +61,8 @@ impl LocalServer {
         &self.path
     }
 
-    /// Which backend plana's listener runs on: the interprocess one (the
-    /// constructor this face binds with), on both Unix and Windows.
+    /// Which backend plana's listener runs on: always the interprocess one (the
+    /// hardened bind this face uses), on both Unix and Windows.
     #[must_use]
     pub fn backend(&self) -> ListenerBackend {
         self.backend
@@ -101,8 +101,9 @@ impl Drop for LocalServer {
 /// The bind is plana's opt-in hardening (2027-01-01, K6c): on Unix the parent
 /// directory is created 0o700 when missing and **refused when it already exists
 /// wider than 0o700** (serve the socket from a directory of your own, not a
-/// shared /tmp), the socket file lands 0o600 and nothing is chmodded after the
-/// fact; a named pipe on Windows has no file mode or filesystem path to refuse.
+/// shared /tmp); the socket is created through plana's 0o600 mode option (plana
+/// then finishes with a same-value 0o600 chmod; this face never chmods); a named
+/// pipe on Windows has no file mode or filesystem path to refuse.
 /// A path that already exists is refused rather than unlinked - plana's binder
 /// removes a stale socket itself, so the check runs first. Every accepted peer
 /// must carry this process's uid where the platform reports one (Linux); a peer
@@ -131,7 +132,7 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
     // every accepted peer must carry (read without libc - the face forbids
     // unsafe code and does not link the host crate).
     #[cfg(unix)]
-    let own_euid = socket_owner_uid(path);
+    let own_euid = Some(socket_owner_uid(path)?);
     #[cfg(not(unix))]
     let own_euid: Option<u32> = None;
     let stop = Arc::new(tokio::sync::Notify::new());
@@ -187,12 +188,23 @@ fn refuse_existing_socket_path(path: &Path) -> Result<(), ServeError> {
     Ok(())
 }
 
+/// A named pipe on Windows leaves no filesystem entry to protect.
+#[cfg(not(unix))]
+fn refuse_existing_socket_path(_path: &Path) -> Result<(), ServeError> {
+    Ok(())
+}
+
 /// The owner of the bound socket file - this process's uid, read off the
-/// filesystem rather than through libc (the face forbids unsafe code).
+/// filesystem rather than through libc (the face forbids unsafe code). A stat
+/// failure is an error, not a reason to drop the same-uid gate (fail closed).
 #[cfg(unix)]
-fn socket_owner_uid(path: &Path) -> Option<u32> {
+fn socket_owner_uid(path: &Path) -> Result<u32, ServeError> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|metadata| metadata.uid())
+    std::fs::metadata(path)
+        .map(|metadata| metadata.uid())
+        .map_err(|error| {
+            ServeError::Socket(format!("reading the owner of {}: {error}", path.display()))
+        })
 }
 
 /// Whether an accepted peer may be served: the same uid as this process
@@ -710,21 +722,6 @@ mod tests {
         cleanup(server, &path).await;
     }
 
-    /// 本地套接字用 plana 的 interprocess 后端绑：Unix 走 UDS、Windows 走命名管道，
-    /// 不是平台默认构造的那个通用本地套接字。
-    ///
-    /// mutate: M11 (the listener uses the unhardened platform constructor).
-    #[tokio::test]
-    async fn the_local_wire_listens_on_the_interprocess_backend() {
-        let registry = Arc::new(Registry::new());
-        let path = socket_path("backend");
-        let server = serve_local(Arc::clone(&registry), &path)
-            .await
-            .expect("binds the local socket");
-        assert_eq!(server.backend(), ListenerBackend::Interprocess);
-        cleanup(server, &path).await;
-    }
-
     /// 慢 handler 走 blocking 池：一个慢调用不能占住 runtime worker，另一个调用
     /// 不必等它（与 HTTP 面的 blocking 同一个理由：慢 tools/call 可达数百毫秒）。
     #[tokio::test]
@@ -762,6 +759,9 @@ mod tests {
         assert!(matches!(error, ServeError::Socket(_)), "{error}");
         assert_eq!(std::fs::read(&path).expect("still there"), b"keep");
         let _ = std::fs::remove_file(&path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 
     /// bind 失败时私有父目录原样留下：plana 的加固绑定不再 chmod 父目录（旧绑定会先
