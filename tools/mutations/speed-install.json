@@ -93,6 +93,12 @@
       "file": "s",
       "find": "    // mutate: M14 (the table drops the POSIX timer group's first row).\n    (\"timer_create\", \"scale-timer-create\"),\n",
       "repl": "    // mutate: M14 (the table drops the POSIX timer group's first row).\n"
+    },
+    {
+      "name": "M15 the table drops the semaphore group's sem_timedwait row",
+      "file": "s",
+      "find": "    // mutate: M15 (the table drops the semaphore group's sem_timedwait row).\n    (\"sem_timedwait\", \"scale-sem-timedwait\"),\n",
+      "repl": "    // mutate: M15 (the table drops the semaphore group's sem_timedwait row).\n"
     }
   ]
 }

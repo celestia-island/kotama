@@ -161,6 +161,18 @@ mod imp {
         virtual_monotonic_ns(snapshot())
     }
 
+    /// The virtual "now" on either wall clock, for tests that arm a
+    /// deadline on the realtime clock through the same mapping.
+    #[cfg(test)]
+    pub(crate) fn virtual_now_on(clockid: libc::clockid_t) -> Result<i64, libc::c_int> {
+        let snap = snapshot();
+        if clockid == libc::CLOCK_REALTIME {
+            virtual_realtime_ns(snap)
+        } else {
+            virtual_monotonic_ns(snap)
+        }
+    }
+
     fn virtual_monotonic_ns(snap: Snapshot) -> Result<i64, libc::c_int> {
         let current = real_ns(libc::CLOCK_MONOTONIC)?;
         if snap.factor == 1.0 {
@@ -791,6 +803,12 @@ pub(crate) fn snapshot() -> imp::Snapshot {
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn virtual_now_ns() -> Result<i64, libc::c_int> {
     imp::virtual_now_ns()
+}
+
+/// The virtual "now" on either wall clock (tests only).
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn virtual_now_on(clockid: libc::clockid_t) -> Result<i64, libc::c_int> {
+    imp::virtual_now_on(clockid)
 }
 
 /// The factor the one speed state currently holds (1.0 until configured).

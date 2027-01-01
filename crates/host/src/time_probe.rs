@@ -38,6 +38,8 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
     "timer_gettime",
     "timer_getoverrun",
     "timer_delete",
+    "sem_timedwait",
+    "sem_clockwait",
 ];
 
 /// 一个导入的时间 API 在目标进程里的现状。

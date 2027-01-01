@@ -1,0 +1,44 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_sem"
+  ],
+  "files": {
+    "e": "crates/payload/src/speed_sem.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M110 the semaphore body names are swapped",
+      "file": "e",
+      "find": "\"scale-sem-timedwait\" => Some(sem_timedwait_hook",
+      "repl": "\"scale-sem-timedwait\" => Some(sem_clockwait_hook"
+    },
+    {
+      "name": "M111 the futex ignores the semaphore's private flag and always waits process-privately",
+      "file": "e",
+      "find": "            | (FUTEX_PRIVATE_FLAG ^ private_flag(sem));",
+      "repl": "            | FUTEX_PRIVATE_FLAG;"
+    },
+    {
+      "name": "M112 the waiter registration is left behind on the expiry exit",
+      "file": "e",
+      "find": "            unsafe { (*word).fetch_sub(1 << 32, Ordering::SeqCst) };\n            // mutate: M112 (the waiter registration is left behind on the expiry exit)\n            return -1;",
+      "repl": "            // mutate: M112 (the waiter registration is left behind on the expiry exit)\n            return -1;"
+    },
+    {
+      "name": "M114 the virtual deadline is handed to the kernel unmapped",
+      "file": "e",
+      "find": "        let (sec, nsec) =\n            speed_clock::split_ns(speed_clock::real_deadline_ns(clockid, deadline_ns));",
+      "repl": "        // mutate: M114 (the virtual deadline is handed to the kernel unmapped)\n        let (sec, nsec) = speed_clock::split_ns(deadline_ns);"
+    },
+    {
+      "name": "M115 a foreign clock is waited on as if it were the realtime clock",
+      "file": "e",
+      "find": "        if !(clockid == libc::CLOCK_REALTIME || clockid == libc::CLOCK_MONOTONIC) {",
+      "repl": "        if false && !(clockid == libc::CLOCK_REALTIME || clockid == libc::CLOCK_MONOTONIC) {"
+    }
+  ]
+}
