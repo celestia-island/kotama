@@ -735,7 +735,6 @@ mod tests {
         let _ = alive.wait();
     }
 
-    /// When the sibling server binary was built too, the whole link runs: spawn,
     /// 生产接线：ServerLink::spawn 交给客户端的 expected_pid 是子进程 pid 本身。
     /// 一个 python 假服务（绑 --socket 指到的路径、答 kotama.health）让这条接线
     /// 不必等真 kotama-server 二进制也能测：改成 None / 别的 pid 即红。
@@ -797,6 +796,7 @@ while True:
         let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
+    /// When the sibling server binary was built too, the whole link runs: spawn,
     /// wait for health, request, drop and clean up.
     #[test]
     fn the_link_spawns_the_real_server_and_reads_health_when_it_is_built() {
