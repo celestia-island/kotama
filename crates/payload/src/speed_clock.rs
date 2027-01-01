@@ -153,6 +153,14 @@ mod imp {
         }
     }
 
+    /// The virtual monotonic reading for a test that needs the virtual "now"
+    /// the read group's body answers (the S4 POSIX timer tests arm absolute
+    /// deadlines against it).
+    #[cfg(test)]
+    pub(crate) fn virtual_now_ns() -> Result<i64, libc::c_int> {
+        virtual_monotonic_ns(snapshot())
+    }
+
     fn virtual_monotonic_ns(snap: Snapshot) -> Result<i64, libc::c_int> {
         let current = real_ns(libc::CLOCK_MONOTONIC)?;
         if snap.factor == 1.0 {
@@ -777,6 +785,12 @@ pub(crate) fn real_deadline_ns(clockid: libc::clockid_t, virtual_ns: i64) -> i64
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn snapshot() -> imp::Snapshot {
     imp::snapshot()
+}
+
+/// The virtual monotonic clock as the read group's body answers it (tests only).
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn virtual_now_ns() -> Result<i64, libc::c_int> {
+    imp::virtual_now_ns()
 }
 
 /// The factor the one speed state currently holds (1.0 until configured).

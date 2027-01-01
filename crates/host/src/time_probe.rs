@@ -33,6 +33,11 @@ pub const DEFAULT_TIME_APIS: &[&str] = &[
     "setitimer",
     "getitimer",
     "sigtimedwait",
+    "timer_create",
+    "timer_settime",
+    "timer_gettime",
+    "timer_getoverrun",
+    "timer_delete",
 ];
 
 /// 一个导入的时间 API 在目标进程里的现状。
