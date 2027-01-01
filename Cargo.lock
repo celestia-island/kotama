@@ -3088,16 +3088,16 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plana"
-version = "0.13.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da193524c7763e9c02f5c1847e8d11a86b94eab7c3b5f99231e8df0346ff1bf9"
+checksum = "291daca26c360600d7b7b38099601865522af932aa5a5507f9a01d332f3da6f7"
 dependencies = [
  "anyhow",
  "axum",
  "futures",
  "hex",
  "interprocess",
- "kirino-config 0.9.1",
+ "kirino-config 0.10.0",
  "paste",
  "plana-config",
  "schemars 1.2.3",
