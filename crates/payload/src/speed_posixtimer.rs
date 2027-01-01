@@ -737,7 +737,6 @@ mod imp {
             // pinned by the table tests below, which drive the table with a
             // null id directly.
             let wall = SigTimer::new_zero(libc::CLOCK_MONOTONIC);
-            eprintln!("zero-slot timer id = {:#x}", wall.id as usize);
             let virt_ns = speed_clock::virtual_now_ns().expect("virtual monotonic");
             let deadline_ns = virt_ns + 1_000_000_000;
             let deadline = libc::itimerspec {
@@ -829,8 +828,12 @@ mod imp {
                 (Duration::from_millis(5)..Duration::from_millis(80)).contains(&elapsed),
                 "100 ms virtual fires in about 10 ms real: {elapsed:?}"
             );
+            // Overrun is the kernel's count, handed through: a non-negative
+            // count (a delayed delivery may have skipped a 5 ms period) with
+            // errno untouched.
             let (rc, errno) = errno_of(|| timer_getoverrun_hook(timer.id));
-            assert_eq!((rc, errno), (0, 0), "overrun is handed through");
+            assert_eq!(errno, 0, "overrun leaves errno alone");
+            assert!(rc >= 0, "overrun is a count: {rc}");
             let (rc, errno) = errno_of(|| {
                 timer_settime_hook(timer.id, 0, &its(0, 0, 0, 0), std::ptr::null_mut())
             });
