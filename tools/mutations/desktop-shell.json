@@ -106,6 +106,12 @@
       "file": "s",
       "find": "            if got != wanted {",
       "repl": "            if false && got != wanted {"
+    },
+    {
+      "name": "M18 the spawned client expects no particular pid",
+      "file": "s",
+      "find": "        let client = FaceClient::new(socket.clone(), Some(child.id()));",
+      "repl": "        let client = FaceClient::new(socket.clone(), None);"
     }
   ]
 }

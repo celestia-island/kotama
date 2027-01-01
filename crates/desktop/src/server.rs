@@ -174,6 +174,7 @@ impl ServerLink {
                 return Err(format!("spawn {}: {error}", binary.display()));
             }
         };
+        // mutate: M18 (the spawned client expects no particular pid)
         let client = FaceClient::new(socket.clone(), Some(child.id()));
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
@@ -735,6 +736,67 @@ mod tests {
     }
 
     /// When the sibling server binary was built too, the whole link runs: spawn,
+    /// 生产接线：ServerLink::spawn 交给客户端的 expected_pid 是子进程 pid 本身。
+    /// 一个 python 假服务（绑 --socket 指到的路径、答 kotama.health）让这条接线
+    /// 不必等真 kotama-server 二进制也能测：改成 None / 别的 pid 即红。
+    #[cfg(unix)]
+    #[test]
+    fn the_spawned_link_expects_its_child_pid() {
+        let fake_dir = temporary_socket_directory().with_file_name(format!(
+            "kotama-desktop-fake-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&fake_dir);
+        std::fs::create_dir(&fake_dir).expect("create the fake server directory");
+        let script = fake_dir.join("fake_server.py");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import json, socket, sys
+path = sys.argv[sys.argv.index("--socket") + 1]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+s.listen(16)
+while True:
+    c, _ = s.accept()
+    f = c.makefile("rwb")
+    for line in f:
+        try:
+            req = json.loads(line)
+        except Exception:
+            break
+        if "id" in req:
+            f.write((json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"sessions": 0}}) + "\n").encode())
+            f.flush()
+    c.close()
+"#,
+        )
+        .expect("write the fake server");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod the fake server");
+        }
+        let link = ServerLink::spawn(&script).expect("the fake server answers on its socket");
+        let child_id = link.child.id();
+        assert_eq!(
+            link.client.expected_pid,
+            Some(child_id),
+            "the spawned client expects the child pid"
+        );
+        let answer = link
+            .client()
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
+            .expect("health answers");
+        assert_eq!(answer, json!({"sessions": 0}));
+        drop(link);
+        let _ = std::fs::remove_dir_all(&fake_dir);
+    }
+
     /// wait for health, request, drop and clean up.
     #[test]
     fn the_link_spawns_the_real_server_and_reads_health_when_it_is_built() {

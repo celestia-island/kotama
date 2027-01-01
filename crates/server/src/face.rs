@@ -129,8 +129,8 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
     let listener = bind_interprocess_tokio_with(path, options)
         .map_err(|error| ServeError::Socket(error.to_string()))?;
     // The socket file was just created by this process: its owner is the uid
-    // every accepted peer must carry (read without libc - the face forbids
-    // unsafe code and does not link the host crate).
+    // every accepted peer must carry (read from the filesystem: the face forbids
+    // unsafe code and names no host crate itself).
     #[cfg(unix)]
     let own_euid = Some(socket_owner_uid(path)?);
     #[cfg(not(unix))]

@@ -19,10 +19,10 @@
 //! `--socket <path>` binds plana's hardened local socket: a Unix-domain socket on
 //! Unix and a named pipe on Windows, through the interprocess listener. It binds
 //! no TCP address, so the bind policy is not asked. On Unix the path must not
-//! already exist, the socket lands 0o600, and the parent directory must either be
-//! yours at 0o700 or not exist (the bind creates it 0o700; an existing directory
-//! wider than 0o700 is refused, not narrowed - serving directly from /tmp is
-//! refused). Accepted connections must come from the same uid.
+//! already exist, the socket lands 0o600, and an existing parent directory wider
+//! than 0o700 is refused (not narrowed - serving directly from /tmp is refused);
+//! a 0o700 one is used as is and a missing one is created at 0o700. Accepted
+//! connections must come from the same uid.
 //!
 //! The transports share the answers, not the plumbing: stdio runs the line loop
 //! to `face::handle`, the local socket runs the same `handle` over plana's
