@@ -59,7 +59,7 @@ mod imp {
     use speed_clock::NANOS;
 
     /// One remembered timer: the clock it runs on.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     struct Armed {
         clockid: libc::clockid_t,
     }
@@ -731,16 +731,13 @@ mod imp {
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             // The kernel hands out ids 0, 1, 2, ... in order, so the process's
             // first timer — and only that one — gets id 0, a null timer_t.
-            // This test is alphabetically first among the timer tests, so it
-            // is the one that gets it (the id is printed, not asserted).
+            // That first timer is whichever test wins the state lock first,
+            // not necessarily this one, so the id is printed and the test
+            // only asserts the scaled deadline; the id-0 path itself is
+            // pinned by the table tests below, which drive the table with a
+            // null id directly.
             let wall = SigTimer::new_zero(libc::CLOCK_MONOTONIC);
             eprintln!("zero-slot timer id = {:#x}", wall.id as usize);
-            // An absolute MONOTONIC deadline 1 s of virtual time out. With a
-            // table keyed on the id, id 0 would match a free slot whose clock
-            // reads 0 — CLOCK_REALTIME — and the deadline would be mapped
-            // through the realtime anchor: a point in the past, fired at
-            // once. Through the occupied table it is the monotonic anchor,
-            // and the timer fires about 100 ms of real time later.
             let virt_ns = speed_clock::virtual_now_ns().expect("virtual monotonic");
             let deadline_ns = virt_ns + 1_000_000_000;
             let deadline = libc::itimerspec {
@@ -768,6 +765,49 @@ mod imp {
                 "a timer from a zeroed slot is mapped through its own clock: {elapsed:?}"
             );
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        /// The table must key a null id — the kernel's first timer — like any
+        /// other: an id of 0 is remembered, found and released, and never
+        /// confused with a free slot. The table is driven directly since the
+        /// process hands out id 0 only once.
+        #[test]
+        fn the_table_keys_a_null_timer_id() {
+            let _state = locked();
+            let null: libc::timer_t = std::ptr::null_mut();
+            let other: libc::timer_t = 1 as libc::timer_t;
+            assert_eq!(lookup_armed(null), None, "a null id starts unremembered");
+            assert!(try_write_lock(), "the table lock is free");
+            remember(other, libc::CLOCK_MONOTONIC);
+            remember(null, libc::CLOCK_THREAD_CPUTIME_ID);
+            write_unlock();
+            // A null id is found by its own entry, not by the free slots
+            // after it, and keeps the clock it was remembered with.
+            assert_eq!(
+                lookup_armed(null).map(|a| a.clockid),
+                Some(libc::CLOCK_THREAD_CPUTIME_ID)
+            );
+            assert_eq!(
+                lookup_armed(other).map(|a| a.clockid),
+                Some(libc::CLOCK_MONOTONIC)
+            );
+            assert_eq!(
+                lookup_armed(2 as libc::timer_t),
+                None,
+                "an unknown id is not found"
+            );
+            assert!(try_write_lock(), "the table lock is free again");
+            forget(null);
+            write_unlock();
+            assert_eq!(lookup_armed(null), None, "a forgotten id is gone");
+            assert_eq!(
+                lookup_armed(other).map(|a| a.clockid),
+                Some(libc::CLOCK_MONOTONIC),
+                "the other entry is untouched"
+            );
+            assert!(try_write_lock(), "the table lock is free again");
+            forget(other);
+            write_unlock();
         }
 
         #[test]
