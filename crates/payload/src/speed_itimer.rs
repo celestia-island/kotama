@@ -15,9 +15,11 @@
 //! `old` alone. `alarm` sets the same ITIMER_REAL timer through the raw
 //! `setitimer` syscall (the `alarm` syscall has whole-second granularity and
 //! cannot express a scaled second) and returns the virtual seconds left on
-//! the previous alarm, rounded up the way glibc rounds them. A null `new`
-//! `setitimer` only reads the timer back through `old` (the kernel accepts
-//! it), so its `old` is converted as well.
+//! the previous alarm the way the kernel's own alarm rounds: to the nearest
+//! second with a half second counting up, and a sub-second remainder with no
+//! whole second left counts as one. A null `new` `setitimer` disables the
+//! timer on Linux (a zero `new` by another name) and reports the previous one
+//! through `old`, so its `old` is converted as well.
 //!
 //! `sigtimedwait` takes a `const timespec` like `ppoll`: null is the infinite
 //! wait, a field the kernel refuses is handed through as it came, and the
@@ -26,8 +28,11 @@
 //!
 //! The bodies call the raw syscalls (`SYS_setitimer`, `SYS_getitimer`,
 //! `SYS_rt_sigtimedwait`), never a libc entry the host might redirect back
-//! into them, and allocate nothing. glibc's wrappers are cancellation points;
-//! the raw syscalls are not.
+//! into them, and allocate nothing. glibc's `sigtimedwait` wrapper is a
+//! cancellation point (the `alarm`, `setitimer` and `getitimer` wrappers are
+//! bare syscalls, as these bodies are); the raw syscalls are not. After a
+//! signal is returned the body applies the same `siginfo.si_code` fix-up as
+//! glibc: `SI_TKILL` becomes `SI_USER`.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -161,7 +166,8 @@ mod imp {
 
     /// `unsigned int alarm(unsigned int)`: arms the kernel's ITIMER_REAL timer
     /// through `setitimer` for `seconds / factor` of real time and returns the
-    /// virtual seconds left on the previous alarm, rounded up.
+    /// virtual seconds left on the previous alarm, rounded the way the kernel's
+    /// own alarm rounds.
     pub(crate) extern "C" fn alarm_hook(seconds: libc::c_uint) -> libc::c_uint {
         let saved = speed_clock::current_errno();
         let factor = speed_clock::current_factor();
@@ -203,8 +209,13 @@ mod imp {
         }
         // mutate: M83 (the previous alarm is reported in real seconds)
         let remaining = virtual_remaining_ns(timeval_ns(&old.it_value), factor);
-        let secs = (remaining.saturating_add(NANOS - 1)) / NANOS;
-        secs.clamp(0, i64::from(libc::c_uint::MAX)) as libc::c_uint
+        let sec = remaining / NANOS;
+        let nsec = remaining % NANOS;
+        // mutate: M92 (the kernel's sub-second bump is dropped and the seconds are floored)
+        let bump = (sec == 0 && nsec > 0) || nsec >= 500_000_000;
+        // mutate: M91 (the previous alarm is rounded up to the next second instead of like the kernel)
+        let secs = if bump { sec + 1 } else { sec };
+        secs as libc::c_uint
     }
 
     /// `int sigtimedwait(const sigset_t *, siginfo_t *, const struct timespec *)`:
@@ -236,6 +247,17 @@ mod imp {
                 KERNEL_SIGSET_BYTES,
             )
         };
+        if rc >= 0 && !info.is_null() {
+            // SAFETY: on success the kernel wrote `info` through this pointer.
+            let code = unsafe { (*info).si_code };
+            // mutate: M90 (the SI_TKILL code is left as the kernel reported it)
+            if code == libc::SI_TKILL {
+                // SAFETY: the same pointer the kernel just wrote; a plain store.
+                unsafe {
+                    (*info).si_code = libc::SI_USER;
+                }
+            }
+        }
         finish(rc, saved)
     }
 
@@ -509,21 +531,183 @@ mod imp {
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
+        /// mutate: M91 (the previous alarm is rounded up to the next second instead of like the kernel)
+        /// mutate: M92 (the kernel's sub-second bump is dropped and the seconds are floored)
+        #[test]
+        fn alarm_rounds_like_the_kernel() {
+            let _state = locked();
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let previous = arm_sigalrm();
+
+            // 10 s virtual is 1 s real. After 275 ms real about 7.25 s virtual
+            // are left: the kernel's rounding says 7, rounding up would say 8.
+            let mut old = iv(0, 0);
+            let (rc, errno) = errno_of(|| setitimer_hook(libc::ITIMER_REAL, &iv(10, 0), &mut old));
+            assert_eq!((rc, errno), (0, 0));
+            std::thread::sleep(Duration::from_millis(275));
+            assert_eq!(
+                alarm_hook(0),
+                7,
+                "7.25 s virtual rounds to 7 like the kernel"
+            );
+
+            // After 220 ms real about 7.8 s are left: a half second rounds up.
+            let mut old = iv(0, 0);
+            let (rc, errno) = errno_of(|| setitimer_hook(libc::ITIMER_REAL, &iv(10, 0), &mut old));
+            assert_eq!((rc, errno), (0, 0));
+            std::thread::sleep(Duration::from_millis(220));
+            assert_eq!(
+                alarm_hook(0),
+                8,
+                "7.8 s virtual rounds to 8 like the kernel"
+            );
+
+            // Under one second left, any remainder counts as one second.
+            let mut old = iv(0, 0);
+            let (rc, errno) = errno_of(|| setitimer_hook(libc::ITIMER_REAL, &iv(1, 0), &mut old));
+            assert_eq!((rc, errno), (0, 0));
+            std::thread::sleep(Duration::from_millis(40));
+            assert_eq!(
+                alarm_hook(0),
+                1,
+                "a sub-second remainder counts as one second"
+            );
+
+            disarm_sigalrm(previous);
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
+        #[test]
+        fn factor_one_and_a_halved_factor_scale_the_round_trip() {
+            let _state = locked();
+            let previous_alarm = arm_sigalrm();
+            let previous_usr1 = arm_sigusr1();
+            let saved_mask = block_sigusr1();
+            // SAFETY: a zeroed set filled in place.
+            let set: libc::sigset_t = unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                set
+            };
+
+            // Factor one: the round trip is the identity.
+            speed_clock::configure(1.0f64.to_bits()).expect("factor 1");
+            let mut periodic = iv(1, 500_000);
+            periodic.it_interval = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 500_000,
+            };
+            let (rc, errno) =
+                errno_of(|| setitimer_hook(libc::ITIMER_REAL, &periodic, std::ptr::null_mut()));
+            assert_eq!((rc, errno), (0, 0));
+            let mut curr = iv(0, 0);
+            let (rc, errno) = errno_of(|| getitimer_hook(libc::ITIMER_REAL, &mut curr));
+            assert_eq!((rc, errno), (0, 0));
+            let remaining = timeval_ns(&curr.it_value);
+            assert!(
+                (1_000_000_000..=1_500_000_000).contains(&remaining),
+                "factor 1 keeps the remaining time: {remaining}ns"
+            );
+            assert_eq!(timeval_ns(&curr.it_interval), 500_000_000);
+            let (rc, errno) =
+                errno_of(|| setitimer_hook(libc::ITIMER_REAL, &iv(0, 0), std::ptr::null_mut()));
+            assert_eq!((rc, errno), (0, 0));
+            assert_eq!(alarm_hook(2), 0);
+            assert_eq!(
+                alarm_hook(0),
+                2,
+                "factor 1 rounds the same way as the kernel"
+            );
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 60_000_000,
+            };
+            let started = Instant::now();
+            let (rc, errno) = errno_of(|| sigtimedwait_hook(&set, std::ptr::null_mut(), &ts));
+            let elapsed = started.elapsed();
+            assert_eq!((rc, errno), (-1, libc::EAGAIN));
+            assert!(
+                (Duration::from_millis(20)..Duration::from_millis(200)).contains(&elapsed),
+                "factor 1 keeps the 60 ms wait: {elapsed:?}"
+            );
+
+            // Factor one half: a 200 ms virtual timer runs 400 ms of real time.
+            speed_clock::configure(0.5f64.to_bits()).expect("factor 0.5");
+            let mut slow = iv(0, 200_000);
+            slow.it_interval = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 200_000,
+            };
+            let (rc, errno) =
+                errno_of(|| setitimer_hook(libc::ITIMER_REAL, &slow, std::ptr::null_mut()));
+            assert_eq!((rc, errno), (0, 0));
+            let mut curr = iv(0, 0);
+            let (rc, errno) = errno_of(|| getitimer_hook(libc::ITIMER_REAL, &mut curr));
+            assert_eq!((rc, errno), (0, 0));
+            let remaining = timeval_ns(&curr.it_value);
+            assert!(
+                (50_000_000..=200_000_000).contains(&remaining),
+                "a halved factor reads back in virtual units: {remaining}ns"
+            );
+            assert_eq!(timeval_ns(&curr.it_interval), 200_000_000);
+            assert_eq!(
+                alarm_hook(0),
+                1,
+                "about 200 ms virtual left rounds up to one second"
+            );
+            let ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 150_000_000,
+            };
+            let started = Instant::now();
+            let (rc, errno) = errno_of(|| sigtimedwait_hook(&set, std::ptr::null_mut(), &ts));
+            let elapsed = started.elapsed();
+            assert_eq!((rc, errno), (-1, libc::EAGAIN));
+            assert!(
+                (Duration::from_millis(200)..Duration::from_millis(900)).contains(&elapsed),
+                "150 ms virtual under factor 0.5 waits about 300 ms: {elapsed:?}"
+            );
+
+            restore_mask(saved_mask);
+            disarm_sigusr1(previous_usr1);
+            disarm_sigalrm(previous_alarm);
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
+        }
+
         #[test]
         fn cpu_time_timers_are_handed_through_unscaled() {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
             for which in [libc::ITIMER_VIRTUAL, libc::ITIMER_PROF] {
-                let (rc, errno) =
-                    errno_of(|| setitimer_hook(which, &iv(100, 0), std::ptr::null_mut()));
+                let mut old = iv(0, 0);
+                let (rc, errno) = errno_of(|| setitimer_hook(which, &iv(1000, 0), &mut old));
                 assert_eq!((rc, errno), (0, 0), "a CPU-time timer is armed ({which})");
+                assert_eq!(timeval_ns(&old.it_value), 0, "no previous timer to report");
                 let mut curr = iv(0, 0);
                 let (rc, errno) = errno_of(|| getitimer_hook(which, &mut curr));
                 assert_eq!((rc, errno), (0, 0));
                 let remaining = timeval_ns(&curr.it_value);
                 assert!(
-                    (99_000_000_000..=100_050_000_000).contains(&remaining),
+                    (990_000_000_000..=1_000_050_000_000).contains(&remaining),
                     "a CPU-time timer is not scaled ({which}): {remaining}ns"
+                );
+                // Rearming reports the previous timer unchanged, not converted.
+                let mut old = iv(0, 0);
+                let (rc, errno) = errno_of(|| setitimer_hook(which, &iv(500, 0), &mut old));
+                assert_eq!((rc, errno), (0, 0));
+                let old_remaining = timeval_ns(&old.it_value);
+                assert!(
+                    (990_000_000_000..=1_000_050_000_000).contains(&old_remaining),
+                    "the previous CPU-time timer is not converted ({which}): {old_remaining}ns"
+                );
+                let mut curr = iv(0, 0);
+                let (rc, errno) = errno_of(|| getitimer_hook(which, &mut curr));
+                assert_eq!((rc, errno), (0, 0));
+                let remaining = timeval_ns(&curr.it_value);
+                assert!(
+                    (490_000_000_000..=500_050_000_000).contains(&remaining),
+                    "the rearmed CPU-time timer reads back unchanged ({which}): {remaining}ns"
                 );
                 let (rc, errno) =
                     errno_of(|| setitimer_hook(which, &iv(0, 0), std::ptr::null_mut()));
@@ -542,9 +726,10 @@ mod imp {
         /// mutate: M82 (the previous timer the kernel reported is left in real units)
         /// mutate: M89 (an itimerval the kernel refuses is normalised instead of handed through)
         #[test]
-        fn a_bad_itimer_is_refused_and_a_null_new_reads_the_timer_back() {
+        fn a_bad_itimer_is_refused_and_a_null_new_clears_the_timer() {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let previous = arm_sigalrm();
             let sentinel = libc::itimerval {
                 it_interval: libc::timeval {
                     tv_sec: 3,
@@ -586,6 +771,16 @@ mod imp {
                         tv_usec: 0,
                     },
                 },
+                libc::itimerval {
+                    it_interval: libc::timeval {
+                        tv_sec: 0,
+                        tv_usec: 1_000_000,
+                    },
+                    it_value: libc::timeval {
+                        tv_sec: 1,
+                        tv_usec: 0,
+                    },
+                },
             ];
             for new in bad {
                 let mut old = sentinel;
@@ -600,7 +795,8 @@ mod imp {
                 assert_eq!(old.it_interval.tv_sec, 3);
                 assert_eq!(old.it_interval.tv_usec, 7);
             }
-            // A null `new` only reads the timer back, in virtual units.
+            // A null `new` disables the timer on Linux and reports what it was,
+            // in virtual units.
             let periodic = libc::itimerval {
                 it_interval: libc::timeval {
                     tv_sec: 10,
@@ -617,22 +813,33 @@ mod imp {
             let mut old = iv(0, 0);
             let (rc, errno) =
                 errno_of(|| setitimer_hook(libc::ITIMER_REAL, std::ptr::null(), &mut old));
-            assert_eq!((rc, errno), (0, 0), "a null new reads the timer back");
+            assert_eq!(
+                (rc, errno),
+                (0, 0),
+                "a null new disables the timer and reports it"
+            );
             let remaining = timeval_ns(&old.it_value);
             assert!(
                 (5_000_000_000..=10_000_000_000).contains(&remaining),
                 "the readback is in virtual units: {remaining}"
             );
             assert_eq!(timeval_ns(&old.it_interval), 10_000_000_000);
-            let (rc, errno) =
-                errno_of(|| setitimer_hook(libc::ITIMER_REAL, &iv(0, 0), std::ptr::null_mut()));
+            let mut curr = iv(3, 0);
+            let (rc, errno) = errno_of(|| getitimer_hook(libc::ITIMER_REAL, &mut curr));
             assert_eq!((rc, errno), (0, 0));
+            assert_eq!(
+                timeval_ns(&curr.it_value),
+                0,
+                "a null new cleared the timer"
+            );
+            assert_eq!(timeval_ns(&curr.it_interval), 0);
             let (rc, errno) = errno_of(|| getitimer_hook(libc::ITIMER_REAL, std::ptr::null_mut()));
             assert_eq!(
                 (rc, errno),
                 (-1, libc::EFAULT),
                 "a null curr is the kernel's EFAULT"
             );
+            disarm_sigalrm(previous);
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
@@ -666,6 +873,11 @@ mod imp {
             assert!(
                 (Duration::from_millis(5)..Duration::from_millis(40)).contains(&elapsed),
                 "100 ms virtual is about 10 ms real: {elapsed:?}"
+            );
+            assert_eq!(
+                (ts.tv_sec, ts.tv_nsec),
+                (0, 100_000_000),
+                "the const timeout is not written back"
             );
             // A zero timeout polls once and returns at once.
             let zero = libc::timespec {
@@ -737,6 +949,11 @@ mod imp {
                 "the pending signal is returned"
             );
             assert_eq!(info.si_signo, libc::SIGUSR1, "the siginfo names the signal");
+            assert_eq!(
+                info.si_code,
+                libc::SI_USER,
+                "glibc's SI_TKILL fix-up is applied"
+            );
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "it did not wait for the timeout"
@@ -755,6 +972,11 @@ mod imp {
                 (rc, errno),
                 (libc::SIGUSR1, 0),
                 "the null-timeout wait returns the signal"
+            );
+            assert_eq!(
+                info.si_code,
+                libc::SI_USER,
+                "the fix-up applies to the null wait too"
             );
             sender.join().expect("sender");
             restore_mask(saved_mask);

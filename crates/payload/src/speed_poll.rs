@@ -25,8 +25,9 @@
 //! and `pselect6` takes the sigmask through a two-word struct. glibc's four
 //! wrappers are cancellation points; the raw syscalls are not, so a thread
 //! cancelled while parked in a hooked call is cancelled when it returns
-//! instead of inside the call. The epoll group ([`super::speed_epoll`])
-//! reuses the timeout arithmetic and the sigset size from here.
+//! instead of inside the call. The epoll group ([`super::speed_epoll`]) and
+//! the itimer group ([`super::speed_itimer`]) reuse the timeout arithmetic and
+//! the sigset size from here.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod imp {
@@ -48,7 +49,7 @@ mod imp {
         }
     }
 
-    /// Real nanoseconds a multiplex timeout of `requested_ns` virtual
+    /// Real nanoseconds a multiplex (or itimer) timeout of `requested_ns` virtual
     /// nanoseconds may wait: `requested / factor`, truncated, never floored.
     ///
     /// mutate: M50 (the timeout is not scaled) / M55 (the sleep family's one-millisecond floor is applied to multiplex timeouts)
@@ -60,7 +61,8 @@ mod imp {
     }
 
     /// Virtual nanoseconds corresponding to `real_remaining_ns` of real time
-    /// the kernel handed back: real × factor, what `select` reports.
+    /// the kernel handed back: real × factor, what `select` and the itimer
+    /// bodies report.
     ///
     /// mutate: M51 (the remaining time is reported in real time)
     pub(crate) fn virtual_remaining_ns(real_remaining_ns: i64, factor: f64) -> i64 {

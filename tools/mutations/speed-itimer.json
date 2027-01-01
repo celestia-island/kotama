@@ -69,6 +69,24 @@
       "file": "e",
       "find": "itimerval_ns(&requested).map(",
       "repl": "Some((0i64, 0i64)).map("
+    },
+    {
+      "name": "M90 the SI_TKILL code is left as the kernel reported it",
+      "file": "e",
+      "find": "            // mutate: M90 (the SI_TKILL code is left as the kernel reported it)\n            if code == libc::SI_TKILL {",
+      "repl": "            // mutate: M90 (the SI_TKILL code is left as the kernel reported it)\n            if false && code == libc::SI_TKILL {"
+    },
+    {
+      "name": "M91 the previous alarm is rounded up to the next second instead of like the kernel",
+      "file": "e",
+      "find": "        // mutate: M91 (the previous alarm is rounded up to the next second instead of like the kernel)\n        let secs = if bump { sec + 1 } else { sec };",
+      "repl": "        // mutate: M91 (the previous alarm is rounded up to the next second instead of like the kernel)\n        let secs = { let _ = bump; (remaining.saturating_add(NANOS - 1)) / NANOS };"
+    },
+    {
+      "name": "M92 the kernel's sub-second bump is dropped and the seconds are floored",
+      "file": "e",
+      "find": "        // mutate: M92 (the kernel's sub-second bump is dropped and the seconds are floored)\n        let bump = (sec == 0 && nsec > 0) || nsec >= 500_000_000;",
+      "repl": "        // mutate: M92 (the kernel's sub-second bump is dropped and the seconds are floored)\n        let bump = { let _ = nsec; false };"
     }
   ]
 }
