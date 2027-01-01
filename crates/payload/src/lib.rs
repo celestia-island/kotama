@@ -29,6 +29,8 @@ pub mod speed_clock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod speed_epoll;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod speed_itimer;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod speed_poll;
 pub mod speed_wait;
 

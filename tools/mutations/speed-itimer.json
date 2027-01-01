@@ -1,0 +1,74 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_itimer"
+  ],
+  "files": {
+    "e": "crates/payload/src/speed_itimer.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M80 the itimer body names are swapped",
+      "file": "e",
+      "find": "\"scale-alarm\" => Some(alarm_hook",
+      "repl": "\"scale-alarm\" => Some(setitimer_hook"
+    },
+    {
+      "name": "M81 the new real timer is armed unscaled",
+      "file": "e",
+      "find": "                // mutate: M81 (the new real timer is armed unscaled)\n                scaled_itimerval(value_ns, interval_ns, factor)",
+      "repl": "                // mutate: M81 (the new real timer is armed unscaled)\n                scaled_itimerval(value_ns, interval_ns, 1.0)"
+    },
+    {
+      "name": "M82 the previous timer the kernel reported is left in real units",
+      "file": "e",
+      "find": "            // mutate: M82 (the previous timer the kernel reported is left in real units)\n            virtualize_itimerval(unsafe { &mut *old }, factor);",
+      "repl": "            // mutate: M82 (the previous timer the kernel reported is left in real units)\n            let _ = (old, factor);"
+    },
+    {
+      "name": "M83 the previous alarm is reported in real seconds",
+      "file": "e",
+      "find": "        // mutate: M83 (the previous alarm is reported in real seconds)\n        let remaining = virtual_remaining_ns(timeval_ns(&old.it_value), factor);",
+      "repl": "        // mutate: M83 (the previous alarm is reported in real seconds)\n        let remaining = timeval_ns(&old.it_value);"
+    },
+    {
+      "name": "M84 the new alarm is armed in real seconds instead of scaled",
+      "file": "e",
+      "find": "                // mutate: M84 (the new alarm is armed in real seconds instead of scaled)\n                it_value: ns_to_timeval(scaled_timeout_ns(requested_ns, factor)),",
+      "repl": "                // mutate: M84 (the new alarm is armed in real seconds instead of scaled)\n                it_value: ns_to_timeval(requested_ns),"
+    },
+    {
+      "name": "M85 the remaining time is left in real units",
+      "file": "e",
+      "find": "        // mutate: M85 (the remaining time is left in real units)\n        if rc >= 0 && which == libc::ITIMER_REAL && !curr.is_null() {",
+      "repl": "        // mutate: M85 (the remaining time is left in real units)\n        if rc >= 0 && which == libc::ITIMER_REAL && false && !curr.is_null() {"
+    },
+    {
+      "name": "M86 sigtimedwait's timeout is handed over unscaled",
+      "file": "e",
+      "find": "        // mutate: M86 (sigtimedwait's timeout is handed over unscaled)\n        let effective = scaled_timespec(timeout, &mut scaled);",
+      "repl": "        // mutate: M86 (sigtimedwait's timeout is handed over unscaled)\n        let _ = &mut scaled;\n        let effective = timeout;"
+    },
+    {
+      "name": "M87 the sigmask is handed with glibc's sigset size",
+      "file": "e",
+      "find": "                // mutate: M87 (the sigmask is handed with glibc's sigset size)\n                KERNEL_SIGSET_BYTES,",
+      "repl": "                // mutate: M87 (the sigmask is handed with glibc's sigset size)\n                128,"
+    },
+    {
+      "name": "M88 a CPU-time timer is scaled as if it were the real-time one",
+      "file": "e",
+      "find": "        // mutate: M88 (a CPU-time timer is scaled as if it were the real-time one)\n        if which != libc::ITIMER_REAL {",
+      "repl": "        // mutate: M88 (a CPU-time timer is scaled as if it were the real-time one)\n        if false && which != libc::ITIMER_REAL {"
+    },
+    {
+      "name": "M89 an itimerval the kernel refuses is normalised instead of handed through",
+      "file": "e",
+      "find": "itimerval_ns(&requested).map(",
+      "repl": "Some((0i64, 0i64)).map("
+    }
+  ]
+}

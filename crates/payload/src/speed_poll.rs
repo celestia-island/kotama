@@ -69,14 +69,14 @@ mod imp {
 
     /// A `timeval` in nanoseconds, saturating; a `tv_usec` beyond its range
     /// (the kernel normalises it) counts as it reads.
-    fn timeval_ns(tv: &libc::timeval) -> i64 {
+    pub(crate) fn timeval_ns(tv: &libc::timeval) -> i64 {
         tv.tv_sec
             .saturating_mul(NANOS)
             .saturating_add(tv.tv_usec.saturating_mul(1000))
     }
 
     /// Nanoseconds split into a `timeval`; the negative part is clamped away.
-    fn ns_to_timeval(ns: i64) -> libc::timeval {
+    pub(crate) fn ns_to_timeval(ns: i64) -> libc::timeval {
         let ns = ns.max(0);
         libc::timeval {
             tv_sec: (ns / NANOS) as libc::time_t,
@@ -914,7 +914,10 @@ mod imp {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) use imp::{finish, lookup, scaled_poll_ms, scaled_timespec, KERNEL_SIGSET_BYTES};
+pub(crate) use imp::{
+    finish, lookup, ns_to_timeval, scaled_poll_ms, scaled_timeout_ns, scaled_timespec, timeval_ns,
+    virtual_remaining_ns, KERNEL_SIGSET_BYTES,
+};
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(crate) use imp::tests::{arm_sigusr1, disarm_sigusr1, spawn_killer, SIGUSR1_SEEN};
