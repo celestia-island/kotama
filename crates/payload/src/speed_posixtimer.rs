@@ -176,7 +176,8 @@ mod imp {
         None
     }
 
-    /// Resolve one S4-C2 hook body name to its entry address, or `None`.
+    /// Resolve one S4-C2 hook body name to its entry address, or `None` for a
+    /// name the semaphore group does not answer either.
     ///
     /// mutate: M100 (the POSIX timer body names are swapped)
     pub(crate) fn lookup(name: &str) -> Option<u64> {
@@ -186,7 +187,7 @@ mod imp {
             "scale-timer-gettime" => Some(timer_gettime_hook as *const () as usize as u64),
             "scale-timer-getoverrun" => Some(timer_getoverrun_hook as *const () as usize as u64),
             "scale-timer-delete" => Some(timer_delete_hook as *const () as usize as u64),
-            _ => None,
+            other => super::super::speed_sem::lookup(other),
         }
     }
 

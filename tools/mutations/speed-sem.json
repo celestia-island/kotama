@@ -1,0 +1,62 @@
+{
+  "test": [
+    "-p",
+    "kotama-payload",
+    "--lib",
+    "speed_sem"
+  ],
+  "files": {
+    "e": "crates/payload/src/speed_sem.rs"
+  },
+  "anchor_comments": true,
+  "mutations": [
+    {
+      "name": "M110 the semaphore body names are swapped",
+      "file": "e",
+      "find": "\"scale-sem-timedwait\" => Some(sem_timedwait_hook",
+      "repl": "\"scale-sem-timedwait\" => Some(sem_clockwait_hook"
+    },
+    {
+      "name": "M111 the futex ignores the semaphore's private flag and always waits process-privately",
+      "file": "e",
+      "find": "            | (FUTEX_PRIVATE_FLAG ^ private_flag(sem));",
+      "repl": "            | FUTEX_PRIVATE_FLAG;"
+    },
+    {
+      "name": "M112 the waiter registration is left behind on the expiry exit",
+      "file": "e",
+      "find": "            unsafe { (*word).fetch_sub(1 << 32, Ordering::SeqCst) };\n            // mutate: M112 (the waiter registration is left behind on the expiry exit)\n            return -1;",
+      "repl": "            // mutate: M112 (the waiter registration is left behind on the expiry exit)\n            return -1;"
+    },
+    {
+      "name": "M114 the virtual deadline is handed to the kernel unmapped",
+      "file": "e",
+      "find": "        let (sec, nsec) =\n            speed_clock::split_ns(speed_clock::real_deadline_ns(clockid, deadline_ns));",
+      "repl": "        // mutate: M114 (the virtual deadline is handed to the kernel unmapped)\n        let (sec, nsec) = speed_clock::split_ns(deadline_ns);"
+    },
+    {
+      "name": "M115 a foreign clock is waited on as if it were the realtime clock",
+      "file": "e",
+      "find": "        if !(clockid == libc::CLOCK_REALTIME || clockid == libc::CLOCK_MONOTONIC) {",
+      "repl": "        if false && !(clockid == libc::CLOCK_REALTIME || clockid == libc::CLOCK_MONOTONIC) {"
+    },
+    {
+      "name": "M116 the bitset is passed in the uaddr2 slot and zero reaches the kernel",
+      "file": "e",
+      "find": "                    &deadline as *const libc::timespec,\n                    std::ptr::null::<libc::c_int>(),\n                    FUTEX_BITSET_MATCH_ANY,",
+      "repl": "                    &deadline as *const libc::timespec,\n                    FUTEX_BITSET_MATCH_ANY,\n                    std::ptr::null::<libc::c_int>(),"
+    },
+    {
+      "name": "M117 a negative tv_nsec is let through",
+      "file": "e",
+      "find": "        if ts.tv_nsec < 0 || ts.tv_nsec >= NANOS {",
+      "repl": "        if ts.tv_nsec >= NANOS {"
+    },
+    {
+      "name": "M118 a negative tv_sec reaches the kernel at factor one",
+      "file": "e",
+      "find": "        if requested.tv_sec < 0 {\n            speed_clock::set_errno(libc::ETIMEDOUT);\n            return finish(-1, saved);\n        }",
+      "repl": "        if false && requested.tv_sec < 0 {\n            speed_clock::set_errno(libc::ETIMEDOUT);\n            return finish(-1, saved);\n        }"
+    }
+  ]
+}

@@ -34,6 +34,8 @@ pub mod speed_itimer;
 pub mod speed_poll;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod speed_posixtimer;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod speed_sem;
 pub mod speed_wait;
 
 use hook_guard::{HookBody, HookEntry, HookSlot};
