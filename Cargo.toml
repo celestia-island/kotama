@@ -67,7 +67,7 @@ rmp-serde = "^1"
 # them directly (axum for the router, tokio for the listener).
 axum = { version = "^0.8", features = ["ws"] }
 tokio = { version = "^1", features = ["rt", "net", "macros", "sync", "io-util", "time", "signal"] }
-plana = { version = "^0.13", default-features = false }
+plana = { version = "^0.18", default-features = false }
 # The family config facility: one file as the parameter entry point, with the
 # unknown-key guard and the envelope. The bind policy reads through it (#259).
 kirino-config = "^0.10"
