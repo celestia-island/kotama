@@ -117,7 +117,7 @@ mod imp {
         }
         let factor = speed_clock::current_factor();
         let scaled = if new.is_null() {
-            // A null `new` only reads the timer back through `old`.
+            // A null `new` disables the timer on Linux; the `old` it reports is converted below.
             None
         } else {
             // SAFETY: the caller's non-null pointer; a bad one faults here
