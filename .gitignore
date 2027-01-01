@@ -23,3 +23,7 @@ crates/desktop/ui-dist/
 *.log
 *.bak
 *.swp
+
+# A core dump a test child leaves behind in the crate directory (the host tests
+# spawn a short-lived child and kill it; lanes run with ulimit -c 0, the host does not).
+**/core
