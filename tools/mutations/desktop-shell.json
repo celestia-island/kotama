@@ -6,7 +6,8 @@
   ],
   "files": {
     "p": "crates/desktop/src/params.rs",
-    "l": "crates/desktop/src/lib.rs"
+    "l": "crates/desktop/src/lib.rs",
+    "s": "crates/desktop/src/server.rs"
   },
   "anchor_comments": true,
   "mutations": [
@@ -99,6 +100,12 @@
       "file": "p",
       "find": "    let Some(text) = args.rva.as_deref() else {\n        return Err(ArgError::MissingRva);\n    };",
       "repl": "    let text = args.rva.as_deref().unwrap_or(\"0\");"
+    },
+    {
+      "name": "M17 the server pid is not checked",
+      "file": "s",
+      "find": "            if got != wanted {",
+      "repl": "            if false && got != wanted {"
     }
   ]
 }

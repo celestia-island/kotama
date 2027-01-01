@@ -7,7 +7,7 @@
 //!
 //! The envelope is plana's JSON-RPC 2.0 and the socket is plana's local
 //! transport: a Unix-domain socket on Unix and a named pipe on Windows, through
-//! `interprocess` (plana's `JsonRpcServer::bind_local` /
+//! `interprocess` (plana's hardened `bind_interprocess_tokio_with` /
 //! `JsonRpcTransport::connect_local`). Nothing here binds a TCP address — the
 //! HTTP face in [`crate::http`] is the network listener, and it routes through
 //! the same `dispatch`.
@@ -18,7 +18,10 @@ use std::sync::Arc;
 
 use kotama_proto::Capability;
 use kotama_registry::{Registry, Verdict};
-use plana::jsonrpc::unix_transport::{JsonRpcServer, JsonRpcTransport, ListenerBackend};
+use plana::jsonrpc::unix_socket::{
+    bind_interprocess_tokio_with, BindOptions, PeerIdentity, PeerIdentityExt,
+};
+use plana::jsonrpc::unix_transport::{JsonRpcTransport, ListenerBackend};
 use plana::jsonrpc::{Id, JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use serde_json::{json, Value};
 
@@ -89,41 +92,48 @@ impl Drop for LocalServer {
     }
 }
 
-/// Bind the local socket at `path` through plana's interprocess listener and
-/// answer JSON-RPC on it, line by line.
+/// Bind the local socket at `path` through plana's hardened interprocess
+/// listener and answer JSON-RPC on it, line by line.
 ///
 /// Must be called from inside a Tokio runtime: the accept loop is spawned as a
 /// task.
 ///
-/// On Unix the socket is left with 0o600 permissions and the parent directory's
-/// previous mode is restored after the bind (plana's binder chmods both to
-/// 0o777); a path that already exists is refused rather than unlinked. A named
-/// pipe on Windows has no file mode or filesystem path to refuse. The parent
-/// restore is best effort when the parent is not ours to chmod, 0o700 when
-/// plana created it, and it also runs when the bind fails.
+/// The bind is plana's opt-in hardening (2027-01-01, K6c): on Unix the parent
+/// directory is created 0o700 when missing and **refused when it already exists
+/// wider than 0o700** (serve the socket from a directory of your own, not a
+/// shared /tmp), the socket file lands 0o600 and nothing is chmodded after the
+/// fact; a named pipe on Windows has no file mode or filesystem path to refuse.
+/// A path that already exists is refused rather than unlinked - plana's binder
+/// removes a stale socket itself, so the check runs first. Every accepted peer
+/// must carry this process's uid where the platform reports one (Linux); a peer
+/// that does not is dropped before it reads a line.
 ///
 /// # Errors
 /// [`ServeError::Socket`] when plana cannot create the listener (the directory
 /// cannot be created, an existing path is in the way, the path is unusable, or
 /// the platform refuses the bind).
-// mutate: M11 (the listener uses the platform constructor instead of the interprocess one)
+// mutate: M11 (the listener uses the unhardened platform constructor)
 pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalServer, ServeError> {
-    #[cfg(unix)]
-    let parent_mode = {
-        refuse_existing_socket_path(path)?;
-        socket_parent_mode(path)
+    // plana re-exports only the sync accept trait; the tokio listener's own
+    // trait is named here.
+    use interprocess::local_socket::traits::tokio::Listener as _;
+    // mutate: M126 (an existing path is handed to the binder, which unlinks it)
+    refuse_existing_socket_path(path)?;
+    // mutate: M125 (the socket is bound without the private-directory options)
+    #[allow(clippy::needless_update)] // the Windows descriptor field is cfg-gated away here
+    let options = BindOptions {
+        unix_private: true,
+        ..BindOptions::default()
     };
-    let listener = match JsonRpcServer::bind_local(path) {
-        Ok(listener) => listener,
-        Err(error) => {
-            #[cfg(unix)]
-            let _ = restore_parent_mode(path, parent_mode);
-            return Err(ServeError::Socket(error.to_string()));
-        }
-    };
+    let listener = bind_interprocess_tokio_with(path, options)
+        .map_err(|error| ServeError::Socket(error.to_string()))?;
+    // The socket file was just created by this process: its owner is the uid
+    // every accepted peer must carry (read without libc - the face forbids
+    // unsafe code and does not link the host crate).
     #[cfg(unix)]
-    tighten_socket_permissions(path, parent_mode)?;
-    let backend = listener.backend();
+    let own_euid = socket_owner_uid(path);
+    #[cfg(not(unix))]
+    let own_euid: Option<u32> = None;
     let stop = Arc::new(tokio::sync::Notify::new());
     let signal = Arc::clone(&stop);
     let accept = tokio::spawn(async move {
@@ -132,7 +142,13 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
                 biased;
                 _ = signal.notified() => break,
                 accepted = listener.accept() => {
-                    let Ok(transport) = accepted else { break };
+                    let Ok(stream) = accepted else { break };
+                    // The peer's uid is read off the accepted stream; a peer
+                    // this process does not own is dropped before a line is read.
+                    if !peer_allowed(stream.peer_identity().as_ref(), own_euid) {
+                        continue;
+                    }
+                    let transport = JsonRpcTransport::new(stream);
                     let registry = Arc::clone(&registry);
                     // mutate: M6 (connections are served one after another)
                     tokio::spawn(async move {
@@ -144,7 +160,7 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
     });
     Ok(LocalServer {
         path: path.to_path_buf(),
-        backend,
+        backend: ListenerBackend::Interprocess,
         stop,
         accept: Some(accept),
     })
@@ -156,15 +172,6 @@ pub async fn serve_local(registry: Arc<Registry>, path: &Path) -> Result<LocalSe
 /// line ends a connection; a newline after a request is its terminator.
 async fn next_line(transport: &mut JsonRpcTransport) -> Result<Option<String>, String> {
     transport.read_line().await.map_err(|e| e.to_string())
-}
-
-/// The directory a socket path lives in; an empty parent means the current one.
-#[cfg(unix)]
-fn socket_parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
 }
 
 /// Refuse to bind over anything that already exists: plana's binder unlinks the
@@ -180,46 +187,26 @@ fn refuse_existing_socket_path(path: &Path) -> Result<(), ServeError> {
     Ok(())
 }
 
-/// plana's binder chmods the parent directory and the socket to 0o777; put the
-/// parent's captured mode back - best effort for a parent that is not ours to
-/// chmod (/tmp), 0o700 for a directory plana created.
+/// The owner of the bound socket file - this process's uid, read off the
+/// filesystem rather than through libc (the face forbids unsafe code).
 #[cfg(unix)]
-fn restore_parent_mode(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
-    use std::os::unix::fs::PermissionsExt;
-    let parent = socket_parent(path);
-    match parent_mode {
-        Some(mode) => {
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(mode));
-            Ok(())
-        }
-        None if !parent.exists() => Ok(()),
-        None => std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| {
-                ServeError::Socket(format!(
-                    "restricting {} permissions: {error}",
-                    parent.display()
-                ))
-            },
-        ),
+fn socket_owner_uid(path: &Path) -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|metadata| metadata.uid())
+}
+
+/// Whether an accepted peer may be served: the same uid as this process
+/// wherever the platform reports one (Linux), any peer where it reports none
+/// (Windows; a stream that cannot be asked).
+fn peer_allowed(identity: Result<&PeerIdentity, &std::io::Error>, own_euid: Option<u32>) -> bool {
+    match identity {
+        // mutate: M124 (a peer with another uid is served)
+        Ok(identity) => match (own_euid, identity.euid) {
+            (Some(own), Some(euid)) => euid == own,
+            _ => true,
+        },
+        Err(_) => true,
     }
-}
-
-/// Restore the parent directory first, then keep the socket owner-only.
-#[cfg(unix)]
-fn tighten_socket_permissions(path: &Path, parent_mode: Option<u32>) -> Result<(), ServeError> {
-    use std::os::unix::fs::PermissionsExt;
-    restore_parent_mode(path, parent_mode)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(|error| {
-        ServeError::Socket(format!("setting {} permissions: {error}", path.display()))
-    })
-}
-
-#[cfg(unix)]
-fn socket_parent_mode(path: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(socket_parent(path))
-        .ok()
-        .map(|metadata| metadata.permissions().mode() & 0o7777)
 }
 
 /// Run one blocking handler call off the runtime workers.
@@ -530,15 +517,28 @@ mod tests {
     use kotama_host::control::Session;
     use kotama_proto::Grant;
 
-    /// 每个测试自己的临时套接字路径：进程 id + tag 分开并行运行，建前先清掉
-    /// 上一次留下的同名文件。
+    /// 每个测试自己的私有目录（0o700）里的套接字路径：进程 id + tag 分开并行
+    /// 运行，建前先清掉上一次留下的目录。plana 的加固绑定拒绝宽于 0o700 的父
+    /// 目录，所以测试不再把 socket 直接放在 /tmp 下。
     fn socket_path(tag: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "kotama-local-socket-{}-{tag}.sock",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        path
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let parent = std::env::temp_dir()
+                .join(format!("kotama-local-socket-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&parent);
+            std::fs::create_dir(&parent).expect("creates the private parent");
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700))
+                .expect("chmods the parent");
+            parent.join("kotama.sock")
+        }
+        #[cfg(not(unix))]
+        {
+            std::env::temp_dir().join(format!(
+                "kotama-local-socket-{}-{tag}.sock",
+                std::process::id()
+            ))
+        }
     }
 
     /// 连一个带超时的客户端：没有超时的话，一个「服务端不再应答」的变异会让
@@ -568,6 +568,9 @@ mod tests {
     async fn cleanup(server: LocalServer, path: &std::path::Path) {
         server.shutdown().await;
         let _ = std::fs::remove_file(path);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 
     fn call(id: &str, method: &str, params: Value) -> String {
@@ -710,7 +713,7 @@ mod tests {
     /// 本地套接字用 plana 的 interprocess 后端绑：Unix 走 UDS、Windows 走命名管道，
     /// 不是平台默认构造的那个通用本地套接字。
     ///
-    /// mutate: M11 (the listener uses the platform constructor instead of the interprocess one).
+    /// mutate: M11 (the listener uses the unhardened platform constructor).
     #[tokio::test]
     async fn the_local_wire_listens_on_the_interprocess_backend() {
         let registry = Arc::new(Registry::new());
@@ -761,10 +764,11 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// bind 失败也要把父目录模式恢复：plana 在 bind 之前就 chmod 父目录到 0o777。
+    /// bind 失败时私有父目录原样留下：plana 的加固绑定不再 chmod 父目录（旧绑定会先
+    /// 改到 0o777）。
     #[cfg(unix)]
     #[tokio::test]
-    async fn serve_local_restores_the_parent_mode_when_the_bind_fails() {
+    async fn serve_local_leaves_a_private_parent_alone_when_the_bind_fails() {
         use std::os::unix::fs::PermissionsExt;
         let registry = Arc::new(Registry::new());
         let parent = std::env::temp_dir().join(format!("kotama-local-fail-{}", std::process::id()));
@@ -788,7 +792,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&parent);
     }
 
-    /// bind 失败且父目录是新建的：plana 建出 0o777 的目录后 bind 失败，本面把它收紧到 0o700。
+    /// bind 失败且父目录是新建的：plana 的加固绑定建出的目录就是 0o700，失败后原样留下。
     #[cfg(unix)]
     #[tokio::test]
     async fn serve_local_restricts_a_new_parent_directory_when_the_bind_fails() {
@@ -817,11 +821,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// plana 的绑定会把父目录与 socket 都 chmod 0o777；本面恢复父目录原模式，
-    /// 把 socket 保持在 0o600。
+    /// 私有父目录（0o700）照用，socket 由 plana 的加固绑定落在 0o600。
     #[cfg(unix)]
     #[tokio::test]
-    async fn serve_local_restores_the_parent_mode_and_restricts_the_socket() {
+    async fn serve_local_keeps_a_private_parent_and_restricts_the_socket() {
         use std::os::unix::fs::PermissionsExt;
         let registry = Arc::new(Registry::new());
         let parent = std::env::temp_dir().join(format!("kotama-local-dir-{}", std::process::id()));
@@ -853,7 +856,7 @@ mod tests {
         let _ = std::fs::remove_dir(&parent);
     }
 
-    /// 父目录由绑定新建时留 0o700，socket 仍 0o600。
+    /// 父目录由绑定新建时是 0o700，socket 0o600（全部由 plana 完成，本面不再 chmod）。
     #[cfg(unix)]
     #[tokio::test]
     async fn serve_local_restricts_a_parent_directory_it_created() {
@@ -883,6 +886,76 @@ mod tests {
         );
         cleanup(server, &path).await;
         let _ = std::fs::remove_dir(&parent);
+    }
+
+    /// 父目录已存在且宽于 0o700：plana 的加固绑定拒绝（不收紧别人共享的目录），目录
+    /// 模式原样、不落 socket——要用自己的目录。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serve_local_refuses_a_parent_wider_than_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let registry = Arc::new(Registry::new());
+        let parent = std::env::temp_dir().join(format!("kotama-local-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        std::fs::create_dir(&parent).expect("creates the parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("widens the parent");
+        let path = parent.join("kotama.sock");
+        let error = serve_local(Arc::clone(&registry), &path)
+            .await
+            .expect_err("a parent wider than 0o700 is refused");
+        assert!(matches!(error, ServeError::Socket(_)), "{error}");
+        assert!(!path.exists(), "no socket is left behind");
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "the shared directory is not narrowed"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// 同 uid 门：对端报本进程 uid 才放行；别的 uid 拒绝；平台报不出 uid（Windows、
+    /// 问不出的流）放行。构造的 PeerIdentity 直接驱动判定——测试进程造不出别的 uid
+    /// 的连接，判定本身必须单测。
+    #[test]
+    fn peer_allowed_serves_only_this_uid() {
+        let same = PeerIdentity {
+            pid: Some(4242),
+            euid: Some(1000),
+            egid: Some(1000),
+        };
+        let other = PeerIdentity {
+            pid: Some(4243),
+            euid: Some(1001),
+            egid: Some(1000),
+        };
+        let unknown = PeerIdentity {
+            pid: None,
+            euid: None,
+            egid: None,
+        };
+        assert!(
+            peer_allowed(Ok(&same), Some(1000)),
+            "the same uid is served"
+        );
+        assert!(
+            !peer_allowed(Ok(&other), Some(1000)),
+            "another uid is dropped before a line is read"
+        );
+        assert!(
+            peer_allowed(Ok(&unknown), Some(1000)),
+            "no reported uid is served"
+        );
+        assert!(peer_allowed(Ok(&other), None), "no gate on this platform");
+        let failed = std::io::Error::other("no credentials");
+        assert!(
+            peer_allowed(Err(&failed), Some(1000)),
+            "a stream that cannot be asked is served"
+        );
     }
 
     /// 空行在 plana 的 read_line 里读成 None，连接因此关闭（旧 TCP face 跳过空行；

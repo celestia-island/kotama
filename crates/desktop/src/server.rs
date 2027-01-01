@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use plana::jsonrpc::unix_socket::{connect_interprocess_tokio, PeerIdentityExt};
 use plana::jsonrpc::unix_transport::JsonRpcTransport;
 use plana::jsonrpc::{Id, JsonRpcRequest, JsonRpcResponse};
 use serde_json::Value;
@@ -32,15 +33,22 @@ const READY_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long one readiness probe waits on a half-started child.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// The client half: one local-socket JSON-RPC request per call.
+/// The client half: one local-socket JSON-RPC request per call, bound to the
+/// server child it started: the peer's pid is read off every connection and
+/// compared with the child's, so a socket planted at the same path by another
+/// process is refused before a request is written (K6c).
 #[derive(Debug, Clone)]
 pub(crate) struct FaceClient {
     socket: PathBuf,
+    expected_pid: Option<u32>,
 }
 
 impl FaceClient {
-    fn new(socket: PathBuf) -> Self {
-        Self { socket }
+    fn new(socket: PathBuf, expected_pid: Option<u32>) -> Self {
+        Self {
+            socket,
+            expected_pid,
+        }
     }
 
     fn request_with_timeout(
@@ -63,10 +71,12 @@ impl FaceClient {
         let line =
             serde_json::to_string(&request).map_err(|error| format!("encode request: {error}"))?;
         let socket = self.socket.clone();
+        let expected_pid = self.expected_pid;
         // A fresh current-thread runtime per request keeps this call usable from a
         // Tauri command handler and from a synchronous test alike, with no runtime
         // nesting and no shared reactor.
-        let handle = std::thread::spawn(move || round_trip(&socket, &line, timeout, &id));
+        let handle =
+            std::thread::spawn(move || round_trip(&socket, &line, timeout, &id, expected_pid));
         handle
             .join()
             .map_err(|_| "the server request thread panicked".to_string())?
@@ -78,6 +88,7 @@ fn round_trip(
     line: &str,
     timeout: Duration,
     expected_id: &Id,
+    expected_pid: Option<u32>,
 ) -> Result<Value, String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -85,11 +96,23 @@ fn round_trip(
         .map_err(|error| format!("server request runtime: {error}"))?;
     runtime.block_on(async move {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut transport =
-            tokio::time::timeout_at(deadline, JsonRpcTransport::connect_local(socket))
-                .await
-                .map_err(|_| format!("connecting to {} timed out", socket.display()))?
-                .map_err(|error| format!("connect {}: {error}", socket.display()))?;
+        let stream = tokio::time::timeout_at(deadline, connect_interprocess_tokio(socket))
+            .await
+            .map_err(|_| format!("connecting to {} timed out", socket.display()))?
+            .map_err(|error| format!("connect {}: {error}", socket.display()))?;
+        let identity = stream
+            .peer_identity()
+            .map_err(|error| format!("peer identity on {}: {error}", socket.display()))?;
+        // mutate: M17 (the server pid is not checked)
+        if let (Some(wanted), Some(got)) = (expected_pid, identity.pid) {
+            if got != wanted {
+                return Err(format!(
+                    "{} is served by pid {got}, not by the server child {wanted}",
+                    socket.display()
+                ));
+            }
+        }
+        let mut transport = JsonRpcTransport::new(stream);
         tokio::time::timeout_at(deadline, transport.write_line(line))
             .await
             .map_err(|_| "writing the request timed out".to_string())?
@@ -151,7 +174,7 @@ impl ServerLink {
                 return Err(format!("spawn {}: {error}", binary.display()));
             }
         };
-        let client = FaceClient::new(socket.clone());
+        let client = FaceClient::new(socket.clone(), Some(child.id()));
         let deadline = Instant::now() + READY_TIMEOUT;
         loop {
             match client.request_with_timeout(
@@ -504,12 +527,53 @@ mod tests {
             path.clone(),
             vec![json!({"jsonrpc": "2.0", "result": {"sessions": 0}})],
         );
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let result = client
             .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect("health answers");
         assert_eq!(result, json!({"sessions": 0}));
         server.join().expect("mock server joins");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// 对端 pid 核验：监听方在本进程里，期望 pid 填别的数就在写请求之前被拒——
+    /// 同路径被别的进程抢先占了时，桌面不会把请求写给它。监听方只数有没有收到
+    /// 一行（EOF / 超时都算没有），所以它不会因为客户端提前关连接而 panic。
+    #[test]
+    fn a_client_refuses_a_socket_served_by_another_pid() {
+        let path = socket_path("peer");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("listener runtime");
+        let listener = runtime
+            .block_on(async { JsonRpcServer::bind_local(&path) })
+            .expect("bind the socket");
+        let saw_line = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::clone(&saw_line);
+        let server = std::thread::spawn(move || {
+            runtime.block_on(async move {
+                let mut transport = listener.accept().await.expect("accept one connection");
+                if let Ok(Ok(Some(_))) =
+                    tokio::time::timeout(Duration::from_millis(500), transport.read_line()).await
+                {
+                    seen.store(true, Ordering::SeqCst);
+                }
+            });
+        });
+        let client = FaceClient::new(path.clone(), Some(std::process::id() + 1));
+        let error = client
+            .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
+            .expect_err("a socket served by another pid is refused");
+        assert!(
+            error.contains("is served by pid") && error.contains("not by the server child"),
+            "{error}"
+        );
+        server.join().expect("listener joins");
+        assert!(
+            !saw_line.load(Ordering::SeqCst),
+            "the refusal happened before any write"
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -522,7 +586,7 @@ mod tests {
                 json!({"jsonrpc": "2.0", "error": {"code": -32601, "message": "method not found"}}),
             ],
         );
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let error = client
             .request_with_timeout("kotama.nope", json!({}), REQUEST_TIMEOUT)
             .expect_err("an error reply is an error");
@@ -541,7 +605,7 @@ mod tests {
                 json!({"jsonrpc": "2.0"}),
             ],
         );
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let both = client
             .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("both cannot be accepted");
@@ -564,7 +628,7 @@ mod tests {
             path.clone(),
             vec![json!({"jsonrpc": "1.0", "result": {"sessions": 0}})],
         );
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let version = client
             .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("a wrong version is refused");
@@ -578,7 +642,7 @@ mod tests {
             vec![json!({"jsonrpc": "2.0", "id": "other", "result": {"sessions": 0}})],
             false,
         );
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let id = client
             .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
             .expect_err("a wrong id is refused");
@@ -590,7 +654,7 @@ mod tests {
     #[test]
     fn a_missing_socket_is_an_error_not_a_hang() {
         let path = socket_path("missing");
-        let client = FaceClient::new(path);
+        let client = FaceClient::new(path, Some(std::process::id()));
         let started = Instant::now();
         let error = client
             .request_with_timeout("kotama.health", json!({}), REQUEST_TIMEOUT)
@@ -825,7 +889,7 @@ mod tests {
                 let _ = transport.write_line("{\"jsonrpc\":\"2.0\"}").await;
             });
         });
-        let client = FaceClient::new(path.clone());
+        let client = FaceClient::new(path.clone(), Some(std::process::id()));
         let started = Instant::now();
         let error = client
             .request_with_timeout("kotama.health", json!({}), Duration::from_millis(100))
