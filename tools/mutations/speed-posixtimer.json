@@ -63,6 +63,12 @@
       "file": "e",
       "find": "        // mutate: M108 (the table is ignored and every timer is treated as unscaled)\n        let armed = match lookup_armed(timerid).filter(|a| scaled_clock(a.clockid)) {",
       "repl": "        // mutate: M108 (the table is ignored and every timer is treated as unscaled)\n        let armed = match lookup_armed(timerid).map(|a| a).filter(|a| scaled_clock(a.clockid)).filter(|_| false) {"
+    },
+    {
+      "name": "M109 an absolute zero deadline is mapped through the anchor instead of disarming",
+      "file": "e",
+      "find": "        // mutate: M109 (an absolute zero deadline is mapped through the anchor instead of disarming)\n        if deadline_ns == 0 {",
+      "repl": "        // mutate: M109 (an absolute zero deadline is mapped through the anchor instead of disarming)\n        if false && deadline_ns == 0 {"
     }
   ]
 }

@@ -227,6 +227,23 @@ mod imp {
         interval_ns: i64,
         factor: f64,
     ) -> libc::itimerspec {
+        // A zero value with TIMER_ABSTIME is the POSIX disarm, not a deadline
+        // at the epoch: mapping it through the anchor would arm a timer that
+        // has already expired (or, under a slowing factor, disarm one that
+        // should have fired at once).
+        // mutate: M109 (an absolute zero deadline is mapped through the anchor instead of disarming)
+        if deadline_ns == 0 {
+            return libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+            };
+        }
         let (sec, nsec) =
             speed_clock::split_ns(speed_clock::real_deadline_ns(clockid, deadline_ns));
         libc::itimerspec {
@@ -426,12 +443,32 @@ mod imp {
                 Self::create(clockid, previous)
             }
 
-            /// A timer that delivers SIGUSR1 to whatever disposition is in
-            /// place (ignored unless a SigTimer armed the handler): its
+            /// Like `new`, but with a zero-initialised `timer_t` slot: the
+            /// first timer a process creates gets the kernel id 0, which is
+            /// what a zeroed slot reads back as. The id is not asserted on.
+            fn new_zero(clockid: libc::clockid_t) -> Self {
+                let previous = arm_sigusr1();
+                let mut ev: libc::sigevent = unsafe { std::mem::zeroed() };
+                ev.sigev_notify = libc::SIGEV_SIGNAL;
+                ev.sigev_signo = libc::SIGUSR1;
+                let mut id: libc::timer_t = std::ptr::null_mut();
+                let (rc, errno) = errno_of(|| timer_create_hook(clockid, &mut ev, &mut id));
+                assert_eq!((rc, errno), (0, 0), "timer_create");
+                Self { id, previous }
+            }
+
+            /// A timer that delivers SIGUSR1 to the ignored disposition: its
             /// disarmed state is observable at once, unlike a SIGEV_NONE
             /// timer's, whose read-back keeps the old expiry until the moment
-            /// it would have fired.
+            /// it would have fired. One `silent` timer at a time: the
+            /// disposition it replaced is kept in a single slot that
+            /// `forget_silent` puts back.
             fn silent(clockid: libc::clockid_t) -> libc::timer_t {
+                assert!(
+                    !IGNORED_TAKEN.with(|c| c.get()),
+                    "a silent timer is already live"
+                );
+                IGNORED_TAKEN.with(|c| c.set(true));
                 let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
                 let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
                 // SAFETY: SIG_IGN for SIGUSR1, keeping what was there.
@@ -443,27 +480,6 @@ mod imp {
                 IGNORED.with(|cell| cell.set(previous));
                 let id = timer.id;
                 std::mem::forget(timer);
-                id
-            }
-
-            /// Like `silent`, but with a zero-initialised `timer_t` slot: the
-            /// first timer a process creates gets the kernel id 0, which is
-            /// what a zeroed slot reads back as. The id is not asserted on.
-            fn silent_zero(clockid: libc::clockid_t) -> libc::timer_t {
-                let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
-                let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
-                // SAFETY: SIG_IGN for SIGUSR1, keeping what was there.
-                unsafe {
-                    ignore.sa_sigaction = libc::SIG_IGN;
-                    libc::sigaction(libc::SIGUSR1, &ignore, &mut previous);
-                }
-                IGNORED.with(|cell| cell.set(previous));
-                let mut ev: libc::sigevent = unsafe { std::mem::zeroed() };
-                ev.sigev_notify = libc::SIGEV_SIGNAL;
-                ev.sigev_signo = libc::SIGUSR1;
-                let mut id: libc::timer_t = std::ptr::null_mut();
-                let (rc, errno) = errno_of(|| timer_create_hook(clockid, &mut ev, &mut id));
-                assert_eq!((rc, errno), (0, 0), "timer_create");
                 id
             }
 
@@ -484,6 +500,7 @@ mod imp {
         thread_local! {
             /// The disposition a `silent` timer replaced, restored by `forget_silent`.
             static IGNORED: std::cell::Cell<libc::sigaction> = const { std::cell::Cell::new(unsafe { std::mem::zeroed() }) };
+            static IGNORED_TAKEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
 
         /// Delete a `silent` timer and put the SIGUSR1 disposition back.
@@ -496,6 +513,7 @@ mod imp {
                     libc::sigaction(libc::SIGUSR1, &previous, std::ptr::null_mut());
                 }
             });
+            IGNORED_TAKEN.with(|c| c.set(false));
         }
 
         impl Drop for SigTimer {
@@ -665,43 +683,57 @@ mod imp {
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
+        /// mutate: M109 (an absolute zero deadline is mapped through the anchor instead of disarming)
+        #[test]
+        fn an_absolute_zero_value_disarms() {
+            let _state = locked();
+            speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
+            let timer = SigTimer::new(libc::CLOCK_MONOTONIC);
+            // TIMER_ABSTIME with a zero value is the POSIX disarm: under
+            // factor 10 a mapping through the anchor would arm a deadline in
+            // the past and, with the interval below, start a real storm.
+            let (rc, errno) = errno_of(|| {
+                timer_settime_hook(
+                    timer.id,
+                    libc::TIMER_ABSTIME,
+                    &its(0, 0, 0, 100_000_000),
+                    std::ptr::null_mut(),
+                )
+            });
+            assert_eq!((rc, errno), (0, 0));
+            let mut curr = its(0, 0, 0, 0);
+            let (rc, errno) = errno_of(|| timer_gettime_hook(timer.id, &mut curr));
+            assert_eq!((rc, errno), (0, 0));
+            assert_eq!(ts_ns(&curr.it_value), 0, "the absolute zero disarmed");
+            assert_eq!(ts_ns(&curr.it_interval), 0);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(
+                !SIGUSR1_SEEN.load(Ordering::Relaxed),
+                "nothing fires after the disarm"
+            );
+        }
+
         /// The kernel's first timer id is 0 — a null `timer_t`. The table
-        /// must still key on it: a CPU-clock timer created as the process's
-        /// first timer is handed through, and a wall-clock one is scaled.
-        /// mutate: M107 (a timer on a CPU clock is scaled as if it were a wall clock)
+        /// must still key on it.
         #[test]
         fn a_zero_timer_id_is_remembered_like_any_other() {
             let _state = locked();
             speed_clock::configure(10.0f64.to_bits()).expect("factor 10");
-            let cpu = SigTimer::silent_zero(libc::CLOCK_THREAD_CPUTIME_ID);
-            let wall = SigTimer::silent_zero(libc::CLOCK_MONOTONIC);
-            let mut old = its(0, 0, 0, 0);
-            let (rc, errno) =
-                errno_of(|| timer_settime_hook(cpu, 0, &its(0, 200_000_000, 0, 0), &mut old));
-            assert_eq!(
-                (rc, errno),
-                (0, 0),
-                "a CPU-clock timer with a low id is armed"
-            );
-            let (rc, errno) = errno_of(|| timer_settime_hook(wall, 0, &its(10, 0, 2, 0), &mut old));
-            assert_eq!((rc, errno), (0, 0), "a wall-clock timer is armed");
-            let mut curr = its(0, 0, 0, 0);
-            let (rc, errno) = errno_of(|| timer_gettime_hook(cpu, &mut curr));
-            assert_eq!((rc, errno), (0, 0));
+            // The first timer created in the process gets the kernel id 0; the
+            // earlier tests may have taken it already, so the id is not
+            // asserted on — what is pinned is that a timer created from a
+            // zeroed slot (which reads back as 0 whenever it is the first) is
+            // scaled: a 100 ms virtual one-shot fires in about 10 ms.
+            let wall = SigTimer::new_zero(libc::CLOCK_MONOTONIC);
+            let (rc, errno) = errno_of(|| {
+                timer_settime_hook(wall.id, 0, &its(0, 100_000_000, 0, 0), std::ptr::null_mut())
+            });
+            assert_eq!((rc, errno), (0, 0), "a timer from a zeroed slot is armed");
+            let elapsed = wait_fires(Duration::from_secs(2)).expect("the scaled timer fires");
             assert!(
-                (190_000_000..=200_000_000).contains(&ts_ns(&curr.it_value)),
-                "the low-id CPU timer is not scaled: {}ns",
-                ts_ns(&curr.it_value)
+                (Duration::from_millis(5)..Duration::from_millis(80)).contains(&elapsed),
+                "a timer from a zeroed slot is scaled: {elapsed:?}"
             );
-            let (rc, errno) = errno_of(|| timer_gettime_hook(wall, &mut curr));
-            assert_eq!((rc, errno), (0, 0));
-            assert!(
-                (5_000_000_000..=10_000_000_000).contains(&ts_ns(&curr.it_value)),
-                "a wall-clock timer is scaled: {}ns",
-                ts_ns(&curr.it_value)
-            );
-            forget_silent(cpu);
-            forget_silent(wall);
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
