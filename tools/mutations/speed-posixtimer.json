@@ -29,10 +29,10 @@
       "repl": "                        // mutate: M102 (a relative timer is armed unscaled)\n                        Some(scaled_relative(value_ns, interval_ns, 1.0))"
     },
     {
-      "name": "M103 an absolute timer's remaining time is left in real units",
+      "name": "M103 the remaining time is left in real units",
       "file": "e",
-      "find": "        // mutate: M103 (an absolute timer's remaining time is left in real units)\n        let interval_ns = timespec_ns(&its.it_interval).unwrap_or(0);",
-      "repl": "        // mutate: M103 (an absolute timer's remaining time is left in real units)\n        if its.it_value.tv_sec > 0 {\n            return;\n        }\n        let interval_ns = timespec_ns(&its.it_interval).unwrap_or(0);"
+      "find": "        // mutate: M103 (the remaining time is left in real units)\n        let value_ns = timespec_ns(&its.it_value).unwrap_or(0);\n        its.it_value = ns_to_timespec(virtual_remaining_ns(value_ns, factor));",
+      "repl": "        // mutate: M103 (the remaining time is left in real units)\n        let value_ns = timespec_ns(&its.it_value).unwrap_or(0);\n        its.it_value = ns_to_timespec(value_ns);"
     },
     {
       "name": "M104 an itimerspec the kernel refuses is normalised instead of handed through",

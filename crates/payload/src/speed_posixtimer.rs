@@ -32,9 +32,10 @@
 //! paths. It is a plain array of atomics under a sequence counter and a
 //! try-lock, so a hook body never allocates, blocks or calls into libc:
 //! `timer_create`, `timer_settime` and `timer_delete` are the only writers,
-//! and a writer that cannot take the lock skips the bookkeeping (a `timer_create`
-//! that loses the race leaves the timer unscaled until a later `timer_settime`
-//! takes the lock and remembers it; a table with no free slot does the same).
+//! and a writer that cannot take the lock skips the bookkeeping. A `timer_create`
+//! that loses the race, or finds the table full, leaves the timer unscaled for
+//! good: the clock is only known at creation, so no later `timer_settime` can
+//! remember it, and the timer passes through until it is created again.
 //! The kernel's timer ids are small integers in the low 32 bits of `timer_t`
 //! and the first one is 0, so a slot's id cannot double as the "free" marker:
 //! every slot carries a separate occupied flag. Entries are reused by timer
@@ -89,9 +90,9 @@ mod imp {
         clockid: std::sync::atomic::AtomicI32::new(0),
     };
 
-    /// The writer's lock: `timer_settime` and `timer_delete` are the only
-    /// writers; two of them at once take turns, and the one that cannot take
-    /// the lock skips the bookkeeping rather than waiting.
+    /// The writer's lock: `timer_create`, `timer_settime` and `timer_delete`
+    /// are the only writers; two of them at once take turns, and the one that
+    /// cannot take the lock skips the bookkeeping rather than waiting.
     static ARMED_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     /// Take the writer's lock; a body that cannot take it leaves the table
@@ -146,9 +147,12 @@ mod imp {
         ARMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    /// Look up how `id` was armed, retrying while a writer is in flight.
+    /// Look up how `id` was armed, retrying while a writer is in flight. The
+    /// wait is bounded: a writer preempted mid-store must not keep a hook body
+    /// spinning, so after a few retries the answer is "not found" — the worst
+    /// case is one call handed through unscaled.
     fn lookup_armed(id: libc::timer_t) -> Option<Armed> {
-        loop {
+        for _ in 0..16 {
             let before = ARMED_SEQ.load(std::sync::atomic::Ordering::Acquire);
             if before % 2 == 1 {
                 std::hint::spin_loop();
@@ -158,12 +162,18 @@ mod imp {
                 s.occupied.load(std::sync::atomic::Ordering::Relaxed)
                     && s.id.load(std::sync::atomic::Ordering::Relaxed) == id
             });
-            let slot = found?;
+            let Some(slot) = found else {
+                if ARMED_SEQ.load(std::sync::atomic::Ordering::Acquire) == before {
+                    return None;
+                }
+                continue;
+            };
             let clockid = slot.clockid.load(std::sync::atomic::Ordering::Relaxed);
             if ARMED_SEQ.load(std::sync::atomic::Ordering::Acquire) == before {
                 return Some(Armed { clockid });
             }
         }
+        None
     }
 
     /// Resolve one S4-C2 hook body name to its entry address, or `None`.
@@ -261,9 +271,9 @@ mod imp {
     /// `timer_gettime` never echoes the deadline), and the virtual remainder
     /// is factor × the real one either way.
     fn virtualize(its: &mut libc::itimerspec, factor: f64) {
-        // mutate: M103 (an absolute timer's remaining time is left in real units)
         let interval_ns = timespec_ns(&its.it_interval).unwrap_or(0);
         its.it_interval = ns_to_timespec(virtual_remaining_ns(interval_ns, factor));
+        // mutate: M103 (the remaining time is left in real units)
         let value_ns = timespec_ns(&its.it_value).unwrap_or(0);
         its.it_value = ns_to_timespec(virtual_remaining_ns(value_ns, factor));
     }
@@ -627,7 +637,7 @@ mod imp {
         }
 
         /// mutate: M101 (an absolute deadline is scaled as if it were a relative duration)
-        /// mutate: M103 (an absolute timer's remaining time is converted as if relative)
+        /// mutate: M103 (the remaining time is left in real units)
         #[test]
         fn absolute_deadlines_map_through_the_anchor() {
             let _state = locked();
@@ -711,6 +721,7 @@ mod imp {
                 !SIGUSR1_SEEN.load(Ordering::Relaxed),
                 "nothing fires after the disarm"
             );
+            speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
         /// The kernel's first timer id is 0 — a null `timer_t`. The table
@@ -765,6 +776,7 @@ mod imp {
             speed_clock::configure(1.0f64.to_bits()).expect("restore");
         }
 
+        /// mutate: M107 (a timer on a CPU clock is scaled as if it were a wall clock)
         #[test]
         fn other_clocks_are_handed_through_unscaled() {
             let _state = locked();
