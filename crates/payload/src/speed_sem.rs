@@ -422,8 +422,11 @@ mod imp {
             );
             assert_eq!(sem.value(), 2);
             assert_eq!(sem.waiters(), 0, "the fast path registers no waiter");
-            // A successful call keeps the caller's errno as it was: the C
-            // entry saves it at entry and puts it back on the way out.
+            // A successful call leaves the caller's errno as it was. glibc's
+            // entry never touches errno on the way to success; the body gets
+            // the same observable behaviour by saving at entry and restoring
+            // through `finish` (its raw `syscall` can write errno). The preset
+            // pins that the body hands `finish` the saved value, not a zero.
             speed_clock::set_errno(libc::EAGAIN);
             let rc = sem_timedwait_hook(sem.ptr(), &past);
             assert_eq!(
