@@ -128,6 +128,23 @@ def find_llvm_strip(override: str | None) -> str | None:
 def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output = True, text = True, **kw)
 
+# Every zig compile runs from the tree root with a tree-relative source path and
+# `-fdebug-compilation-dir=.`. zig's `-g` writes the source path it was given into
+# `.rodata` (beside its own `.debug_info` / `CLICOLOR_FORCE` strings) and `.rodata`
+# precedes `.text`, so a tree checked out at a longer path shifts every function
+# RVA — and `crates/decomp/tests/golden/arm_manifest.txt` pins those RVAs. A relative
+# path alone is not enough (zig re-absolutises it against the cwd); the compilation
+# dir has to be `.` as well, after which two builds in different trees hash the same.
+ZIG_REPRO_FLAGS = ("-fdebug-compilation-dir=.",)
+
+def rel_src(src: Path) -> str:
+    """A source path as the compiler should see it: relative to the tree root."""
+    return os.path.relpath(src, REPO)
+
+def zig_run(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Run a zig compile from the tree root so `rel_src` paths resolve."""
+    return run(cmd, cwd = REPO)
+
 def is_windows_target(target: str) -> bool:
     return target.endswith(("-windows-gnu", "-windows-msvc"))
 
@@ -241,8 +258,8 @@ def build_all(zig: str | None, targets: list[str], opt_levels: list[str]) -> int
                 # C++ 走 zig c++（libc++ 静态随链）；vtable/RTTI 按语言默认开。
                 compiler = "c++" if src.suffix == ".cpp" else "cc"
                 exe = out_dir / (src.stem + (".exe" if is_windows else ""))
-                cmd = [zig, compiler, "-target", target, f"-{opt}", "-g", "-Wall", "-Wextra", "-o", str(exe), str(src)]
-                proc = run(cmd)
+                cmd = [zig, compiler, "-target", target, f"-{opt}", "-g", *ZIG_REPRO_FLAGS, "-Wall", "-Wextra", "-o", str(exe), rel_src(src)]
+                proc = zig_run(cmd)
 
                 if proc.returncode != 0:
                     failures += 1
@@ -275,8 +292,8 @@ def build_shared(zig: str | None, targets: list[str], opt_levels: list[str]) -> 
             out_dir.mkdir(parents = True, exist_ok = True)
             for src in sources:
                 lib = out_dir / ("lib" + src.stem + (".dll" if is_windows else ".so"))
-                cmd = [zig, "cc", "-target", target, f"-{opt}", "-shared", "-fPIC", "-fvisibility=hidden", "-o", str(lib), str(src)]
-                proc = run(cmd)
+                cmd = [zig, "cc", "-target", target, f"-{opt}", "-shared", "-fPIC", "-fvisibility=hidden", *ZIG_REPRO_FLAGS, "-o", str(lib), rel_src(src)]
+                proc = zig_run(cmd)
                 if proc.returncode != 0:
                     failures += 1
                     print(f"FAIL {target}/-{opt}/{lib.name}\n{proc.stderr.strip()}")
@@ -460,8 +477,8 @@ def build_cross(zig: str | None, objdump: str | None = None) -> int:
         out_dir.mkdir(parents = True, exist_ok = True)
         exe = out_dir / out_stem
         static_flag = [] if target.endswith("-macos") else ["-static"]
-        cmd = [zig, "cc", "-target", target, "-O2", "-s", *static_flag, "-fno-sanitize=all", *extra, "-o", str(exe), str(src)]
-        proc = run(cmd)
+        cmd = [zig, "cc", "-target", target, "-O2", "-s", *static_flag, "-fno-sanitize=all", *extra, *ZIG_REPRO_FLAGS, "-o", str(exe), rel_src(src)]
+        proc = zig_run(cmd)
         if proc.returncode != 0:
             failures += 1
             print(f"FAIL cross/{name}\n{proc.stderr.strip()}")
@@ -618,7 +635,7 @@ def build_function_starts(zig: str | None, ld64: str | None, strip: str | None) 
     out_dir.mkdir(parents = True, exist_ok = True)
     exe = out_dir / "fstarts"
     obj = out_dir / f"{FUNCTION_STARTS_STEM}.o"
-    compiled = run([zig, "cc", "-target", "x86_64-macos", "-O2", "-nostdlib", "-c", str(src), "-o", str(obj)])
+    compiled = zig_run([zig, "cc", "-target", "x86_64-macos", "-O2", "-nostdlib", *ZIG_REPRO_FLAGS, "-c", rel_src(src), "-o", str(obj)])
     linked = run([ld64, "-arch", "x86_64", "-platform_version", "macos", "15.0", "15.0", "-o", str(exe), str(obj)])
     # Same object, linked as a dylib: `__TEXT` sits at vmaddr 0, which is the shape that
     # tells a "lowest non-zero segment" base rule from the header segment's address.
@@ -756,8 +773,8 @@ def build_lua(zig: str | None) -> int:
         out = out_root / f"liblua-{version}.so"
         out.parent.mkdir(parents = True, exist_ok = True)
         sources = sorted(p.name for p in src_dir.glob("*.c") if not p.name.startswith("lua"))
-        cmd = [zig, "cc", "-target", "x86_64-linux-musl", "-O2", "-fPIC", "-shared", "-DLUA_USE_LINUX", "-o", str(out)] + [str(src_dir / name) for name in sources] + ["-lm"]
-        proc = run(cmd)
+        cmd = [zig, "cc", "-target", "x86_64-linux-musl", "-O2", "-fPIC", "-shared", "-DLUA_USE_LINUX", *ZIG_REPRO_FLAGS, "-o", str(out)] + [rel_src(src_dir / name) for name in sources] + ["-lm"]
+        proc = zig_run(cmd)
         if proc.returncode != 0:
             failures += 1
             print(f"FAIL lua/{version}\n{proc.stderr.strip()[-400:]}")
