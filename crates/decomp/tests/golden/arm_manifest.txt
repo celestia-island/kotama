@@ -7,17 +7,10 @@
 #
 # MUT:jump-table-relative-gap-lookahead —— 关掉前探后清单里任何一行都不再漂移。
 #
-# 生成与复算口径 = `crates/decomp/src/lib.rs` 的 `measure_corpus_drift`（完备性测试
-# `the_manifest_lists_every_drift_function_in_the_corpus` 与重生成器
-# `print_drift_manifest_for_regen` 共用）：同一进程内用生产前探窗口
+# 生成与复算口径 = `crates/decomp/src/lib.rs` 的
+# `every_manifest_row_is_a_measured_drift_function`：同一进程内用生产前探窗口
 # (`jump_table::recover`) 与 `recover_with_lookahead(.., 0)` 各恢复一次，臂数不同才算
 # 漂移函数。清单里没有「样板行」：关掉前探，任何一行都会立刻不再漂移。
-#
-# 重订：`cargo test -p kotama-decomp --lib -- --ignored --nocapture print_drift_manifest_for_regen`
-# 重定向覆盖本文件。夹具产物与树在磁盘上的位置无关（`build_fixtures.py` 的
-# `ZIG_REPRO_FLAGS`：相对源路径 + `-fdebug-compilation-dir=.`），所以任何检出的同一套
-# 工具造出的语料都对应这一份清单——2026-12-27 那次「本机新造夹具红」就是绝对路径进了
-# `.rodata`、`.text` 随树路径平移造成的。
 #
 # 语料 = Linux 台架 `tools/build_fixtures.py --host-samples --run` 的全部容器，口径与门的
 # `EXPECTED_FIXTURES` 一致（114；**不带** `KOTAMA_LD64` / `KOTAMA_LLVM_STRIP` —— 带上那两个
