@@ -9,6 +9,16 @@ use crate::params::{
 };
 use kotama_cfg::{load_module, project, PageRequest, DEFAULT_PAGE_SIZE};
 
+/// The URL the mock webview is actually served from: `tauri://localhost`
+/// on Linux/macOS, `http://tauri.localhost` on Windows (Tauri serves its
+/// custom protocol over http there). The invoke ACL treats only this origin
+/// as local, so a hard-coded `tauri://localhost` makes every command look
+/// like remote content and the invoke is refused with "Plugin not found"
+/// before it reaches the handler.
+fn local_url(webview: &tauri::WebviewWindow<tauri::test::MockRuntime>) -> tauri::Url {
+    webview.url().expect("the mock webview has a URL")
+}
+
 /// A real binary the pipeline can read; `None` where the bench has none, so
 /// the test skips instead of panicking (the `cfg_cli` lane does the same via
 /// its `fixture()` helper).
@@ -186,7 +196,7 @@ fn invoke_reaches_the_cfg_command() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(serde_json::json!({ "path": sample, "page_size": 1 })),
     };
@@ -352,7 +362,7 @@ fn invoke_reaches_the_functions_command() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(serde_json::json!({ "path": sample })),
     };
@@ -507,7 +517,7 @@ fn invoke_reaches_the_pseudo_command() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(serde_json::json!({ "path": sample, "function": second.rva })),
     };
@@ -647,7 +657,7 @@ fn invoke_reaches_the_hex_command() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(serde_json::json!({ "path": sample, "rva": "0x1000", "len": 16 })),
     };
@@ -694,7 +704,7 @@ fn invoke_reaches_the_server_health_command() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(serde_json::json!({})),
     };
@@ -831,7 +841,7 @@ fn invoke_reaches_the_scan_commands() {
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         invoke_key: tauri::test::INVOKE_KEY.to_string(),
-        url: "tauri://localhost".parse().unwrap(),
+        url: local_url(&webview),
         headers: Default::default(),
         body: InvokeBody::Json(body),
     };
