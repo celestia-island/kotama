@@ -2501,42 +2501,10 @@ mod tests {
     /// （实测：删一行 → 只有这条红，正向那条仍绿 —— 两个方向确实各管一边）。
     #[test]
     fn the_manifest_lists_every_drift_function_in_the_corpus() {
-        let Some(root) = fixture(".") else {
+        let Some((containers, measured)) = measure_corpus_drift() else {
             eprintln!("skip: fixtures not built");
             return;
         };
-        let mut files = Vec::new();
-        walk_files(&root, &mut files);
-        files.sort();
-        let mut containers = 0usize;
-        let mut measured: Vec<(String, u64, String)> = Vec::new();
-        for path in files {
-            if !is_executable_container(&path) {
-                continue;
-            }
-            containers += 1;
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(module) = LoadedModule::parse(&bytes) else {
-                continue;
-            };
-            if !matches!(module.arch, Arch::X86_64 | Arch::X86) {
-                continue;
-            }
-            let lane = path
-                .strip_prefix(&root)
-                .expect("walked path is under the corpus root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            for function in kotama_scan::discover(&module) {
-                let (with, without) = arm_profile(&module, &function);
-                if with != without {
-                    measured.push((lane.clone(), function.rva, with));
-                }
-            }
-        }
-        measured.sort();
         let mut listed: Vec<(String, u64, String)> = Vec::new();
         for line in include_str!("../tests/golden/arm_manifest.txt").lines() {
             let line = line.trim();
@@ -2609,6 +2577,74 @@ mod tests {
                 &missing[..missing.len().min(5)],
                 &extra[..extra.len().min(5)],
             );
+        }
+    }
+
+    /// 语料普查（与门同口径），返回 `(容器数, 漂移行集)`：完备性测试拿它比清单，
+    /// 重生成器 [`print_drift_manifest_for_regen`] 拿它印清单——两处共用这一份实现。
+    /// 夹具未造时答 `None`，由调用方打 skip 行。
+    type DriftRow = (String, u64, String);
+
+    fn measure_corpus_drift() -> Option<(usize, Vec<DriftRow>)> {
+        let root = fixture(".")?;
+        let mut files = Vec::new();
+        walk_files(&root, &mut files);
+        files.sort();
+        let mut containers = 0usize;
+        let mut measured: Vec<DriftRow> = Vec::new();
+        for path in files {
+            if !is_executable_container(&path) {
+                continue;
+            }
+            containers += 1;
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(module) = LoadedModule::parse(&bytes) else {
+                continue;
+            };
+            if !matches!(module.arch, Arch::X86_64 | Arch::X86) {
+                continue;
+            }
+            let lane = path
+                .strip_prefix(&root)
+                .expect("walked path is under the corpus root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            for function in kotama_scan::discover(&module) {
+                let (with, without) = arm_profile(&module, &function);
+                if with != without {
+                    measured.push((lane.clone(), function.rva, with));
+                }
+            }
+        }
+        measured.sort();
+        Some((containers, measured))
+    }
+
+    /// **清单重生成器**（`#[ignore]`，只在重订清单时手跑）：
+    /// `cargo test -p kotama-decomp --lib -- --ignored --nocapture print_drift_manifest_for_regen`
+    /// 把漂移行集按清单格式印到 stdout，并保留现清单的头注释；重定向覆盖
+    /// `tests/golden/arm_manifest.txt` 后，再跑两条清单测试并核对 `EXPECTED_*` 三个常数。
+    /// 口径就是完备性测试的 [`measure_corpus_drift`]，不是另一份实现。夹具须先用
+    /// `tools/build_fixtures.py --host-samples` 造齐（114 个容器，不带 `KOTAMA_LD64`）；
+    /// 夹具产物与树在磁盘上的位置无关（见 `build_fixtures.py` 的 `ZIG_REPRO_FLAGS`），
+    /// 所以在任何检出里重订得到的都是同一份清单。
+    #[test]
+    #[ignore = "regenerates tests/golden/arm_manifest.txt; run explicitly with --ignored --nocapture"]
+    fn print_drift_manifest_for_regen() {
+        let Some((_containers, measured)) = measure_corpus_drift() else {
+            eprintln!("skip: fixtures not built");
+            return;
+        };
+        let header = include_str!("../tests/golden/arm_manifest.txt")
+            .lines()
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        print!("{header}");
+        for (lane, rva, tables) in measured {
+            println!("{lane} 0x{rva:x} {tables}");
         }
     }
 

@@ -25,6 +25,13 @@ LANES = ["cross", "lua", "shared", "x86_64-linux-gnu", "x86_64-windows-gnu"]
 # so only the .exe — the thing every PE test reads — is held to byte identity.
 MSVC_LANES = ["x86_64-windows-msvc", "x86-windows-msvc"]
 MSVC_SUFFIX = ".exe"
+# Debug containers that name their sources by design: a PDB / COFF object is the
+# one place a path is *supposed* to live. Every other product must be free of the
+# tree's absolute path — zig's `-g` writes the source path it was given into
+# `.rodata`, and `.rodata` precedes `.text`, so a path in a container shifts every
+# function RVA and `crates/decomp/tests/golden/arm_manifest.txt` goes red on any
+# checkout that lives at a different length (2026-12-27, #358's waiver).
+PATH_BEARING_SUFFIXES = {".pdb", ".obj"}
 ZIG_TARGETS = ["x86_64-linux-gnu", "x86_64-windows-gnu"]
 MSVC_TARGETS = ["x86_64-windows-msvc", "x86-windows-msvc"]
 
@@ -86,14 +93,36 @@ def build() -> int:
         # lines name it (a refused MSVC target on a Linux host, for one).
         tail = (proc.stdout + proc.stderr).decode(errors="replace").strip().splitlines()[-5:]
         for line in tail:
-            print(f"     {line}")
+                print(f"     {line}")
     return proc.returncode
+
+
+def path_leaks(root: pathlib.Path) -> list[str]:
+    """Generated files (outside the Lua source cache) that carry the tree's absolute path."""
+    needle = str(REPO).encode()
+    leaks: list[str] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or "_lua-src" in path.parts:
+            continue
+        if path.suffix in PATH_BEARING_SUFFIXES:
+            continue
+        if needle in path.read_bytes():
+            leaks.append(str(path.relative_to(root)))
+    return leaks
 
 
 def main() -> int:
     if build() != 0:
         print("FAIL first build")
         return 1
+    leaks = path_leaks(REPO / "fixtures" / "generated")
+    if leaks:
+        print(f"FAIL {len(leaks)} generated files carry the tree's absolute path "
+              f"(the corpus would shift with the checkout's location):")
+        for name in leaks[:10]:
+            print(f"  {name}")
+        return 1
+    print("ok   no generated fixture outside PDB/obj carries the tree's absolute path")
     first = snapshot(REPO / "fixtures" / "generated")
     if build() != 0:
         print("FAIL second build")
